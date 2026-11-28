@@ -339,6 +339,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_DISK_DONE => disk_done(),
             WM_OPEN_ARGS => open_queued(true),
             WM_LOCK_GO => lock_follow(wp.0),
+            WM_PANE_REDO => redo_stale(HWND(lp.0 as _)),
             WM_MENDED => mended(),
             WM_WSL_UP => wsl_up(wp.0, lp.0 != 0),
             WM_TIMER if wp.0 == TIMER_WSL => {

@@ -703,7 +703,7 @@ mod tests {
             WM_NARROW_AGAIN, WM_DROP_OPEN, WM_PEEK_DONE, WM_PANE_ICON, WM_DRIVES, WM_KIDS, WM_THEME_SYNC, WM_PEEK_LOST, WM_PEEK_HOSTED,
             WM_HASH, WM_SHELL_CHANGE, WM_GROUPED, WM_TOUR, WM_TRAY, WM_COPY_DONE, WM_USAGE, WM_FONT_SYNC, WM_BIN_COUNT, WM_BIN_CHANGE,
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
-            WM_MENDED, WM_WSL_UP,
+            WM_MENDED, WM_WSL_UP, WM_PANE_REDO,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
     }
@@ -1429,6 +1429,37 @@ mod tests {
         // one new pane, or none: nothing waits
         assert_eq!(load_order(3, &[2]), (vec![2], vec![]));
         assert_eq!(load_order(0, &[]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn session_switch_keeps_panes_in_place() {
+        let has = |n: usize| (0..MAXP).map(|i| i < n).collect::<Vec<_>>();
+        let r = |a: &[usize]| a.to_vec();
+        let all = |n: usize| (0..n).collect::<Vec<_>>();
+        // 1 → 16: pane 0 stays, 15 are made; the active pane 7 (a new one) opens now, the rest in slot order
+        let p = session_reuse_plan(&has(1), 16, 7);
+        assert_eq!((p.keep, p.gone, p.made.clone()), (r(&[0]), r(&[]), (1..16).collect::<Vec<_>>()));
+        assert_eq!((p.now, p.later), (r(&[7]), all(16).into_iter().filter(|&i| i != 7).collect::<Vec<_>>()));
+        // 16 → 1: pane 0 stays and opens now, 15 go, none made
+        let p = session_reuse_plan(&has(16), 1, 0);
+        assert_eq!((p.keep, p.gone, p.made, p.now, p.later), (r(&[0]), (1..16).collect(), r(&[]), r(&[0]), r(&[])));
+        // the same count: nothing goes or is made, every pane opens its new folder, the active one first
+        let p = session_reuse_plan(&has(4), 4, 2);
+        assert_eq!((p.keep, p.gone, p.made, p.now, p.later), (all(4), r(&[]), r(&[]), r(&[2]), r(&[0, 1, 3])));
+        // fewer: the slots past the new count go
+        let p = session_reuse_plan(&has(6), 4, 3);
+        assert_eq!((p.keep, p.gone, p.made, p.now, p.later), (all(4), r(&[4, 5]), r(&[]), r(&[3]), r(&[0, 1, 2])));
+        // more, the active pane a new one: it opens first, kept and made panes then in slot order
+        let p = session_reuse_plan(&has(2), 4, 3);
+        assert_eq!((p.keep, p.gone, p.made, p.now, p.later), (r(&[0, 1]), r(&[]), r(&[2, 3]), r(&[3]), r(&[0, 1, 2])));
+        // a slot whose pane couldn't be made last time: made now, the others kept
+        let mut gap = has(3);
+        gap[1] = false;
+        let p = session_reuse_plan(&gap, 3, 0);
+        assert_eq!((p.keep, p.gone, p.made), (r(&[0, 2]), r(&[]), r(&[1])));
+        // no panes at all (a start before the first layout): every one made, as sync_panes always did
+        let p = session_reuse_plan(&has(0), 2, 0);
+        assert_eq!((p.keep, p.made, p.now, p.later), (r(&[]), r(&[0, 1]), r(&[0]), r(&[1])));
     }
 
     #[test]

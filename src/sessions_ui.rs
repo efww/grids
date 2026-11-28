@@ -477,23 +477,41 @@ pub(crate) unsafe fn load_session_file(path: &Path) -> bool {
         _ = ReleaseCapture();
         end_drag();
     }
-    for i in 0..MAXP {
+    // Panes in the new session's slots stay and open its folders in place (no blank window while they are made
+    // again); only the ones past its count go, before take_layout, so their views can't reach the new slots.
+    let other = Session::parse(&text);
+    let has: Vec<bool> = app(|a| a.panes.iter().map(Option::is_some).collect());
+    let plan = session_reuse_plan(&has, other.panes(), other.active);
+    for &i in &plan.gone {
         destroy_pane(i);
     }
-    let other = Session::parse(&text);
-    app(|a| {
+    let dropped = app(|a| {
         a.s.take_layout(&other);
+        let dropped: Vec<_> = plan.keep.iter().filter_map(|&i| keep_pane(a, i)).collect();
         (a.zoom, a.home, a.focus_req) = (None, [None; MAXP], HWND::default());
         a.closed_tabs.clear(); // the last session's closed tabs don't come back into this one
         a.prev_active = None; // nor Ctrl+`'s pane: a number in the last layout
         a.lock = None; // nor two panes navigating together
         a.s.file = path.to_string_lossy().into_owned();
         (a.base, a.dirty) = (Some(a.s.clone()), false);
+        dropped
     });
+    drop(dropped);
+    for &i in &plan.keep {
+        reuse_pane(i);
+    }
     refresh_save_button();
     relayout();
     redraw_all();
-    focus_view(app(|a| a.s.active));
+    let active = app(|a| a.s.active);
+    focus_view(active);
+    // a kept active pane still on the last session's folder: its new list replaces the one focused just now, and
+    // on_nav gives it the keys if the focus went nowhere
+    app(|a| {
+        if let Some(h) = a.panes[active].as_ref().filter(|p| p.stale).map(|p| p.hwnd) {
+            a.focus_req = h;
+        }
+    });
     true
 }
 

@@ -31,6 +31,10 @@ pub(crate) struct Pane {
     // the folder being opened). on_nav takes the pair's folders as their new starting point once it opens; another
     // move drops it (rec_step)
     pub(crate) lock_hold: Option<(String, String)>,
+    // kept from the last session (sessions_ui.rs load_session_file): it still shows that session's folder while
+    // a.s.paths holds the new one, until on_nav (or a failed open, WM_PANE_REDO). `reopen`: sync_panes opens it next.
+    pub(crate) stale: bool,
+    pub(crate) reopen: bool,
 }
 
 // A folder moved to in the active pane, read out (dir_speech) once its item count holds still (status.rs say_dir_tick).
@@ -404,6 +408,11 @@ pub(crate) fn pane_of(h: HWND) -> Option<usize> {
     app(|a| {
         a.panes.iter().position(|p| p.as_ref().is_some_and(|p| p.hwnd == h || unsafe { IsChild(p.hwnd, h).as_bool() }))
     })
+}
+
+// Pane i still shows the last session's folder (Pane::stale): a.s.paths[i] is not what it shows yet.
+pub(crate) fn stale(i: usize) -> bool {
+    app(|a| a.panes.get(i).and_then(Option::as_ref).is_some_and(|p| p.stale))
 }
 
 pub(crate) fn pane_ctl(i: usize, id: i32) -> Option<HWND> {

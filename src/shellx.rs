@@ -50,6 +50,10 @@ thread_local! {
 // create_new: an existing file is never opened, let alone truncated.
 pub(crate) unsafe fn new_text_file(i: usize) {
     let dir = app(|a| a.s.paths[i].clone());
+    if stale(i) {
+        fail(Fail::NewFileHere, ""); // still showing the last session's folder: not into one not on screen yet
+        return;
+    }
     let name = fresh_name(tr("New Text Document.txt", "새 텍스트 문서.txt"), |n| Path::new(&dir).join(n).exists());
     let full = Path::new(&dir).join(&name).to_string_lossy().into_owned();
     if !is_fs(&dir) || name.is_empty() || std::fs::OpenOptions::new().write(true).create_new(true).open(&full).is_err() {
@@ -172,6 +176,7 @@ pub(crate) unsafe fn group_key(i: usize) {
 pub(crate) unsafe fn group_into_folder(i: usize, picked: std::result::Result<Vec<String>, Pick>) {
     let (dir, main) = app(|a| (a.s.paths[i].clone(), a.main.0 as usize));
     let srcs = match picked {
+        _ if stale(i) => return fail(Fail::GroupCant, ""), // still showing the last session's folder, not `dir`
         Ok(s) if group_ok(&s, &dir) => s,
         Err(Pick::Empty) => return fail(Fail::GroupEmpty, ""),
         Err(Pick::TooMany) => return fail(Fail::GroupTooMany, ""),
@@ -312,6 +317,7 @@ pub(crate) unsafe fn stamp_key(i: usize) {
 pub(crate) unsafe fn start_stamp_copy(i: usize, picked: std::result::Result<Vec<String>, Pick>) {
     let (dir, main) = app(|a| (a.s.paths[i].clone(), a.main.0 as usize));
     let srcs = match picked {
+        _ if stale(i) => return fail(Fail::StampCant, ""), // still showing the last session's folder, not `dir`
         Ok(s) if group_ok(&s, &dir) => s,
         Err(Pick::Empty) => return fail(Fail::StampEmpty, ""),
         Err(Pick::TooMany) => return fail(Fail::StampTooMany, ""),

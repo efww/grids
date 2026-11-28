@@ -390,7 +390,8 @@ pub(crate) unsafe fn copy_paths(a: usize, repeat: bool) {
 // Cut, links, virtual items and anything else stay with the shell.
 pub(crate) unsafe fn try_paste(a: usize) -> bool {
     let (dst, main) = app(|x| (x.s.paths[a].clone(), x.main));
-    if !is_fs(&dst) {
+    // a pane still on the last session's folder: the shell pastes into the folder it shows, not the new one
+    if !is_fs(&dst) || stale(a) {
         return false;
     }
     // still held after the retries: the shell gets the paste, as before

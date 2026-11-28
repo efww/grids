@@ -50,7 +50,7 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     let dt: IDropTarget = PaneDrop { slot: slot.clone(), hwnd: h, ok: Cell::new(false), helper, relay: Relay::default(), lit: Cell::new(false) }.into();
     _ = RegisterDragDrop(h, &dt);
     let pending = Some(app(|a| a.s.cols[i].clone())); // the session's, for the first folder
-    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, recover: None, follow: None, unplugged: None, icon: -1, ticket: 0, slot, spin: None, loading: None, load_framed: false, hist: None, root: false, going: None, moving: None, wait_first: false, pace: FilterPace::default(), lock_hold: None })
+    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, recover: None, follow: None, unplugged: None, icon: -1, ticket: 0, slot, spin: None, loading: None, load_framed: false, hist: None, root: false, going: None, moving: None, wait_first: false, pace: FilterPace::default(), lock_hold: None, stale: false, reopen: false })
 }
 
 // Screen readers otherwise just say "edit", with no word on which of up to 16 panes; redone when a pane changes slot
@@ -193,6 +193,8 @@ pub(crate) unsafe fn sync_panes() {
             fresh.push(i);
         } else if i >= n && has {
             destroy_pane(i);
+        } else if i < n && app(|a| a.panes[i].as_mut().is_some_and(|p| std::mem::take(&mut p.reopen))) {
+            fresh.push(i); // kept from the last session: opens its new folder in turn, like a new pane
         }
     }
     // Like a browser restoring its tabs: the active pane opens now, the others one at a time from the message loop,
@@ -227,6 +229,105 @@ pub(crate) fn load_order(active: usize, fresh: &[usize]) -> (Vec<usize>, Vec<usi
     (vec![first], fresh.iter().copied().filter(|&i| i != first).collect())
 }
 
+/// A session switch (load_session_file) to `n` panes, with a pane now in slot i where has[i]: the panes kept
+/// (each opens the new session's folder in place, as a browser's workspace switch swaps the tabs' pages, not its
+/// window), the ones that go and the ones made; then which of kept and made open now and which wait (load_order).
+#[derive(Debug, PartialEq)]
+pub(crate) struct ReusePlan {
+    pub(crate) keep: Vec<usize>,
+    pub(crate) gone: Vec<usize>,
+    // what sync_panes then does on its own (makes the missing panes, orders the opening): spelled out for the tests
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) made: Vec<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) now: Vec<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) later: Vec<usize>,
+}
+
+pub(crate) fn session_reuse_plan(has: &[bool], n: usize, active: usize) -> ReusePlan {
+    let pick = |f: &dyn Fn(usize, bool) -> bool| (0..has.len()).filter(|&i| f(i, has[i])).collect::<Vec<_>>();
+    let (keep, gone, made) = (pick(&|i, h| h && i < n), pick(&|i, h| h && i >= n), pick(&|i, h| !h && i < n));
+    let (now, later) = load_order(active, &pick(&|i, _| i < n)); // as sync_panes: kept and made together, in slot order
+    ReusePlan { keep, gone, made, now, later }
+}
+
+/// Pane i, kept for the session just taken (its layout already in a.s): its runtime state as a new pane's, with
+/// the session's columns waiting for its next folder; sync_panes opens that folder (reopen). Inside the same app()
+/// as take_layout, so no check_dirty save_view reads the old folder's view into the new session's slot meanwhile.
+/// Returns a folder drop queued for it, to drop outside app() (as destroy_pane).
+pub(crate) fn keep_pane(a: &mut App, i: usize) -> Option<(HWND, usize, IShellItem)> {
+    let cols = a.s.cols[i].clone();
+    let p = a.panes.get_mut(i)?.as_mut()?;
+    p.pending = Some(cols);
+    (p.settle, p.recover, p.follow, p.unplugged, p.lock_hold) = (None, None, None, None, None);
+    (p.spin, p.going, p.moving, p.pace) = (None, None, None, FilterPace::default());
+    (p.stale, p.reopen) = (true, true);
+    // waiting from the last switch: it is queued again (sync_panes), never twice
+    if std::mem::take(&mut p.wait_first) {
+        let h = p.hwnd;
+        a.load_q.retain(|&q| q != h);
+    }
+    a.say_nav = a.say_nav.filter(|&k| k != i);
+    a.say_dir = a.say_dir.take().filter(|d| d.pane != i);
+    a.status_key.clear();
+    forget_sel(a);
+    if a.drop_open.as_ref().is_some_and(|d| d.1 == i) { a.drop_open.take() } else { None }
+}
+
+/// keep_pane's window side, outside app(): the old folder's name filter, timers, load bar and async answers go,
+/// and a session with no saved view for the slot gets a new pane's Details view (else the old one's carries on).
+pub(crate) unsafe fn reuse_pane(i: usize) {
+    NAV_GEN.fetch_add(1, Ordering::SeqCst); // a double-click pair on the old folder is dropped
+    bump_pane(i); // as are its › menu, icon and other answers still on their way
+    SEL_REV[i].fetch_add(1, Ordering::Relaxed);
+    let Some((h, eb, view)) = app(|a| a.panes[i].as_ref().map(|p| (p.hwnd, p.eb.clone(), a.s.views[i].0))) else { return };
+    // the filter first: emptying its box then finds no change (apply_filter), so the old folder isn't read again
+    if let Ok(mut f) = FILTERS.lock() {
+        f[i].clear();
+    }
+    if let Ok(e) = GetDlgItem(Some(h), ID_FILTER) {
+        _ = SetWindowTextW(e, w!(""));
+    }
+    // its EN_CHANGE armed the filter's wait and counted the old folder into the pace: both undone
+    for t in [TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN] {
+        _ = KillTimer(Some(h), t);
+    }
+    app(|a| a.panes[i].as_mut().map(|p| p.pace = FilterPace::default()));
+    load_end(i, None);
+    if view == 0 {
+        _ = eb.SetFolderSettings(&FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: FWF_NOWEBVIEW.0 as u32 });
+    }
+    _ = InvalidateRect(Some(h), None, false); // the filter badge, a spinning ↑
+}
+
+// Posted to main: a kept pane's new folder didn't open (lParam: its window); wParam unused.
+pub(crate) const WM_PANE_REDO: u32 = WM_APP + 73;
+
+/// WM_PANE_REDO: the kept pane would go on showing the last session's folder under the new one's name, so it is
+/// made again, opening as a new pane would (its saved folder, else This PC). Never from inside its own callback.
+pub(crate) unsafe fn redo_stale(h: HWND) {
+    let Some((i, active)) = app(|a| a.panes.iter().position(|p| p.as_ref().is_some_and(|p| p.hwnd == h && p.stale)).map(|i| (i, i == a.s.active)))
+    else {
+        return;
+    };
+    destroy_pane(i);
+    relayout(); // sync_panes makes it again
+    redraw_all();
+    // as apply_layout: the pane in use gets the keys, now or (no list yet) once on_nav shows its folder
+    if active && view_of::<IShellView>(i).is_some() {
+        focus_view(i);
+    } else if active {
+        app(|a| a.focus_req = a.panes[i].as_ref().map(|p| p.hwnd).unwrap_or_default());
+    }
+}
+
+pub(crate) unsafe fn post_redo(i: usize) {
+    if let Some((main, h)) = app(|a| a.panes.get(i)?.as_ref().filter(|p| p.stale).map(|p| (a.main, p.hwnd))) {
+        _ = PostMessageW(Some(main), WM_PANE_REDO, WPARAM(0), LPARAM(h.0 as isize));
+    }
+}
+
 // A new pane's first folder: its saved one (or the nearest parent left), else This PC.
 unsafe fn first_nav(i: usize) {
     let path = app(|a| a.s.paths[i].clone());
@@ -240,7 +341,39 @@ unsafe fn first_nav(i: usize) {
                 a.late.push((i, path.clone()));
             });
         }
-        navigate(i, THIS_PC);
+        if !navigate(i, THIS_PC) {
+            post_redo(i); // a kept pane: not left on the last session's folder
+            return;
+        }
+    }
+    kept_in_place(i);
+}
+
+/// first_nav on a kept pane whose browse was accepted with no OnNavigationPending raised (OnNavigationPending runs
+/// inside BrowseToIDList and sets `moving`; a pane already on that folder may get no events): no on_nav is coming,
+/// so the session's view and columns go on here, as on_nav would, and the pane counts as showing its folder.
+/// Else `pending` would stay, save_view skip it for good and new_text_file keep refusing it.
+unsafe fn kept_in_place(i: usize) {
+    let Some((h, eb, view, cols)) = app(|a| {
+        let fs = is_fs(&a.s.paths[i]);
+        let (v, own) = (a.s.views[i], a.s.cols[i].clone());
+        let p = a.panes.get_mut(i)?.as_mut().filter(|p| p.stale && p.moving.is_none())?;
+        p.stale = false;
+        let cols = p.pending.take().unwrap_or(own);
+        Some((p.hwnd, p.eb.clone(), v, Some(cols).filter(|c| fs && !c.is_empty())))
+    }) else {
+        return;
+    };
+    let Ok(fv) = eb.GetCurrentView::<IFolderView2>() else { return };
+    if view.0 != 0 {
+        _ = fv.SetViewModeAndIconSize(FOLDERVIEWMODE(view.0), view.1);
+    }
+    let lv = view_list(&fv);
+    free_min_widths(lv);
+    if let Some(cols) = cols {
+        apply_cols(&fv, &cols, lv);
+        app(|a| a.panes[i].as_mut().map(|p| p.settle = Some((cols, 4))));
+        SetTimer(Some(h), TIMER_SETTLE, 50, None);
     }
 }
 

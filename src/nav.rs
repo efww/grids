@@ -1208,7 +1208,8 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize) {
         (OpenPick::Send { mv, k }, Ok(srcs)) => {
             // only to the folder the menu showed, and only the whole selection it counted
             let shown = items.iter().find(|(i, ..)| *i == k).map(|(_, _, path, _)| path.clone());
-            let Some(dst) = shown.filter(|s| *s == app(|a| a.s.paths[k].clone())) else {
+            // a pane still on the last session's folder (the menu named that one) holds another in paths[k]: not there
+            let Some(dst) = shown.filter(|s| *s == app(|a| a.s.paths[k].clone()) && !stale(k)) else {
                 fail(Fail::SendChanged, "");
                 return;
             };
@@ -2146,6 +2147,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         let (v, own) = (a.s.views[i], a.s.cols[i].clone());
         a.panes[i].as_mut().map(|p| {
             p.disp = disp.clone();
+            p.stale = false; // a pane kept from the last session shows the new one's folder now
             // the old folder's icon goes with its address (sync_addr below repaints the pill); a new lookup starts
             (p.icon, p.ticket) = (-1, next_ticket(&ICON_TICKET));
             // waiting columns (session, open in) first, else the pane's own; none in shell places
@@ -2642,6 +2644,7 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         };
         app(|a| a.say_nav = a.say_nav.filter(|&p| p != i)); // the tab key's words go with its browse
         app(|a| a.panes.get_mut(i).and_then(|p| p.as_mut()).map(|p| p.moving = None)); // no step taken
+        unsafe { post_redo(i) }; // a kept pane whose new folder didn't open is made again (not from in here)
         Ok(())
     }
 }
