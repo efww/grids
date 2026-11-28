@@ -208,6 +208,17 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             pane_said(a, repeat);
         }
         KeyRoute::Swap(dx, dy) => swap_dir(dx, dy),
+        // held, one split or close per press: a repeat would fill the grid or close every pane
+        KeyRoute::Split(right) => {
+            if !repeat {
+                split_pane(right);
+            }
+        }
+        KeyRoute::ClosePane => {
+            if !repeat {
+                close_pane();
+            }
+        }
         KeyRoute::Nudge(dx, dy) => nudge_split(dx, dy, repeat),
         KeyRoute::Back => {
             key_used(TIP_BACK);
@@ -452,6 +463,8 @@ pub(crate) enum KeyRoute {
     MovePane(i32, i32),
     Swap(i32, i32),
     Nudge(i32, i32),
+    Split(bool),
+    ClosePane,
     Back,
     Forward,
     Up,
@@ -590,6 +603,10 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_G if ctrl && !shift && !alt => GoMenu,
         // the view leaves F5 to its frame, as Explorer's does: reload the active pane from anywhere in the window
         VK_F5 if !ctrl && !alt && !shift => Refresh,
+        // Alt+Shift+- / Alt+Shift+=: split the active pane down / right, Ctrl+Shift+W: close it (Windows Terminal's);
+        // from the boxes too, tabs on or off (Ctrl+W alone stays the tab's)
+        k @ (VK_OEM_MINUS | VK_OEM_PLUS) if alt && shift && !ctrl => Split(k == VK_OEM_PLUS),
+        VK_W if ctrl && shift && !alt => ClosePane,
         _ if addr || filt => BoxKey,
         // Ctrl+Enter: the chosen folders as tabs behind this one, Ctrl+Shift+Enter: the focused folder in a new tab,
         // gone to (a browser's Ctrl+click / Ctrl+Shift+click). Files, no folder or tabs off: the view's own Enter.

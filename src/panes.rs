@@ -1936,21 +1936,55 @@ pub(crate) fn kept_side(tree: bool, stored: i32, clamped: i32) -> i32 {
 
 // Panes keep their place on screen (remap); like swap_panes, everything kept by slot moves with them.
 pub(crate) unsafe fn set_layout(h: Vec<usize>) {
+    let (perm, home) = app(|a| remap(&a.s.heights, &h, &a.home));
+    apply_layout(h, perm, home, None);
+}
+
+// Alt+Shift+- / Alt+Shift+= (`right`): the active pane splits in two, the new one opening the same folder and taking
+// the focus; the other panes keep their place and size. Held, it splits once.
+pub(crate) unsafe fn split_pane(right: bool) {
+    let Some(r) = app(|a| a.drag.is_none().then(|| split_layout(&a.s.heights, &a.s.colr, &a.s.rowr, &a.home, a.s.active, right))) else {
+        return;
+    };
+    regrid(r);
+}
+
+// Ctrl+Shift+W: the active pane closes; the one before it takes its room and the focus. Held, it closes one.
+pub(crate) unsafe fn close_pane() {
+    let Some(r) = app(|a| a.drag.is_none().then(|| close_layout(&a.s.heights, &a.s.colr, &a.s.rowr, &a.home, a.s.active, a.prev_active))) else {
+        return;
+    };
+    regrid(r);
+}
+
+unsafe fn regrid(r: std::result::Result<Regrid, GridLimit>) {
+    match r {
+        Ok(g) => {
+            let (h, perm, home) = (g.heights.clone(), g.perm, g.home);
+            apply_layout(h, perm, home, Some(g));
+        }
+        Err(e) => set_note(grid_limit_note(e, KO.load(Ordering::Relaxed)).into()),
+    }
+}
+
+// The layout `h`, slot j now showing old slot perm[j]. `kept`: a split or close by key, whose ratios stay (not even)
+// and which goes to its `to` cell; its new pane starts on the active pane's folder and view, with no tabs or filter.
+unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Option<Regrid>) {
     app(|a| a.focus_req = HWND::default());
     for i in 0..MAXP {
         save_view(i);
     }
-    let (perm, slots) = app(|a| {
-        let (perm, home) = remap(&a.s.heights, &h, &a.home);
+    let fresh = kept.as_ref().and_then(|g| g.fresh.map(|_| g.to)); // the new pane's cell after a split
+    let slots = app(|a| {
         a.home = home;
-        (perm, perm.map(|k| a.panes[k].as_ref().map(|p| p.slot.clone())))
+        perm.map(|k| a.panes[k].as_ref().map(|p| p.slot.clone()))
     });
     {
         // filters and slots together, as in swap_panes
         let mut f = FILTERS.lock().unwrap_or_else(|e| e.into_inner());
         let old = f.clone();
         for (j, &k) in perm.iter().enumerate() {
-            f[j] = old[k].clone();
+            f[j] = if fresh == Some(j) { String::new() } else { old[k].clone() };
             if let Some(s) = &slots[j] {
                 s.store(j, Ordering::SeqCst);
             }
@@ -1994,14 +2028,27 @@ pub(crate) unsafe fn set_layout(h: Vec<usize>) {
         let n: usize = h.iter().sum();
         a.prev_active = prev_after_perm(a.prev_active, &perm, n);
         let gone = a.s.active >= n;
-        if gone {
+        if let Some(g) = &kept {
+            if let Some(k) = fresh {
+                // the new pane: the active one's folder and view; what that slot kept from a pane off the grid goes
+                let src = a.s.active;
+                let s = &mut a.s;
+                (s.paths[k], s.views[k], s.cols[k]) = (s.paths[src].clone(), s.views[src], s.cols[src].clone());
+                (s.tabs[k], s.tab[k], s.tints[k]) = (Vec::new(), 0, 0);
+                a.prev_active = Some(src); // Ctrl+` goes back to the pane split
+            }
+            a.s.active = g.to;
+        } else if gone {
             // the active pane's cell went: the nearest cell left takes over
             let (c, r) = slot(&old_h, old_active);
             let c = c.min(h.len() - 1);
             a.s.active = h[..c].iter().sum::<usize>() + r.min(h[c] - 1);
         }
         a.s.set_heights(h);
-        gone
+        if let Some(g) = kept {
+            (a.s.colr, a.s.rowr) = (g.colr, g.rowr);
+        }
+        gone || fresh.is_some()
     });
     rename_pane_moved(|k| held_pane(&perm, k)); // the batch rename window gives focus back to the pane it came from
     for (j, &k) in perm.iter().enumerate() {

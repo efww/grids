@@ -270,6 +270,167 @@ pub(crate) fn held_pane(perm: &[usize; MAXP], k: usize) -> usize {
     perm.iter().position(|&p| p == k).unwrap_or(k)
 }
 
+/// Why a split or close by key does not happen; the status line says which.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum GridLimit {
+    Cols, // four columns already
+    Rows, // four panes in this column already
+    One,  // the only pane
+}
+
+/// A layout after Alt+Shift+- / Alt+Shift+= / Ctrl+Shift+W, as remap gives it for the layout picker: slot j shows
+/// the pane of old slot perm[j], `home` the off-screen slots' cells. The ratios are kept but for the cells that
+/// changed; `to` is the slot to go to (after a split, the new pane's), `fresh` the old off-screen slot a split takes
+/// for the new pane.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Regrid {
+    pub(crate) heights: Vec<usize>,
+    pub(crate) colr: Vec<f64>,
+    pub(crate) rowr: Vec<Vec<f64>>,
+    pub(crate) perm: [usize; MAXP],
+    pub(crate) home: Homes,
+    pub(crate) to: usize,
+    pub(crate) fresh: Option<usize>,
+}
+
+// Ratios that fit `h`, or even ones (a layout read from a damaged file)
+fn ratios_for(h: &[usize], colr: &[f64], rowr: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let fits = colr.len() == h.len() && rowr.len() == h.len() && rowr.iter().zip(h).all(|(r, &n)| r.len() == n);
+    if fits { (colr.to_vec(), rowr.to_vec()) } else { (even(h.len()), h.iter().map(|&n| even(n)).collect()) }
+}
+
+// The new grid as old slots per cell (None: the new pane) -> perm and homes. Off-screen homes move with the cells
+// (`shift`, None: that cell went), and one landing on the grid or pushed out of the 4×4 is dropped, so remap still
+// finds them apart, off the grid and inside the 4×4 (else a layout of 16 would run out of slots to fill it with).
+// The new pane takes an off-screen slot, one without a home first; the slots left over follow in their order.
+fn regrid_slots(old: &[usize], cells: &[Vec<Option<usize>>], home: &Homes, shift: impl Fn((usize, usize)) -> Option<(usize, usize)>) -> ([usize; MAXP], Homes, Option<usize>) {
+    let on = old.iter().sum::<usize>();
+    let on_grid = |(c, r): (usize, usize)| cells.get(c).is_some_and(|col| r < col.len());
+    let mut kept = [None; MAXP];
+    for j in on..MAXP {
+        kept[j] = home[j].and_then(&shift).filter(|&(c, r)| c < 4 && r < 4 && !on_grid((c, r)));
+    }
+    let fresh = cells.iter().flatten().any(Option::is_none).then(|| (on..MAXP).find(|&j| kept[j].is_none()).unwrap_or(on));
+    if let Some(f) = fresh {
+        kept[f] = None;
+    }
+    let mut perm = [usize::MAX; MAXP];
+    let shown: Vec<usize> = cells.iter().flatten().map(|k| k.or(fresh).unwrap_or(0)).collect();
+    perm[..shown.len()].copy_from_slice(&shown);
+    let rest: Vec<usize> = (0..MAXP).filter(|j| !shown.contains(j)).collect();
+    let mut out = [None; MAXP];
+    for (k, j) in (shown.len()..MAXP).zip(rest) {
+        (perm[k], out[k]) = (j, kept[j]);
+    }
+    (perm, out, fresh)
+}
+
+// Old slots per cell: column by column, rows down each
+fn cells_of(h: &[usize]) -> Vec<Vec<Option<usize>>> {
+    let mut out = Vec::with_capacity(h.len());
+    let mut k = 0;
+    for &n in h {
+        out.push((k..k + n).map(Some).collect());
+        k += n;
+    }
+    out
+}
+
+/// Like Windows Terminal's Alt+Shift+- / Alt+Shift+=: pane `active` splits in two. Down, a cell goes right under it
+/// in its column, the two sharing its height; right, a column of one goes right after its column, the two sharing
+/// its width. Every other cell keeps its pane and its size.
+pub(crate) fn split_layout(h: &[usize], colr: &[f64], rowr: &[Vec<f64>], home: &Homes, active: usize, right: bool) -> std::result::Result<Regrid, GridLimit> {
+    if h.is_empty() {
+        return Err(GridLimit::One);
+    }
+    let (c, r) = slot(h, active);
+    let (mut colr, mut rowr) = ratios_for(h, colr, rowr);
+    let (mut heights, mut cells) = (h.to_vec(), cells_of(h));
+    let to;
+    if right {
+        if h.len() >= 4 || h.iter().sum::<usize>() >= MAXP {
+            return Err(GridLimit::Cols);
+        }
+        let half = colr[c] / 2.0;
+        colr[c] = half;
+        colr.insert(c + 1, half);
+        rowr.insert(c + 1, vec![1.0]);
+        heights.insert(c + 1, 1);
+        cells.insert(c + 1, vec![None]);
+        to = heights[..=c].iter().sum::<usize>();
+    } else {
+        if h[c] >= 4 || h.iter().sum::<usize>() >= MAXP {
+            return Err(GridLimit::Rows);
+        }
+        let half = rowr[c][r] / 2.0;
+        rowr[c][r] = half;
+        rowr[c].insert(r + 1, half);
+        heights[c] += 1;
+        cells[c].insert(r + 1, None);
+        to = heights[..c].iter().sum::<usize>() + r + 1;
+    }
+    let (perm, home, fresh) = regrid_slots(h, &cells, home, |(hc, hr)| {
+        Some(match right {
+            true if hc > c => (hc + 1, hr),
+            false if hc == c && hr > r => (hc, hr + 1),
+            _ => (hc, hr),
+        })
+    });
+    Ok(Regrid { heights, colr, rowr, perm, home, to, fresh })
+}
+
+/// Like Windows Terminal's Ctrl+Shift+W: pane `active` closes and the cell before it (above, else to the left;
+/// the first one: the next) takes its room and the focus. Every other cell keeps its pane and its size. A column
+/// closed whole widens the one beside it; the focus goes to `prev` (Ctrl+`'s pane, e.g. the one split) if it is in
+/// there, else to the same row.
+pub(crate) fn close_layout(h: &[usize], colr: &[f64], rowr: &[Vec<f64>], home: &Homes, active: usize, prev: Option<usize>) -> std::result::Result<Regrid, GridLimit> {
+    if h.iter().sum::<usize>() <= 1 {
+        return Err(GridLimit::One);
+    }
+    let (c, r) = slot(h, active);
+    let (mut colr, mut rowr) = ratios_for(h, colr, rowr);
+    let (mut heights, mut cells) = (h.to_vec(), cells_of(h));
+    let whole = h[c] == 1; // its column goes with it
+    let to = if whole {
+        let share = colr.remove(c);
+        rowr.remove(c);
+        heights.remove(c);
+        cells.remove(c);
+        let t = c.saturating_sub(1);
+        colr[t] += share;
+        let beside = if c > 0 { c - 1 } else { c + 1 }; // that column's number before
+        let row = prev.filter(|&p| p != active && p < h.iter().sum()).map(|p| slot(h, p)).filter(|&(pc, _)| pc == beside).map_or(r, |(_, pr)| pr);
+        heights[..t].iter().sum::<usize>() + row.min(heights[t] - 1)
+    } else {
+        let share = rowr[c].remove(r);
+        heights[c] -= 1;
+        cells[c].remove(r);
+        let t = r.saturating_sub(1);
+        rowr[c][t] += share;
+        heights[..c].iter().sum::<usize>() + t
+    };
+    let (perm, home, _) = regrid_slots(h, &cells, home, |(hc, hr)| match whole {
+        true if hc == c => None,
+        true if hc > c => Some((hc - 1, hr)),
+        false if hc == c && hr == r => None,
+        false if hc == c && hr > r => Some((hc, hr - 1)),
+        _ => Some((hc, hr)),
+    });
+    Ok(Regrid { heights, colr, rowr, perm, home, to, fresh: None })
+}
+
+/// The status line's word when a split or close by key can't be done.
+pub(crate) fn grid_limit_note(e: GridLimit, ko: bool) -> &'static str {
+    match (e, ko) {
+        (GridLimit::Cols, false) => "Panes go up to 4 columns — split down with Alt+Shift+- instead, or close one with Ctrl+Shift+W",
+        (GridLimit::Cols, true) => "패널 열은 4개까지 — Alt+Shift+-로 아래로 나누거나 Ctrl+Shift+W로 하나를 닫으세요",
+        (GridLimit::Rows, false) => "A column holds up to 4 panes — split right with Alt+Shift+= instead",
+        (GridLimit::Rows, true) => "한 열에는 패널을 4개까지 둘 수 있음 — Alt+Shift+=로 오른쪽에 나누세요",
+        (GridLimit::One, false) => "This is the only pane — there is nothing to close",
+        (GridLimit::One, true) => "패널이 1개뿐이라 닫을 수 없음",
+    }
+}
+
 /// Whether a splitter held since the press is still in the layout: the grid may have changed under it (a session
 /// opened by key mid-drag). Not, and the drag ends rather than indexing a column or row that is gone.
 pub(crate) fn drag_fits(d: Hit, colr: &[f64], rowr: &[Vec<f64>]) -> bool {
@@ -879,6 +1040,138 @@ mod tests {
         // always the slot that shows it
         for k in 0..MAXP {
             assert_eq!(perm[held_pane(&perm, k)], k);
+        }
+    }
+
+    // Alt+Shift+- / = and Ctrl+Shift+W: the cells around keep their pane and size, the ratios still add up to 1,
+    // the limits hold, and a split closed again is the layout it came from.
+    #[test]
+    fn split_and_close_by_key() {
+        let near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+        let sums = |g: &Regrid| {
+            assert!((g.colr.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{g:?}");
+            assert_eq!(g.rowr.len(), g.heights.len());
+            for (r, &n) in g.rowr.iter().zip(&g.heights) {
+                assert!(r.len() == n && (r.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{g:?}");
+            }
+            let mut p = g.perm;
+            p.sort();
+            assert_eq!(p, std::array::from_fn(|k| k), "a permutation");
+        };
+        let none = [None; MAXP];
+        // [2, 1], column widths 0.3 / 0.7, rows 0.6 / 0.4: slot 0 (top left) splits down
+        let (h, colr, rowr) = (vec![2, 1], vec![0.3, 0.7], vec![vec![0.6, 0.4], vec![1.0]]);
+        let g = split_layout(&h, &colr, &rowr, &none, 0, false).unwrap();
+        sums(&g);
+        assert_eq!(g.heights, vec![3, 1]);
+        assert!(near(&g.colr, &colr) && near(&g.rowr[0], &[0.3, 0.3, 0.4]) && near(&g.rowr[1], &[1.0]));
+        assert_eq!((&g.perm[..4], g.to, g.fresh), (&[0, 3, 1, 2][..], 1, Some(3)));
+        // the same pane splits right: a column of one after its column, the others where they were
+        let g = split_layout(&h, &colr, &rowr, &none, 0, true).unwrap();
+        sums(&g);
+        assert_eq!(g.heights, vec![2, 1, 1]);
+        assert!(near(&g.colr, &[0.15, 0.15, 0.7]) && near(&g.rowr[0], &[0.6, 0.4]) && near(&g.rowr[1], &[1.0]));
+        assert_eq!((&g.perm[..4], g.to, g.fresh), (&[0, 1, 3, 2][..], 2, Some(3)));
+        // closing the new pane: back to the layout and ratios it came from, every pane in its slot
+        for right in [false, true] {
+            for active in 0..3 {
+                let s = split_layout(&h, &colr, &rowr, &none, active, right).unwrap();
+                // Ctrl+`'s pane after a split: the one split, where it is now
+                let prev = s.perm.iter().position(|&k| k == active);
+                let c = close_layout(&s.heights, &s.colr, &s.rowr, &s.home, s.to, prev).unwrap();
+                sums(&c);
+                assert_eq!(c.heights, h);
+                assert!(near(&c.colr, &colr) && c.rowr.iter().zip(&rowr).all(|(a, b)| near(a, b)), "{right} {active}");
+                let back: Vec<usize> = (0..3).map(|j| s.perm[c.perm[j]]).collect();
+                assert_eq!(back, vec![0, 1, 2], "{right} {active}");
+                assert_eq!(c.to, active, "the pane split gets the focus back");
+            }
+        }
+        // closing: the pane above takes the room (the top one: the one below), a lone column's goes to the left
+        let g = close_layout(&h, &colr, &rowr, &none, 1, None).unwrap();
+        sums(&g);
+        assert_eq!((g.heights.clone(), &g.perm[..2], g.to), (vec![1, 1], &[0, 2][..], 0));
+        assert!(near(&g.colr, &colr));
+        let g = close_layout(&h, &colr, &rowr, &none, 0, None).unwrap();
+        assert_eq!((&g.perm[..2], g.to), (&[1, 2][..], 0));
+        let g = close_layout(&h, &colr, &rowr, &none, 2, None).unwrap();
+        assert_eq!((g.heights.clone(), &g.perm[..2], g.to), (vec![2], &[0, 1][..], 0));
+        assert!(near(&g.colr, &[1.0]) && near(&g.rowr[0], &[0.6, 0.4]));
+        // a lone column closed, Ctrl+`'s pane in the column taking its room: the focus goes there
+        assert_eq!(close_layout(&h, &colr, &rowr, &none, 2, Some(1)).unwrap().to, 1);
+        // the first column closed: the next one takes its width
+        let g = close_layout(&[1, 2], &[0.25, 0.75], &[vec![1.0], vec![0.5, 0.5]], &none, 0, None).unwrap();
+        assert_eq!((g.heights.clone(), &g.perm[..2], g.to), (vec![2], &[1, 2][..], 0));
+        assert!(near(&g.colr, &[1.0]));
+        // the limits: four columns, four in a column, the only pane
+        assert_eq!(split_layout(&[1, 1, 1, 1], &even(4), &vec![vec![1.0]; 4], &none, 0, true), Err(GridLimit::Cols));
+        assert_eq!(split_layout(&[4, 1], &even(2), &[even(4), vec![1.0]], &none, 2, false), Err(GridLimit::Rows));
+        assert!(split_layout(&[4, 1], &even(2), &[even(4), vec![1.0]], &none, 4, false).is_ok());
+        assert_eq!(split_layout(&[4; 4], &even(4), &[even(4), even(4), even(4), even(4)], &none, 5, false), Err(GridLimit::Rows));
+        assert_eq!(close_layout(&[1], &[1.0], &[vec![1.0]], &none, 0, None), Err(GridLimit::One));
+        for e in [GridLimit::Cols, GridLimit::Rows, GridLimit::One] {
+            assert!(!grid_limit_note(e, false).is_empty() && grid_limit_note(e, true) != grid_limit_note(e, false));
+        }
+        // ratios that don't fit the layout (a damaged file): even ones
+        let g = split_layout(&[2], &[0.5, 0.5], &[vec![1.0]], &none, 0, false).unwrap();
+        sums(&g);
+        assert!(near(&g.rowr[0], &[0.25, 0.25, 0.5]));
+        // a new pane takes an off-screen slot without a home; homes move with the cells and stay off the grid
+        let (_, home) = remap(&[2, 2], &[2, 1], &none); // slot 3 (bottom right) is off the grid, its home (1, 1)
+        let off = home.iter().position(|h| *h == Some((1, 1))).unwrap();
+        let g = split_layout(&[2, 1], &even(2), &[even(2), vec![1.0]], &home, 0, true).unwrap();
+        assert_ne!(g.fresh, Some(off));
+        let at = g.perm.iter().position(|&k| k == off).unwrap();
+        assert_eq!(g.home[at], Some((2, 1)), "the column it was in moved right");
+        // the pane above it splits down: it was under that pane, and stays under the new one
+        let g = split_layout(&[2, 1], &even(2), &[even(2), vec![1.0]], &home, 2, false).unwrap();
+        let at = g.perm.iter().position(|&k| k == off).unwrap();
+        assert_ne!(g.fresh, Some(off));
+        assert_eq!(g.home[at], Some((1, 2)));
+        // a home pushed out of the 4×4 is dropped: 4 columns -> 3 -> split right -> 4×4 still fills every cell
+        let full = |p: [usize; MAXP]| {
+            let mut s = p;
+            s.sort();
+            s == std::array::from_fn(|k| k)
+        };
+        let (_, home) = remap(&[1, 1, 1, 1], &[1, 1, 1], &none); // slot 3's home (3, 0)
+        let g = split_layout(&[1, 1, 1], &even(3), &vec![vec![1.0]; 3], &home, 0, true).unwrap();
+        assert!(g.home.iter().flatten().all(|&(c, r)| c < 4 && r < 4), "homes stay inside the 4×4");
+        assert!(full(remap(&g.heights, &[4, 4, 4, 4], &g.home).0));
+        let (_, home) = remap(&[4], &[3], &none); // slot 3's home (0, 3)
+        let g = split_layout(&[3], &[1.0], &[even(3)], &home, 0, false).unwrap();
+        assert!(g.home.iter().flatten().all(|&(c, r)| c < 4 && r < 4), "homes stay inside the 4×4");
+        assert!(full(remap(&g.heights, &[4, 4, 4, 4], &g.home).0));
+        // after any split or close, remap still gives a permutation that keeps every cell's pane
+        let (mut cur, mut home, mut seed) = (vec![2, 2], [None; MAXP], 11u32);
+        let (mut colr, mut rowr) = (even(2), vec![even(2), even(2)]);
+        for _ in 0..2000 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let pick = (seed >> 16) as usize;
+            let n = cur.iter().sum::<usize>();
+            let g = match pick % 4 {
+                0 => close_layout(&cur, &colr, &rowr, &home, pick / 4 % n, None),
+                1 | 2 => split_layout(&cur, &colr, &rowr, &home, pick / 4 % n, pick % 4 == 1),
+                _ => {
+                    let new: Vec<usize> = (0..pick / 4 % 4 + 1).map(|k| (pick >> (k * 2 + 4)) % 4 + 1).collect();
+                    let (p, h) = remap(&cur, &new, &home);
+                    let mut s = p;
+                    s.sort();
+                    assert_eq!(s, std::array::from_fn(|k| k));
+                    (cur, home, colr, rowr) = (new.clone(), h, even(new.len()), new.iter().map(|&k| even(k)).collect());
+                    continue;
+                }
+            };
+            let Ok(g) = g else { continue };
+            sums(&g);
+            let n = g.heights.iter().sum::<usize>();
+            assert!(g.home[..n].iter().all(Option::is_none));
+            let hidden: Vec<_> = g.home[n..].iter().flatten().collect();
+            assert!(hidden.iter().all(|&&(c, r)| !(c < g.heights.len() && r < g.heights[c])), "homes stay off the grid");
+            assert!(hidden.iter().enumerate().all(|(a, x)| !hidden[a + 1..].contains(x)), "homes stay apart");
+            assert!(hidden.iter().all(|&&(c, r)| c < 4 && r < 4), "homes stay inside the 4×4");
+            assert!(full(remap(&g.heights, &[4, 4, 4, 4], &g.home).0), "the 4×4 still fills every cell");
+            (cur, home, colr, rowr) = (g.heights, g.home, g.colr, g.rowr);
         }
     }
 

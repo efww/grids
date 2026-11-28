@@ -389,6 +389,9 @@ Ctrl+P\tGo to an open folder: type part of its name or path, ↑/↓ choose, Ent
 Alt+Shift+← / → / ↑ / ↓\tPane to the left / right / above / below\n\
 Ctrl+Alt+Shift+← / → / ↑ / ↓\tSwap the active pane with the one to the left / right / above / below (folder, history and selection stay; also in the ⇄ menu)\n\
 Ctrl+Alt+← / → / ↑ / ↓\tMove the active pane's splitter that way (hold to keep going; the panes follow on release)\n\
+Alt+Shift+-\tSplit the active pane down: a new pane under it opens the same folder and takes the focus (up to 4 in a column)\n\
+Alt+Shift+=\tSplit the active pane right: a new column after it opens the same folder and takes the focus (up to 4 columns)\n\
+Ctrl+Shift+W\tClose the active pane: the pane next to it (above or left first) takes its room and the focus; the others keep their place and size\n\
 Alt+← / Alt+→\tBack / forward\n\
 Alt+↑\tParent folder\n\
 Alt+PgDn / Alt+PgUp\tNext / previous folder in the same parent folder (Explorer's order; the status line shows which one, e.g. Folder 4/12)\n\
@@ -466,6 +469,9 @@ Ctrl+P\t열어 둔 폴더로 가기: 이름이나 경로 일부를 입력, ↑/�
 Alt+Shift+← / → / ↑ / ↓\t왼쪽·오른쪽·위·아래 패널로 이동\n\
 Ctrl+Alt+Shift+← / → / ↑ / ↓\t지금 패널을 왼쪽·오른쪽·위·아래 패널과 자리 바꾸기 (폴더·방문 기록·선택 유지, ⇄ 메뉴에도 있음)\n\
 Ctrl+Alt+← / → / ↑ / ↓\t지금 패널의 경계선을 그쪽으로 옮기기 (누르고 있으면 계속, 손을 떼면 패널이 맞춰짐)\n\
+Alt+Shift+-\t지금 패널을 위아래로 나누기: 바로 아래 새 패널에 같은 폴더가 열리고 포커스가 감 (한 열에 4개까지)\n\
+Alt+Shift+=\t지금 패널을 좌우로 나누기: 바로 오른쪽 새 열에 같은 폴더가 열리고 포커스가 감 (열 4개까지)\n\
+Ctrl+Shift+W\t지금 패널 닫기: 이웃 패널(위·왼쪽 먼저)이 그 자리를 채우고 포커스를 받음, 다른 패널의 자리와 크기는 그대로\n\
 Alt+← / Alt+→\t뒤로 / 앞으로\n\
 Alt+↑\t상위 폴더\n\
 Alt+PgDn / Alt+PgUp\t같은 상위 폴더 안의 다음 / 이전 폴더 (탐색기 순서, 상태줄에 '폴더 4/12'처럼 몇 번째인지 표시)\n\

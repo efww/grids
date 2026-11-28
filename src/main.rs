@@ -6465,6 +6465,8 @@ mod tests { tr("in", "안") }
             "↑" => VK_UP,
             "↓" => VK_DOWN,
             "/" => VK_OEM_2,
+            "-" => VK_OEM_MINUS,
+            "=" => VK_OEM_PLUS,
             "`" => VK_OEM_3,
             "Num+" => VK_ADD,
             "Num\u{2212}" => VK_SUBTRACT,
@@ -6593,6 +6595,12 @@ mod tests { tr("in", "안") }
         // Ctrl+Shift+Y: navigate together, from the list and both boxes; Ctrl+Y stays the view's redo, AltGr+Shift+Y types
         assert_eq!((l("Ctrl+Shift+Y"), route("addr", "Ctrl+Shift+Y"), route("filter", "Ctrl+Shift+Y")), (Lock, Lock, Lock));
         assert_eq!((l("Ctrl+Y"), l("Ctrl+Alt+Shift+Y")), (Shell, Typing));
+        // Alt+Shift+- / =: split down / right, Ctrl+Shift+W: close the pane; from the boxes too, tabs on or off.
+        // Ctrl+W stays the tab's; Alt+- / Alt+= alone and AltGr+Shift+- / = (a character) are not ours
+        assert_eq!((l("Alt+Shift+-"), l("Alt+Shift+="), route("addr", "Alt+Shift+="), route("filter", "Alt+Shift+-")), (Split(false), Split(true), Split(true), Split(false)));
+        assert_eq!((l("Ctrl+Shift+W"), route("addr", "Ctrl+Shift+W"), route_with("", "Ctrl+Shift+W", false, 9, None)), (ClosePane, ClosePane, ClosePane));
+        assert_eq!((l("Ctrl+W"), route_with("", "Ctrl+W", false, 9, None)), (CloseTab, Shell));
+        assert_eq!((l("Alt+-"), l("Alt+="), l("Ctrl+Alt+Shift+-"), l("Ctrl+Alt+Shift+W")), (Shell, Shell, Typing, Typing));
     }
 
     // Navigate together: the partner's folder after the other pane's move, from where the two were in step.
