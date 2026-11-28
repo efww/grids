@@ -81,8 +81,7 @@ pub(crate) unsafe fn open_match(i: usize, desel: bool) {
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsMatch"), w!(""), style, x, y, g.w, g.h, Some(main), None, None, None) else {
         return;
     };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     let edit = child(h, w!("EDIT"), PCWSTR(HSTRING::from(last).as_ptr()),ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), 1, font);
     let e = g.edit;
     _ = MoveWindow(edit, e.left, e.top, e.right - e.left, e.bottom - e.top, false);

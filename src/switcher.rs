@@ -140,6 +140,10 @@ fn sw<R>(f: impl FnOnce(&mut Sw) -> R) -> R {
     SW.with(|s| f(&mut s.borrow_mut()))
 }
 
+pub(crate) fn switcher_hwnd() -> HWND {
+    sw(|s| s.h)
+}
+
 fn ko_now() -> bool {
     KO.load(Ordering::Relaxed)
 }
@@ -178,8 +182,7 @@ pub(crate) unsafe fn open_switcher() {
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsSwitch"), w!(""), style, at.left, at.top, at.right - at.left, at.bottom - at.top, Some(main), None, None, None) else {
         return;
     };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     // the rows are in place before the list box asks to draw one
     sw(|x| (x.h, x.prev, x.w, x.rows, x.items, x.shown) = (h, prev, g.w, rows, items, Vec::new()));
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), SW_EDIT, font);

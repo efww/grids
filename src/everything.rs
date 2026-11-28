@@ -87,6 +87,10 @@ fn ev<R>(f: impl FnOnce(&mut EvState) -> R) -> R {
     EV.with(|e| f(&mut e.borrow_mut()))
 }
 
+pub(crate) fn ev_hwnd() -> HWND {
+    ev(|e| e.h)
+}
+
 // ---------- pure parts (tested) ----------
 
 /// A sort code from grids.ini or anywhere: one of the header's eight, else name ascending.
@@ -460,8 +464,7 @@ pub(crate) unsafe fn open_ev() {
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsEv"), w!(""), style, at.left, at.top, g.w, g.h, Some(main), None, None, None) else {
         return;
     };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     // No ChangeWindowMessageFilterEx: an elevated Everything's replies get through UIPI anyway (higher to lower);
     // opening the filter only let lower-integrity processes post fake result lists.
     // the row tooltip: full name, folder, size and date, shown as soon as the pointer is on a row

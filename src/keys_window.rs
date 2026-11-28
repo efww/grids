@@ -305,8 +305,7 @@ pub(crate) unsafe fn open_keys() {
         KEYS_LIST.set(None);
         return;
     };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(p, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(p);
     app(|a| a.keys_popup = p);
     // a real list: ↑/↓, PgUp/PgDn, Home/End and the wheel move through it a row at a time, and screen readers read each row
     let style = (LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY) as u32 | WS_VSCROLL.0;

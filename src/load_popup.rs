@@ -232,8 +232,7 @@ unsafe fn open_load_as(keys: bool, keep: Option<usize>) {
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsLoad"), w!(""), style, rc.left, y, g.w, g.h, Some(main), None, None, None) else {
         return;
     };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     a11y_role(h, ROLE_SYSTEM_LIST);
     load_tell(h, false, true);
     let keys_help = tr(

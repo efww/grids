@@ -27,6 +27,17 @@ pub(crate) fn rounded() -> bool {
     FLUENT_ON.load(Ordering::Relaxed) && !HC_ON.load(Ordering::Relaxed)
 }
 
+// A Grids popup's corners: small and round on Windows 11, as its menus and flyouts are, with Windows' own
+// edge in the popup's line colour, so the round corners carry on the 1 px frame each popup still draws (and
+// which stays where Windows draws no edge); square with the default edge on Windows 10 and in high contrast.
+// Set when a popup opens and again on a theme or contrast change (redraw_popups); a failure (Windows 10 has
+// no edge colour) is ignored, as before.
+pub(crate) unsafe fn popup_chrome(h: HWND) {
+    let (corner, edge) = if rounded() { (DWMWCP_ROUNDSMALL, cref(pal().line).0) } else { (DWMWCP_DONOTROUND, 0xFFFF_FFFF) }; // DWMWA_COLOR_DEFAULT
+    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+    _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &edge as *const _ as _, 4);
+}
+
 /// Fraction 0..1 of pixel (x, y) inside the rectangle (l, t, w, h) with corners rounded by r (cut to fit): 4 × 4 samples.
 pub(crate) fn round_cover(x: i32, y: i32, (l, t, w, h): (f32, f32, f32, f32), r: f32) -> f32 {
     const N: i32 = 4;

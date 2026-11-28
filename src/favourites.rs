@@ -229,8 +229,7 @@ pub(crate) unsafe fn open_favs() {
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsFav"), w!(""), WS_POPUP, x, y, g.w, g.h, Some(main), None, None, None) else {
         return;
     };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     a11y_role(h, ROLE_SYSTEM_LIST);
     a11y_name(h, Some(&fav_list_speech(n, KO.load(Ordering::Relaxed))));
     _ = ShowWindow(h, SW_SHOW);

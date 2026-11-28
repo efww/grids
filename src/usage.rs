@@ -255,6 +255,10 @@ fn ui<R>(f: impl FnOnce(&mut UsageUi) -> R) -> R {
     UI.with(|u| f(&mut u.borrow_mut()))
 }
 
+pub(crate) fn usage_hwnd() -> HWND {
+    ui(|u| u.h)
+}
+
 struct Geo { h: i32, head: RECT, rows: Vec<RECT>, foot: RECT }
 
 fn geo(dpi: i32, n: usize, w: i32) -> Geo {
@@ -302,8 +306,7 @@ pub(crate) unsafe fn open_usage(i: usize) {
     // hidden until a screen reader has its role, name and keys, so the first thing it reads is the list
     let style = WS_POPUP;
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsUsage"), w!(""), style, at.left, at.top, w, gh, Some(main), None, None, None) else { return };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     ui(|u| *u = UsageUi { h, prev, pane: i, rows, w, ..Default::default() });
     a11y_role(h, ROLE_SYSTEM_LIST);
     let keys_help = tr(

@@ -382,8 +382,7 @@ pub(crate) unsafe fn open_peek(i: usize) {
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsPeek"), w!(""), style, pt.x, pt.y, w, h, Some(main), None, None, None) else {
         return;
     };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     app(|a| (a.peek, a.peek_pane) = (h, i));
     load_peek(false);
     // the keys, read on opening only: show_item takes them off for the next file

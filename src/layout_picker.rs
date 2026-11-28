@@ -93,8 +93,7 @@ pub(crate) unsafe fn open_grid() {
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsPicker"), w!(""), WS_POPUP, rc.left, y, g.w, g.h, Some(main), None, None, None) else {
         return;
     };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     a11y_name(h, Some(&intro));
     _ = ShowWindow(h, SW_SHOW);
     app(|a| a.grid = h);

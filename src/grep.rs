@@ -199,6 +199,7 @@ struct Gr { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: Stri
 
 thread_local! { static GR: RefCell<Gr> = RefCell::new(Gr::default()); }
 fn gr<R>(f: impl FnOnce(&mut Gr) -> R) -> R { GR.with(|s| f(&mut s.borrow_mut())) }
+pub(crate) fn grep_hwnd() -> HWND { gr(|s| s.h) }
 
 fn gr_geo(fh: i32, dpi: i32, w: i32) -> (SwGeo, RECT) {
     let g = sw_geo(fh, dpi, w, GR_ROWS);
@@ -231,8 +232,7 @@ pub(crate) unsafe fn open_grep(i: usize) {
     let at = fit(RECT { left: x, top: y, right: x + g.w, bottom: y + g.h }, mi.rcWork);
     let prev = GetFocus();
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsGrep"), w!(""), WS_POPUP | WS_CLIPCHILDREN, at.left, at.top, at.right - at.left, at.bottom - at.top, Some(main), None, None, None) else { return };
-    let square = DWMWCP_DONOTROUND;
-    _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+    popup_chrome(h);
     gr(|x| *x = Gr { h, prev, pane: i, root: root.clone(), w: g.w, ..Gr::default() });
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), GR_EDIT, font);
     _ = MoveWindow(edit, g.edit.left, g.edit.top, g.edit.right - g.edit.left, g.edit.bottom - g.edit.top, false);
