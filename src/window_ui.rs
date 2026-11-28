@@ -484,7 +484,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                 }
                 id if id == ID_TB_UPDATE as usize => update_click(),
-                ID_UPDATES => toggle_updates(),
+                ID_UPDATES => toggle_said(ID_UPDATES, false, || toggle_updates()),
                 id if id == ID_TB_THEME as usize => {
                     app(|a| (a.s.dark, a.s.follow) = (!a.s.dark, false)); // picked by hand: stop following Windows
                     retheme();
@@ -498,24 +498,27 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 id if (ID_CLOUD as usize..ID_CLOUD as usize + MAX_CLOUD).contains(&id) => open_cloud(id - ID_CLOUD as usize),
                 id if (ID_DEVICE as usize..ID_DEVICE as usize + MAX_DEVICE).contains(&id) => open_device(id - ID_DEVICE as usize),
                 id if (ID_WSL as usize..ID_WSL as usize + MAX_WSL).contains(&id) => wake_wsl(id - ID_WSL as usize, None),
-                ID_TREE => toggle_tree(),
-                ID_TREE_QUICK => toggle_tree_quick(),
-                ID_HIDDEN => toggle_hidden(),
-                ID_EXT => toggle_extensions(),
-                ID_DBLUP => app(|a| a.s.dblup ^= true),
-                ID_KEY_TIPS => app(|a| a.s.key_tips ^= true),
-                ID_CTRL_HINTS => app(|a| a.s.ctrl_hints ^= true),
-                ID_TABS => toggle_tabs(),
-                ID_FOLLOW => {
+                // on / off switches: each says on the status line what it is now and how to undo it (toggle_said)
+                ID_TREE => toggle_said(ID_TREE, false, || toggle_tree()),
+                ID_TREE_QUICK => toggle_said(ID_TREE_QUICK, false, || toggle_tree_quick()),
+                ID_HIDDEN => toggle_said(ID_HIDDEN, false, || toggle_hidden()),
+                ID_EXT => toggle_said(ID_EXT, false, || toggle_extensions()),
+                ID_DBLUP => toggle_said(ID_DBLUP, false, || app(|a| a.s.dblup ^= true)),
+                ID_KEY_TIPS => toggle_said(ID_KEY_TIPS, false, || app(|a| a.s.key_tips ^= true)),
+                ID_CTRL_HINTS => toggle_said(ID_CTRL_HINTS, false, || app(|a| a.s.ctrl_hints ^= true)),
+                ID_TABS => toggle_said(ID_TABS, false, || toggle_tabs()),
+                // the note says the setting, not the theme: WM_THEME_SYNC comes after (and high contrast keeps it)
+                ID_FOLLOW => toggle_said(ID_FOLLOW, false, || {
                     if app(|a| {
                         a.s.follow ^= true;
                         a.s.follow
                     }) {
                         _ = PostMessageW(Some(h), WM_THEME_SYNC, WPARAM(0), LPARAM(0));
                     }
-                }
-                // flips what is really registered, so after a failed start one click retries
-                ID_HOTKEY => {
+                }),
+                // flips what is really registered, so after a failed start one click retries; that failure's note
+                // stays (nothing changed, so toggle_said adds none)
+                ID_HOTKEY => toggle_said(ID_HOTKEY, false, || {
                     let was = app(|a| a.hot_on);
                     let now = hotkey_flip(was, |on| set_hotkey(h, on));
                     app(|a| {
@@ -525,21 +528,23 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                             a.note = Some((text.into(), Instant::now() + Duration::from_secs(3)));
                         }
                     });
-                }
-                ID_BRING_HERE => app(|a| a.s.bring_here ^= true),
-                ID_TO_MOUSE => app(|a| a.s.to_mouse ^= true),
-                ID_DLGJUMP => {
+                }),
+                ID_BRING_HERE => toggle_said(ID_BRING_HERE, false, || app(|a| a.s.bring_here ^= true)),
+                ID_TO_MOUSE => toggle_said(ID_TO_MOUSE, false, || app(|a| a.s.to_mouse ^= true)),
+                ID_DLGJUMP => toggle_said(ID_DLGJUMP, false, || {
                     let on = app(|a| {
                         a.s.dlgjump ^= true;
                         a.s.dlgjump
                     });
                     dialog_jump::enable(on);
-                }
+                }),
+                // these three say how it went either way themselves (the toggle_notes test's quiet list)
                 ID_CTXMENU => toggle_ctx_menu(),
                 ID_DEFOPEN => toggle_default_open(h),
                 ID_ASSOC => toggle_assoc(),
-                ID_AUTOSTART => toggle_autostart(),
-                ID_TRAY => toggle_tray(h),
+                // a failure says so itself and changes nothing, so only a success gets toggle_said's note
+                ID_AUTOSTART => toggle_said(ID_AUTOSTART, false, || toggle_autostart()),
+                ID_TRAY => toggle_said(ID_TRAY, false, || toggle_tray(h)),
                 ID_LANG => set_language(!KO.load(Ordering::Relaxed)),
                 ID_HELP => open_help(),
                 ID_ABOUT => about(h),

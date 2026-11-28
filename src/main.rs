@@ -3591,6 +3591,66 @@ mod tests {
         }
     }
 
+    // A view menu switch flipped by hand says what it is now and how to undo it (toggle_note): every view menu item
+    // has an English and a Korean line for on and for off, or is on the list of ones left out on purpose (so a new
+    // item can't be missed). Each line keeps the menu help's rules (chip width, no '&', '{' or tab), names the menu
+    // item's own key (in both shortcut tables) or else the view menu (Alt), and a "> name" is the item's name as shown.
+    #[test]
+    fn toggle_notes() {
+        // not switches, or switches that say how it went either way themselves (src/shellx.rs)
+        let quiet = [ID_GATHER, ID_TOUR, ID_KEYS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC];
+        let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
+        let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
+        let listed = |table: &str| -> std::collections::BTreeSet<String> {
+            app_key_rows(table).iter().flatten().flat_map(|k| key_words(&k[k.find(':').unwrap() + 1..])).collect()
+        };
+        let (listed_en, listed_ko) = (listed(KEYS_EN), listed(KEYS_KO));
+        let mut said = 0;
+        for &(id, en_label, ko_label) in VIEW_TOP.iter().chain(&VIEW_END) {
+            if quiet.contains(&id) {
+                for (on, ko) in [(true, false), (true, true), (false, false), (false, true)] {
+                    assert_eq!(toggle_note(id, on, ko), None, "{en_label}: on the quiet list but has a note");
+                }
+                continue;
+            }
+            let mut lines = vec![];
+            for on in [true, false] {
+                let (en, ko) = (toggle_note(id, on, false), toggle_note(id, on, true));
+                let (en, ko) = (en.unwrap_or_else(|| panic!("{en_label} {on}: no English note")), ko.unwrap_or_else(|| panic!("{en_label} {on}: no Korean note")));
+                assert_ne!(en, ko, "{en_label}");
+                assert!(ko.chars().any(hangul) && !en.chars().any(hangul), "{en} / {ko}");
+                assert_eq!(keys(en), keys(ko), "{en} / {ko}: not the same keys");
+                let pairs = [(en, en_label, "View menu (Alt)", &listed_en), (ko, ko_label, "보기 메뉴(Alt)", &listed_ko)];
+                for (text, label, menu, listed) in pairs {
+                    assert!(!text.contains(['&', '{', '\t']), "{text}");
+                    assert!(wide(text) <= 80, "too long for the note's chip ({}): {text}", wide(text));
+                    let (k, own) = (keys(text), keys(label));
+                    // the item's own key, or no key and the view menu
+                    if own.is_empty() {
+                        assert!(k.is_empty() && text.contains(menu), "{text}: no key of its own, so the view menu");
+                    } else {
+                        assert_eq!(k, own, "{text}: names other keys than {label:?}");
+                    }
+                    for key in &k {
+                        assert!(listed.contains(key), "{text}: {key} is not in the shortcut list");
+                    }
+                    if let Some((_, name)) = text.split_once(&format!("{menu} > ")) {
+                        assert_eq!(name, menu_shown(label), "{text}: not the item's name on the menu");
+                    }
+                    lines.push(text);
+                }
+            }
+            assert!(lines[0] != lines[2] && lines[1] != lines[3], "{en_label}: on and off say the same");
+            said += 1;
+        }
+        assert_eq!(said + quiet.len(), VIEW_TOP.len() + VIEW_END.len());
+        // the examples the READMEs give, word for word
+        assert_eq!(toggle_note(ID_TREE, false, true), Some("폴더 트리 숨김 · Ctrl+Shift+E로 다시 보이기"));
+        assert_eq!(toggle_note(ID_TREE, false, false), Some("Folder tree hidden · Ctrl+Shift+E to show it again"));
+        assert!(toggle_note(ID_HIDDEN, true, true).unwrap().contains("탐색기에도 적용"));
+        assert_eq!(toggle_note(ID_LANG, true, false), None);
+    }
+
     // The address / filter edit's hint (status line) and description (screen readers): English and Korean name the
     // same keys and commands, and each key is in its own row of both READMEs' shortcut table.
     #[test]

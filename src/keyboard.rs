@@ -243,7 +243,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             open_ev();
         }
         KeyRoute::FocusFilter => return focus_ctl(a, ID_FILTER),
-        KeyRoute::Hidden => toggle_hidden(),
+        KeyRoute::Hidden => toggle_said(ID_HIDDEN, repeat, || toggle_hidden()), // a Windows setting: Explorer too
         KeyRoute::Save => save_current(),
         KeyRoute::Load => {
             if !repeat {
@@ -277,7 +277,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             key_used(TIP_ZOOM);
             toggle_zoom();
         }
-        KeyRoute::Tree => toggle_tree(),
+        KeyRoute::Tree => toggle_said(ID_TREE, repeat, || toggle_tree()),
         KeyRoute::Gather => gather_explorer(),
         KeyRoute::Rename => {
             if !repeat {
@@ -1057,6 +1057,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         }
         WM_KEYUP | WM_SYSKEYUP => {
             ctrl_hint_off(); // Ctrl let go (or any key): the keycaps go at once
+            toggle_held_up(); // a held Ctrl+H / Ctrl+Shift+E: the state it ended on, read once
             let armed = app(|a| a.held) == Some(VK_M.0);
             app(|a| a.held = a.held.filter(|&k| k != m.wParam.0 as u16));
             // Enter let go on the toolbar button it went down on: that button pressed

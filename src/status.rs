@@ -1189,6 +1189,125 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
     Some(if ko { k } else { en })
 }
 
+// A view menu switch just flipped by hand (menu, Ctrl+H, Ctrl+Shift+E): what it is now and how to put it back, one
+// line on the status line (read out like any note). `on`: the state after the flip, read back by toggle_state. A key
+// it names is the menu item's own; without one it points at the view menu (Alt), by the item's name where that fits.
+// None for the rest of the view menu: not switches, or switches that say how it went themselves (the shell helpers,
+// src/shellx.rs); the toggle_notes test keeps that list.
+pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str> {
+    let (en, k) = match (id, on) {
+        (ID_TREE, true) => ("Folder tree shown · Ctrl+Shift+E to hide it again", "폴더 트리 보임 · Ctrl+Shift+E로 다시 숨기기"),
+        (ID_TREE, false) => ("Folder tree hidden · Ctrl+Shift+E to show it again", "폴더 트리 숨김 · Ctrl+Shift+E로 다시 보이기"),
+        (ID_HIDDEN, true) => ("Hidden files shown (Explorer too) · Ctrl+H to hide them again", "숨김 파일 보임 (탐색기에도 적용) · Ctrl+H로 다시 숨기기"),
+        (ID_HIDDEN, false) => ("Hidden files no longer shown (Explorer too) · Ctrl+H to show them again", "숨김 파일 안 보임 (탐색기에도 적용) · Ctrl+H로 다시 보이기"),
+        (ID_EXT, true) => ("Extensions shown (Explorer too) · View menu (Alt) > Show file name extensions", "확장명 보임 (탐색기에도 적용) · 보기 메뉴(Alt) > 파일 확장명 표시"),
+        (ID_EXT, false) => ("Extensions hidden (Explorer too) · View menu (Alt) > Show file name extensions", "확장명 숨김 (탐색기에도 적용) · 보기 메뉴(Alt) > 파일 확장명 표시"),
+        (ID_TABS, true) => ("Pane tabs shown · View menu (Alt) > Tabs in panes", "패널 탭 보임 · 보기 메뉴(Alt) > 패널 탭"),
+        (ID_TABS, false) => ("Pane tabs hidden (the tabs stay) · View menu (Alt) > Tabs in panes", "패널 탭 숨김 (탭은 그대로 둠) · 보기 메뉴(Alt) > 패널 탭"),
+        (ID_TREE_QUICK, true) => ("Quick access shown in the folder tree · View menu (Alt) to undo", "폴더 트리에 빠른 액세스 보임 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_TREE_QUICK, false) => ("Quick access gone from the folder tree · View menu (Alt) to undo", "폴더 트리에서 빠른 액세스 뺌 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_DBLUP, true) => ("Double-click empty space: parent folder, on · View menu (Alt) to undo", "빈 곳 더블클릭: 위 폴더로, 켬 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_DBLUP, false) => ("Double-click empty space: parent folder, off · View menu (Alt) to undo", "빈 곳 더블클릭: 위 폴더로, 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_HOTKEY, true) => ("Win+Alt+E brings Grids to the front · View menu (Alt) to undo", "Win+Alt+E로 Grids를 불러옴 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_HOTKEY, false) => ("Win+Alt+E no longer calls Grids · View menu (Alt) to undo", "Win+Alt+E로 Grids를 부르지 않음 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_BRING_HERE, true) => ("Called up, Grids comes to your desktop · View menu (Alt) to undo", "불러내면 Grids가 지금 데스크톱으로 옴 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_BRING_HERE, false) => ("Called up, Grids stays on its desktop · View menu (Alt) to undo", "불러내도 Grids가 제 데스크톱에 머묾 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_TO_MOUSE, true) => ("Win+Alt+E brings Grids to the mouse's monitor · View menu (Alt) to undo", "Win+Alt+E로 부르면 마우스 쪽 모니터로 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_TO_MOUSE, false) => ("Win+Alt+E leaves Grids on its monitor · View menu (Alt) to undo", "Win+Alt+E로 불러도 모니터는 그대로 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_AUTOSTART, true) => ("Grids starts with Windows, minimized · View menu (Alt) to undo", "Windows 시작 시 Grids가 최소화로 켜짐 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_AUTOSTART, false) => ("Grids no longer starts with Windows · View menu (Alt) to undo", "Windows 시작 시 Grids를 켜지 않음 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_TRAY, true) => ("Minimized, Grids goes to the notification area · View menu (Alt) to undo", "최소화하면 알림 영역으로 감 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_TRAY, false) => ("Minimized, Grids stays on the taskbar · View menu (Alt) to undo", "최소화하면 작업 표시줄에 남음 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_DLGJUMP, true) => ("Ctrl+Alt+G in file dialogs: Grids folders, on · View menu (Alt) to undo", "파일 대화 상자 Ctrl+Alt+G 켬 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_DLGJUMP, false) => ("Ctrl+Alt+G in file dialogs: Grids folders, off · View menu (Alt) to undo", "파일 대화 상자 Ctrl+Alt+G 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_FOLLOW, true) => ("Follow Windows light/dark: on · View menu (Alt) to undo", "Windows 라이트·다크 따르기 켬 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_FOLLOW, false) => ("Follow Windows light/dark: off · View menu (Alt) to undo", "Windows 라이트·다크 따르기 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_KEY_TIPS, true) => ("Shortcut tips on the status line: on · View menu (Alt) to undo", "상태줄 단축키 팁 켬 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_KEY_TIPS, false) => ("Shortcut tips on the status line: off · View menu (Alt) to undo", "상태줄 단축키 팁 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_CTRL_HINTS, true) => ("Hold Ctrl to show shortcut hints: on · View menu (Alt) to undo", "Ctrl을 길게 눌러 단축키 보기 켬 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_CTRL_HINTS, false) => ("Hold Ctrl to show shortcut hints: off · View menu (Alt) to undo", "Ctrl을 길게 눌러 단축키 보기 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_UPDATES, true) => ("Update checks on (GitHub) · View menu (Alt) to undo", "업데이트 확인 켬 (GitHub) · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_UPDATES, false) => ("Update checks off: no network use · View menu (Alt) to undo", "업데이트 확인 끔: 네트워크 안 씀 · 보기 메뉴(Alt)에서 되돌리기"),
+        _ => return None,
+    };
+    Some(if ko { k } else { en })
+}
+
+// A switch's state where it really lives: the shell's own setting (hidden files, extensions), the registry (start
+// with Windows), what is really registered or there (Win+Alt+E, the notification area icon), else the setting.
+pub(crate) unsafe fn toggle_state(id: usize) -> Option<bool> {
+    Some(match id {
+        ID_HIDDEN => hidden(),
+        ID_EXT => extensions(),
+        ID_AUTOSTART => autostart_on(),
+        ID_TABS => TABS_ON.load(Ordering::Relaxed),
+        _ => {
+            return app(|a| {
+                Some(match id {
+                    ID_TREE => a.s.tree,
+                    ID_TREE_QUICK => a.s.tree_quick,
+                    ID_DBLUP => a.s.dblup,
+                    ID_HOTKEY => a.hot_on,
+                    ID_BRING_HERE => a.s.bring_here,
+                    ID_TO_MOUSE => a.s.to_mouse,
+                    ID_TRAY => a.tray_on,
+                    ID_DLGJUMP => a.s.dlgjump,
+                    ID_FOLLOW => a.s.follow,
+                    ID_KEY_TIPS => a.s.key_tips,
+                    ID_CTRL_HINTS => a.s.ctrl_hints,
+                    ID_UPDATES => a.s.updates,
+                    _ => return None,
+                })
+            })
+        }
+    })
+}
+
+// Runs a switch's flip, then says on the status line for 4 seconds what it is now and how to undo it (toggle_note),
+// only if it really changed: a flip refused (a splitter drag, a failed registration that set its own note, a policy
+// holding a Windows setting) says nothing. A held key (repeat) shows each state without reading it out; the key let
+// go (toggle_held_up), the state it ended on is read once, so what was heard is what is there.
+pub(crate) unsafe fn toggle_said(id: usize, repeat: bool, flip: impl FnOnce()) {
+    if !repeat {
+        TOGGLE_HELD.set(None);
+    }
+    let before = toggle_state(id);
+    flip();
+    let after = toggle_state(id);
+    let (Some(on), true) = (after, before.is_some() && before != after) else { return };
+    if repeat {
+        TOGGLE_HELD.set(Some(id));
+    }
+    toggle_note_show(id, on, repeat);
+}
+
+// A switch's note on the status line for 4 seconds; `quiet`: shown but not read out.
+unsafe fn toggle_note_show(id: usize, on: bool, quiet: bool) {
+    let Some(text) = toggle_note(id, on, KO.load(Ordering::Relaxed)) else { return };
+    app(|a| {
+        let until = Instant::now() + Duration::from_secs(4);
+        a.note = Some((text.into(), until));
+        if quiet {
+            a.said = Some(until);
+        }
+    });
+    update_status(); // outside the borrow: a screen reader may call straight back in
+}
+
+// A key let go after a held Ctrl+H / Ctrl+Shift+E flipped its switch on repeats: the state it ended on, read once.
+pub(crate) unsafe fn toggle_held_up() {
+    if let Some(id) = TOGGLE_HELD.take() {
+        if let Some(on) = toggle_state(id) {
+            toggle_note_show(id, on, false);
+        }
+    }
+}
+
+thread_local! {
+    // the switch a held key's repeats flipped since its first press: read out when a key is let go
+    static TOGGLE_HELD: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
 // The ⇄ menu: told apart in open_in_pick's order (its pane rows and folder numbers share ranges with the shell
 // helpers). `head`: a submenu's heading, by its first item; grey there means it can't open, so it says when it can.
 pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static str> {
