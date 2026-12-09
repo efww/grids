@@ -2412,6 +2412,46 @@ mod tests {
         assert!(sum_text(1, 0, 0, Some("regex parse error:\n    (\n    ^\nerror: unclosed group"), true).ends_with("unclosed group"));
     }
 
+    // The batch rename line of README.md / README.ko.md (F1 opens it) names every rule, field, mode, check box,
+    // the date letters and the preset / Undo buttons word for word as the window shows them, quoted ("…" in
+    // English, '…' in Korean, so a bare "Date" or 저장 elsewhere in the line doesn't count).
+    #[test]
+    fn readme_names_rename_window() {
+        let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
+        let docs = [(false, "README.md", line(include_str!("../README.md"), "- **Batch rename"), '"'), (true, "README.ko.md", line(include_str!("../README.ko.md"), "- **일괄 이름 바꾸기"), '\'')];
+        let mut missing = Vec::new();
+        for (ko, file, doc, q) in docs {
+            let mut names: Vec<(String, String)> = Vec::new();
+            let mut add = |what: &str, name: &str| {
+                if !name.is_empty() {
+                    names.push((what.to_string(), name.to_string()));
+                }
+            };
+            for kind in KINDS {
+                let sp = spec_in(kind, ko);
+                let what = format!("{kind:?}");
+                add(&what, kind_name_in(kind, ko));
+                add(&format!("{what} mode"), sp.mode);
+                for n in sp.fields.iter().chain(&sp.flags).chain(&sp.modes) {
+                    add(&what, n);
+                }
+            }
+            let date = spec_in(Kind::Date, ko).hint;
+            add("date letters", date.split_once(": ").map_or(date, |d| d.1));
+            add("check box", check_state(ID_EXTOK, None, false, ko).map_or("", |c| c.1));
+            for id in [ID_PMENU, ID_PSAVE, ID_UNDO] {
+                add("button", &button_name(id, None, ko));
+            }
+            assert!(names.len() > 40, "{file}: {} names", names.len());
+            for (what, name) in names {
+                if !doc.contains(&format!("{q}{name}{q}")) {
+                    missing.push(format!("{file}, {what}: {q}{name}{q}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "batch rename names the READMEs don't quote as the window shows them:\n{}", missing.join("\n"));
+    }
+
     #[test]
     fn rename_row_and_min_size() {
         // rule rows follow the new text height after a DPI change
