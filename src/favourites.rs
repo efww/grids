@@ -185,12 +185,28 @@ pub(crate) fn fav_speech(path: &str, k: usize, n: usize, ko: bool) -> String {
     }
 }
 
+// The favourite the active pane is in now (its first one when listed twice): marked in the list, said with its row.
+pub(crate) fn fav_here(favs: &[String], here: &str) -> Option<usize> {
+    if here.is_empty() {
+        return None;
+    }
+    favs.iter().position(|f| same_dir(f, here))
+}
+
+pub(crate) const FAV_HERE_NOTE: (&str, &str) = (", current folder", ", 지금 폴더");
+
 // The popup's name follows the highlighted row (Enter / Del's target), else the whole list; said out loud only
 // when the keys moved it, the mouse's highlight just keeps it right.
 unsafe fn fav_tell(h: HWND, say: bool) {
-    let (row, n) = app(|a| (a.fav_hot.and_then(|(k, _)| Some((k, a.s.favs.get(k)?.clone()))), a.s.favs.len()));
+    let (row, n, here) = app(|a| {
+        let here = fav_here(&a.s.favs, &a.s.paths[a.s.active]);
+        (a.fav_hot.and_then(|(k, _)| Some((k, a.s.favs.get(k)?.clone()))), a.s.favs.len(), here)
+    });
     let ko = KO.load(Ordering::Relaxed);
-    let name = row.map_or_else(|| fav_list_speech(n, ko), |(k, p)| fav_speech(&p, k, n, ko));
+    let name = row.map_or_else(
+        || fav_list_speech(n, ko),
+        |(k, p)| fav_speech(&p, k, n, ko) + if here == Some(k) { tr2(FAV_HERE_NOTE) } else { "" },
+    );
     a11y_say(h, &name, say);
 }
 
@@ -246,8 +262,15 @@ pub(crate) unsafe fn open_favs() {
 }
 
 pub(crate) unsafe fn paint_favs(h: HWND) {
-    let (favs, hot, press, accent, dpi, font, small, icon_font) =
-        app(|a| (a.s.favs.clone(), a.fav_hot, a.fav_press, a.s.accent_now(), a.dpi, a.font, a.small_font, a.icon_font));
+    let (favs, hot, press, accent, dpi, font, small, icon_font, icons, here) = app(|a| {
+        // each place's icon from what this run already knows, as the Ctrl+G menu: no folder is read (a NAS that
+        // doesn't answer can't stall the list)
+        let icons: Vec<i32> = a.s.favs.iter().map(|f| menu_icon_of(a, f, -1)).collect();
+        let here = fav_here(&a.s.favs, &a.s.paths[a.s.active]);
+        (a.s.favs.clone(), a.fav_hot, a.fav_press, a.s.accent_now(), a.dpi, a.font, a.small_font, a.icon_font, icons, here)
+    });
+    // outside app(): the shell may send messages back
+    let ilist = if icons.iter().any(|&n| n >= 0) { small_ilist() } else { None };
     // dragging: the dragged row stays lit whatever the keys did
     let hot = press.filter(|p| p.live).map_or(hot, |p| Some((p.from, false)));
     let g = fav_geo_now();
@@ -272,8 +295,20 @@ pub(crate) unsafe fn paint_favs(h: HWND) {
             if k < 9 {
                 text(dc, RECT { left: row.left + s(2), right: row.left + s(15), ..*row }, &(k + 1).to_string(), small, pal().sub, DT_CENTER);
             }
+            // the active pane's folder: a short bar in the selection colour in the left margin, as Explorer's and
+            // Finder's sidebars mark where you are
+            if here == Some(k) {
+                round_fill(dc, fav_here_bar(*row, dpi), s(2), accent, pal().card);
+            }
+            // its own icon (drive, This PC, Recycle Bin, a folder seen this run), else the font's folder as before
             let icon = RECT { left: row.left + s(15), right: row.left + s(37), ..*row };
-            text(dc, icon, "\u{E8B7}", icon_font, pal().sub, DT_CENTER);
+            let drew = match (&ilist, icons.get(k).copied().unwrap_or(-1)) {
+                (Some(l), n) if n >= 0 => shell_icon(dc, l, n, fav_icon_rect(icon, s(16))),
+                _ => false,
+            };
+            if !drew {
+                text(dc, icon, "\u{E8B7}", icon_font, pal().sub, DT_CENTER);
+            }
             let line = |top: i32, hgt: i32| RECT { left: icon.right + s(6), right: remove.left - s(4), top, bottom: top + hgt };
             text(dc, line(row.top + s(3), s(19)), &short_name(f), font, pal().text, DT_LEFT);
             text(dc, line(row.top + s(21), s(16)), f, small, pal().sub, DT_LEFT | DT_PATH_ELLIPSIS);
@@ -289,6 +324,19 @@ pub(crate) unsafe fn paint_favs(h: HWND) {
             }
         }
     });
+}
+
+// A px square in the middle of a row's icon cell.
+pub(crate) fn fav_icon_rect(cell: RECT, px: i32) -> RECT {
+    let (x, y) = ((cell.left + cell.right - px) / 2, (cell.top + cell.bottom - px) / 2);
+    RECT { left: x, top: y, right: x + px, bottom: y + px }
+}
+
+// The "you are here" bar of `row`: in the popup's left margin, clear of its 1 px border and of the row's own shade.
+pub(crate) fn fav_here_bar(row: RECT, dpi: i32) -> RECT {
+    let s = |v: i32| v * dpi / 96;
+    let mid = (row.top + row.bottom) / 2;
+    RECT { left: s(2), top: mid - s(8), right: s(5), bottom: mid + s(8) }
 }
 
 pub(crate) fn fav_hit(g: &FavGeo, x: i32, y: i32) -> Option<(usize, bool)> {

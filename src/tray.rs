@@ -197,15 +197,24 @@ pub(crate) unsafe fn tray_msg(main: HWND, wp: WPARAM, lp: LPARAM) {
 }
 
 unsafe fn tray_menu(main: HWND, at: POINT) {
+    // the favourites' icons as the Ctrl+G menu's, at the scale of the monitor the menu opens on (the taskbar's, not
+    // necessarily the window's); declared before the menu, so they are dropped after DestroyMenu (every way out)
+    let (dpi, favs, ix) = app(|a| {
+        let favs: Vec<String> = a.s.favs.iter().take(TRAY_FAVS).cloned().collect();
+        let ix: Vec<i32> = favs.iter().map(|f| menu_icon_of(a, f, -1)).collect();
+        (a.dpi, favs, ix)
+    });
+    let dpi = mon_dpi(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST)).map_or(dpi, |d| d as i32);
+    let mut icons = MenuIcons::new(dpi);
     let Ok(menu) = CreatePopupMenu() else { return };
     let item = |m: HMENU, id: u32, text: &str| AppendMenuW(m, MF_STRING, id as usize, &HSTRING::from(text));
     _ = item(menu, TRAY_OPEN, tr(TRAY_OPEN_ITEM.0, TRAY_OPEN_ITEM.1));
     _ = SetMenuDefaultItem(menu, TRAY_OPEN, 0); // bold: what a click on the icon does
-    let favs: Vec<String> = app(|a| a.s.favs.iter().take(TRAY_FAVS).cloned().collect());
     if !favs.is_empty() {
         if let Ok(sub) = CreatePopupMenu() {
             for (k, f) in favs.iter().enumerate() {
                 _ = item(sub, TRAY_FAV + k as u32, &short_name(f).replace('&', "&&"));
+                icons.put(sub, (TRAY_FAV + k as u32) as usize, ix[k]);
             }
             _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(tr(TRAY_FAVS_ITEM.0, TRAY_FAVS_ITEM.1)));
         }

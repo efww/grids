@@ -908,6 +908,40 @@ mod tests {
     }
 
     #[test]
+    fn fav_here_marks_the_active_folder() {
+        let favs: Vec<String> = [r"D:\Work", r"C:\Users\Me\Documents\", r"c:\users\me\documents", "D:\\"].map(String::from).to_vec();
+        // any case, a trailing backslash on either side; listed twice: the first
+        assert_eq!(fav_here(&favs, r"C:\USERS\me\Documents"), Some(1));
+        assert_eq!(fav_here(&favs, r"d:\work\"), Some(0));
+        assert_eq!(fav_here(&favs, "D:"), Some(3));
+        assert_eq!(fav_here(&favs, r"D:\Work\Old"), None);
+        assert_eq!(fav_here(&favs, ""), None);
+        assert_eq!(fav_here(&[], r"D:\Work"), None);
+        // said after the row in both languages, the same shape
+        let (en, ko) = FAV_HERE_NOTE;
+        assert!(en.starts_with(", ") && ko.starts_with(", ") && en.contains("current") && ko.contains("지금 폴더"));
+    }
+
+    #[test]
+    fn fav_row_icon_and_bar_fit() {
+        for dpi in [96, 120, 144, 192, 288] {
+            let s = |v: i32| v * dpi / 96;
+            let g = fav_geo(3, 0, i32::MAX, dpi);
+            for (row, remove) in &g.rows {
+                let cell = RECT { left: row.left + s(15), right: row.left + s(37), ..*row };
+                let sq = fav_icon_rect(cell, s(16));
+                assert_eq!((sq.right - sq.left, sq.bottom - sq.top), (s(16), s(16)));
+                assert!(sq.left >= cell.left && sq.right <= cell.right && sq.top >= row.top && sq.bottom <= row.bottom);
+                assert!(sq.right + s(6) <= remove.left);
+                // the bar: in the margin, off the 1 px border, inside the row's height
+                let bar = fav_here_bar(*row, dpi);
+                assert!(bar.left > 0 && bar.right <= row.left && bar.right > bar.left);
+                assert!(bar.top >= row.top && bar.bottom <= row.bottom && (bar.top - row.top - (row.bottom - bar.bottom)).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
     fn load_speech_names() {
         // one card: name, panes, when, place in the list, and the session you're in
         assert_eq!(load_speech("Work", 6, "5 min ago", 1, 4, false, false), "Work, 6 panes, 5 min ago, 2/4");

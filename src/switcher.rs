@@ -24,6 +24,7 @@ pub(crate) struct SwItem {
     pub(crate) cur: bool,   // its pane's current tab (the folder on display)
     pub(crate) name: String,
     pub(crate) show: String, // the path as shown after the name; empty for shell places (their GUID says nothing)
+    pub(crate) icon: i32,    // system image list index, -1: none (filled in by open_switcher from what this run knows)
     hay: String,             // what the find box looks in, lower case: both languages' place name and the whole path
 }
 
@@ -44,7 +45,7 @@ pub(crate) fn sw_items(panes: &[(Vec<String>, usize)], active: usize, tabs_on: b
                 hay.push("This PC\n내 PC".into());
             }
             let n = if tabs_on { list.len() } else { 1 };
-            out.push(SwItem { pane: i, tab: k, tabs: n, here: i == active && k == cur, cur: k == cur, name, show, hay: hay.join("\n").to_lowercase() });
+            out.push(SwItem { pane: i, tab: k, tabs: n, here: i == active && k == cur, cur: k == cur, name, show, icon: -1, hay: hay.join("\n").to_lowercase() });
         }
     }
     out
@@ -108,6 +109,20 @@ pub(crate) fn sw_row_h(fh: i32, dpi: i32) -> i32 {
     fh + 14 * dpi / 96
 }
 
+/// A row's slots, left to right: (pane number, its colour chip inside that slot, s(16) folder icon, name and path
+/// up to the row's right edge). The chip is centred and lower than the row, as on the pane header; the icon too.
+pub(crate) fn sw_row_parts(rc: RECT, fh: i32, dpi: i32) -> (RECT, RECT, RECT, RECT) {
+    let s = |v: i32| v * dpi / 96;
+    let num = RECT { left: rc.left + s(6), right: rc.left + s(34), ..rc };
+    let ch = (fh + s(2)).min(rc.bottom - rc.top - s(4));
+    let ct = (rc.top + rc.bottom - ch) / 2;
+    let chip = RECT { left: num.left + s(3), top: ct, right: num.right - s(3), bottom: ct + ch };
+    let it = (rc.top + rc.bottom - s(16)) / 2;
+    let icon = RECT { left: num.right + s(4), top: it, right: num.right + s(20), bottom: it + s(16) };
+    let body = RECT { left: icon.right + s(6), right: rc.right, ..rc };
+    (num, chip, icon, body)
+}
+
 /// The popup `w` wide with `rows` rows: the find field on top, the list under it exactly `rows` rows high.
 pub(crate) fn sw_geo(fh: i32, dpi: i32, w: i32, rows: usize) -> SwGeo {
     let s = |v: i32| v * dpi / 96;
@@ -164,7 +179,15 @@ pub(crate) unsafe fn open_switcher() {
             })
             .collect()
     });
-    let items = sw_items(&panes, active, tabs_on(), ko_now());
+    let mut items = sw_items(&panes, active, tabs_on(), ko_now());
+    // each row's icon as its tab shows it: the folder on display the pane's own, the rest what this run knows
+    app(|a| {
+        for it in &mut items {
+            let Some(path) = panes.get(it.pane).and_then(|(l, _)| l.get(it.tab)) else { continue };
+            let pane = a.panes.get(it.pane).and_then(|p| p.as_ref()).map_or(-1, |p| p.icon);
+            it.icon = if it.cur && pane >= 0 { pane } else { menu_icon_of(a, path, -1) };
+        }
+    });
     let rows = items.len().clamp(1, SW_ROWS);
     let s = |v: i32| v * dpi / 96;
     let mut cr = RECT::default();
@@ -336,7 +359,8 @@ unsafe fn sw_draw(d: &DRAWITEMSTRUCT) {
     let Some(it) = sw(|s| s.shown.get(d.itemID as usize).and_then(|&k| s.items.get(k)).cloned()) else {
         return fill(dc, rc, pal().card);
     };
-    let (dpi, font, small, accent) = app(|a| (a.dpi, a.font, a.small_font, a.s.accent_now()));
+    let (dpi, fh, font, small, accent, tint) =
+        app(|a| (a.dpi, a.fh, a.font, a.small_font, a.s.accent_now(), a.s.tints.get(it.pane).and_then(|&k| tint_color(k))));
     let s = |v: i32| v * dpi / 96;
     let sel = d.itemState.0 & ODS_SELECTED.0 != 0;
     let (bg, ink, sub) = match sel {
@@ -344,9 +368,22 @@ unsafe fn sw_draw(d: &DRAWITEMSTRUCT) {
         false => (pal().card, pal().text, pal().sub),
     };
     fill(dc, rc, bg);
-    // the pane's number as on its header, then the name, its path (shortened in the middle), the tab note at the right
-    let num = RECT { left: rc.left + s(6), right: rc.left + s(34), ..rc };
-    text(dc, num, &(it.pane + 1).to_string(), small, sub, DT_CENTER);
+    // the pane's number as on its header (on its colour label's chip, picked or not), its folder's icon, then the
+    // name, its path (shortened in the middle), the tab note at the right
+    let (num, chip, icon, body) = sw_row_parts(rc, fh, dpi);
+    let num_ink = match tint {
+        Some(t) => {
+            round_fill(dc, chip, s(3), t, bg);
+            on_color(t)
+        }
+        None => sub,
+    };
+    text(dc, num, &(it.pane + 1).to_string(), small, num_ink, DT_CENTER);
+    if it.icon >= 0 {
+        if let Some(l) = small_ilist() {
+            shell_icon(dc, &l, it.icon, icon); // none to be had: the slot stays empty
+        }
+    }
     let badge = sw_badge(&it, ko_now());
     // as wide as its words ("tab 12 of 14 · you are here"), but never more than half the row
     let measure = |f: HFONT, t: &str| {
@@ -359,7 +396,7 @@ unsafe fn sw_draw(d: &DRAWITEMSTRUCT) {
     let bw = if badge.is_empty() { 0 } else { (measure(small, &badge) + s(2)).min((rc.right - rc.left) / 2) };
     let right = RECT { left: rc.right - s(10) - bw, right: rc.right - s(10), ..rc };
     text(dc, right, &badge, small, if it.here && !sel { accent } else { sub }, DT_RIGHT);
-    let body = RECT { left: num.right + s(6), right: right.left - s(8), ..rc };
+    let body = RECT { right: right.left - s(8), ..body };
     let sz = SIZE { cx: measure(font, &it.name), cy: 0 };
     let name_r = RECT { right: (body.left + sz.cx).min(body.left + (body.right - body.left) * 3 / 5), ..body };
     text(dc, name_r, &it.name, font, ink, DT_LEFT);
@@ -531,5 +568,26 @@ mod tests {
             assert!(g.field.bottom <= g.list.top && g.list.bottom < g.h);
             assert!(g.edit.top >= g.field.top && g.edit.bottom <= g.field.bottom && g.edit.left >= g.glass.right);
         }
+    }
+
+    #[test]
+    fn switcher_row_slots() {
+        for (fh, dpi) in [(16, 96), (20, 120), (24, 144), (32, 192), (48, 288)] {
+            let s = |v: i32| v * dpi / 96;
+            let rc = RECT { left: 0, top: 3 * sw_row_h(fh, dpi), right: s(680), bottom: 4 * sw_row_h(fh, dpi) };
+            let (num, chip, icon, body) = sw_row_parts(rc, fh, dpi);
+            let inside = |r: RECT| r.left >= rc.left && r.right <= rc.right && r.top >= rc.top && r.bottom <= rc.bottom;
+            assert!([num, chip, icon, body].into_iter().all(inside));
+            // left to right, apart
+            assert!(num.right <= icon.left && icon.right < body.left);
+            assert_eq!((icon.right - icon.left, icon.bottom - icon.top), (s(16), s(16)));
+            assert!((icon.top - rc.top - (rc.bottom - icon.bottom)).abs() <= 1);
+            // the chip: inside its slot, lower than the row, centred; wide enough for 10 … 16 in the small font
+            assert!(chip.left >= num.left && chip.right <= num.right && chip.top > rc.top && chip.bottom < rc.bottom);
+            assert!((chip.top - rc.top - (rc.bottom - chip.bottom)).abs() <= 1);
+            assert!(chip.right - chip.left >= s(20) && chip.bottom - chip.top >= fh);
+        }
+        // shell places and every row start with no icon until open_switcher fills it in
+        assert!(sw_items(&[tabs(&[r"C:\A", "D:\\"], 0)], 0, true, false).iter().all(|r| r.icon == -1));
     }
 }
