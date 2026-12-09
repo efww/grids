@@ -7,7 +7,7 @@ use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificL
 use windows::Win32::UI::Controls::{
     LVCOLUMNW, LVCF_TEXT, LVCF_WIDTH, LVIF_TEXT, LVM_INSERTCOLUMNW, LVM_SETITEMCOUNT, LVN_GETDISPINFOW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
     LVS_NOSORTHEADER, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, MEASUREITEMSTRUCT, NMLVDISPINFOW, ODS_DISABLED, ODS_FOCUS, ODT_LISTBOX,
-    CDRF_NEWFONT, EM_SETCUEBANNER,
+    CDRF_NEWFONT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETLIMITTEXT,
 };
 
 // ---------- batch rename (Ctrl+Shift+R): rule stack, live preview, two-phase rename, undo, presets ----------
@@ -34,7 +34,7 @@ const ID_CLOSE: i32 = 3027;
 const ID_LIVE: i32 = 3028; // zero size, a polite live region: the counts once typing stops, a batch's start and outcome
 // popup menu picks (TrackPopupMenu returns them, nothing is sent)
 const MENU_ADD: usize = 1120; // + kind
-const MENU_MODE: usize = 1127; // + mode
+const MENU_MODE: usize = 1130; // + mode (after MENU_ADD's eight kinds)
 const MENU_LOAD: usize = 3050; // + preset
 const MENU_FORGET: usize = 3075; // + preset
 const PRESETS_MAX: usize = 25;
@@ -59,13 +59,14 @@ struct Rn {
     said: String,                   // the one last read out (or not to be: at opening, after an outcome)
     taken_read: bool,               // this batch's dates taken are read, or being read (once per batch: start_taken)
     reading: Option<(usize, usize)>, // dates taken being read: files done, of; Rename and Undo stay off meanwhile
+    list_why: Option<String>,       // why a copied list was not put in the "From a list" rule (the hint line says it)
 }
 
 thread_local! {
     static RN: RefCell<Rn> = RefCell::new(Rn {
         h: HWND::default(), pane: 0, rules: vec![Rule::new(Kind::Replace)], cur: 0, ext: false, dirs: Vec::new(), items: Vec::new(),
         existing: Vec::new(), rows: Vec::new(), err: None, note: String::new(), undo: Vec::new(), loading: false, focus: HWND::default(),
-        running: None, desc: String::new(), said: String::new(), taken_read: false, reading: None,
+        running: None, desc: String::new(), said: String::new(), taken_read: false, reading: None, list_why: None,
     });
 }
 
@@ -102,6 +103,7 @@ fn kind_name_in(kd: Kind, ko: bool) -> &'static str {
         Kind::Date => tr("Date", "날짜"),
         Kind::Case => tr("Case", "대소문자"),
         Kind::Trim => tr("Trim spaces", "공백 정리"),
+        Kind::List => tr("From a list", "목록에서"),
     }
 }
 
@@ -159,6 +161,27 @@ fn spec_in(k: Kind, ko: bool) -> Spec {
         },
         Kind::Case => Spec { mode: tr("Case", "대소문자"), modes: vec!["lowercase", "UPPERCASE", "Title Case"], ..none },
         Kind::Trim => Spec { hint: tr("Spaces at both ends and doubled spaces", "양 끝 공백과 겹친 공백"), ..none },
+        // the hint says how many lines and items (list_hint)
+        Kind::List => Spec { fields: [tr("Name list", "이름 목록"), "", "", ""], ..none },
+    }
+}
+
+// A list rule's hint: lines against items, or how to fill it when empty.
+fn list_hint(text: &str, items: &[Src], ko: bool) -> String {
+    let lines = list_count(text);
+    if lines == 0 {
+        return lang(ko, "Paste names copied from Excel or Notepad (Ctrl+V), one per line, or current name<Tab>new name", "엑셀·메모장에서 복사한 이름을 붙여넣기 (Ctrl+V): 한 줄에 하나, 또는 지금 이름<Tab>새 이름").into();
+    }
+    let n = items.len();
+    let keep = list_names(text, items).iter().filter(|x| x.is_none()).count();
+    let (l, i, k) = (group_digits(lines as u64), group_digits(n as u64), group_digits(keep as u64));
+    let (lw, iw) = (if lines == 1 { "line" } else { "lines" }, if n == 1 { "item" } else { "items" });
+    match (ko, keep) {
+        (true, 0) => format!("목록 {l}줄 · 항목 {i}개"),
+        (true, _) => format!("목록 {l}줄 · 항목 {i}개 — {k}개는 그대로"),
+        (false, 0) => format!("{l} {lw} · {i} {iw}"),
+        (false, 1) => format!("{l} {lw} · {i} {iw} — 1 keeps its name"),
+        (false, _) => format!("{l} {lw} · {i} {iw} — {k} keep their names"),
     }
 }
 
@@ -190,6 +213,16 @@ fn summary_in(r: &Rule, ko: bool) -> String {
         Kind::Date => format!("{} · {mode}", r.f[0]),
         Kind::Case => mode.to_string(),
         Kind::Trim => String::new(),
+        Kind::List => {
+            let n = list_count(&r.f[0]);
+            let first: String = list_lines(&r.f[0]).iter().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with("Name\t") && !l.starts_with("이름\t")).unwrap_or("").replace('\t', " · ").chars().take(30).collect();
+            match (ko, n) {
+                (_, 0) => lang(ko, "empty", "비어 있음").into(),
+                (true, _) => format!("{n}줄 · 첫 줄 \"{first}\""),
+                (false, 1) => format!("1 line · first \"{first}\""),
+                (false, _) => format!("{n} lines · first \"{first}\""),
+            }
+        }
     };
     let kind = kind_name_in(r.kind, ko);
     if detail.is_empty() { kind.into() } else { format!("{kind}: {detail}") }
@@ -515,7 +548,7 @@ unsafe fn gather(i: usize) -> Option<(Vec<String>, Vec<(usize, Src)>)> {
             dirs.push(dir);
             dirs.len() - 1
         });
-        items.push((d, Src { name: name.to_string_lossy().into_owned(), is_dir, date: file_date(&path), taken: None }));
+        items.push((d, Src { name: name.to_string_lossy().into_owned(), is_dir, date: file_date(&path), taken: None, path }));
     }
     Some((dirs, items))
 }
@@ -542,11 +575,14 @@ pub(crate) unsafe fn open_rename(i: usize) {
     let open = rn(|r| {
         (r.pane, r.dirs, r.items, r.existing, r.note) = (i, dirs, items, existing, String::new());
         new_batch(r);
+        clear_lists(r);
         r.h
     });
     if !open.0.is_null() {
-        // already open: it takes the new files, rules stay
+        // already open: it takes the new files, rules stay (a list's names don't)
         _ = SetWindowTextW(open, &title);
+        refresh_rows();
+        load_editor();
         update_preview();
         _ = SetForegroundWindow(open);
         return;
@@ -576,6 +612,10 @@ pub(crate) unsafe fn open_rename(i: usize) {
     for k in 0..4 {
         child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32 | tab, WINDOW_EX_STYLE(0), ID_F0 + k, font);
     }
+    // the first field takes a list rule's names: thousands of them, past a field's usual 30,000 characters
+    let f0 = item(h, ID_F0);
+    SendMessageW(f0, EM_SETLIMITTEXT, Some(WPARAM(0)), None);
+    _ = SetWindowSubclass(f0, Some(list_paste_proc), 3, 0);
     for id in [ID_MODE, ID_FX, ID_FY] {
         child(h, w!("BUTTON"), w!(""), btn, WINDOW_EX_STYLE(0), id, font);
     }
@@ -800,6 +840,7 @@ unsafe fn refresh_rows() {
 unsafe fn load_editor() {
     let (h, rule) = rn(|r| {
         r.loading = true;
+        r.list_why = None;
         (r.h, r.rules.get(r.cur).cloned())
     });
     let sp = rule.as_ref().map(|r| spec(r.kind));
@@ -994,6 +1035,14 @@ unsafe fn paint(h: HWND) {
     let run = rn(|r| r.running.as_ref().map(|x| (x.undo, x.prog.done.load(Ordering::Relaxed), x.prog.total.load(Ordering::Relaxed))));
     let reading = rn(|r| r.reading);
     let ko = KO.load(Ordering::Relaxed);
+    let list_hint = rn(|r| r.rules.get(r.cur).filter(|x| x.kind == Kind::List).map(|x| {
+        let srcs: Vec<Src> = r.items.iter().map(|(_, s)| s.clone()).collect();
+        let hint = list_hint(&x.f[0], &srcs, ko);
+        match &r.list_why {
+            Some(why) => format!("{why} — {hint}"),
+            None => hint,
+        }
+    }));
     buffered(h, |dc, rc| {
         fill(dc, rc, pal().card);
         let titles = [tr("Rules, applied in order", "규칙 (위에서부터 차례로)"), "", tr("Preview", "미리보기")];
@@ -1022,7 +1071,7 @@ unsafe fn paint(h: HWND) {
             if !sp.modes.is_empty() {
                 text(dc, g.labels[4], sp.mode, font, pal().sub, DT_LEFT);
             }
-            wrap_text(dc, g.hint, sp.hint, small, pal().sub, false);
+            wrap_text(dc, g.hint, list_hint.as_deref().unwrap_or(sp.hint), small, pal().sub, false);
         }
         fill(dc, g.pname, pal().pill);
         text(dc, g.note, &note, font, pal().text, DT_LEFT);
@@ -1125,16 +1174,84 @@ unsafe fn add_rule(h: HWND) {
     if !(MENU_ADD..MENU_ADD + KINDS.len()).contains(&k) {
         return;
     }
+    let kind = KINDS[k - MENU_ADD];
+    // a list copied just before: in the rule at once (only what reads as names, never an address or a sentence)
+    // (no text, or text that isn't a list: the usual hint; files or too long a list: why it was left out)
+    let (names, why) = match (kind == Kind::List).then(|| clip_names(h)) {
+        Some(Ok(t)) => (looks_like_list(&t).then(|| list_field(&t)), None),
+        Some(Err(why)) => (None, why),
+        None => (None, None),
+    };
     rn(|r| {
         let at = (r.cur + 1).min(r.rules.len());
-        r.rules.insert(at, Rule::new(KINDS[k - MENU_ADD]));
+        let mut rule = Rule::new(kind);
+        rule.f[0] = names.unwrap_or_default();
+        r.rules.insert(at, rule);
         r.cur = at;
     });
     fill_rules();
     load_editor();
+    if let Some(why) = why {
+        list_why(h, why);
+    }
     update_preview();
     let first = item(h, ID_F0);
     _ = SetFocus(Some(if IsWindowVisible(first).as_bool() { first } else { item(h, ID_RULES) }));
+}
+
+// The clipboard's text, up to 10,000 names (a table's header line not counted); else why not, for the hint line
+// (None: no text there, or kept out of clipboard monitors by a password manager).
+unsafe fn clip_names(h: HWND) -> std::result::Result<String, Option<String>> {
+    use crate::paste::ClipList;
+    match crate::paste::clip_list(h) {
+        Ok(Some(ClipList::Text(t))) if list_count(&t) <= SEND_MAX as usize => Ok(t),
+        Ok(Some(ClipList::Text(_))) => Err(Some(tr("The copied list is over 10,000 lines", "복사한 목록이 1만 줄을 넘음").into())),
+        Ok(Some(ClipList::Files(_))) => Err(Some(
+            tr("Files are copied, not their names: copy the names as text (⇄ Copy the file list as a table)", "복사한 것이 이름 글이 아니라 파일임: 이름을 글로 복사 (⇄ 파일 목록을 표로 복사)").into(),
+        )),
+        Ok(None) => Err(None),
+        Err(_) => Err(Some(tr("The clipboard is in use by another program", "다른 프로그램이 클립보드를 쓰는 중").into())),
+    }
+}
+
+// Why a list was not put in (shown on the hint line until the field or the rule changes).
+unsafe fn list_why(h: HWND, why: String) {
+    rn(|r| r.list_why = Some(why));
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+// A list rule's names were for the files they were matched to: gone when other files come or the batch is done,
+// so they never land on the next ones.
+fn clear_lists(r: &mut Rn) {
+    for x in r.rules.iter_mut().filter(|x| x.kind == Kind::List) {
+        x.f[0].clear();
+    }
+}
+
+// The name list field (subclassed): text pasted there by any means (Ctrl+V, Shift+Insert, the context menu) keeps
+// its lines, as " | " between them, where a one-line field would keep only the first. A list replaces the field.
+// Other rules' fields paste as usual.
+unsafe extern "system" fn list_paste_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_PASTE && rn(|r| r.rules.get(r.cur).is_some_and(|x| x.kind == Kind::List)) {
+        let parent = GetParent(h).unwrap_or_default();
+        let t = match clip_names(parent) {
+            Ok(t) => t,
+            Err(why) => {
+                _ = MessageBeep(MB_ICONWARNING);
+                list_why(parent, why.unwrap_or_else(|| tr("No text on the clipboard", "클립보드에 글이 없음").into()));
+                return LRESULT(0);
+            }
+        };
+        let v = HSTRING::from(list_field(&t));
+        if list_lines(&t).len() > 1 {
+            _ = SetWindowTextW(h, &v);
+            SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(0)));
+        } else {
+            SendMessageW(h, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(v.as_ptr() as isize)));
+        }
+        return LRESULT(0);
+    }
+    DefSubclassProc(h, msg, wp, lp)
 }
 
 unsafe fn edit_rules(f: impl FnOnce(&mut Rn)) {
@@ -1566,17 +1683,22 @@ unsafe fn finished(h: HWND, id: usize) {
             let to: HashMap<(&str, &str), &str> = moves.iter().map(|(d, from, new)| ((dirs[*d].as_str(), from.as_str()), new.as_str())).collect();
             rn(|r| {
                 for (d, s) in r.items.iter_mut() {
-                    if let Some(new) = r.dirs.get(*d).and_then(|dir| to.get(&(dir.as_str(), s.name.as_str()))) {
-                        s.name = new.to_string();
+                    let Some(dir) = r.dirs.get(*d) else { continue };
+                    if let Some(new) = to.get(&(dir.as_str(), s.name.as_str())).map(|n| n.to_string()) {
+                        s.path = join_path(dir, &new);
+                        s.name = new;
                     }
                 }
                 if !run.undo {
                     r.undo = moves.iter().map(|(d, o, n)| (dirs[*d].clone(), o.clone(), n.clone())).collect();
+                    clear_lists(r); // done with: the files now have those names
                 }
                 r.existing = existing;
             });
             let n = moves.len();
             if !run.undo {
+                refresh_rows();
+                load_editor();
                 set_note(if ko { format!("{n}개 이름 바꿈") } else { format!("Renamed {n}") });
                 return report(h, if ko { format!("{n}개 이름을 바꿨음. 되돌리기로 원래 이름으로.") } else { format!("Renamed {n}. Undo puts the old names back.") }, None);
             }
@@ -1821,6 +1943,7 @@ unsafe fn command(h: HWND, id: i32, code: u32) {
             }
             let t = text_of(item(h, k));
             typed(h, |r| {
+                r.list_why = None;
                 if let Some(rule) = r.rules.get_mut(r.cur) {
                     rule.f[(k - ID_F0) as usize] = t;
                 }
@@ -2188,6 +2311,25 @@ mod tests {
         assert_eq!(summary_in(&date, false), "Date: yyyyMMdd · Before the name");
         assert_eq!(summary_in(&ticked, false), "Date: yyyyMMdd · Before the name · date taken");
         assert_eq!(summary_in(&ticked, true), "날짜: yyyyMMdd · 이름 앞 · 찍은 날짜");
+    }
+
+    #[test]
+    fn rename_list_texts() {
+        let items: Vec<Src> = ["a.jpg", "b.jpg", "c.jpg"].iter().map(|n| Src { name: n.to_string(), ..Default::default() }).collect();
+        assert_eq!(list_hint("x | y", &items, false), "2 lines · 3 items — 1 keeps its name");
+        assert_eq!(list_hint("x", &items, false), "1 line · 3 items — 2 keep their names");
+        assert_eq!(list_hint("x | y", &items, true), "목록 2줄 · 항목 3개 — 1개는 그대로");
+        assert_eq!(list_hint("x | y | z", &items, true), "목록 3줄 · 항목 3개");
+        for ko in [false, true] {
+            assert!(list_hint("", &items, ko).contains("Ctrl+V"));
+            assert!(!spec_in(Kind::List, ko).fields[0].is_empty() && spec_in(Kind::List, ko).modes.is_empty());
+        }
+        let r = |t: &str| Rule { f: [t.into(), String::new(), String::new(), String::new()], ..Rule::new(Kind::List) };
+        assert_eq!(summary_in(&r("first one | b"), false), "From a list: 2 lines · first \"first one\"");
+        assert_eq!(summary_in(&r("a\tb"), true), "목록에서: 1줄 · 첫 줄 \"a · b\"");
+        assert_eq!(summary_in(&r(""), false), "From a list: empty");
+        // the add menu's picks never reach the mode menu's
+        assert!(MENU_ADD + KINDS.len() <= MENU_MODE);
     }
 
     #[test]

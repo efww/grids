@@ -13,11 +13,12 @@ pub(crate) enum Kind {
     Date,    // f0 pattern (yyyy yy MM dd HH mm ss), f1 separator; mode as Number; x photos by their date taken
     Case,    // mode lower / UPPER / Title
     Trim,    // spaces at both ends and doubled ones
+    List,    // f0 names, one per line ('|' between them in the field: no name can hold one); see list_names
 }
 
-pub(crate) const KINDS: [Kind; 7] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim];
+pub(crate) const KINDS: [Kind; 8] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List];
 
-const WORDS: [&str; 7] = ["replace", "insert", "remove", "number", "date", "case", "trim"];
+const WORDS: [&str; 8] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list"];
 
 // One rule. The fields are kept as typed, so the editor shows what the user wrote; numbers are read when applied.
 #[derive(Clone, PartialEq, Debug)]
@@ -51,6 +52,7 @@ pub(crate) struct Src {
     pub(crate) is_dir: bool,
     pub(crate) date: [u16; 6], // modified, local: year, month, day, hour, minute, second
     pub(crate) taken: Option<[u16; 6]>, // a photo's date taken, once read (only when a date rule asks for it)
+    pub(crate) path: String, // full path ("" when not known): a "From a list" table is matched by it
 }
 
 fn num<T: std::str::FromStr + Default>(s: &str) -> T {
@@ -187,13 +189,140 @@ fn group_refs(rep: &str) -> Cow<'_, str> {
     }
 }
 
-// One rule on one name part. Regexes are built once per batch (re: one per rule with its replacement, None when not one).
-fn apply_one(r: &Rule, re: Option<(&regex_lite::Regex, &str)>, s: &str, src: &Src, k: usize, count: usize) -> String {
+// ---------- "From a list": a copied list of names, one per item ----------
+// After Total Commander's multi-rename "Load names from file", Bulk Rename Utility's Import Rename Pairs and
+// editing names in a text editor (vidir, Directory Opus): copy the file list (⇄ "Copy the file list as a table"),
+// fix the names in Excel or Notepad, paste them back.
+
+/// The list's lines: line breaks of any kind and '|' (the field's separator) split them; blank ones at the end go.
+pub(crate) fn list_lines(text: &str) -> Vec<&str> {
+    // "\r\n" is one break, so the \r goes with its \n first
+    let mut out: Vec<&str> = text.split('\n').flat_map(|l| l.strip_suffix('\r').unwrap_or(l).split(['\r', '|'])).collect();
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out
+}
+
+/// The lines as the field holds them: " | " between them. Only spaces are trimmed: a tab at the end is an empty
+/// new name ("b.jpg<Tab>" from Excel), and without it the line would no longer read as a pair.
+pub(crate) fn list_field(text: &str) -> String {
+    list_lines(text).iter().map(|l| l.trim_matches(' ')).collect::<Vec<_>>().join(" | ")
+}
+
+// One cell as written: spaces at both ends, the quotes Excel puts around a cell and the ' a table copy puts
+// before = + - @ (listing.rs) go.
+fn cell_text(c: &str) -> String {
+    let mut s = c.trim();
+    let quoted;
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        quoted = s[1..s.len() - 1].replace("\"\"", "\"");
+        s = quoted.as_str();
+    }
+    let s = s.strip_prefix('\'').filter(|r| r.starts_with(['=', '+', '-', '@'])).unwrap_or(s);
+    s.trim().trim_end_matches(['\\', '/']).to_string()
+}
+
+/// One cell as a name: cell_text, a full path's folders gone too.
+fn list_cell(c: &str) -> String {
+    cell_text(c).rsplit(['\\', '/']).next().unwrap_or("").trim().to_string()
+}
+
+// Grids' own table (listing.rs), English or Korean: its first line.
+fn table_head(line: &str) -> bool {
+    let mut c = line.split('\t').map(str::trim);
+    matches!((c.next(), c.next()), (Some("Name"), Some("Date modified")) | (Some("이름"), Some("수정한 날짜")))
+}
+
+/// How many names the list gives (a table's header line not counted).
+pub(crate) fn list_count(text: &str) -> usize {
+    let lines = list_lines(text);
+    lines.len() - lines.first().is_some_and(|l| table_head(l)) as usize
+}
+
+/// The new name per item, or None (keeps its name). Three shapes:
+/// Grids' table: matched by its Full path column (renamed in the Name column), not by order; by the file name
+/// alone only for an item whose path isn't there and whose name no other item has (the same name in two folders
+/// of the batch: never both given one line's name);
+/// "current name<Tab>new name" on every line, some current name one of the items': matched by name (any case);
+/// anything else: line k (its first column) for item k, a blank line leaving that item as it is.
+pub(crate) fn list_names(text: &str, items: &[Src]) -> Vec<Option<String>> {
+    let lines = list_lines(text);
+    let some = |s: String| (!s.is_empty()).then_some(s);
+    let by_name = |map: HashMap<String, String>| items.iter().map(|it| map.get(&it.name.to_lowercase()).cloned()).collect();
+    if lines.first().is_some_and(|l| table_head(l)) {
+        let (mut paths, mut names) = (HashMap::new(), HashMap::new());
+        for l in &lines[1..] {
+            let c: Vec<&str> = l.split('\t').collect();
+            let (path, new) = (cell_text(c.get(4).unwrap_or(&"")), list_cell(c[0]));
+            let old = list_cell(&path);
+            if !old.is_empty() && !new.is_empty() {
+                paths.entry(path.to_lowercase()).or_insert(new.clone());
+                names.entry(old.to_lowercase()).or_insert(new);
+            }
+        }
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for it in items {
+            *seen.entry(it.name.to_lowercase()).or_default() += 1;
+        }
+        return items
+            .iter()
+            .map(|it| {
+                let name = it.name.to_lowercase();
+                let by_path = (!it.path.is_empty()).then(|| paths.get(&it.path.to_lowercase())).flatten();
+                by_path.or_else(|| (seen[&name] == 1).then(|| names.get(&name)).flatten()).cloned()
+            })
+            .collect();
+    }
+    let filled = || lines.iter().filter(|l| !l.trim().is_empty());
+    if filled().all(|l| l.contains('\t')) {
+        let names: HashSet<String> = items.iter().map(|it| it.name.to_lowercase()).collect();
+        let pairs: Vec<(String, String)> = filled().map(|l| l.split_once('\t').unwrap_or((l, ""))).map(|(a, b)| (list_cell(a).to_lowercase(), list_cell(b.split('\t').next().unwrap_or("")))).collect();
+        if pairs.iter().any(|(old, _)| names.contains(old)) {
+            let mut map = HashMap::new();
+            for (old, new) in pairs.into_iter().filter(|(_, n)| !n.is_empty()) {
+                map.entry(old).or_insert(new);
+            }
+            return by_name(map);
+        }
+    }
+    (0..items.len()).map(|k| lines.get(k).and_then(|l| some(list_cell(l.split('\t').next().unwrap_or(""))))).collect()
+}
+
+/// Copied text worth putting in a new "From a list" rule: two names or more, none with a character names can't
+/// have (an address or a sentence stays out of the preview).
+pub(crate) fn looks_like_list(text: &str) -> bool {
+    let lines = list_lines(text);
+    let head = lines.first().is_some_and(|l| table_head(l)) as usize;
+    let names: Vec<String> = lines[head..].iter().map(|l| list_cell(l.split('\t').next().unwrap_or(""))).filter(|n| !n.is_empty()).collect();
+    names.len() >= 2 && !lines.iter().any(|l| l.contains("://")) && names.iter().all(|n| invalid(n) != Some(Status::BadChar))
+}
+
+// What a rule needs worked out once per batch, not per item.
+enum Pre<'a> {
+    None,
+    Re(regex_lite::Regex, Cow<'a, str>),
+    List(Vec<Option<String>>),
+}
+
+// One rule on one name part (ext: the extension kept apart, "" when it is renamed too).
+fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ext: &str) -> String {
     let len = s.chars().count();
     match r.kind {
-        Kind::Replace => match re {
-            Some((re, rep)) => re.replace_all(s, rep).into_owned(),
-            None => replace_plain(s, &r.f[0], &r.f[1], r.x),
+        Kind::Replace => match pre {
+            Pre::Re(re, rep) => re.replace_all(s, rep.as_ref()).into_owned(),
+            _ => replace_plain(s, &r.f[0], &r.f[1], r.x),
+        },
+        Kind::List => match pre {
+            // a line that ends in the item's own extension: not twice ("b.jpg" for "a.jpg" is "b.jpg")
+            Pre::List(v) => match v.get(k).and_then(|n| n.as_deref()) {
+                Some(n) if !ext.is_empty() && n.len() > ext.len() && n.is_char_boundary(n.len() - ext.len()) && n[n.len() - ext.len()..].eq_ignore_ascii_case(ext) => {
+                    n[..n.len() - ext.len()].to_string()
+                }
+                Some(n) => n.to_string(),
+                None => s.to_string(),
+            },
+            _ => s.to_string(),
         },
         Kind::Insert => {
             let at = match r.mode {
@@ -233,9 +362,11 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
         res.push(match (r.on, r.kind, r.y) {
             (true, Kind::Replace, true) if !r.f[0].is_empty() => {
                 let re = regex_lite::RegexBuilder::new(&r.f[0]).case_insensitive(!r.x).build().map_err(|e| e.to_string())?;
-                Some((re, group_refs(&r.f[1])))
+                Pre::Re(re, group_refs(&r.f[1]))
             }
-            _ => None,
+            // matched to the items by their names as they are, before any rule
+            (true, Kind::List, _) => Pre::List(list_names(&r.f[0], items)),
+            _ => Pre::None,
         });
     }
     let n = items.len();
@@ -245,8 +376,8 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
         .map(|(k, it)| {
             let (stem, ext) = if ext_too { (it.name.as_str(), "") } else { split_ext(&it.name, it.is_dir) };
             let mut s = stem.to_string();
-            for (r, re) in rules.iter().zip(&res).filter(|(r, _)| r.on) {
-                s = apply_one(r, re.as_ref().map(|(re, rep)| (re, rep.as_ref())), &s, it, k, n);
+            for (r, pre) in rules.iter().zip(&res).filter(|(r, _)| r.on) {
+                s = apply_one(r, pre, &s, it, k, n, ext);
             }
             s + ext
         })
@@ -508,7 +639,8 @@ pub(crate) fn preset_text(name: &str, ext_too: bool, rules: &[Rule]) -> String {
     let mut o = format!("{}|{}", esc(name), ext_too as u8);
     for r in rules {
         let w = WORDS[KINDS.iter().position(|&k| k == r.kind).unwrap_or(0)];
-        let f: Vec<String> = r.f.iter().map(|x| esc(x)).collect();
+        // a list is for one batch: the rule is kept, its names are not (thousands of them would bloat grids.ini)
+        let f: Vec<String> = r.f.iter().enumerate().map(|(k, x)| if r.kind == Kind::List && k == 0 { String::new() } else { esc(x) }).collect();
         o += &format!("|{w},{},{},{},{},{}", r.on as u8, r.mode, r.x as u8, r.y as u8, f.join(","));
     }
     o
@@ -540,7 +672,7 @@ mod tests {
     use super::*;
 
     fn src(n: &str) -> Src {
-        Src { name: n.into(), is_dir: false, date: [2024, 3, 7, 9, 5, 2], taken: None }
+        Src { name: n.into(), is_dir: false, date: [2024, 3, 7, 9, 5, 2], taken: None, path: String::new() }
     }
     fn rule(kind: Kind, f: [&str; 4], mode: u8) -> Rule {
         Rule { kind, on: true, f: f.map(String::from), mode, x: false, y: false }
@@ -619,6 +751,61 @@ mod tests {
         assert_eq!(split_ext("v1.2", true), ("v1.2", ""));
         assert_eq!(split_ext(".gitignore", false), (".gitignore", ""));
         assert_eq!(split_ext("a.tar.gz", false), ("a.tar", ".gz"));
+    }
+
+    #[test]
+    fn from_a_list() {
+        let list = |t: &str| rule(Kind::List, [t, "", "", ""], 0);
+        let three = ["a.jpg", "b.jpg", "c.jpg"];
+        // in order, any line break; the extension stays unless included; one that ends in the item's own goes once
+        assert_eq!(run(&[list("x\r\ny\nz")], false, &three), ["x.jpg", "y.jpg", "z.jpg"]);
+        assert_eq!(run(&[list("x\ry | z")], false, &three), ["x.jpg", "y.jpg", "z.jpg"]);
+        assert_eq!(run(&[list("b.jpg\nq.PNG\nr.JPG")], false, &three), ["b.jpg", "q.PNG.jpg", "r.jpg"]);
+        assert_eq!(run(&[list("x.png")], true, &["a.jpg"]), ["x.png"]);
+        // a blank line in the middle keeps that item; too few lines keep the rest; lines left over do nothing
+        assert_eq!(run(&[list("x\n\nz\n\n")], false, &three), ["x.jpg", "b.jpg", "z.jpg"]);
+        assert_eq!(run(&[list("x")], false, &three), ["x.jpg", "b.jpg", "c.jpg"]);
+        assert_eq!(run(&[list("x\ny\nz\nw")], false, &["a.jpg"]), ["x.jpg"]);
+        assert_eq!(run(&[list("")], false, &three), three);
+        // Excel's quotes, a table copy's ' before = + - @ (only there), full paths, other columns
+        assert_eq!(run(&[list("\"x \"\"1\"\"\"\n'=y\n'z")], false, &three), ["x \"1\".jpg", "=y.jpg", "'z.jpg"]);
+        assert_eq!(run(&[list(r"C:\Photos\x.jpg")], false, &["a.jpg"]), ["x.jpg"]);
+        assert_eq!(run(&[list("x\tnote\ny\tnote")], false, &["a.jpg", "b.jpg"]), ["x.jpg", "y.jpg"]);
+        // current name<Tab>new name: by name, not order, any case; names not listed stay
+        assert_eq!(run(&[list("C.JPG\tthird\na.jpg\tfirst\nmissing.jpg\tz")], false, &three), ["first.jpg", "b.jpg", "third.jpg"]);
+        // Grids' table: by the file name in Full path, renamed in Name; a row with no path is left out
+        for head in ["Name\tDate modified\tType\tSize\tFull path", "이름\t수정한 날짜\t유형\t크기\t전체 경로"] {
+            let t = format!("{head}\r\nfirst.jpg\t2026-01-01 10:00\tJPG\t10\tD:\\p\\c.jpg\r\n'-x\t\t\t\tD:\\p\\a.jpg\r\nv\t\t\t\t\r\n");
+            assert_eq!(run(&[list(&t)], false, &three), ["-x.jpg", "b.jpg", "first.jpg"]);
+            assert_eq!(list_count(&t), 3);
+        }
+        // the table, items with paths: by Full path first; by name only where no other item has it (the same
+        // name in two folders of the batch never both get one line's name)
+        let at = |n: &str, p: &str| Src { path: p.into(), ..src(n) };
+        let mixed = [at("a.jpg", r"D:\p\a.jpg"), at("a.jpg", r"D:\q\a.jpg"), at("b.jpg", r"D:\q\b.jpg")];
+        let t = "Name\tDate modified\tType\tSize\tFull path\r\nx\t\t\t\td:\\Q\\A.jpg\r\ny\t\t\t\tE:\\o\\b.jpg\r\nz\t\t\t\tE:\\o\\a.jpg\r\n";
+        assert_eq!(new_names(&[list(t)], false, &mixed).unwrap(), ["a.jpg", "x.jpg", "y.jpg"]);
+        // through the field: a pair whose new name is empty ("b.jpg<Tab>" from Excel) keeps its tab, so the
+        // lines still read as pairs (matched by name, that one kept), not as names in order
+        let f = list_field("c.jpg\tz\r\nb.jpg\t\r\na.jpg\tx\r\n");
+        assert_eq!(f, "c.jpg\tz | b.jpg\t | a.jpg\tx");
+        assert_eq!(run(&[list(&f)], false, &three), ["x.jpg", "b.jpg", "z.jpg"]);
+        // a rule earlier in the stack doesn't change which line goes with which item
+        let up = rule(Kind::Case, ["", "", "", ""], 1);
+        assert_eq!(run(&[up, list("b.jpg\tz")], false, &three), ["A.jpg", "z.jpg", "C.jpg"]);
+        // what the field holds, the counts, and what is worth putting in a new rule
+        assert_eq!(list_field("a\r\n b \r\n\r\nc\r\n\r\n"), "a | b |  | c");
+        assert_eq!(list_lines("a | b |  | c").len(), 4);
+        assert_eq!(list_count("a\nb\n\n"), 2);
+        assert!(looks_like_list("a\r\nb\r\n") && looks_like_list("Name\tDate modified\r\nx\t\r\ny\t\r\n"));
+        for t in ["one name", "https://a.com/x\nhttps://a.com/y", "a?b\nc", ""] {
+            assert!(!looks_like_list(t), "{t}");
+        }
+        // a preset keeps the rule, not its names; an older Grids leaves the rule out (an unknown word)
+        let t = preset_text("p", false, &[list("x | y"), rule(Kind::Trim, ["", "", "", ""], 0)]);
+        assert_eq!(t, "p|0|list,1,0,0,0,,,,|trim,1,0,0,0,,,,");
+        assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![list(""), rule(Kind::Trim, ["", "", "", ""], 0)])));
+        assert_eq!(parse_preset(&t.replace("list,", "later,")), Some(("p".into(), false, vec![rule(Kind::Trim, ["", "", "", ""], 0)])));
     }
 
     #[test]
