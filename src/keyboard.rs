@@ -287,7 +287,15 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         // held, Ctrl+Shift+Enter runs once: after it the address is this folder again, and a repeat would ask again
         KeyRoute::AddrGo(up) => {
             if !(up && repeat) {
-                go_edit(a, up);
+                go_edit(a, up, false);
+            }
+        }
+        // Alt+Enter: a folder in a new tab, gone to (a browser's); held, it opens once and the Enter still down
+        // doesn't reach the list it lands in (where Alt+Enter is Explorer's Properties)
+        KeyRoute::AddrTab => {
+            if !repeat {
+                app(|x| x.held = Some(VK_RETURN.0));
+                go_edit(a, false, true);
             }
         }
         KeyRoute::FilterApply => {
@@ -491,6 +499,7 @@ pub(crate) enum KeyRoute {
     Rename,
     Help,
     AddrGo(bool),
+    AddrTab,
     FilterApply,
     AddrCancel,
     FilterClear,
@@ -598,6 +607,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_O if ctrl && shift && !alt => Gather,
         VK_R if ctrl && shift && !alt => Rename,
         VK_F1 => Help,
+        // Alt+Enter: a folder in a new tab, gone to (a browser's address bar), with tabs on (off: as typed)
+        VK_RETURN if addr && alt && !ctrl && !shift && tabs => AddrTab,
         // Ctrl+Shift+Enter: as administrator (Win+R's); any other Enter as typed
         VK_RETURN if addr => AddrGo(ctrl && shift && !alt),
         VK_RETURN if filt => FilterApply,

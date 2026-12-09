@@ -864,7 +864,9 @@ unsafe fn go_elevated(i: usize, e: HWND) {
 
 // Enter in the address bar: a folder (relative to this pane's) is browsed to, a file opened, else a command
 // (cmd, wt, powershell ...) runs in this pane's folder. Ctrl+Shift+Enter (`elevated`): go_elevated.
-pub(crate) unsafe fn go_edit(i: usize, elevated: bool) {
+// Alt+Enter (`tab`): a folder (or a recent / favourite one by part of its name) opens in a new tab, gone to;
+// a file or a command is run as Enter runs it.
+pub(crate) unsafe fn go_edit(i: usize, elevated: bool, tab: bool) {
     let Some(e) = pane_ctl(i, ID_EDIT) else { return };
     if elevated {
         go_elevated(i, e);
@@ -889,6 +891,8 @@ pub(crate) unsafe fn go_edit(i: usize, elevated: bool) {
     let mut resolved = false;
     // the command was there but wouldn't run (elevation declined, blocked…): not a spelling slip
     let mut ran_bad = false;
+    // Alt+Enter's folder, by its parsing name (a tab keeps a path): opened once the pidl is freed
+    let mut to_tab = None;
     let done = 'go: {
         if let Some(p) = path {
             // std::path::absolute is GetFullPathNameW: folds `..` and `.`
@@ -896,7 +900,11 @@ pub(crate) unsafe fn go_edit(i: usize, elevated: bool) {
             let target = full.filter(|f| std::fs::metadata(f).is_ok()).map_or(p.to_string(), |f| f.to_string_lossy().into_owned());
             let (mut pidl, mut sfgao) = (std::ptr::null_mut(), 0u32);
             if SHParseDisplayName(&HSTRING::from(target), None, &mut pidl, SFGAO_FOLDER.0, Some(&mut sfgao)).is_ok() {
-                let r = if sfgao & SFGAO_FOLDER.0 != 0 {
+                let at = if tab && sfgao & SFGAO_FOLDER.0 != 0 { Some(name(pidl, SIGDN_DESKTOPABSOLUTEPARSING)).filter(|p| tab_path_ok(p)) } else { None };
+                let r = if at.is_some() {
+                    to_tab = at;
+                    Some(true)
+                } else if sfgao & SFGAO_FOLDER.0 != 0 {
                     eb_of(i).is_some_and(|eb| eb.BrowseToIDList(pidl, SBSP_ABSOLUTE).is_ok()).then_some(true)
                 } else {
                     run(SHELLEXECUTEINFOW { fMask: SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI, lpIDList: pidl as _, ..Default::default() }).is_ok().then_some(false)
@@ -918,16 +926,27 @@ pub(crate) unsafe fn go_edit(i: usize, elevated: bool) {
     };
     // as typed, less the quotes around a whole path (the note puts its own around it)
     let name = path.unwrap_or(raw.trim());
+    let new_tab = if tab { Open::Front } else { Open::Here };
     match done {
-        Some(true) => focus_view(i),
+        Some(true) => match to_tab {
+            // the typed address gives way to the folder on display once the new tab opened; it stays when it couldn't
+            Some(p) => {
+                if open_folder_as(i, &p, Open::Front, false) {
+                    addr_reset(i, e);
+                }
+            }
+            None => focus_view(i),
+        },
         Some(false) => addr_reset(i, e),
         None if addr_jumps(done, resolved) => match app(|a| jump_pick(&raw, &a.s.recent, &a.s.favs, &a.s.paths[i]).map(str::to_string)) {
             // as the recent menu and favourites open a folder
             Some(p) => {
-                if !go_near(i, &p) {
-                    fail(Fail::FolderCantOpen, &p);
+                let ok = open_folder_as(i, &p, new_tab, false);
+                if !tab {
+                    focus_view(i);
+                } else if ok {
+                    addr_reset(i, e);
                 }
-                focus_view(i);
             }
             None => fail(if ran_bad { Fail::AddrCantOpen } else { Fail::AddrNotFound }, name),
         },
@@ -1259,7 +1278,17 @@ pub(crate) unsafe fn set_tint(h: HWND, i: usize, k: u8) {
     check_dirty();
 }
 
-// Alt+↓ or right-click on ← / →: folders recently visited in any pane, opened in this one.
+// A folder menu's pick and how it opens (pick_intent): Ctrl+click behind, Ctrl+Shift+click in front. The key state
+// is the menu's last message's, the pick. A Ctrl already down when the menu came up never counts: its release
+// can't be seen inside TrackPopupMenu's own loop.
+pub(crate) unsafe fn menu_pick(track: impl FnOnce() -> i32) -> (i32, (Open, bool)) {
+    let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+    let held = down(VK_CONTROL);
+    let pick = track();
+    (pick, pick_intent(down(VK_CONTROL), down(VK_SHIFT), held))
+}
+
+// Alt+↓ or right-click on ← / →: folders recently visited in any pane, opened in this one (Ctrl+click: a new tab).
 pub(crate) unsafe fn recent_menu(i: usize) {
     let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) else { return };
     let (items, ix, dpi) = app(|a| {
@@ -1281,10 +1310,10 @@ pub(crate) unsafe fn recent_menu(i: usize) {
     if let Some(b) = pane_ctl(i, ID_BACK) {
         _ = GetWindowRect(b, &mut rc);
     }
-    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0;
+    let (pick, (how, off)) = menu_pick(|| TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0);
     _ = DestroyMenu(menu);
-    if pick > 0 && !go_near(i, &items[pick as usize - 1]) {
-        fail(Fail::FolderCantOpen, &items[pick as usize - 1]); // gone or unreachable
+    if let Some(p) = items.get((pick as usize).wrapping_sub(1)) {
+        open_folder_as(i, p, how, off); // here: go_near, as before (a gone folder: its nearest parent)
     }
     focus_view(i);
 }

@@ -194,6 +194,13 @@ unsafe fn fav_tell(h: HWND, say: bool) {
     a11y_say(h, &name, say);
 }
 
+thread_local! {
+    // Ctrl was down when the list came up (Ctrl+B): no new tab from it until it is let go (tab_intent)
+    static FAV_CTRL: Cell<bool> = const { Cell::new(false) };
+    // a middle button pressed on a row: opens it behind (fav_release) when let go on the same row
+    static FAV_MID: Cell<Option<FavPress>> = const { Cell::new(None) };
+}
+
 pub(crate) unsafe fn open_favs() {
     let (main, dpi, open, closed, n) = app(|a| (a.main, a.dpi, a.fav_popup, a.fav_closed, a.s.favs.len()));
     // a click on the button first deactivates (closes) the popup; don't reopen it right away
@@ -221,6 +228,8 @@ pub(crate) unsafe fn open_favs() {
     let y = y.min(work.bottom - g.h).max(work.top);
     let x = rc.left.min(work.right - g.w).max(work.left);
     let prev = GetFocus();
+    FAV_CTRL.set(GetKeyState(VK_CONTROL.0 as i32) < 0);
+    FAV_MID.set(None);
     app(|a| {
         (a.fav_hot, a.fav_prev, a.fav_top, a.fav_wheel) = (None, prev, 0, 0);
         (a.fav_max_h, a.fav_above) = (max_h, up.then_some(y + g.h));
@@ -311,8 +320,35 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             _ = InvalidateRect(Some(h), None, false);
         };
+        // behind (Ctrl+Enter, Ctrl+click, middle click), the list stays for the next one; else it goes first
+        let open_as = |k: usize, (how, off): (Open, bool)| {
+            let (i, path) = app(|a| (a.s.active, a.s.favs[k].clone()));
+            if how == Open::Behind {
+                open_folder_as(i, &path, how, off);
+                return;
+            }
+            _ = DestroyWindow(h);
+            open_folder_as(i, &path, how, off);
+            focus_view(i);
+        };
+        let mods = |ctrl: bool, shift: bool| pick_intent(ctrl, shift, FAV_CTRL.get());
         match msg {
             WM_PAINT => paint_favs(h),
+            // Ctrl let go: from now on it means a new tab
+            WM_KEYUP if wp.0 == VK_CONTROL.0 as usize => FAV_CTRL.set(false),
+            // middle click on a row: behind, as a browser's on a link (not mid-drag, not on ✕)
+            WM_MBUTTONDOWN => {
+                let (x, y) = xy(lp);
+                let hit = fav_hit(&g, x, y).filter(|_| app(|a| a.fav_press.is_none()));
+                FAV_MID.set(hit.map(|(k, on_x)| FavPress { from: k, on_x, x0: x, y0: y, live: false, slot: None }));
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = xy(lp);
+                let release = fav_release(FAV_MID.take(), inside(x, y), fav_hit(&g, x, y), fav_slot(&g, y));
+                if let (Release::Open(k), false) = (release, app(|a| a.fav_press.is_some())) {
+                    open_as(k, pick_intent(true, false, false));
+                }
+            }
             WM_ERASEBKGND => return LRESULT(1),
             WM_LBUTTONDOWN => {
                 let (x, y) = xy(lp);
@@ -400,14 +436,7 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     repaint_fav_buttons();
                     fav_tell(h, keys); // the row that took its place, or the empty list's note
                 };
-                let open = |k: usize| {
-                    let (i, path) = app(|a| (a.s.active, a.s.favs[k].clone()));
-                    _ = DestroyWindow(h);
-                    if !go_near(i, &path) {
-                        fail(Fail::FolderCantOpen, &path); // gone or unreachable
-                    }
-                    focus_view(i);
-                };
+                let open = |k: usize| open_as(k, (Open::Here, false));
                 if msg == WM_LBUTTONUP {
                     let p = app(|a| a.fav_press.take());
                     if GetCapture() == h {
@@ -419,7 +448,8 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             moved(app(|a| move_fav(&mut a.s.favs, from, slot)));
                             fav_tell(h, false);
                         }
-                        Release::Open(k) => open(k),
+                        // Ctrl+click: behind, Ctrl+Shift+click: in front (the button message's own key state)
+                        Release::Open(k) => open_as(k, mods(wp.0 & MK_CONTROL.0 as usize != 0, wp.0 & MK_SHIFT.0 as usize != 0)),
                         Release::Remove(k) => remove(k, false),
                         Release::None => _ = InvalidateRect(Some(h), None, false),
                     }
@@ -464,7 +494,18 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         _ = InvalidateRect(Some(h), None, false);
                         fav_tell(h, true);
                     }
-                    VK_RETURN => if let Some(k) = cur { open(k) },
+                    // Ctrl+Enter: behind, the list stays, so a held one's repeats would add a tab each; Ctrl+Shift+Enter: in front
+                    VK_RETURN => {
+                        let how = mods(down(VK_CONTROL), down(VK_SHIFT));
+                        let repeat = lp.0 & (1 << 30) != 0;
+                        if let Some(k) = cur.filter(|_| !(repeat && how.0 == Open::Behind)) {
+                            // in front: the list closes, so a held Enter's repeats stay out of the new tab's list
+                            if how.0 == Open::Front {
+                                app(|x| x.held = Some(VK_RETURN.0));
+                            }
+                            open_as(k, how);
+                        }
+                    }
                     VK_DELETE => if let Some(k) = cur { remove(k, true) },
                     _ => {}
                 }

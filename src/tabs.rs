@@ -148,6 +148,70 @@ pub(crate) unsafe fn open_in_tabs(i: usize, paths: &[String], switch: bool) -> b
     false
 }
 
+// Where a folder picked in the address bar (Alt+Enter), the favourites list or a folder menu opens.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Open {
+    Here,   // in this tab, as a plain pick
+    Behind, // a new tab after this one, this one stays (a browser's Ctrl+click)
+    Front,  // a new tab after this one, gone to (a browser's Ctrl+Shift+click)
+}
+
+// Ctrl: behind, Ctrl+Shift: in front, as the file list's Ctrl+Enter / Ctrl+Shift+Enter. A Ctrl held since the
+// list or menu came up (Ctrl+B still down at Enter) counts only once let go and pressed again; tabs off: here.
+pub(crate) fn tab_intent(ctrl: bool, shift: bool, ctrl_since_open: bool, tabs: bool) -> Open {
+    match (ctrl && !ctrl_since_open && tabs, shift) {
+        (false, _) => Open::Here,
+        (true, false) => Open::Behind,
+        (true, true) => Open::Front,
+    }
+}
+
+// tab_intent with the tabs as they are, and whether a tab was asked for with them off (open_folder_as says so).
+pub(crate) fn pick_intent(ctrl: bool, shift: bool, ctrl_since_open: bool) -> (Open, bool) {
+    let on = tabs_on();
+    (tab_intent(ctrl, shift, ctrl_since_open, on), !on && tab_intent(ctrl, shift, ctrl_since_open, true) != Open::Here)
+}
+
+// Opens a picked folder in pane i as `how` says. Here: go_near, as the picks always have. Behind: only put in the
+// tab list, as Ctrl+Enter in the list does (no look at the folder: a dropped share would hang here; tab_go's
+// go_near deals with a gone one when the tab is gone to). Front: gone to at once, undone when it can't be.
+// `off`: a tab was asked for with tabs off (pick_intent), the status line says why it opened here.
+// True when the folder opened or was put behind.
+pub(crate) unsafe fn open_folder_as(i: usize, path: &str, how: Open, off: bool) -> bool {
+    let how = if tab_path_ok(path) { how } else { Open::Here };
+    let ok = match how {
+        Open::Here => {
+            let went = go_near(i, path);
+            if !went {
+                fail(Fail::FolderCantOpen, path); // gone or unreachable
+            }
+            went
+        }
+        Open::Behind => {
+            open_in_tabs(i, &[path.to_string()], false);
+            set_note(opened_tabs_note(1, KO.load(Ordering::Relaxed)));
+            true
+        }
+        Open::Front => {
+            let mut went = false;
+            tab_said(i, false, || {
+                went = open_in_tabs(i, &[path.to_string()], true);
+                went
+            });
+            went
+        }
+    };
+    if off && ok {
+        tabs_off_said();
+    }
+    ok
+}
+
+// A new tab asked for with tabs off: opened here, and the status line says why and where to turn them on.
+pub(crate) unsafe fn tabs_off_said() {
+    set_note(tr("Pane tabs are off, so it opened here · View menu (Alt) > Tabs in panes", "패널 탭이 꺼져 있어 이 자리에서 열었습니다 · 보기 메뉴(Alt) > 패널 탭").into());
+}
+
 // How far into the selection Ctrl+Enter looks for folders: tens of thousands of selected files would otherwise
 // each be asked whether they are a folder.
 const TAB_SCAN_MAX: u32 = 2000;

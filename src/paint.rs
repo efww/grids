@@ -745,12 +745,17 @@ pub(crate) unsafe fn kids_show(h: HWND, id: usize) {
     };
     let mut p = POINT { x: r.left, y: r.bottom };
     _ = ClientToScreen(h, &mut p);
-    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, None, h, None).0;
+    // Ctrl+click / Ctrl+Shift+click: a new tab (menu_pick)
+    let (pick, (how, off)) = menu_pick(|| TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, None, h, None).0);
     _ = DestroyMenu(menu);
     if let Some(name) = names.get((pick as usize).wrapping_sub(1)) {
         let to = kid(name);
-        if !navigate(k.i, &to) {
+        if how != Open::Here {
+            open_folder_as(k.i, &to, how, off);
+        } else if !navigate(k.i, &to) {
             fail(Fail::FolderCantOpen, &to); // gone or unreachable
+        } else if off {
+            tabs_off_said();
         }
     }
     focus_view(k.i);

@@ -5346,6 +5346,27 @@ mod tests { tr("in", "안") }
         assert_eq!(opened_tabs_note(3, true), "탭 3개를 열었습니다 · Ctrl+PgDn으로 이동");
     }
 
+    // A folder picked in the favourites list or a folder menu: Ctrl behind, Ctrl+Shift in front, as the list's
+    // Ctrl+Enter; a Ctrl down since the list came up (Ctrl+B still held) or tabs off: here, as a plain pick.
+    #[test]
+    fn tab_intents() {
+        use Open::*;
+        // (ctrl, shift, ctrl since open, tabs on) → how
+        for (ctrl, shift, since, tabs, want) in [
+            (false, false, false, true, Here),
+            (false, true, false, true, Here),
+            (true, false, false, true, Behind),
+            (true, true, false, true, Front),
+            (true, false, true, true, Here),
+            (true, true, true, true, Here),
+            (true, false, false, false, Here),
+            (true, true, false, false, Here),
+            (false, false, true, false, Here),
+        ] {
+            assert_eq!(tab_intent(ctrl, shift, since, tabs), want, "{ctrl} {shift} {since} {tabs}");
+        }
+    }
+
     #[test]
     fn tabs_move() {
         // one tab: nothing to move, nothing indexed
@@ -6735,6 +6756,11 @@ mod tests { tr("in", "안") }
         assert_eq!(route("addr", "Ctrl+Shift+Enter"), AddrGo(true));
         assert_eq!((route("addr", "Enter"), route("addr", "Ctrl+Enter"), route("addr", "Shift+Enter")), (AddrGo(false), AddrGo(false), AddrGo(false)));
         assert_eq!(route("addr", "Ctrl+Alt+Shift+Enter"), AddrGo(false));
+        // the address bar's Alt+Enter: a new tab (tabs on); AltGr (Ctrl+Alt), Alt+Shift and tabs off: as typed;
+        // the list's Alt+Enter stays Explorer's Properties, the filter's Enter its own
+        assert_eq!((route("addr", "Alt+Enter"), route_with("addr", "Alt+Enter", false, 9, None)), (AddrTab, AddrGo(false)));
+        assert_eq!((route("addr", "Ctrl+Alt+Enter"), route("addr", "Alt+Shift+Enter")), (AddrGo(false), AddrGo(false)));
+        assert_eq!((l("Alt+Enter"), route("filter", "Alt+Enter")), (Shell, FilterApply));
         assert_eq!(route("filter", "Ctrl+Shift+Enter"), FilterApply);
         assert_eq!((route_with("", "Ctrl+4", true, 4, None), route_with("", "Ctrl+5", true, 4, None)), (Pane(3), Shell));
         // Ctrl+`: the last pane, from the list and the boxes; AltGr+` (Ctrl+Alt) types, Ctrl+Shift+` stays the view's
