@@ -654,7 +654,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_LOCK_TO + k), OpenPick::Lock(k));
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -3651,7 +3651,7 @@ mod tests {
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_CLIPSEL, M_CLIPSEL),
-            (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL),
+            (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_LINK, M_LINK),
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
         open.extend((0..3).flat_map(|k| [(ID_ORG + k, M_ORG, true), (ID_PHOTO + k, M_PHOTO, true)]));
@@ -4467,8 +4467,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 21] {
-        [&[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 22] {
+        [&[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it
@@ -6763,6 +6763,9 @@ mod tests { tr("in", "안") }
         // Ctrl+Shift+V: the list's paste-and-go; the boxes and an edit box in the list (F2 rename) keep their paste
         assert_eq!((l("Ctrl+Shift+V"), l("Ctrl+V"), route("addr", "Ctrl+Shift+V"), route("filter", "Ctrl+Shift+V")), (PasteGo, Paste, BoxKey, BoxKey));
         assert_eq!((route("rename", "Ctrl+Shift+V"), l("Ctrl+Alt+Shift+V")), (Shell, Typing)); // AltGr+Shift+V: a character
+        // Ctrl+Shift+J: the list's shortcut original; the boxes and a rename box keep theirs, Ctrl+J stays the view's
+        assert_eq!((l("Ctrl+Shift+J"), route("addr", "Ctrl+Shift+J"), route("filter", "Ctrl+Shift+J"), route("rename", "Ctrl+Shift+J")), (LinkTarget, BoxKey, BoxKey, Shell));
+        assert_eq!((l("Ctrl+J"), l("Ctrl+Alt+Shift+J")), (Shell, Typing));
         // Ctrl+Shift+Y: navigate together, from the list and both boxes; Ctrl+Y stays the view's redo, AltGr+Shift+Y types
         assert_eq!((l("Ctrl+Shift+Y"), route("addr", "Ctrl+Shift+Y"), route("filter", "Ctrl+Shift+Y")), (Lock, Lock, Lock));
         assert_eq!((l("Ctrl+Y"), l("Ctrl+Alt+Shift+Y")), (Shell, Typing));
@@ -6772,6 +6775,41 @@ mod tests { tr("in", "안") }
         assert_eq!((l("Ctrl+Shift+W"), route("addr", "Ctrl+Shift+W"), route_with("", "Ctrl+Shift+W", false, 9, None)), (ClosePane, ClosePane, ClosePane));
         assert_eq!((l("Ctrl+W"), route_with("", "Ctrl+W", false, 9, None)), (CloseTab, Shell));
         assert_eq!((l("Alt+-"), l("Alt+="), l("Ctrl+Alt+Shift+-"), l("Ctrl+Alt+Shift+W")), (Shell, Shell, Typing, Typing));
+    }
+
+    // Ctrl+Shift+J: a link's saved target as a plain path, then the folder shown and the name selected there.
+    #[test]
+    fn link_targets() {
+        let s = |t: &str, d: &str| link_plain(t, d);
+        let o = |p: &str| Some(p.to_string());
+        // a junction's or symbolic link's prefixes off; a volume with no letter or a device: nowhere to go
+        assert_eq!(s(r"\??\C:\Work\src", r"D:\l"), o(r"C:\Work\src"));
+        assert_eq!(s(r"\\?\D:\Data\", r"D:\l"), o(r"D:\Data"));
+        assert_eq!(s(r"\\?\UNC\srv\share\docs\a.txt", r"D:\l"), o(r"\\srv\share\docs\a.txt"));
+        assert_eq!(s(r"\??\UNC\srv\share", r"D:\l"), o(r"\\srv\share"));
+        assert_eq!((s(r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\x", r"D:\l"), s(r"\\.\PhysicalDrive0", r"D:\l")), (None, None));
+        // relative targets from the link's folder, `..` and `.` folded, never above the root
+        assert_eq!(s(r"..\shared\lib.dll", r"C:\app\bin"), o(r"C:\app\shared\lib.dll"));
+        assert_eq!(s(r".\data", r"C:\app\"), o(r"C:\app\data"));
+        assert_eq!(s("sub/file.txt", r"C:\app"), o(r"C:\app\sub\file.txt"));
+        assert_eq!(s(r"..\..\..\x", r"C:\a"), o(r"C:\x"));
+        assert_eq!(s(r"\tools\x.exe", r"E:\a\b"), o(r"E:\tools\x.exe"));
+        assert_eq!(s(r"..\y", r"\\srv\share\a"), o(r"\\srv\share\y"));
+        assert_eq!((s("C:", r"D:\l"), s("C:x", r"D:\l")), (o(r"C:\"), None));
+        // a .lnk's own path as it is
+        assert_eq!(s(r"C:\Program Files\App\app.exe", r"C:\Users\u\Desktop"), o(r"C:\Program Files\App\app.exe"));
+        let spot = |p: &str| target_spot(p);
+        let at = |d: &str, n: Option<&str>| Spot { dir: d.into(), name: n.map(Into::into) };
+        assert_eq!(spot(r"C:\Program Files\App\app.exe"), at(r"C:\Program Files\App", Some("app.exe")));
+        assert_eq!(spot(r"C:\Work\src"), at(r"C:\Work", Some("src"))); // a folder too, as Explorer's
+        assert_eq!(spot(r"C:\Work\src\"), at(r"C:\Work", Some("src")));
+        assert_eq!(spot(r"C:\boot.ini"), at(r"C:\", Some("boot.ini")));
+        assert_eq!((spot(r"D:\"), spot("D:")), (at(r"D:\", None), at(r"D:\", None)));
+        assert_eq!(spot(r"\\srv\share\docs\a.txt"), at(r"\\srv\share\docs", Some("a.txt")));
+        assert_eq!(spot(r"\\srv\share\docs"), at(r"\\srv\share", Some("docs")));
+        assert_eq!((spot(r"\\srv\share"), spot(r"\\srv\share\")), (at(r"\\srv\share", None), at(r"\\srv\share", None)));
+        assert!(fail_text(Fail::LinkNoPath, "Settings.lnk", true).contains("Settings.lnk"));
+        assert_eq!(open_in_pick(ID_LINK), OpenPick::Shell);
     }
 
     // Navigate together: the partner's folder after the other pane's move, from where the two were in step.

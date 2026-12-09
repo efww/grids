@@ -155,16 +155,18 @@ pub(crate) enum Fail {
     ExplorerCant,
     SessionCantSave,
     SessionKept,
+    NotLink,
+    LinkNoPath,
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 33] = {
+pub(crate) const FAILS: [Fail; 35] = {
     use Fail::*;
     [
         AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, SortHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
-        SessionKept, AddrElevateCancelled,
+        SessionKept, AddrElevateCancelled, NotLink, LinkNoPath,
     ]
 };
 
@@ -203,6 +205,8 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::DlgBusy => ("The dialog isn't responding · try again in a moment", "대화 상자가 응답하지 않음 · 잠시 뒤 다시 해 보세요"),
         Fail::ExplorerCant => ("Couldn't open {name} in Explorer · it may be gone or not connected", "{name}을(를) 탐색기에서 열지 못함 · 없어졌거나 연결되지 않았을 수 있음"),
         Fail::SessionCantSave => ("Couldn't save the session '{name}'", "세션 '{name}'을(를) 저장하지 못함"),
+        Fail::NotLink => ("Not a shortcut or link · pick a .lnk file, a symbolic link or a junction", "바로 가기·링크가 아님 · .lnk 파일·심볼릭 링크·정션을 고르세요"),
+        Fail::LinkNoPath => ("'{name}' is a shortcut with no file location (Control Panel, an app …)", "'{name}'은(는) 파일 위치가 없는 바로 가기 (제어판·앱 등)"),
         Fail::SessionKept => ("Couldn't save the session '{name}' · the saved file is unchanged", "세션 '{name}'을(를) 저장하지 못함 · 저장돼 있던 파일은 그대로입니다"),
     }
 }

@@ -990,6 +990,8 @@ pub(crate) const M_CLIPADD: (&str, &str) = ("&Add the selected items to the clip
 // "(with the selection)" only when it goes along: something selected and folders not set to open in Grids
 pub(crate) const M_EXPLORER_SEL: (&str, &str) = ("Open in E&xplorer (with the selection)", "탐색기에서 열기(&X) (선택 그대로)");
 pub(crate) const M_EXPLORER: (&str, &str) = ("Open in E&xplorer", "탐색기에서 열기(&X)");
+// J as its key: O is the grey title's first letter ("Open the selected folder …")
+pub(crate) const M_LINK: (&str, &str) = ("&Jump to the shortcut's original  (Ctrl+Shift+J)", "바로 가기 원본 위치로 가기(&J)  (Ctrl+Shift+J)");
 pub(crate) const M_RESTORE: (&str, &str) = ("Res&tore the earlier selection ({n})  (Num/)", "이전 선택 {n}개 되살리기(&T)  (Num/)");
 pub(crate) const M_CLIPSEL: (&str, &str) = ("Select items gi&ven in a copied list", "복사한 목록의 항목 선택(&V)");
 pub(crate) const M_DIFF: (&str, &str) = ("Select the files d&ifferent from  (Shift+F2)", "다른 패널과 비교해 다른 파일 선택(&I)  (Shift+F2)");

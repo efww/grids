@@ -1435,6 +1435,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     clipsel_menu(menu, is_fs(&here));
     diff_submenu(menu, src, others); // Shift+F2's, without WinMerge too
     explorer_menu(menu, src);
+    link_menu(menu, src); // before the WinMerge lookup too
     let exe = winmerge_exe()?;
     match picked {
         Ok(two) if two.len() == 2 => {
@@ -1525,8 +1526,160 @@ pub(crate) unsafe fn reveal_in_explorer(src: usize) {
     }
 }
 
+// ---------- a shortcut's original ----------
+
+pub(crate) const ID_LINK: usize = 1163; // ⇄ menu (1162 is ID_CLIPSEL, 1170 a timer; 1138 stays unused)
+
+// A link's saved target as a plain path: the \??\ and \\?\ a junction or symbolic link may carry taken off
+// (\\?\UNC\srv\… is \\srv\…), a relative target read from the link's folder, `.` and `..` folded. None: nowhere a
+// pane can open (a volume with no drive letter, a device).
+pub(crate) fn link_plain(target: &str, link_dir: &str) -> Option<String> {
+    let t = target.replace('/', "\\");
+    let t = match ["\\??\\", "\\\\?\\"].iter().find_map(|p| t.strip_prefix(p)) {
+        Some(rest) if rest.get(..4).is_some_and(|u| u.eq_ignore_ascii_case("UNC\\")) => format!("\\\\{}", &rest[4..]),
+        Some(rest) if rest.get(1..2) == Some(":") && rest.as_bytes()[0].is_ascii_alphabetic() => rest.to_string(),
+        Some(_) => return None,
+        None if t.starts_with("\\\\.\\") => return None,
+        None => t,
+    };
+    let full = if is_fs(&t) || (t.get(1..2) == Some(":") && t.len() == 2) {
+        t
+    } else if t.get(1..2) == Some(":") {
+        return None; // "C:foo": relative to a drive's current folder, which a link can't mean
+    } else if let Some(rest) = t.strip_prefix('\\') {
+        format!("{}\\{rest}", link_dir.get(..2)?) // from the root of the link's own drive
+    } else {
+        format!("{}\\{t}", link_dir.trim_end_matches('\\'))
+    };
+    // the root (C: or \\srv\share), then the folders under it
+    let (root, rest) = match full.strip_prefix("\\\\") {
+        Some(unc) => {
+            let mut it = unc.splitn(3, '\\');
+            let (srv, share) = (it.next().filter(|s| !s.is_empty())?, it.next().unwrap_or(""));
+            (if share.is_empty() { format!("\\\\{srv}") } else { format!("\\\\{srv}\\{share}") }, it.next().unwrap_or("").to_string())
+        }
+        None => (full.get(..2)?.to_string(), full.get(2..).unwrap_or("").to_string()),
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for p in rest.split('\\') {
+        match p {
+            "" | "." => {}
+            ".." => _ = parts.pop(),
+            p => parts.push(p),
+        }
+    }
+    Some(match (parts.is_empty(), root.starts_with("\\\\")) {
+        (true, false) => format!("{root}\\"),
+        (true, true) => root,
+        _ => format!("{root}\\{}", parts.join("\\")),
+    })
+}
+
+// Where a link's original is shown, as Explorer's "Open file location": its folder with it selected, a file or a
+// folder alike; a drive's root, or a share's, opens by itself.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Spot {
+    pub(crate) dir: String,
+    pub(crate) name: Option<String>,
+}
+
+pub(crate) fn target_spot(plain: &str) -> Spot {
+    let bare = |p: &str| Spot { dir: p.to_string(), name: None };
+    let t = plain.trim_end_matches('\\');
+    if t.len() <= 2 && t.get(1..2) == Some(":") {
+        return bare(&format!("{t}\\"));
+    }
+    // \\srv or \\srv\share: nothing above to show it in
+    if let Some(unc) = t.strip_prefix("\\\\") {
+        if unc.matches('\\').count() < 2 {
+            return bare(t);
+        }
+    }
+    match t.rsplit_once('\\') {
+        Some((dir, name)) if !name.is_empty() => Spot { dir: if dir.len() == 2 && dir.ends_with(':') { format!("{dir}\\") } else { dir.to_string() }, name: Some(name.to_string()) },
+        _ => bare(plain),
+    }
+}
+
+// The item Ctrl+Shift+J and the ⇄ menu look at: the selected one when one is, else the focused one (Ctrl+E's way).
+unsafe fn link_item(i: usize) -> Option<String> {
+    let fv = view_of::<IFolderView2>(i)?;
+    let one = fv.GetSelection(false).ok().filter(|a| a.GetCount().unwrap_or(0) == 1).and_then(|a| a.GetItemAt(0).ok());
+    let it = match one {
+        Some(it) => it,
+        None => fv.GetItem::<IShellItem>(fv.GetFocusedItem().ok().filter(|&k| k >= 0)?).ok()?,
+    };
+    Some(pwstr(it.GetDisplayName(SIGDN_FILESYSPATH).ok()?))
+}
+
+fn is_lnk(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+}
+
+fn on_local_drive(path: &str) -> bool {
+    path.get(1..3) == Some(":\\") && matches!(unsafe { GetDriveTypeW(&HSTRING::from(&path[..3])) }, 2 | 3) // DRIVE_REMOVABLE, DRIVE_FIXED
+}
+
+// A .lnk's saved path, never Resolve (no search, no wait on a share that is gone). Empty, as for a Control Panel
+// item or an app's shortcut, which point at no file: None.
+unsafe fn lnk_path(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
+    let (mut buf, mut fd) = ([0u16; 1024], WIN32_FIND_DATAW::default());
+    link.GetPath(&mut buf, &mut fd, 0).ok()?;
+    (buf[0] != 0).then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]))
+}
+
+// "Jump to the shortcut's original": grey unless the item is a .lnk or, on a local drive, a symbolic link or a
+// junction (a cloud placeholder is a reparse point too, so not by the attribute). In a network folder the disk is
+// left alone: on, and Ctrl+Shift+J's reason if it isn't one.
+unsafe fn link_menu(menu: HMENU, src: usize) {
+    let on = link_item(src).is_some_and(|p| is_lnk(&p) || !on_local_drive(&p) || std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()));
+    let flags = if on { MF_STRING } else { MF_STRING | MF_GRAYED };
+    _ = AppendMenuW(menu, flags, ID_LINK, &HSTRING::from(tr2(M_LINK)));
+}
+
+// Ctrl+Shift+J: pane i goes to the folder of the shortcut's (or link's) original and selects it there, as
+// Explorer's "Open file location" without the Explorer window. An original gone from a local drive opens the
+// nearest folder above that is; one on a share is left to show_in_pane, never looked for here.
+pub(crate) unsafe fn link_target(i: usize) {
+    let Some(path) = link_item(i) else { return fail(Fail::NotLink, "") };
+    let name = base_of(&path).to_string();
+    let target = if is_lnk(&path) {
+        match lnk_path(&path) {
+            Some(t) => t,
+            None => return fail(Fail::LinkNoPath, &name),
+        }
+    } else {
+        match std::fs::symlink_metadata(&path).ok().filter(|m| m.file_type().is_symlink()).and_then(|_| std::fs::read_link(&path).ok()) {
+            Some(t) => t.to_string_lossy().into_owned(),
+            None => return fail(Fail::NotLink, ""),
+        }
+    };
+    let dir = Path::new(&path).parent().map_or(String::new(), |d| d.display().to_string());
+    let Some(plain) = link_plain(&target, &dir) else { return fail(Fail::FolderCantOpen, &target) };
+    if on_local_drive(&plain) && std::fs::symlink_metadata(&plain).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        match near_dir(&plain, |p| std::fs::metadata(p).map(|m| m.is_dir())) {
+            Some(up) => {
+                warn(match KO.load(Ordering::Relaxed) {
+                    true => format!("원본이 없음: {plain} · {up} 엶"),
+                    false => format!("The original is gone: {plain} · opened {up}"),
+                });
+                show_in_pane(i, up, None);
+            }
+            None => fail(Fail::FolderCantOpen, &plain),
+        }
+        return;
+    }
+    let spot = target_spot(&plain);
+    // the note goes first: a folder that won't open puts show_in_pane's "Can't open" over it
+    set_note(format!("{}: {}", tr("Shortcut's original", "바로 가기 원본"), spot.name.as_deref().unwrap_or(&spot.dir)));
+    show_in_pane(i, spot.dir, spot.name);
+}
+
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_INUSE || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_EXPLORER || is_org_pick(p) || is_photo_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_INUSE || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_EXPLORER || is_org_pick(p) || is_photo_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -1548,6 +1701,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_RESTORE, _, _) => restore_selection(src), // the menu's pane, looked up again in its folder now
         (ID_CLIPSEL, _, _) => select_from_clip(src), // the clipboard and the pane's folder, read now
         (ID_EXPLORER, _, _) => reveal_in_explorer(src), // the pane's folder and selection, read again now
+        (ID_LINK, _, _) => link_target(src), // the item read again now
         (ID_WM_PAIR, Ok(two), Some(exe)) if two.len() == 2 => run_winmerge(&exe, &two[0], &two[1]),
         (p, _, Some(exe)) if p >= ID_WM_PANE => {
             // only the folder the menu showed for that pane

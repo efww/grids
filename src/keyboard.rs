@@ -438,6 +438,12 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 paste_go(a);
             }
         }
+        // held, it goes once
+        KeyRoute::LinkTarget => {
+            if !repeat {
+                link_target(a);
+            }
+        }
         KeyRoute::Shell => return shell(),
     }
     true
@@ -513,6 +519,7 @@ pub(crate) enum KeyRoute {
     Stamp,
     Paste,
     PasteGo,
+    LinkTarget,
     Shell,
 }
 
@@ -650,6 +657,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_V if ctrl && !shift && !alt && list() => Paste,
         // Ctrl+Shift+V: go to the path on the clipboard, from the list only (an edit box's Ctrl+Shift+V stays a paste)
         VK_V if ctrl && shift && !alt && list() => PasteGo,
+        // Ctrl+Shift+J: a shortcut's (or link's) original shown selected in its folder (Explorer's "Open file location")
+        VK_J if ctrl && shift && !alt && list() => LinkTarget,
         _ => Shell,
     }
 }
