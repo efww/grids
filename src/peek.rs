@@ -97,17 +97,27 @@ pub(crate) fn peek_job() -> std::sync::MutexGuard<'static, PeekJob> {
 }
 
 pub(crate) fn want_peek(req: Option<PeekReq>) {
-    let wake = req.is_some();
+    let vol = req.as_ref().map(|r| vol_key(&r.path));
     peek_job().want(req);
-    if wake {
-        static WORKER: Once = Once::new();
-        WORKER.call_once(|| _ = std::thread::Builder::new().spawn(peek_worker));
+    if vol.is_some() {
+        // the first worker, or a fresh one in place of one stuck on another drive or share
+        PEEK_RELAY.ensure(vol, peek_worker);
         PEEK_WAKE.notify_one();
     }
 }
 
-// Lives until the process ends. COM is up only while one preview is made; the lock is never held then.
-pub(crate) fn peek_worker() {
+// The item shown waits on a place that doesn't answer: a worker left behind hangs there, or the one making it
+// has been in one call there for over PEEK_HUNG_MS (a big local document can take seconds; an online-only file
+// being downloaded is never taken for hung).
+pub(crate) const PEEK_HUNG_MS: u64 = 15_000;
+
+pub(crate) fn peek_hung(blocked: bool, busy_ms: Option<u64>, fetch: bool) -> bool {
+    blocked || (!fetch && busy_ms.is_some_and(|t| t > PEEK_HUNG_MS))
+}
+
+// Lives until the process ends, or until PEEK_RELAY leaves it behind (then it posts nothing). COM is up only
+// while one preview is made; the lock is never held then.
+pub(crate) fn peek_worker(me: usize) {
     static STAY: AtomicBool = AtomicBool::new(false);
     struct ComUp(bool);
     impl Drop for ComUp {
@@ -117,29 +127,37 @@ pub(crate) fn peek_worker() {
             }
         }
     }
-    let serve = |gen: Option<usize>, zoom: Option<(u64, Sharp)>, req: &PeekReq| unsafe {
+    // COM is up and down within one serve on this thread: a worker left behind touches no other thread's
+    let serve = |gen: Option<usize>, zoom: Option<(u64, Sharp)>, req: &PeekReq, mine: &dyn Fn() -> bool| unsafe {
         let _com = ComUp(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()); // down again even on a panic
         match (gen, zoom) {
-            (Some(gen), _) => peek_item(gen, req),
-            (None, Some((seq, z))) => sharpen(seq, z, req),
+            (Some(gen), _) => peek_item(gen, req, mine),
+            (None, Some((seq, z))) => sharpen(seq, z, req, mine),
             _ => {}
         }
     };
     let tell = |gen: usize, req: &PeekReq| unsafe { _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(0)) };
-    peek_loop(&PEEK, &PEEK_WAKE, &STAY, serve, tell);
+    peek_loop(&PEEK, &PEEK_WAKE, &STAY, &PEEK_RELAY, me, serve, tell);
 }
 
 // A new item goes first; a zoom's sharper pictures are made for the item already shown. One request that
 // panics (a parser's bug on an odd file) ends only that request: its item gets the "can't preview" card and
 // the next item is made as usual. Returns once quit is set (under the lock) and the worker is woken.
+// A request on a drive or share a left-behind worker hangs on waits (its zoom kept) until that one is back.
+// serve gets mine(): false once the relay left this worker behind, so it posts nothing (checked before each
+// publish, page and sharper picture; each call is a sign of life too, so a long PDF is never taken for stuck).
+// The worker left behind ends once its serve returns.
 pub(crate) fn peek_loop(
     job: &Mutex<PeekJob>,
     wake: &Condvar,
     quit: &AtomicBool,
-    serve: impl Fn(Option<usize>, Option<(u64, Sharp)>, &PeekReq),
+    relay: &WorkerRelay,
+    me: usize,
+    serve: impl Fn(Option<usize>, Option<(u64, Sharp)>, &PeekReq, &dyn Fn() -> bool),
     tell: impl Fn(usize, &PeekReq),
 ) {
     let lock = || job.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = || relay.alive(me);
     let mut seen = 0;
     loop {
         let (gen, req, zoom) = {
@@ -148,13 +166,17 @@ pub(crate) fn peek_loop(
                 if quit.load(Ordering::Relaxed) {
                     return;
                 }
-                let z = j.zoom.take();
-                if let Some(r) = j.req.clone() {
-                    if j.gen != seen {
-                        break (Some(j.gen), r, None);
-                    }
-                    if z.is_some() {
-                        break (None, r, z);
+                // blocked() is a fresh worker's first relay call: it waits for the relay to name it the owner
+                let r = j.req.clone();
+                if !r.as_ref().is_some_and(|r| relay.blocked(&vol_key(&r.path))) {
+                    let z = j.zoom.take();
+                    if let Some(r) = r {
+                        if j.gen != seen {
+                            break (Some(j.gen), r, None);
+                        }
+                        if z.is_some() {
+                            break (None, r, z);
+                        }
                     }
                 }
                 j = wake.wait(j).unwrap_or_else(|e| e.into_inner());
@@ -163,7 +185,13 @@ pub(crate) fn peek_loop(
         if let Some(gen) = gen {
             seen = gen; // before serving: an item that panicked is not picked up again
         }
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(gen, zoom, &req))).is_err();
+        let vol = vol_key(&req.path);
+        relay.busy(me, vol.clone());
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(gen, zoom, &req, &mine))).is_err();
+        if !relay.done(me, &vol) {
+            wake_owner(job, wake);
+            return;
+        }
         // a zoom that failed posts nothing: the fitted picture stays
         if let (true, Some(gen)) = (failed, gen) {
             let card = Body::Card { icon: None, rows: vec![(tr("Preview", "미리보기").into(), tr("Can't preview this file", "이 파일은 미리 볼 수 없습니다").into())] };
@@ -174,7 +202,7 @@ pub(crate) fn peek_loop(
     }
 }
 
-unsafe fn peek_item(gen: usize, req: &PeekReq) {
+unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
     let t = Instant::now();
     // one look at the folder listing decides both the body and the header line
     let online = online(req);
@@ -191,18 +219,27 @@ unsafe fn peek_item(gen: usize, req: &PeekReq) {
         _ => None,
     };
     let tell = || _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(0));
-    if peek_job().publish(gen, Peeked { body, icon, meta, cloud }) {
+    // a worker left behind posts nothing: the fresh one makes this item again
+    let up = {
+        let mut j = peek_job();
+        mine() && j.publish(gen, Peeked { body, icon, meta, cloud })
+    };
+    if up {
         tell();
         // the first page is up; the rest follow while this is still the item shown
         if let (Some(total), Ok(doc)) = (more, pdf_open(&req.path)) {
             for i in 1..total {
                 // its own statement: the guard of a let-else lives until the end of it, and the window
                 // waits on this lock while a page renders (milliseconds for a PDF, much longer for an HWP)
-                if peek_job().gen != gen {
+                if peek_job().gen != gen || !mine() {
                     break;
                 }
                 let Some(p) = pdf_page(&doc, i, req.w, req.h) else { break };
-                if !peek_job().add_page(gen, p) {
+                let added = {
+                    let mut j = peek_job();
+                    mine() && j.add_page(gen, p)
+                };
+                if !added {
                     break;
                 }
                 tell();
@@ -211,10 +248,10 @@ unsafe fn peek_item(gen: usize, req: &PeekReq) {
     }
 }
 
-unsafe fn sharpen(seq: u64, z: Sharp, req: &PeekReq) {
+unsafe fn sharpen(seq: u64, z: Sharp, req: &PeekReq, mine: &dyn Fn() -> bool) {
     let doc = if z.pdf { pdf_open(&req.path).ok() } else { None };
     for &i in &z.pages {
-        let current = |j: &PeekJob| j.gen == z.gen && j.zseq == seq;
+        let current = |j: &PeekJob| j.gen == z.gen && j.zseq == seq && mine();
         if !current(&peek_job()) {
             return;
         }
@@ -1709,7 +1746,18 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
                     text(dc, g.stage, tr("Opening…   Esc: cancel", "여는 중…   Esc: 취소"), font, pal().sub, DT_CENTER);
                 }
             }
-            None => text(dc, g.stage, tr("Loading…", "불러오는 중…"), font, pal().sub, DT_CENTER),
+            None => {
+                let hung = j.req.as_ref().is_some_and(|r| {
+                    let v = vol_key(&r.path);
+                    peek_hung(PEEK_RELAY.blocked(&v), PEEK_RELAY.busy_for(&v), r.fetch)
+                });
+                let t = if hung {
+                    tr("This place is not responding — ←/→: other files   Esc: close", "이 위치가 응답하지 않습니다 — ←/→: 다른 파일 보기   Esc: 닫기")
+                } else {
+                    tr("Loading…", "불러오는 중…")
+                };
+                text(dc, g.stage, t, font, pal().sub, DT_CENTER)
+            }
         }
         drop(j);
         if steps != 0 {

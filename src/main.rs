@@ -6757,8 +6757,12 @@ mod tests { tr("in", "안") }
                 }
             }
         }
+        // worker 1 is the relay's owner (the relay's own thread does nothing); this test runs it on its own thread
+        static RELAY: WorkerRelay = WorkerRelay::new();
+        fn nop(_: usize) {}
+        assert!(RELAY.ensure_at(0, Some(None), nop));
         let worker = Stop(Some(std::thread::spawn(move || {
-            let serve = move |gen: Option<usize>, _: Option<(u64, Sharp)>, r: &PeekReq| {
+            let serve = move |gen: Option<usize>, _: Option<(u64, Sharp)>, r: &PeekReq, _: &dyn Fn() -> bool| {
                 let Some(gen) = gen else { return };
                 let mut j = JOB.lock().unwrap_or_else(|e| e.into_inner());
                 if r.path == "boom" {
@@ -6769,7 +6773,7 @@ mod tests { tr("in", "안") }
                     _ = tx.send(gen);
                 }
             };
-            peek_loop(&JOB, &WAKE, &QUIT, serve, move |gen, _| _ = told.send(gen));
+            peek_loop(&JOB, &WAKE, &QUIT, &RELAY, 1, serve, move |gen, _| _ = told.send(gen));
         })));
         let want = |p: &str| {
             lock().want(Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false }));
@@ -6789,6 +6793,91 @@ mod tests { tr("in", "안") }
             assert!(j.gen == g && matches!(&j.done, Some(Peeked { body: Body::Text { text, .. }, .. }) if text == "ok"));
         }
         drop(worker); // quits, joins and checks the worker ended cleanly
+    }
+
+    // F3 on a share that hangs: once the worker is stuck there past STUCK_MS, another drive's file is made by a
+    // fresh worker; a file on the hung share waits (no fresh thread to hang there too) and is made once the share
+    // answers; the worker left behind publishes nothing and ends.
+    #[test]
+    fn peek_relay_leaves_a_hung_share_behind() {
+        static JOB: Mutex<PeekJob> = Mutex::new(PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() });
+        static WAKE: Condvar = Condvar::new();
+        static QUIT: AtomicBool = AtomicBool::new(false);
+        static RELAY: WorkerRelay = WorkerRelay::new();
+        static HUNG: Mutex<bool> = Mutex::new(true); // z: hangs while true
+        static BACK: Condvar = Condvar::new();
+        static MADE: Mutex<Vec<(String, bool, bool)>> = Mutex::new(Vec::new()); // path, mine() when made, published
+        static ENTERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            m.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        fn serve(gen: Option<usize>, _: Option<(u64, Sharp)>, r: &PeekReq, mine: &dyn Fn() -> bool) {
+            let Some(gen) = gen else { return };
+            g(&ENTERED).push(r.path.clone());
+            if r.path.starts_with("z:") {
+                let mut h = g(&HUNG);
+                while *h {
+                    h = BACK.wait(h).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            let ok = mine();
+            let up = ok && g(&JOB).publish(gen, Peeked { body: Body::Text { text: r.path.clone(), kind: TextKind::Plain, cut: false }, icon: -1, meta: Vec::new(), cloud: false });
+            g(&MADE).push((r.path.clone(), ok, up));
+        }
+        fn work(me: usize) {
+            peek_loop(&JOB, &WAKE, &QUIT, &RELAY, me, serve, |_, _| {});
+        }
+        // the share answers and every worker quits even when a check below fails
+        struct Stop;
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                *g(&HUNG) = false;
+                BACK.notify_all();
+                {
+                    let _j = g(&JOB);
+                    QUIT.store(true, Ordering::Relaxed);
+                }
+                WAKE.notify_all();
+            }
+        }
+        let _stop = Stop;
+        let want = |p: &str| {
+            g(&JOB).want(Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false }));
+            WAKE.notify_all();
+        };
+        let until = |f: &dyn Fn() -> bool| (0..500).any(|_| f() || (std::thread::sleep(Duration::from_millis(10)), false).1);
+        let shown = || match &g(&JOB).done {
+            Some(Peeked { body: Body::Text { text, .. }, .. }) => Some(text.clone()),
+            _ => None,
+        };
+        let (z, c) = (vol_key(r"z:\a"), vol_key(r"c:\b"));
+
+        assert!(RELAY.ensure_at(0, Some(z.clone()), work)); // worker 1
+        want(r"z:\a");
+        assert!(until(&|| RELAY.busy_for(&z).is_some()), "worker 1 hangs on z:");
+        want(r"c:\b");
+        assert!(RELAY.ensure_at(relay_ms() + STUCK_MS + 1, Some(c), work), "worker 2 takes over");
+        assert!(until(&|| shown().as_deref() == Some(r"c:\b")), "another drive's file is made meanwhile");
+        // the place left behind is told at once; the owner's own long call only past PEEK_HUNG_MS, never a download
+        assert!(RELAY.blocked(&z) && peek_hung(RELAY.blocked(&z), RELAY.busy_for(&z), false));
+        assert!(!peek_hung(false, None, false) && !peek_hung(false, Some(STUCK_MS + 1), false));
+        assert!(peek_hung(false, Some(PEEK_HUNG_MS + 1), false) && !peek_hung(false, Some(PEEK_HUNG_MS + 1), true));
+
+        want(r"z:\c"); // the hung share again: it waits
+        assert!(!RELAY.ensure_at(relay_ms() + 99_000, Some(z.clone()), work), "no fresh thread for the hung share");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!g(&ENTERED).iter().any(|p| p == r"z:\c") && shown().is_none());
+
+        *g(&HUNG) = false; // z: answers again
+        BACK.notify_all();
+        assert!(until(&|| shown().as_deref() == Some(r"z:\c")), "the owner makes it once the share is back");
+        assert!(!RELAY.blocked(&z));
+        // serve records into MADE only after it publishes: wait for that record too
+        assert!(until(&|| g(&MADE).iter().any(|m| m.0 == r"z:\c")), "z:\\c is recorded");
+        let made = g(&MADE).clone();
+        assert!(made.contains(&(r"z:\a".into(), false, false)), "the worker left behind posts nothing: {made:?}");
+        assert!(made.contains(&(r"c:\b".into(), true, true)) && made.contains(&(r"z:\c".into(), true, true)), "{made:?}");
+        assert_eq!(g(&ENTERED).iter().filter(|p| *p == r"z:\c").count(), 1);
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub(crate) fn size_text(ko: bool, job: Option<(u64, bool, bool, bool)>, collect_
 }
 
 // ---------- worker relay ----------
-// The free space, selection size and '›' workers are one thread each, and a dead share can hang one call for
+// The free space, selection size, '›' and F3 preview workers are one thread each, and a dead share can hang one call for
 // minutes. A worker in one call over STUCK_MS on another drive or share than the request waiting is left behind
 // (it ends once that call returns and posts nothing) and a fresh thread takes the requests; at most RELAY_CAP
 // are left behind per kind. A request for a volume a left-behind worker hangs on waits for it to come back (a
@@ -128,8 +128,9 @@ pub(crate) static DISK_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static SIZE_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static KIDS_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static NET_RELAY: WorkerRelay = WorkerRelay::new();
+pub(crate) static PEEK_RELAY: WorkerRelay = WorkerRelay::new();
 
-fn relay_ms() -> u64 {
+pub(crate) fn relay_ms() -> u64 {
     static CLOCK: OnceLock<Instant> = OnceLock::new();
     CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
@@ -155,7 +156,7 @@ impl WorkerRelay {
         self.ensure_at(relay_ms(), want, work);
     }
 
-    fn ensure_at(&self, now: u64, want: Option<Vol>, work: fn(usize)) -> bool {
+    pub(crate) fn ensure_at(&self, now: u64, want: Option<Vol>, work: fn(usize)) -> bool {
         let Some(want) = want else { return false };
         let mut s = self.lock();
         let owner = self.owner.load(Ordering::Relaxed);
@@ -219,6 +220,12 @@ impl WorkerRelay {
     pub(crate) fn blocked(&self, vol: &Vol) -> bool {
         self.lock().stuck.contains(vol)
     }
+
+    // How long the owner has shown no life in its call on this volume (None = not in one there).
+    pub(crate) fn busy_for(&self, vol: &Vol) -> Option<u64> {
+        let s = self.lock();
+        (s.busy && s.vol == *vol).then(|| relay_ms().saturating_sub(self.beat.load(Ordering::Relaxed)))
+    }
 }
 
 // A left-behind worker's goodbye: the job's lock is taken first, so an owner between its blocked() look and
@@ -250,6 +257,20 @@ pub(crate) fn relay_tick() {
         j.want.iter().map(|p| vol_key(p)).find(|v| j.asking.as_ref() != Some(v))
     };
     NET_RELAY.ensure(net, net_worker);
+    // F3: the item shown is still being made
+    let peek = {
+        let j = peek_job();
+        j.req.as_ref().filter(|_| j.done.is_none()).map(|r| (vol_key(&r.path), r.fetch, r.hwnd))
+    };
+    PEEK_RELAY.ensure(peek.as_ref().map(|p| p.0.clone()), peek_worker);
+    // the popup has no timer while it loads: told here once its item's place stops (or starts again) answering
+    static SHOWN_HUNG: AtomicBool = AtomicBool::new(false);
+    let hung = peek.as_ref().is_some_and(|(v, fetch, _)| peek_hung(PEEK_RELAY.blocked(v), PEEK_RELAY.busy_for(v), *fetch));
+    if SHOWN_HUNG.swap(hung, Ordering::Relaxed) != hung {
+        if let Some((_, _, h)) = peek {
+            unsafe { _ = InvalidateRect(Some(HWND(h as _)), None, false) };
+        }
+    }
 }
 
 // ---------- network folder stamps (nav.rs net_tick) ----------
