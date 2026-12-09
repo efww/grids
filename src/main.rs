@@ -274,6 +274,16 @@ fn main() -> Result<()> {
         let burst = Some(args.len().saturating_sub(1).min(MAXP)).filter(|&k| k > 0 && args[0] == FOLDER_FLAG);
         let (opened, pick) = startup_args(&mut s, args, |f| std::fs::read_to_string(f).ok());
         let unread = named.filter(|_| !opened);
+        // a new install started by hand with nothing to open: its panes on Documents, Downloads, Desktop, This PC
+        // instead of This PC four times (an existing grids.ini, folders or a session given, the sign-in start: as saved)
+        if fresh && bare && !startup {
+            let seeds = first_run_paths(s.panes(), |k| first_run_dir(k));
+            for (p, f) in s.paths.iter_mut().zip(seeds) {
+                if p.is_empty() {
+                    *p = f;
+                }
+            }
+        }
 
         _ = BufferedPaintInit();
 

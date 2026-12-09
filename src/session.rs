@@ -133,6 +133,33 @@ pub(crate) fn tips_seen_parse(v: &str) -> [u8; TIP_N] {
     out
 }
 
+// ---------- first start: each pane a different everyday folder (as Q-Dir, Directory Opus, Total Commander do) ----------
+
+/// A Windows known folder a pane opens on the very first start (first_run_paths).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Seed {
+    Documents,
+    Downloads,
+    Desktop,
+}
+
+/// Pane slots 1.. on a new install; None = This PC (as an empty path always was).
+pub(crate) const FIRST_RUN: [Option<Seed>; 4] = [Some(Seed::Documents), Some(Seed::Downloads), Some(Seed::Desktop), None];
+
+/// The paths of the first `n` pane slots on a new install (only the panes shown: hidden slots stay empty, so a
+/// layout grown later opens them on This PC). `lookup` gives a folder's path when it is a local folder that is
+/// there; otherwise, and for a folder an earlier slot already took (Desktop moved into Documents), the slot is ""
+/// (This PC).
+pub(crate) fn first_run_paths(n: usize, lookup: impl Fn(Seed) -> Option<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in 0..n.min(MAXP) {
+        let p = FIRST_RUN.get(i).copied().flatten().and_then(&lookup).filter(|p| !p.is_empty()).unwrap_or_default();
+        let taken = !p.is_empty() && out.iter().any(|o| o.eq_ignore_ascii_case(&p));
+        out.push(if taken { String::new() } else { p });
+    }
+    out
+}
+
 pub(crate) fn even(n: usize) -> Vec<f64> {
     vec![1.0 / n as f64; n]
 }
@@ -1186,6 +1213,27 @@ pub(crate) fn window_title(disp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_paths_fill_shown_panes() {
+        let all = |k: Seed| Some(format!("C:\\Users\\u\\{k:?}"));
+        assert_eq!(first_run_paths(4, all), ["C:\\Users\\u\\Documents", "C:\\Users\\u\\Downloads", "C:\\Users\\u\\Desktop", ""]);
+        // slot 4 is This PC, slots past it too; never more than the panes shown, nor MAXP
+        assert_eq!(first_run_paths(6, all)[3..], ["", "", ""]);
+        assert_eq!(first_run_paths(2, all).len(), 2);
+        assert_eq!(first_run_paths(MAXP + 5, all).len(), MAXP);
+        assert!(first_run_paths(0, all).is_empty());
+        // a folder not found, not local or not there: that pane stays This PC
+        let some = |k: Seed| (k != Seed::Downloads).then(|| format!("D:\\{k:?}"));
+        assert_eq!(first_run_paths(4, some), ["D:\\Documents", "", "D:\\Desktop", ""]);
+        assert_eq!(first_run_paths(4, |_| None), ["", "", "", ""]);
+        assert_eq!(first_run_paths(4, |_| Some(String::new())), ["", "", "", ""]);
+        // the same folder twice (Desktop redirected into Documents): the later pane is This PC
+        let same = |k: Seed| Some(if k == Seed::Downloads { "C:\\X\\Down".into() } else { "C:\\x\\docs".to_string() });
+        assert_eq!(first_run_paths(4, same), ["C:\\x\\docs", "C:\\X\\Down", "", ""]);
+        let same = |k: Seed| Some(if k == Seed::Downloads { "C:\\x\\Down" } else if k == Seed::Desktop { "C:\\X\\DOCS" } else { "C:\\x\\docs" }.to_string());
+        assert_eq!(first_run_paths(4, same)[2], "");
+    }
 
     fn slots<T: Clone>(empty: T, set: &[(usize, T)]) -> Vec<T> {
         let mut v = vec![empty; MAXP];

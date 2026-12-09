@@ -1583,6 +1583,20 @@ unsafe fn go_path(t: GoTarget) -> Option<String> {
     }
 }
 
+// A pane's folder on the very first start (first_run_paths): the known folder's path only when it is on a local
+// drive and there. A folder redirected to a share or a mapped drive is not looked at (This PC instead): before the
+// window is up, an unreachable server would hold the first start for seconds with nothing on screen.
+pub(crate) unsafe fn first_run_dir(seed: Seed) -> Option<String> {
+    let id = match seed {
+        Seed::Documents => &FOLDERID_Documents,
+        Seed::Downloads => &FOLDERID_Downloads,
+        Seed::Desktop => &FOLDERID_Desktop,
+    };
+    let p = go_path(GoTarget::Known(id))?;
+    let local = p.get(1..3) == Some(":\\") && matches!(GetDriveTypeW(&HSTRING::from(&p[..3])), 2 | 3); // DRIVE_REMOVABLE, DRIVE_FIXED
+    (local && Path::new(&p).is_dir()).then_some(p)
+}
+
 // A known folder's own icon from its registered definition ("%SystemRoot%\system32\imageres.dll,-184" for Downloads),
 // as a system image list index; -1 when it has none (Home, AppData) or the shell fails. Only the definition is read,
 // never the folder, so one moved to a share is no wait. Asked once per folder; outside app(..).
