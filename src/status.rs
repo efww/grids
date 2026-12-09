@@ -743,6 +743,13 @@ pub(crate) unsafe fn update_status() {
         if let Some((_, t)) = &fresh {
             a.said = Some(*t);
         }
+        // and each goes in the recent notes once, quiet ones (progress) too: its own mark, not a.said. The warning
+        // is the note's own (note_is_warn), not the line's, which a lit menu item's help turns off.
+        if let Some((text, t)) = a.note.as_ref().filter(|n| a.logged != Some(n.1)).map(|(s, t)| (s.clone(), *t)) {
+            let failed = note_is_warn(a.note.as_ref(), a.note_warn);
+            log_note(&mut a.note_log, text, std::time::SystemTime::now(), failed);
+            a.logged = Some(t);
+        }
         let changed = (a.status != line).then(|| {
             let words = status_speech(&line);
             a.status = line;
@@ -887,6 +894,125 @@ pub(crate) unsafe fn mouse_tip(action: usize) {
 // The key itself was used: its tip never shows again.
 pub(crate) fn key_used(action: usize) {
     app(|a| a.s.key_tips_seen[action] = TIP_LEARNED);
+}
+
+// ---------- recent notes: a click on the status line, Ctrl+Shift+I or View > Recent notifications… ----------
+// A note is gone after 3–8 s; the last NOTE_LOG_MAX of this run come back in a menu, newest first, with how long
+// ago (VS Code's notification centre, a browser's downloads list). Only notes update_status saw are kept (one
+// replaced within the same 0.3 s tick never showed), menu and edit hints never; nothing is written to disk.
+pub(crate) type RecentNotes = std::collections::VecDeque<(String, std::time::SystemTime, bool)>; // words, when, failure
+pub(crate) const NOTE_LOG_MAX: usize = 15;
+// the log menu's own numbers (TPM_RETURNCMD, 0: closed with nothing picked): the entries newest first, then Clear
+pub(crate) const ID_LOG_ITEM: usize = 1;
+pub(crate) const ID_LOG_CLEAR: usize = 100;
+pub(crate) const NOTE_LOG_EMPTY: (&str, &str) = ("No notifications yet", "아직 알림 없음");
+pub(crate) const NOTE_LOG_CLEAR: (&str, &str) = ("&Clear history", "기록 지우기(&C)");
+
+thread_local! {
+    // when the log menu last closed (GetTickCount): the click on the status line that closed it doesn't reopen it
+    static LOG_CLOSED: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+// The same words but for the numbers in them ("Resizing photos 3/50" and "… 4/50", "2 missing folders" and "3 …"),
+// or the very same words: one note updating in place, or said again, kept as one line.
+pub(crate) fn same_but_digits(a: &str, b: &str) -> bool {
+    let shape = |s: &str| {
+        let mut out = Vec::new();
+        for c in s.chars() {
+            let d = c.is_ascii_digit();
+            if !(d && out.last() == Some(&None)) {
+                out.push((!d).then_some(c)); // None: a run of digits
+            }
+        }
+        out
+    };
+    shape(a) == shape(b)
+}
+
+// A note into the log: over the last one when only its numbers differ (with its time and failure mark), else
+// after it, the oldest dropped past NOTE_LOG_MAX.
+pub(crate) fn log_note(log: &mut RecentNotes, text: String, at: std::time::SystemTime, failed: bool) {
+    match log.back_mut() {
+        Some(last) if same_but_digits(&last.0, &text) => *last = (text, at, failed),
+        _ => {
+            log.push_back((text, at, failed));
+            while log.len() > NOTE_LOG_MAX {
+                log.pop_front();
+            }
+        }
+    }
+}
+
+// The menu's lines, newest first: ⚠ for a failure, the words on one line, cut in the middle past 80 characters
+// with & doubled (a file name's & shows as itself), then how long ago as the session cards say it.
+pub(crate) fn note_log_items(log: &RecentNotes, now: std::time::SystemTime, ko: bool) -> Vec<String> {
+    log.iter()
+        .rev()
+        .map(|(text, at, failed)| {
+            let one: String = text.chars().map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c }).collect();
+            let mins = now.duration_since(*at).map_or(0, |d| d.as_secs() / 60);
+            format!("{}{}\t{}", if *failed { "⚠ " } else { "" }, mid_cut(&one, 80).replace('&', "&&"), ago_text(mins, ko))
+        })
+        .collect()
+}
+
+// A left click on the main window outside the splitters: on the status line, the log, unless that very click
+// closed it a moment ago (GetMessageTime: the click's time, no later than the menu's closing).
+pub(crate) unsafe fn status_click(x: i32, y: i32) {
+    let on = app(|a| {
+        let rc = status_rect(&geo(a));
+        x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+    });
+    let click = GetMessageTime() as u32;
+    if on && !LOG_CLOSED.take().is_some_and(|c| c.wrapping_sub(click) as i32 >= 0) {
+        open_note_log(false);
+    }
+}
+
+// The recent notes as a menu rising from the status line's left end. `keys`: opened from the keyboard, its first
+// line lit (as Alt's view menu), so arrows go on and a screen reader reads it. A line picked: its full words to
+// the clipboard, nothing said on the status line (a failure is); Clear history empties the log.
+// Not with_menu_help: its WM_MENUSELECTs would read these numbers as the view menu's (TPM_NONOTIFY sends none).
+// Only with the main window shown, not minimized, enabled and in front (as view_menu_key): else the menu would
+// rise from a window behind, and a failed TrackPopupMenu leave the posted ↓ to move the list's selection.
+pub(crate) unsafe fn open_note_log(keys: bool) {
+    let (main, rc, log) = app(|a| (a.main, status_rect(&geo(a)), a.note_log.clone()));
+    if main.0.is_null()
+        || !IsWindowVisible(main).as_bool()
+        || IsIconic(main).as_bool()
+        || !IsWindowEnabled(main).as_bool()
+        || GetActiveWindow() != main
+    {
+        return;
+    }
+    let ko = KO.load(Ordering::Relaxed);
+    let pick = |p: (&'static str, &'static str)| if ko { p.1 } else { p.0 };
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let items = note_log_items(&log, std::time::SystemTime::now(), ko);
+    if items.is_empty() {
+        _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(pick(NOTE_LOG_EMPTY)));
+    } else {
+        for (k, label) in items.iter().enumerate() {
+            _ = AppendMenuW(menu, MF_STRING, ID_LOG_ITEM + k, &HSTRING::from(label.as_str()));
+        }
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        _ = AppendMenuW(menu, MF_STRING, ID_LOG_CLEAR, &HSTRING::from(pick(NOTE_LOG_CLEAR)));
+    }
+    let mut at = POINT { x: rc.left, y: rc.top };
+    _ = ClientToScreen(main, &mut at);
+    if keys {
+        _ = PostMessageW(Some(main), WM_KEYDOWN, WPARAM(VK_DOWN.0 as usize), LPARAM(0)); // taken by the menu's loop
+    }
+    let k = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN, at.x, at.y, None, main, None).0 as usize;
+    LOG_CLOSED.set(Some(windows::Win32::System::SystemInformation::GetTickCount()));
+    _ = DestroyMenu(menu);
+    if k == ID_LOG_CLEAR {
+        app(|a| a.note_log.clear());
+    } else if let Some((text, ..)) = k.checked_sub(ID_LOG_ITEM).filter(|&n| n < log.len()).map(|n| &log[log.len() - 1 - n]) {
+        if let Err(e) = put_clip(text, CLIP_TRIES) {
+            clip_failed(e);
+        }
+    }
 }
 
 // ---------- the status line for screen readers ----------
@@ -1232,6 +1358,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_KEY_TIPS => ("When the mouse does what a key also does, the key shows here", "마우스로 한 일에 단축키가 있으면 여기 알려 줍니다"),
         ID_CTRL_HINTS => ("Holding Ctrl about a second shows each button's shortcut", "Ctrl을 1초쯤 누르고 있으면 버튼마다 단축키를 보입니다"),
         ID_KEYS => ("Every keyboard shortcut in one window", "모든 단축키를 한 창에 보여 줍니다"),
+        ID_NOTES => ("The status line's last notes again, newest first; pick one to copy it", "지나간 상태줄 알림을 최근 순으로 다시 봅니다 (고르면 복사)"),
         ID_HELP => ("Grids' help page in your web browser", "웹 브라우저에서 Grids 도움말을 엽니다"),
         ID_UPDATES => ("Looks for a newer Grids on GitHub; off, Grids uses no network", "GitHub에서 새 버전을 찾습니다 (끄면 네트워크를 안 씀)"),
         ID_ABOUT => ("Grids' version and license", "Grids 버전과 라이선스"),
@@ -1339,8 +1466,11 @@ unsafe fn toggle_note_show(id: usize, on: bool, quiet: bool) {
     app(|a| {
         let until = Instant::now() + Duration::from_secs(4);
         a.note = Some((text.into(), until));
+        // a held key's flips stay out of the recent notes too: its first press and, let go, the state it ended
+        // on (toggle_held_up) are logged, so the last line there is what is on screen
         if quiet {
             a.said = Some(until);
+            a.logged = Some(until);
         }
     });
     update_status(); // outside the borrow: a screen reader may call straight back in

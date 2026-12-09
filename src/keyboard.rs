@@ -343,6 +343,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             }
             spin_refresh(a);
         }
+        KeyRoute::NoteLog => {
+            if !repeat {
+                open_note_log(true);
+            }
+        }
         KeyRoute::BoxKey => return false,
         // Held, it opens once: the Enter still down doesn't open an item in the list that comes.
         KeyRoute::OpenTabs(go) => {
@@ -507,6 +512,7 @@ pub(crate) enum KeyRoute {
     KindMenu,
     GoMenu,
     Refresh,
+    NoteLog,
     BoxKey,
     OpenTabs(bool),
     Mark,
@@ -624,6 +630,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // from the boxes too, tabs on or off (Ctrl+W alone stays the tab's)
         k @ (VK_OEM_MINUS | VK_OEM_PLUS) if alt && shift && !ctrl => Split(k == VK_OEM_PLUS),
         VK_W if ctrl && shift && !alt => ClosePane,
+        // Ctrl+Shift+I: the status line's recent notes, from the list, the boxes and a rename box (held, it opens once)
+        VK_I if ctrl && shift && !alt => NoteLog,
         _ if addr || filt => BoxKey,
         // Ctrl+Enter: the chosen folders as tabs behind this one, Ctrl+Shift+Enter: the focused folder in a new tab,
         // gone to (a browser's Ctrl+click / Ctrl+Shift+click). Files, no folder or tabs off: the view's own Enter.

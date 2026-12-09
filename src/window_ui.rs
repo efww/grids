@@ -417,6 +417,8 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     gap_hover(h, None);
                     app(|a| a.drag = Some(d));
                     SetCapture(h);
+                } else {
+                    status_click(x, y); // on the status line: its recent notes (no capture, no drag)
                 }
             }
             WM_MOUSELEAVE => gap_hover(h, None),
@@ -560,6 +562,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_ACCENT_PICK => pick_accent(),
                 ID_ACCENT_SYS => follow_sys_accent(),
                 ID_KEYS => open_keys(),
+                ID_NOTES => open_note_log(true), // posted: the view menu is closed by now
                 ID_TOUR => open_tour(),
                 ID_GATHER => gather_explorer(),
                 _ => {}
@@ -3018,8 +3021,9 @@ pub(crate) const VIEW_BUTTONS: [(usize, &str, &str); 2] = [
     (ID_TB_LAYOUT as usize, "Change &layout…", "레이아웃 바꾸기(&L)…"),
     (ID_TB_THEME as usize, "Light / &dark theme", "라이트/다크 테마(&D)"),
 ];
-pub(crate) const VIEW_END: [(usize, &str, &str); 8] = [
+pub(crate) const VIEW_END: [(usize, &str, &str); 9] = [
     (ID_TOUR, "&Getting started tour", "처음 사용 안내(&G)"),
+    (ID_NOTES, "R&ecent notifications…\tCtrl+Shift+I", "최근 알림(&E)…\tCtrl+Shift+I"),
     (ID_KEY_TIPS, "Show shortcut &tips on the status line", "상태줄에 단축키 팁 표시(&T)"),
     (ID_CTRL_HINTS, "Hold &Ctrl to show shortcut hints", "Ctrl을 길게 눌러 단축키 보기(&C)"),
     (ID_KEYS, "Ke&yboard shortcuts\tCtrl+/", "단축키(&Y)\tCtrl+/"),

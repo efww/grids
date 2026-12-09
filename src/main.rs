@@ -714,6 +714,58 @@ mod tests {
             WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
+        // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
+        let mut log: Vec<usize> = (0..NOTE_LOG_MAX).map(|k| ID_LOG_ITEM + k).collect();
+        log.push(ID_LOG_CLEAR);
+        distinct("recent notes menu", &log);
+        assert!(!log.contains(&0) && ID_LOG_CLEAR >= ID_LOG_ITEM + NOTE_LOG_MAX);
+    }
+
+    // The recent notes (a status line click, Ctrl+Shift+I): numbers-only changes update the last line in place, at
+    // most NOTE_LOG_MAX kept, newest first on the menu with ⚠, & doubled, one line, and how long ago in both languages.
+    #[test]
+    fn note_log() {
+        use std::time::UNIX_EPOCH;
+        assert!(same_but_digits("Resizing photos 3/50", "Resizing photos 4/50"));
+        assert!(same_but_digits("사진 줄이는 중 9/50", "사진 줄이는 중 10/50"));
+        assert!(same_but_digits("Path copied", "Path copied"));
+        assert!(!same_but_digits("Resizing photos 3/50", "Resizing photos 3/50 done"));
+        assert!(!same_but_digits("Copied 3", "Copied x"));
+        assert!(!same_but_digits("1 item", "1 items"));
+        let t = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        let mut log = RecentNotes::new();
+        log_note(&mut log, "Not found: X".into(), t(0), true);
+        log_note(&mut log, "Resizing 1/50".into(), t(10), false);
+        log_note(&mut log, "Resizing 2/50".into(), t(20), false);
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1], ("Resizing 2/50".to_string(), t(20), false));
+        // only the last line is updated: the same words after another note are a line of their own
+        log_note(&mut log, "Not found: X".into(), t(30), false);
+        log_note(&mut log, "Not found: X".into(), t(40), true); // said again: one line, its newest time and mark
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[2], ("Not found: X".to_string(), t(40), true));
+        for k in 0..40 {
+            log_note(&mut log, format!("Note {k}{}", "!".repeat(k)), t(100 + k as u64), false);
+        }
+        assert_eq!(log.len(), NOTE_LOG_MAX);
+        let now = t(39 + 100 + 180);
+        let items = note_log_items(&log, now, false);
+        assert_eq!(items.len(), NOTE_LOG_MAX);
+        assert!(items[0].starts_with("Note 39!") && items[NOTE_LOG_MAX - 1].starts_with(&format!("Note {}!", 40 - NOTE_LOG_MAX)));
+        assert!(items[0].ends_with("\t3 min ago"), "{}", items[0]);
+        let mut one = RecentNotes::new();
+        log_note(&mut one, "Can't open R&D\tfolder\nnow".into(), t(0), true);
+        assert_eq!(note_log_items(&one, t(30), false), ["⚠ Can't open R&&D folder now\tjust now"]);
+        assert_eq!(note_log_items(&one, t(7200), true), ["⚠ Can't open R&&D folder now\t2시간 전"]);
+        assert_eq!(note_log_items(&one, t(0) - Duration::from_secs(5), false)[0].split('\t').nth(1), Some("just now")); // clock set back
+        let long = "a".repeat(200);
+        log_note(&mut one, long.clone(), t(1), false);
+        let cut = note_log_items(&one, t(1), false).remove(0);
+        assert_eq!(cut.split('\t').next().unwrap().chars().count(), 80);
+        assert_eq!(one[1].0, long); // the clipboard gets the whole words
+        assert_ne!(NOTE_LOG_EMPTY.0, NOTE_LOG_EMPTY.1);
+        assert!(NOTE_LOG_CLEAR.1.chars().any(hangul) && NOTE_LOG_EMPTY.1.chars().any(hangul));
+        assert_eq!((mnemonic(NOTE_LOG_CLEAR.0), mnemonic(NOTE_LOG_CLEAR.1)), (Some('C'), Some('C')));
     }
 
     // The name filter's wait: a quick local folder keeps 250 ms; a slow, big or unknown network one waits 800..=1500.
@@ -3804,7 +3856,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_TOUR, ID_KEYS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC];
+        let quiet = [ID_GATHER, ID_TOUR, ID_NOTES, ID_KEYS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -7060,6 +7112,10 @@ mod tests { tr("in", "안") }
         assert_eq!((l("Ctrl+Shift+W"), route("addr", "Ctrl+Shift+W"), route_with("", "Ctrl+Shift+W", false, 9, None)), (ClosePane, ClosePane, ClosePane));
         assert_eq!((l("Ctrl+W"), route_with("", "Ctrl+W", false, 9, None)), (CloseTab, Shell));
         assert_eq!((l("Alt+-"), l("Alt+="), l("Ctrl+Alt+Shift+-"), l("Ctrl+Alt+Shift+W")), (Shell, Shell, Typing, Typing));
+        // Ctrl+Shift+I: the recent notes, from the list, both boxes and a rename box; Ctrl+I and Ctrl+Alt+I are not
+        // it (the view's / AltGr's), nor is AltGr+Shift+I (a character)
+        assert_eq!((l("Ctrl+Shift+I"), route("addr", "Ctrl+Shift+I"), route("filter", "Ctrl+Shift+I"), route("rename", "Ctrl+Shift+I")), (NoteLog, NoteLog, NoteLog, NoteLog));
+        assert_eq!((l("Ctrl+I"), route("addr", "Ctrl+I"), l("Ctrl+Alt+I"), l("Ctrl+Alt+Shift+I")), (Shell, BoxKey, Typing, Typing));
     }
 
     // Ctrl+Shift+J: a link's saved target as a plain path, then the folder shown and the name selected there.

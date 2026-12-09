@@ -216,6 +216,8 @@ pub(crate) struct App {
     pub(crate) lost: usize,                     // missing folders the shown note counts (gone_note)
     pub(crate) tips_now: u16,                   // shortcut tips (bit = TIP_* action) already shown since Grids started (runtime only)
     pub(crate) said: Option<Instant>,           // the note (by its end time) last handed to screen readers
+    pub(crate) note_log: RecentNotes,           // notes shown this run, oldest first (log_note; runtime only, never saved)
+    pub(crate) logged: Option<Instant>,         // the note (by its end time) last put in note_log
     pub(crate) menu_help: Option<&'static str>, // the lit view / ⇄ menu item's help, in the note's place while it's up
     pub(crate) field_help: Option<(HWND, i32)>, // the address / filter edit (and its ID) being typed in: its hint after the note
     pub(crate) ini_nag: IniNag,                 // "settings won't be kept" warnings waiting / shown (runtime only)
@@ -355,6 +357,8 @@ thread_local! {
         tips_now: 0,
         lost: 0,
         said: None,
+        note_log: RecentNotes::new(),
+        logged: None,
         menu_help: None,
         field_help: None,
         ini_nag: IniNag::default(),
