@@ -695,6 +695,197 @@ pub(crate) fn addr_parts(raw: &str) -> Option<(Option<&str>, Option<(&str, &str)
     Some((path, cmd.filter(|(prog, _)| !prog.is_empty())))
 }
 
+// One reading of the address bar's text for Tab (cmd.exe's, PowerShell's name completion): the text keeps `keep`,
+// then `head` (the folder part as typed), then a name in `dir` that starts with `partial`. `arg`: the last word of a
+// command line (a name with a space is quoted); `quoted`: that word was typed after an opening quote.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TabTarget {
+    pub(crate) keep: String,
+    pub(crate) head: String,
+    pub(crate) dir: String,
+    pub(crate) partial: String,
+    pub(crate) arg: bool,
+    pub(crate) quoted: bool,
+}
+
+// `word` as (head, folder to list, partial): '\' or '/' parts it; a relative head is under `cur` (None: a shell
+// place or no pane folder, so only an absolute one). Wildcards or a quote in the name: none.
+fn tab_split(word: &str, cur: Option<&str>) -> Option<(String, String, String)> {
+    let cut = word.rfind(['\\', '/']).map_or(0, |k| k + 1);
+    let (head, partial) = word.split_at(cut);
+    if partial.contains(['"', '*', '?']) {
+        return None;
+    }
+    let dir = if head.is_empty() {
+        cur?.to_string()
+    } else if is_rel(head) {
+        Path::new(cur?).join(head).to_string_lossy().into_owned()
+    } else {
+        head.to_string()
+    };
+    Some((head.to_string(), dir, partial.to_string()))
+}
+
+// The readings of `text` to try in turn, without touching the disk: the whole text as a path ("C:\Pro",
+// "..\사진", "doc"), then the last word of a command line ("code READ", `code "My Fo`). Quotes are read here, not
+// by addr_parts: an opening quote alone (still being typed) is fine.
+pub(crate) fn complete_target(text: &str, cur: Option<&str>) -> Vec<TabTarget> {
+    let mut out = Vec::new();
+    if !text.contains('"') {
+        if let Some((head, dir, partial)) = tab_split(text, cur) {
+            out.push(TabTarget { keep: String::new(), head, dir, partial, arg: false, quoted: false });
+        }
+    }
+    // the last word: after the last space outside quotes
+    let (mut inq, mut start) = (false, 0);
+    for (k, c) in text.char_indices() {
+        if c == '"' {
+            inq = !inq;
+        } else if c.is_whitespace() && !inq {
+            start = k + c.len_utf8();
+        }
+    }
+    let word = &text[start..];
+    let (quoted, w) = word.strip_prefix('"').map_or((false, word), |r| (true, r));
+    if (start > 0 || quoted) && !w.contains('"') {
+        if let Some((head, dir, partial)) = tab_split(w, cur) {
+            out.push(TabTarget { keep: text[..start].to_string(), head, dir, partial, arg: true, quoted });
+        }
+    }
+    out
+}
+
+// The names (with their attributes) that complete `partial`: its start, any case; hidden ones only when shown,
+// hidden+system never (as the '›' list, kid_names). Folders first, each in Explorer's order ('2' before '10').
+// (name, is a folder)
+pub(crate) fn complete_pick(all: impl Iterator<Item = (String, u32)>, partial: &str, show_hidden: bool) -> Vec<(String, bool)> {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    let (dir, hid, hs) = (FILE_ATTRIBUTE_DIRECTORY.0, FILE_ATTRIBUTE_HIDDEN.0, FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0);
+    let low = partial.to_lowercase();
+    let mut v: Vec<(HSTRING, bool)> = all
+        .filter(|(n, a)| a & hs != hs && (show_hidden || a & hid == 0) && n.to_lowercase().starts_with(&low))
+        .map(|(n, a)| (HSTRING::from(n), a & dir != 0))
+        .collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| unsafe { StrCmpLogicalW(&a.0, &b.0) }.cmp(&0)));
+    v.into_iter().map(|(n, d)| (n.to_string_lossy(), d)).collect()
+}
+
+// The address bar's text with `name` filled in for `t`: a folder ends in '\' to go on typing; a command's argument
+// with a space (or typed after a quote) is quoted, and then has no '\' before its closing quote (\" would escape it).
+pub(crate) fn complete_fill(t: &TabTarget, name: &str, folder: bool) -> String {
+    let body = format!("{}{name}", t.head);
+    if t.arg && (t.quoted || body.contains(' ')) {
+        format!("{}\"{body}\"", t.keep)
+    } else {
+        format!("{}{body}{}", t.keep, if folder { "\\" } else { "" })
+    }
+}
+
+// Tab again: the next fill (Shift+Tab the one before), round from the last to the first.
+pub(crate) fn tab_step(n: usize, len: usize, back: bool) -> usize {
+    if back { (n + len - 1) % len } else { (n + 1) % len }
+}
+
+// The status line after a Tab: which of how many, and the name filled in.
+pub(crate) fn tab_note(n: usize, len: usize, name: &str, ko: bool) -> String {
+    match (len, ko) {
+        (1, false) => format!("Tab · {name} · the only match"),
+        (1, true) => format!("Tab · {name} · 맞는 항목은 이것 하나"),
+        (_, false) => format!("Tab {}/{len} · {name} · Tab next, Shift+Tab back", n + 1),
+        (_, true) => format!("Tab {}/{len} · {name} · Tab 다음 후보, Shift+Tab 이전 후보", n + 1),
+    }
+}
+
+// The most entries a Tab looks at in one folder.
+const TAB_SCAN: usize = 5000;
+// A Tab's folder read still running (a share that doesn't answer): the next Tab warns at once, starts none.
+static TAB_BUSY: AtomicBool = AtomicBool::new(false);
+// Held by the folder read: clears TAB_BUSY however it ends, a panic too, so one bad read never stops every later Tab.
+struct TabIdle;
+impl Drop for TabIdle {
+    fn drop(&mut self) {
+        TAB_BUSY.store(false, Ordering::Release);
+    }
+}
+
+// The first reading in `ts` with any match: (its index, the matches).
+fn tab_list(ts: &[TabTarget], hidden: bool) -> Option<(usize, Vec<(String, bool)>)> {
+    use std::os::windows::fs::MetadataExt;
+    ts.iter().enumerate().find_map(|(k, t)| {
+        let rd = std::fs::read_dir(&t.dir).ok()?;
+        let named = rd.flatten().take(TAB_SCAN).filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.metadata().ok()?.file_attributes())));
+        let v = complete_pick(named, &t.partial, hidden);
+        (!v.is_empty()).then_some((k, v))
+    })
+}
+
+// Tab / Shift+Tab (`back`) in pane i's address bar `e`: the name being typed is filled in from its folder, and Tab
+// again steps through the other matches. Only with the caret (or a selection, Ctrl+L's) at the end; false: not
+// done, the box keeps the key. The folder is read off the UI thread and waited for a second at most.
+pub(crate) unsafe fn addr_complete(i: usize, e: HWND, back: bool) -> bool {
+    if ime_finish(e) {
+        return true; // a Korean syllable still being composed: this Tab only finishes it
+    }
+    let text = text_of(e);
+    let (mut s, mut end) = (0u32, 0u32);
+    SendMessageW(e, EM_GETSEL, Some(WPARAM(&mut s as *mut u32 as usize)), Some(LPARAM(&mut end as *mut u32 as isize)));
+    if end as usize != text.encode_utf16().count() {
+        return false;
+    }
+    let ko = KO.load(Ordering::Relaxed);
+    // the box gets `t`, the caret after it (no selection); outside app(): SetWindowText sends messages
+    let show = |t: &str| {
+        let t = HSTRING::from(t);
+        _ = SetWindowTextW(e, &t);
+        SendMessageW(e, EM_SETSEL, Some(WPARAM(t.len())), Some(LPARAM(t.len() as isize)));
+        SendMessageW(e, EM_SCROLLCARET, None, None);
+    };
+    // Tab again on the text it put there: only the shown fill moves on, the list stays where it is
+    let again = app(|a| {
+        let f = a.tab_fill.as_mut().filter(|f| f.edit == e && f.text == text)?;
+        f.n = tab_step(f.n, f.fills.len(), back);
+        f.text = f.fills[f.n].0.clone();
+        Some((f.text.clone(), tab_note(f.n, f.fills.len(), &f.fills[f.n].1, ko)))
+    });
+    if let Some((t, note)) = again {
+        show(&t);
+        set_note(note);
+        return true;
+    }
+    let cur = app(|a| a.s.paths[i].clone());
+    let ts = complete_target(&text, is_fs(&cur).then_some(cur.as_str()));
+    let said = ts.last().map(|t| t.partial.clone()).unwrap_or_else(|| text.trim().to_string());
+    // nothing to fill: the name typed, or (Tab after a space in an empty folder) that the folder has none at all
+    let none = || if said.is_empty() { fail(Fail::TabEmpty, "") } else { fail(Fail::TabNoMatch, &said) };
+    if ts.is_empty() {
+        none();
+        return true;
+    }
+    if TAB_BUSY.swap(true, Ordering::AcqRel) {
+        fail(Fail::TabSlow, "");
+        return true;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (job, hidden) = (ts.clone(), hidden());
+    std::thread::spawn(move || {
+        let _idle = TabIdle;
+        _ = tx.send(tab_list(&job, hidden));
+    });
+    match rx.recv_timeout(Duration::from_secs(1)) {
+        Err(_) => fail(Fail::TabSlow, ""),
+        Ok(None) => none(),
+        Ok(Some((k, found))) => {
+            let n = if back { found.len() - 1 } else { 0 };
+            let fills: Vec<(String, String)> = found.into_iter().map(|(name, d)| (complete_fill(&ts[k], &name, d), name)).collect();
+            show(&fills[n].0);
+            let note = tab_note(n, fills.len(), &fills[n].1, ko);
+            app(|a| a.tab_fill = Some(TabFill { edit: e, text: fills[n].0.clone(), fills, n }));
+            set_note(note);
+        }
+    }
+    true
+}
+
 // The file names a bare command may be, as cmd.exe tries them: as typed when it has an extension, then with each of
 // PATHEXT's.
 fn prog_names(prog: &str, exts: &[String]) -> Vec<String> {

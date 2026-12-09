@@ -301,6 +301,8 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 go_edit(a, false, true);
             }
         }
+        // held, it steps through the matches as pressed again
+        KeyRoute::AddrComplete(back) => return addr_complete(a, m.hwnd, back),
         KeyRoute::FilterApply => {
             apply_filter(a);
             focus_view(a);
@@ -514,6 +516,7 @@ pub(crate) enum KeyRoute {
     Help,
     AddrGo(bool),
     AddrTab,
+    AddrComplete(bool),
     FilterApply,
     AddrCancel,
     FilterClear,
@@ -645,6 +648,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_W if ctrl && shift && !alt => ClosePane,
         // Ctrl+Shift+I: the status line's recent notes, from the list, the boxes and a rename box (held, it opens once)
         VK_I if ctrl && shift && !alt => NoteLog,
+        // Tab / Shift+Tab in the address bar: fill in the folder or file name being typed, again the next / previous
+        // match (cmd.exe's, PowerShell's); the filter's Tab stays its own
+        VK_TAB if addr && !ctrl && !alt => AddrComplete(shift),
         _ if addr || filt => BoxKey,
         // Ctrl+Enter: the chosen folders as tabs behind this one, Ctrl+Shift+Enter: the focused folder in a new tab,
         // gone to (a browser's Ctrl+click / Ctrl+Shift+click). Files, no folder or tabs off: the view's own Enter.
@@ -1222,20 +1228,26 @@ pub(crate) fn rename_cycle(name: &str, whole: bool, sel: (usize, usize)) -> (usi
 // F2 in the active pane's rename box (`edit`): its selection steps on (rename_cycle). The extension step only when
 // the box shows the focused item's extension: a file whose editing name is its parsing name (not a .lnk, nor with
 // extensions hidden); a folder, or an item that can't be read, selects the whole name.
-unsafe fn rename_cycle_key(i: usize, edit: HWND) {
+// A Korean syllable still being composed in `edit` is finished; true: there was one (the key that asked does only
+// that: a selection or text changed under it would put the syllable somewhere else).
+pub(crate) unsafe fn ime_finish(edit: HWND) -> bool {
     use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_COMPLETE, GCS_COMPSTR, NI_COMPOSITIONSTR};
-    // a Korean syllable still being composed is finished first, and this F2 does only that: a selection moved under
-    // it would put the syllable somewhere else
     let imc = ImmGetContext(edit);
-    if !imc.is_invalid() {
-        let composing = ImmGetCompositionStringW(imc, GCS_COMPSTR, None, 0) > 0;
-        if composing {
-            _ = ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-        }
-        _ = ImmReleaseContext(edit, imc);
-        if composing {
-            return;
-        }
+    if imc.is_invalid() {
+        return false;
+    }
+    let composing = ImmGetCompositionStringW(imc, GCS_COMPSTR, None, 0) > 0;
+    if composing {
+        _ = ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+    }
+    _ = ImmReleaseContext(edit, imc);
+    composing
+}
+
+unsafe fn rename_cycle_key(i: usize, edit: HWND) {
+    // a Korean syllable still being composed is finished first, and this F2 does only that
+    if ime_finish(edit) {
+        return;
     }
     let mut buf = vec![0u16; GetWindowTextLengthW(edit).max(0) as usize + 1];
     let got = GetWindowTextW(edit, &mut buf).max(0) as usize;

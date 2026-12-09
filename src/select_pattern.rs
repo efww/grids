@@ -157,16 +157,19 @@ pub(crate) enum Fail {
     SessionKept,
     NotLink,
     LinkNoPath,
+    TabNoMatch,
+    TabSlow,
+    TabEmpty,
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 35] = {
+pub(crate) const FAILS: [Fail; 38] = {
     use Fail::*;
     [
         AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, SortHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
-        SessionKept, AddrElevateCancelled, NotLink, LinkNoPath,
+        SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty,
     ]
 };
 
@@ -207,6 +210,9 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::SessionCantSave => ("Couldn't save the session '{name}'", "세션 '{name}'을(를) 저장하지 못함"),
         Fail::NotLink => ("Not a shortcut or link · pick a .lnk file, a symbolic link or a junction", "바로 가기·링크가 아님 · .lnk 파일·심볼릭 링크·정션을 고르세요"),
         Fail::LinkNoPath => ("'{name}' is a shortcut with no file location (Control Panel, an app …)", "'{name}'은(는) 파일 위치가 없는 바로 가기 (제어판·앱 등)"),
+        Fail::TabNoMatch => ("No folder or file here starts with '{name}'", "여기에 '{name}'(으)로 시작하는 폴더·파일이 없음"),
+        Fail::TabSlow => ("The folder isn't responding · couldn't complete the name", "폴더가 응답하지 않아 자동완성하지 못함"),
+        Fail::TabEmpty => ("No folder or file here to fill in", "여기에 채울 폴더·파일이 없음"),
         Fail::SessionKept => ("Couldn't save the session '{name}' · the saved file is unchanged", "세션 '{name}'을(를) 저장하지 못함 · 저장돼 있던 파일은 그대로입니다"),
     }
 }

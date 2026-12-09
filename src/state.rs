@@ -167,6 +167,16 @@ pub(crate) struct FullSaved {
     pub(crate) arranged: Option<RECT>, // snapped to a half or quarter: that rect (workspace coordinates)
 }
 
+// Tab in an address bar (`edit`): the text it put there and every fill it found (the box's text, the name filled
+// in), `n` the one shown. A Tab while the box still holds `text` steps to the next fill; anything typed meanwhile
+// makes the next Tab a fresh completion.
+pub(crate) struct TabFill {
+    pub(crate) edit: HWND,
+    pub(crate) text: String,
+    pub(crate) fills: Vec<(String, String)>,
+    pub(crate) n: usize,
+}
+
 pub(crate) struct App {
     pub(crate) s: Session,
     pub(crate) main: HWND,
@@ -259,6 +269,7 @@ pub(crate) struct App {
     pub(crate) logged: Option<Instant>,         // the note (by its end time) last put in note_log
     pub(crate) menu_help: Option<&'static str>, // the lit view / ⇄ menu item's help, in the note's place while it's up
     pub(crate) field_help: Option<(HWND, i32)>, // the address / filter edit (and its ID) being typed in: its hint after the note
+    pub(crate) tab_fill: Option<TabFill>,        // the address bar's last Tab completion: Tab again on its text steps on
     pub(crate) ini_nag: IniNag,                 // "settings won't be kept" warnings waiting / shown (runtime only)
     pub(crate) status_hwnd: HWND,               // the status line control (screen readers); null = the main window paints it
     pub(crate) note_hwnd: HWND,                 // the note's live region (zero size, nothing drawn); null = no announcements
@@ -405,6 +416,7 @@ thread_local! {
         logged: None,
         menu_help: None,
         field_help: None,
+        tab_fill: None,
         ini_nag: IniNag::default(),
         status_hwnd: HWND::default(),
         note_hwnd: HWND::default(),

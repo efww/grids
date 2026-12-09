@@ -7222,11 +7222,80 @@ mod tests { tr("in", "안") }
         // (a popup or dialog of Grids') not either
         assert_eq!((l("F11"), route("addr", "F11"), route("filter", "F11"), route("rename", "F11")), (FullScreen, FullScreen, FullScreen, FullScreen));
         assert_eq!((l("Shift+F11"), l("Ctrl+F11"), l("Alt+F11"), route("addr", "Shift+F11")), (Shell, Shell, Shell, BoxKey));
+        // Tab / Shift+Tab in the address bar: its name completion; the filter's Tab and Ctrl+Tab (the panes) as before
+        assert_eq!((route("addr", "Tab"), route("addr", "Shift+Tab"), route("filter", "Tab"), l("Tab")), (AddrComplete(false), AddrComplete(true), BoxKey, Shell));
+        assert_eq!((route("addr", "Ctrl+Tab"), route("addr", "Alt+Tab"), route("rename", "Tab")), (CyclePane(1), BoxKey, Shell));
         let (no, yes) = (|| false, || true);
         let away = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, list: &no, in_main: &no, renaming: &no };
         assert_eq!(key_route(VK_F11, false, false, false, &away), Shell);
         let main_only = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, list: &no, in_main: &yes, renaming: &no };
         assert_eq!(key_route(VK_F11, false, false, false, &main_only), FullScreen);
+    }
+
+    // The address bar's Tab: the readings of the text (path, then a command's last word), the names that match
+    // (folders first, Explorer's order, hidden as shown, hidden+system never), the text filled in, and the stepping.
+    #[test]
+    fn tab_completion() {
+        let t = |keep: &str, head: &str, dir: &str, partial: &str, arg: bool, quoted: bool| TabTarget {
+            keep: keep.into(),
+            head: head.into(),
+            dir: dir.into(),
+            partial: partial.into(),
+            arg,
+            quoted,
+        };
+        let cur = Some(r"C:\Users\Me");
+        let p = |head: &str, dir: &str, partial: &str| t("", head, dir, partial, false, false);
+        let cases: &[(&str, Vec<TabTarget>)] = &[
+            (r"C:\Pro", vec![p(r"C:\", r"C:\", "Pro")]),
+            ("doc", vec![p("", r"C:\Users\Me", "doc")]),
+            (r"..\사진", vec![p(r"..\", r"C:\Users\Me\..\", "사진")]),
+            (r"\\srv\share\Re", vec![p(r"\\srv\share\", r"\\srv\share\", "Re")]),
+            ("C:/Users/Pu", vec![p("C:/Users/", "C:/Users/", "Pu")]),
+            (r"C:\Program Files\Co", vec![p(r"C:\Program Files\", r"C:\Program Files\", "Co"), t(r"C:\Program ", r"Files\", r"C:\Users\Me\Files\", "Co", true, false)]),
+            // a command's last word: after the whole text as a path ("code READ" in this folder) finds nothing
+            ("code READ", vec![p("", r"C:\Users\Me", "code READ"), t("code ", "", r"C:\Users\Me", "READ", true, false)]),
+            (r"code src\ma", vec![p(r"code src\", r"C:\Users\Me\code src\", "ma"), t("code ", r"src\", r"C:\Users\Me\src\", "ma", true, false)]),
+            // an opening quote alone (still typing): the quoted word only; a closed one or a wildcard: nothing
+            (r#"code "My Fo"#, vec![t("code ", "", r"C:\Users\Me", "My Fo", true, true)]),
+            (r#""C:\Program Fi"#, vec![t("", r"C:\", r"C:\", "Program Fi", true, true)]),
+            (r#"code "a b""#, vec![]),
+            ("*.txt", vec![]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(&complete_target(text, cur), want, "{text}");
+        }
+        // a shell place or zip (no pane folder): absolute paths only
+        assert_eq!(complete_target("doc", None), vec![]);
+        assert_eq!(complete_target(r"D:\x", None), vec![p(r"D:\", r"D:\", "x")]);
+        // matches: any case, folders first, '2' before '10', hidden only when shown, hidden+system never
+        let (d, h, s) = (0x10u32, 0x2u32, 0x4u32);
+        let names = || {
+            [("doc10", d), ("DOCX.txt", 0), ("Doc2", d), ("docs.txt", 0), ("Desktop", d), ("docz", d | h), ("docy", h | s), ("ado", 0)]
+                .into_iter()
+                .map(|(n, a)| (n.to_string(), a))
+        };
+        let pick = |partial: &str, hidden: bool| complete_pick(names(), partial, hidden).into_iter().map(|(n, f)| format!("{n}{}", if f { "\\" } else { "" })).collect::<Vec<_>>();
+        assert_eq!(pick("doc", false), ["Doc2\\", "doc10\\", "docs.txt", "DOCX.txt"]);
+        assert_eq!(pick("DOC", true), ["Doc2\\", "doc10\\", "docz\\", "docs.txt", "DOCX.txt"]);
+        assert_eq!(pick("xyz", true), Vec::<String>::new());
+        assert_eq!(pick("", false).len(), 6);
+        // filled in: a folder ends in '\'; a command's argument with a space is quoted, with no '\' before the quote
+        let fill = |text: &str, k: usize, name: &str, folder: bool| complete_fill(&complete_target(text, cur)[k], name, folder);
+        assert_eq!(fill(r"C:\Pro", 0, "Program Files", true), r"C:\Program Files\");
+        assert_eq!(fill(r"..\사", 0, "사진", true), r"..\사진\");
+        assert_eq!(fill("C:/Users/Pu", 0, "Public", true), r"C:/Users/Public\");
+        assert_eq!(fill("code READ", 1, "README.md", false), "code README.md");
+        assert_eq!(fill("code READ", 1, "Read Me.md", false), r#"code "Read Me.md""#);
+        assert_eq!(fill(r#"code "My Fo"#, 0, "My Folder", true), r#"code "My Folder""#);
+        assert_eq!(fill(r"code src\ma", 1, "main.rs", false), r"code src\main.rs");
+        assert_eq!(fill("cd sr", 1, "src", true), r"cd src\");
+        // Tab steps on, Shift+Tab back, round both ways
+        assert_eq!((tab_step(0, 3, false), tab_step(1, 3, false), tab_step(2, 3, false)), (1, 2, 0));
+        assert_eq!((tab_step(0, 3, true), tab_step(2, 3, true), tab_step(0, 1, false), tab_step(0, 1, true)), (2, 1, 0, 0));
+        assert_eq!(tab_note(2, 12, "Documents", false), "Tab 3/12 · Documents · Tab next, Shift+Tab back");
+        assert!(tab_note(2, 12, "문서", true).starts_with("Tab 3/12 · 문서 · ") && tab_note(0, 1, "a", true).contains("하나"));
+        assert!(!tab_note(0, 1, "a", false).contains('/'));
     }
 
     // F11's full screen saves the window from before it (win_to_save): its restore rect and maximized flag, or the
