@@ -904,6 +904,7 @@ pub(crate) unsafe fn update_status() {
     let last = one.and_then(|p| size_memo().get(&p)).map(|(b, _)| b);
     let ko = KO.load(Ordering::Relaxed);
     let focus = GetFocus();
+    let hovered = status_hovered();
     let (changed, fresh, ctl) = app(|a| {
         let (head, size, mid, drive) = &a.status_base;
         let size = size.map(|p| size_text(ko, job, p, last, cloud)).unwrap_or_default();
@@ -920,8 +921,14 @@ pub(crate) unsafe fn update_status() {
                 a.note_warn = Some(until); // a worker's failure (save_note): the warning chip, as put_warn
             }
         }
-        a.note = a.note.take().filter(|(_, t)| Instant::now() < *t);
+        // its own end time, or longer: Windows' notification time and the mouse resting on the line (note_until).
+        // The end time itself stays the note's key (a.said, a.logged, a.note_warn); the longer end is a.note_hold's.
+        let now = Instant::now();
+        let win = Duration::from_secs(MSG_SECS.load(Ordering::Relaxed) as u64);
+        a.note_hold = a.note.as_ref().map(|(_, t)| (*t, note_until(a.note_hold, *t, win, hovered, now)));
+        a.note = a.note.take().filter(|_| a.note_hold.is_some_and(|(_, end)| now < end));
         if a.note.is_none() {
+            a.note_hold = None;
             a.lost = 0;
             a.note_warn = None;
         }
@@ -1074,8 +1081,8 @@ pub(crate) unsafe fn mouse_tip(action: usize) {
     let ko = KO.load(Ordering::Relaxed);
     let now = Instant::now();
     let shown = app(|a| {
-        // an expired note stays Some until the next update_status: its end time decides
-        let busy = a.note.as_ref().is_some_and(|(_, t)| now < *t);
+        // an expired note stays Some until the next update_status: its end time (or a longer hold) decides
+        let busy = note_showing(a, now);
         if busy || a.tips_now & (1 << action) != 0 {
             return false;
         }
@@ -1095,8 +1102,93 @@ pub(crate) fn key_used(action: usize) {
     app(|a| a.s.key_tips_seen[action] = TIP_LEARNED);
 }
 
+// ---------- how long a note stays: Windows' notification time and the mouse on the status line ----------
+// Settings > Accessibility > Visual effects > "Dismiss notifications after this amount of time" (SPI_GETMESSAGEDURATION,
+// seconds: 5 by default, up to 5 min), as Windows' own notifications and Office follow it (WCAG 2.2.1 "Timing
+// adjustable"). Read at start and on every WM_SETTINGCHANGE (msg_duration_sync).
+pub(crate) static MSG_SECS: AtomicU32 = AtomicU32::new(5);
+pub(crate) const MSG_DEFAULT: Duration = Duration::from_secs(5);
+// a note the mouse rested on still shows this long after the mouse leaves the status line (WCAG 1.4.13)
+pub(crate) const NOTE_LEAVE: Duration = Duration::from_secs(2);
+// the most a tooltip's show time takes (TTM_SETDELAYTIME's time is a 16-bit signed number of ms)
+pub(crate) const TIP_POP_MAX: u32 = 32767;
+
+// When the note with end time `until` (its key) goes. `hold`: the key and end worked out at the last look.
+// Windows at its default (5 s) or less: the note's own time, so nothing changes for most people; longer: at least
+// that long from when the note was first seen (a note is seen within a tick of being set). While the mouse rests
+// on the status line (hovered) it never goes, and once the mouse leaves it still shows for NOTE_LEAVE. A new note
+// (another key) takes nothing from the last one's hold: it replaces it at once, as before.
+pub(crate) fn note_until(hold: Option<(Instant, Instant)>, until: Instant, win: Duration, hovered: bool, now: Instant) -> Instant {
+    let end = match hold {
+        Some((key, end)) if key == until => end,
+        _ if win > MSG_DEFAULT => until.max(now + win),
+        _ => until,
+    };
+    if hovered {
+        end.max(now + NOTE_LEAVE)
+    } else {
+        end
+    }
+}
+
+// Whether the note set is still showing (a tip, a warning or a merged count must not take its place): its own end
+// time, or the longer one update_status held it to.
+pub(crate) fn note_showing(a: &App, now: Instant) -> bool {
+    a.note.as_ref().is_some_and(|(_, t)| now < note_end(*t, a.note_hold))
+}
+
+pub(crate) fn note_end(until: Instant, hold: Option<(Instant, Instant)>) -> Instant {
+    match hold {
+        Some((key, end)) if key == until => end.max(until),
+        _ => until,
+    }
+}
+
+// The mouse is on the status line: inside its rectangle, and the window under it is Grids' main window or one of
+// its children (the status line control), not another app's window over Grids or a menu.
+unsafe fn status_hovered() -> bool {
+    let (main, rc) = app(|a| (a.main, status_rect(&geo(a))));
+    let mut pt = POINT::default();
+    if main.0.is_null() || GetCursorPos(&mut pt).is_err() {
+        return false;
+    }
+    let hit = WindowFromPoint(pt);
+    if hit.0.is_null() || GetAncestor(hit, GA_ROOT) != main {
+        return false;
+    }
+    _ = ScreenToClient(main, &mut pt);
+    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+}
+
+// The buttons' tooltip show time for Windows' notification time: -1 (the tooltip's own default, ten double-click
+// times) at 5 s or less, else that long, cut at TIP_POP_MAX.
+pub(crate) fn tip_autopop(secs: u32) -> i32 {
+    if secs as u64 <= MSG_DEFAULT.as_secs() {
+        -1
+    } else {
+        secs.saturating_mul(1000).min(TIP_POP_MAX) as i32
+    }
+}
+
+// Reads Windows' notification time again; the shared tooltip (a.tip) is told at start when it is longer than the
+// default, and later whenever its show time changes (back to the default too).
+pub(crate) unsafe fn msg_duration_sync(first: bool) {
+    let mut secs = 0u32;
+    let read = SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, Some(&mut secs as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    if read.is_err() || secs == 0 {
+        secs = MSG_DEFAULT.as_secs() as u32;
+    }
+    let old = MSG_SECS.swap(secs, Ordering::Relaxed);
+    let pop = tip_autopop(secs);
+    let send = if first { pop >= 0 } else { tip_autopop(old) != pop };
+    let tip = app(|a| a.tip);
+    if send && !tip.0.is_null() {
+        SendMessageW(tip, TTM_SETDELAYTIME, Some(WPARAM(TTDT_AUTOPOP as usize)), Some(LPARAM((pop & 0xFFFF) as isize)));
+    }
+}
+
 // ---------- recent notes: a click on the status line, Ctrl+Shift+I or View > Recent notifications… ----------
-// A note is gone after 3–8 s; the last NOTE_LOG_MAX of this run come back in a menu, newest first, with how long
+// A note is gone after 3–8 s (longer with a longer Windows notification time, or the mouse on it: note_until); the last NOTE_LOG_MAX of this run come back in a menu, newest first, with how long
 // ago (VS Code's notification centre, a browser's downloads list). Only notes update_status saw are kept (one
 // replaced within the same 0.3 s tick never showed), menu and edit hints never; nothing is written to disk.
 pub(crate) type RecentNotes = std::collections::VecDeque<(String, std::time::SystemTime, bool)>; // words, when, failure
@@ -1848,6 +1940,48 @@ pub(crate) unsafe fn menu_select(wp: WPARAM, lp: LPARAM) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Windows' notification time at its default (or shorter) leaves every note's own time; longer, it is a floor
+    // counted once, from when the note was first seen (at 5 min even the 30 s notes stay longer). The mouse on
+    // the status line holds a note past its end, which goes NOTE_LEAVE after the last look the mouse was there.
+    // A new note takes nothing from the last one's hold. The tooltips' time: the default up to 5 s, cut at 32767 ms.
+    #[test]
+    fn note_time_follows_windows_and_the_mouse() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        for own in [3, 4, 8] {
+            let until = t0 + s(own);
+            assert_eq!(note_until(None, until, MSG_DEFAULT, false, t0), until);
+            assert_eq!(note_until(None, until, s(3), false, t0), until);
+            assert_eq!(note_until(None, until, s(15), false, t0), t0 + s(15));
+            assert_eq!(note_until(None, until, s(300), false, t0), t0 + s(300));
+        }
+        assert_eq!(note_until(None, t0 + s(30), s(15), false, t0), t0 + s(30));
+        assert_eq!(note_until(None, t0 + s(30), s(300), false, t0), t0 + s(300));
+        // the floor is set at the first look, not pushed on by later ones
+        let until = t0 + s(3);
+        let first = note_until(None, until, s(15), false, t0);
+        assert_eq!(note_until(Some((until, first)), until, s(15), false, t0 + s(10)), first);
+        assert_eq!(note_end(until, Some((until, first))), first);
+        // held while the mouse is there, long past its own end; let go NOTE_LEAVE after it leaves
+        let mut hold = Some((until, note_until(None, until, MSG_DEFAULT, false, t0)));
+        for k in [1, 3, 6, 20] {
+            let now = t0 + s(k);
+            let end = note_until(hold, until, MSG_DEFAULT, true, now);
+            assert!(now < end && note_end(until, Some((until, end))) == end);
+            hold = Some((until, end));
+        }
+        let gone = note_until(hold, until, MSG_DEFAULT, false, t0 + s(21));
+        assert_eq!(gone, t0 + s(20) + NOTE_LEAVE);
+        assert!(t0 + s(21) < gone && gone < t0 + s(23));
+        // a new note (another end time) starts afresh: neither the mouse's hold nor a 5 min floor carries over
+        let next = t0 + s(24);
+        assert_eq!(note_until(hold, next, MSG_DEFAULT, false, t0 + s(21)), next);
+        assert_eq!(note_until(Some((until, t0 + s(300))), next, MSG_DEFAULT, false, t0 + s(21)), next);
+        assert_eq!(note_end(next, Some((until, t0 + s(300)))), next);
+        // tooltips
+        assert_eq!([1, 5, 6, 30, 32, 33, 300].map(tip_autopop), [-1, -1, 6000, 30000, 32000, 32767, 32767]);
+    }
 
     // The status line's folder count walks in background mode once BgLater's wait has passed (here none), its
     // progress lock is taken at normal priority, and the thread is back to normal after. Before the wait is over

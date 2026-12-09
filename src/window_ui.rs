@@ -444,6 +444,9 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if metrics_note(wp.0, area.as_deref()) {
                     _ = PostMessageW(Some(h), WM_FONT_SYNC, WPARAM(0), LPARAM(0));
                 }
+                // Windows' notification time (Accessibility > Visual effects) may have moved: read on every change,
+                // as which wParam the Settings app sends for it can't be counted on
+                msg_duration_sync(false);
                 return DefWindowProcW(h, msg, wp, lp);
             }
             // refont only when the UI font itself changed (not for a scrollbar width), the same steps as a DPI

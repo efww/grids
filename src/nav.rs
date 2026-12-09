@@ -109,7 +109,7 @@ pub(crate) unsafe fn browse_marked(i: usize, to: &str, from: &str, follow: bool)
 
 // "Not found: … · opened …" for 8 s; more recoveries while it shows merge into one count.
 pub(crate) fn gone_note(a: &mut App, missing: &str, opened: &str) {
-    let showing = a.note.as_ref().is_some_and(|(_, t)| Instant::now() < *t);
+    let showing = note_showing(a, Instant::now());
     a.lost = lost_next(a.lost, showing);
     let text = gone_text(KO.load(Ordering::Relaxed), a.lost, missing, opened);
     a.note = Some((text, Instant::now() + Duration::from_secs(8)));
@@ -2385,7 +2385,7 @@ pub(crate) unsafe fn filter_tick(h: HWND, i: usize) {
     if slow && !SLOW_FILTER_SAID.load(Ordering::Relaxed) && SAVED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
         let now = Instant::now();
         let shown = app(|a| {
-            if a.note.as_ref().is_some_and(|(_, t)| now < *t) {
+            if note_showing(a, now) {
                 return false;
             }
             let text = tr("Slow folder: filters once you pause · Enter applies now", "느린 폴더: 다 친 뒤 거르기 · Enter로 바로 적용");

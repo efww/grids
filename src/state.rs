@@ -271,6 +271,7 @@ pub(crate) struct App {
     pub(crate) focus_req: HWND,     // pane to focus once its folder shows (set_layout gave it the active pane's place)
     pub(crate) note: Option<(String, Instant)>, // status line confirmation and when it goes (runtime only)
     pub(crate) note_warn: Option<Instant>,      // end time of the last failure note (put_warn): that note shows as a warning
+    pub(crate) note_hold: Option<(Instant, Instant)>, // the shown note's end time (its key) and the later end it's held to (note_until)
     pub(crate) open_queue: Vec<Vec<String>>,    // second-instance arguments not opened yet, one entry per hand-over (open_queued)
     pub(crate) open_front: bool,                // held back under a dialog: bring it forward once more at the next tick
     pub(crate) lost: usize,                     // missing folders the shown note counts (gone_note)
@@ -424,6 +425,7 @@ thread_local! {
         focus_req: HWND::default(),
         note: None,
         note_warn: None,
+        note_hold: None,
         open_queue: Vec::new(),
         open_front: false,
         tips_now: 0,

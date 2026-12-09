@@ -308,7 +308,7 @@ pub(crate) unsafe fn ini_nag_tick() {
     let ko = KO.load(Ordering::Relaxed);
     let now = Instant::now();
     app(|a| {
-        if a.note.as_ref().is_some_and(|(_, t)| now < *t) {
+        if note_showing(a, now) {
             return;
         }
         if let Some(w) = a.ini_nag.next() {

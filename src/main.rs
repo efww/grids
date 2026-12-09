@@ -36,7 +36,7 @@ use windows::Win32::UI::Controls::{
     LVGS_FOCUSED, LVGS_SELECTED, LVGS_SUBSETED, LIST_VIEW_GROUP_STATE_FLAGS, LVM_GETGROUPINFO, LVM_GETGROUPRECT, LVM_GETIMAGELIST, LVSIL_GROUPHEADER,
     HDF_CENTER, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT, HDI_TEXT, HDM_GETITEMW, HDN_BEGINTRACKW, HDN_ITEMCHANGINGW, HDN_TRACKW, HDI_WIDTH, NMHEADERW, LVCF_MINWIDTH, LVCOLUMNW, LVM_GETCOLUMNW, LVM_SETCOLUMNW,
     LVM_GETCOLUMNWIDTH, LVM_SETCOLUMNWIDTH, EM_GETMARGINS, NMCUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW, NM_CUSTOMDRAW,
-    TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_UPDATETIPTEXTW, TTTOOLINFOW, WM_MOUSELEAVE, IImageList, ILD_NORMAL,
+    TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_SETDELAYTIME, TTM_UPDATETIPTEXTW, TTDT_AUTOPOP, TTTOOLINFOW, WM_MOUSELEAVE, IImageList, ILD_NORMAL,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -491,6 +491,7 @@ fn main() -> Result<()> {
         let tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, None, tip_style, 0, 0, 0, 0, Some(main), None, None, None)?;
         let kbd_tip = make_kbd_tip(main); // the toolbar's tooltip from the keys (F6, ←/→)
         app(|a| (a.s, a.main, a.dpi, a.view_menu, a.tip, a.kbd_tip) = (s, main, dpi, view_menu, tip, kbd_tip));
+        msg_duration_sync(true); // Windows' notification time: notes and button tooltips stay that long
         // Grids places the window itself below, so the first save is not a setup change to hold for
         app(|a| a.place_sig = sig.unwrap_or_default());
         if startup {
@@ -4414,6 +4415,9 @@ mod tests {
             (format!("SPOT_MAX={SPOT_MAX}"), "Coming back to a folder", format!("the last {SPOT_MAX} folders while it runs"), "아까 있던 폴더로", format!("최근 폴더 {SPOT_MAX}개를 기억")),
             (format!("NET_EVERY={NET_EVERY:?}"), "- **Network folders refresh", format!("every {} seconds each network folder", NET_EVERY.as_secs()), "- **네트워크 폴더 자동", format!("{}초마다 패널에 띄운", NET_EVERY.as_secs())),
             (format!("NET_GAP={NET_GAP:?}"), "- **Network folders refresh", format!("at most once per {} seconds a pane", NET_GAP.as_secs()), "- **네트워크 폴더 자동", format!("한 패널은 {}초에 한 번까지", NET_GAP.as_secs())),
+            (format!("MSG_DEFAULT={MSG_DEFAULT:?}"), "- **Status line**", format!("longer than the usual {} s,", MSG_DEFAULT.as_secs()), "- **상태줄**", format!("기본 {}초보다 길게", MSG_DEFAULT.as_secs())),
+            (format!("NOTE_LEAVE={NOTE_LEAVE:?}"), "- **Status line**", format!("going {} s after the mouse leaves", NOTE_LEAVE.as_secs()), "- **상태줄**", format!("마우스를 치우면 {}초 뒤", NOTE_LEAVE.as_secs())),
+            (format!("TIP_POP_MAX={TIP_POP_MAX}"), "- **Status line**", format!("(up to about {} s)", TIP_POP_MAX / 1000), "- **상태줄**", format!("(최대 약 {}초)", TIP_POP_MAX / 1000)),
         ];
         let docs = [("README.md", include_str!("../README.md")), ("README.ko.md", include_str!("../README.ko.md"))];
         let mut wrong = Vec::new();
