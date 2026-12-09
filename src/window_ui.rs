@@ -702,6 +702,14 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_ASSOC => toggle_assoc(),
                 // a failure says so itself and changes nothing, so only a success gets toggle_said's note
                 ID_AUTOSTART => toggle_said(ID_AUTOSTART, false, || toggle_autostart()),
+                // its warning after the note: a switch off half done (shortcut gone, key left) does change the state
+                ID_STARTMENU => {
+                    let mut failed = None;
+                    toggle_said(ID_STARTMENU, false, || failed = toggle_startmenu());
+                    if let Some((why, on)) = failed {
+                        startmenu_warn(why, on);
+                    }
+                }
                 ID_TRAY => toggle_said(ID_TRAY, false, || toggle_tray(h)),
                 ID_LANG => set_language(!KO.load(Ordering::Relaxed)),
                 ID_HELP => open_help(),
@@ -734,6 +742,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_BRING_HERE, app(|a| a.s.bring_here));
                 check(ID_TO_MOUSE, app(|a| a.s.to_mouse));
                 check(ID_AUTOSTART, autostart_on()); // the Run value and Task Manager's switch, not a setting
+                check(ID_STARTMENU, startmenu_on()); // the App Paths key and the Start menu shortcut, not a setting
                 check(ID_TRAY, app(|a| a.tray_on)); // the icon really there, as Win+Alt+E above
                 check(ID_DLGJUMP, jump);
                 check(ID_CTXMENU, ctx_menu_on()); // read from the registry, not a setting
@@ -3175,7 +3184,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 20] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 21] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -3190,6 +3199,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 20] = [
     (ID_BRING_HERE, "&Bring Grids to the desktop I'm using", "Grids를 지금 쓰는 데스크톱으로 불러오기(&B)"),
     (ID_TO_MOUSE, "Win+Alt+E brings Grids to the &monitor with the mouse", "Win+Alt+E로 부르면 마우스가 있는 모니터로(&M)"),
     (ID_AUTOSTART, "&Start with Windows (minimized)", "Windows 시작 시 실행 (최소화)(&S)"),
+    (ID_STARTMENU, "Find Grids from the Start &menu and Run box", "시작 메뉴·실행 창에서 Grids 찾기(&M)"),
     (ID_TRAY, "Minimize to the &notification area", "최소화하면 알림 영역으로(&N)"),
     (ID_DLGJUMP, "&Jump to Grids folders from file dialogs\tCtrl+Alt+G", "파일 대화 상자에서 Grids 폴더로 이동(&J)\tCtrl+Alt+G"),
     (ID_CTXMENU, "&Add \"Open in Grids\" to Explorer's right-click menu", "탐색기 오른쪽 클릭 메뉴에 \"Grids에서 열기\" 추가(&A)"),
