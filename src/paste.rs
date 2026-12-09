@@ -1049,6 +1049,9 @@ pub(crate) fn utf16_cut(s: &str, cap: usize) -> Vec<u16> {
 // WM_COPY_DONE on the main window.
 pub(crate) unsafe fn copy_done_msg(main: HWND) {
     let done: Vec<CopyDone> = std::mem::take(&mut *COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !done.is_empty() {
+        ask_space(false); // the drive buttons' bars: the target filled up, a move freed its source
+    }
     // one that skipped sources not found is said over a plain "done" ending at the same time
     let Some(d) = done.iter().rposition(|d| d.missing > 0).or(done.len().checked_sub(1)).map(|i| &done[i]) else { return };
     let text = done_text(KO.load(Ordering::Relaxed), d);

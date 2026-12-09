@@ -101,8 +101,7 @@ unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, st: &StatusLine, (font, ico
             let top = line.top + (line.bottom - line.top - s(6)) / 2;
             let track = RECT { left: x, top, right: x + bar_w, bottom: top + s(6) };
             fill(dc, track, p.line);
-            let done = ((bar_w as f64 * used).round() as i32).clamp(if used > 0.0 { 1 } else { 0 }, bar_w);
-            fill(dc, RECT { right: x + done, ..track }, bar_fill(&p, accent, warn));
+            fill(dc, RECT { right: x + bar_len(bar_w, used), ..track }, bar_fill(&p, accent, warn));
             x += bar_w + bar_gap;
         }
         if x < r {

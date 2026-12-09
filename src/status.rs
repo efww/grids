@@ -576,6 +576,14 @@ fn disk_worker(me: usize) {
 // no copy runs (the line shows the copy then). The drive zone is set here: status_base only runs on a change.
 pub(crate) unsafe fn disk_done() {
     let Some((p, got)) = disk_job().got.clone() else { return };
+    // a local drive's button bar takes the answer whatever the status line does with it (set_space skips others),
+    // but only a good answer for the drive's root: a folder's answer can fail while the drive is fine (the folder
+    // was deleted or locked) or be another volume's (a mounted folder or junction). The space worker covers the rest.
+    if let (Some((c, rest)), Some(v)) = (drive_letter(&p), got) {
+        if matches!(rest, "" | "\\" | "/") {
+            set_space(c, Some(v));
+        }
+    }
     if COPYING.load(Ordering::Relaxed) > 0 {
         return;
     }
@@ -988,10 +996,36 @@ pub(crate) fn drive_use(free: u64, total: u64) -> Option<(f64, bool)> {
 // fades) when the colour fades into the track (Gray or Peach on light, a pale custom colour). The usual fill is
 // never the warning colour itself: under high contrast both would be the highlight, so the ground stands in.
 pub(crate) fn bar_fill(p: &Palette, accent: u32, warn: bool) -> u32 {
+    bar_fill_on(p, p.line, accent, warn)
+}
+
+// bar_fill on another track than the theme's line (the active drive button's tinted one).
+pub(crate) fn bar_fill_on(p: &Palette, track: u32, accent: u32, warn: bool) -> u32 {
     if warn {
         return p.warn;
     }
-    [accent, p.sub, p.text].into_iter().find(|&c| c != p.warn && contrast(c, p.line) >= 1.5).unwrap_or(p.card)
+    [accent, p.sub, p.text].into_iter().find(|&c| c != p.warn && contrast(c, track) >= 1.5).unwrap_or(p.card)
+}
+
+// The filled length of a usage bar `w` px wide: a drive with anything on it shows at least 1 px, as on the
+// status line; no width, no fill.
+pub(crate) fn bar_len(w: i32, used: f64) -> i32 {
+    let w = w.max(0);
+    ((w as f64 * used).round() as i32).clamp(i32::from(used > 0.0 && w > 0), w)
+}
+
+// A drive button's bar: (track, fill). The usual one is grey on the theme's line, red from 90% used. The
+// active pane's drive still reads as underlined: a track tinted with the selection colour under a selection
+// colour fill, and drawn thicker, so it also tells under high contrast (the selection colour is the warning one).
+// The tint starts from the plate, not the line: lighter than the pastel colours on light, darker than the muted
+// ones on dark, so the fill keeps reading on it (from the line, Sky on light would fade into it).
+pub(crate) fn drive_bar_colors(p: &Palette, accent: u32, marked: bool, warn: bool) -> (u32, u32) {
+    if marked {
+        let track = blend(p.card, accent, 0.35);
+        (track, bar_fill_on(p, track, accent, warn))
+    } else {
+        (p.line, bar_fill_on(p, p.line, p.sub, warn))
+    }
 }
 
 // Where the zones go between left and right: x spans, None = not shown.

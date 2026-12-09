@@ -278,6 +278,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if wp.0 != 0 {
                     copy_done_back(); // a copy that ended meanwhile: on the status line now
                     _ = PostMessageW(Some(h), WM_DRIVES, WPARAM(0), LPARAM(0));
+                    ask_space(true); // the drive bars: space freed or filled from another app (WM_DRIVES asks only on a change)
                     update_nudge(); // and a release check an hour or more old is due again
                     if !IsIconic(h).as_bool() {
                         tick_wake(h); // a taskbar restore comes here still minimized: WM_SIZE wakes it then
@@ -338,6 +339,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_USAGE => usage_msg(),
             WM_SIZE_DONE => update_status(), // the selection's size is in: shown now, not at the next tick
             WM_DISK_DONE => disk_done(),
+            WM_DRIVE_SPACE => space_msg(),
             WM_OPEN_ARGS => open_queued(true),
             WM_LOCK_GO => lock_follow(wp.0),
             WM_PANE_REDO => redo_stale(HWND(lp.0 as _)),
@@ -1562,8 +1564,9 @@ pub(crate) fn drive_of(path: &str) -> Option<u8> {
     drive_letter(path).map(|(c, _)| c)
 }
 
-// The drive's kind only: reading a volume label can wait on a sleeping disk or a dead share.
-pub(crate) fn drive_tip(c: u8, kind: u32) -> String {
+// The drive's kind only: reading a volume label can wait on a sleeping disk or a dead share. A local drive's
+// free space follows its name once the space worker has it (`space`: free, total).
+pub(crate) fn drive_tip(c: u8, kind: u32, space: Option<(u64, u64)>) -> String {
     let name = match kind {
         2 => tr("Removable drive", "이동식 드라이브"),
         3 => tr("Local disk", "로컬 디스크"),
@@ -1571,14 +1574,126 @@ pub(crate) fn drive_tip(c: u8, kind: u32) -> String {
         5 => tr("CD/DVD drive", "CD/DVD 드라이브"),
         _ => tr("Drive", "드라이브"),
     };
+    let free = space.filter(|s| s.1 > 0).map_or(String::new(), |(f, t)| format!(" · {}", space_words(KO.load(Ordering::Relaxed), f, t)));
     format!(
-        "{name} ({}:) — {}",
+        "{name} ({}:){free} — {}",
         c as char,
         tr(
             "open in the active pane · Drop files: copy / move · Right-click: drive menu (Eject, Properties)",
             "지금 패널에서 열기 · 끌어 놓기: 복사·이동 · 오른쪽 클릭: 드라이브 메뉴(꺼내기·속성)"
         )
     )
+}
+
+pub(crate) fn space_words(ko: bool, free: u64, total: u64) -> String {
+    let (f, t) = (human(free), human(total));
+    if ko {
+        format!("남은 공간 {f} / 전체 {t}")
+    } else {
+        format!("{f} free of {t}")
+    }
+}
+
+// ---------- how full each local drive is (the bars under the drive buttons) ----------
+// Windows Explorer's This PC tiles, the Files app's sidebar and Directory Opus' drive buttons show it per drive;
+// the status line only has the active pane's. One worker asks the fixed and removable drives one after another
+// (a network share or a CD drive can hang the call: those get no bar), each answer posted as it comes, so a slow
+// drive never holds back the bars before it. One round at a time; asked meanwhile, it goes once more.
+// Asked at startup and when drive letters come or go (refresh_drives), after a copy or move Grids ran
+// (copy_done_msg), and when Grids comes to the front (at most every 10 s). The status line's own answers for a
+// local drive count too (disk_done). Known limit: a removable drive that never answers holds the worker, so the
+// bars stop changing; the window never waits.
+
+pub(crate) const WM_DRIVE_SPACE: u32 = WM_APP + 74; // from the space worker: the answers wait in SPACE_JOB.got
+
+struct SpaceJob {
+    want: Option<Vec<u8>>,              // the letters of the next round; the worker takes them
+    busy: bool,                         // the worker runs
+    got: Vec<(u8, Option<(u64, u64)>)>, // answers not yet taken by the window: letter, (free, total) or None = failed
+    at: Option<Instant>,                // when a round was last asked
+}
+
+static SPACE_JOB: Mutex<SpaceJob> = Mutex::new(SpaceJob { want: None, busy: false, got: Vec::new(), at: None });
+
+fn space_job() -> std::sync::MutexGuard<'static, SpaceJob> {
+    SPACE_JOB.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// `throttle`: not again within 10 s of the last round asked (Grids coming to the front).
+pub(crate) unsafe fn ask_space(throttle: bool) {
+    let (main, letters) = app(|a| (a.main.0 as usize, a.drives.iter().filter(|d| matches!(d.1, 2 | 3)).map(|d| d.0).collect::<Vec<_>>()));
+    if letters.is_empty() {
+        return;
+    }
+    let mut j = space_job();
+    if throttle && j.at.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+        return;
+    }
+    j.at = Some(Instant::now());
+    j.want = Some(letters);
+    if std::mem::replace(&mut j.busy, true) {
+        return; // the running worker takes the new round after its own
+    }
+    drop(j);
+    if std::thread::Builder::new().spawn(move || space_worker(main)).is_err() {
+        space_job().busy = false;
+    }
+}
+
+fn space_worker(main: usize) {
+    loop {
+        let letters = {
+            let mut j = space_job();
+            let Some(l) = j.want.take() else {
+                j.busy = false;
+                return;
+            };
+            l
+        };
+        for c in letters {
+            let (mut free, mut total) = (0, 0);
+            let root = HSTRING::from(format!("{}:\\", c as char));
+            let ok = unsafe { GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None) }.is_ok();
+            space_job().got.push((c, ok.then_some((free, total))));
+            _ = unsafe { PostMessageW(Some(HWND(main as _)), WM_DRIVE_SPACE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+// WM_DRIVE_SPACE on the main window.
+pub(crate) unsafe fn space_msg() {
+    let got = std::mem::take(&mut space_job().got);
+    for (c, v) in got {
+        set_space(c, v);
+    }
+}
+
+// What a drive button's bar shows of (free, total): the share used in tenths of a percent, and red or not.
+fn bar_key(v: Option<(u64, u64)>) -> Option<(i64, bool)> {
+    v.and_then(|(f, t)| drive_use(f, t)).map(|(u, w)| ((u * 1000.0).round() as i64, w))
+}
+
+// A local drive's (free, total), None = not known (failed: a card reader with no card): its button is redrawn and
+// its tooltip changed only when what they show does. Network, CD and gone letters are left alone.
+pub(crate) unsafe fn set_space(c: u8, v: Option<(u64, u64)>) {
+    if !c.is_ascii_uppercase() {
+        return;
+    }
+    let k = (c - b'A') as usize;
+    let Some((h, redraw, tip)) = app(|a| {
+        let &(_, kind, h) = a.drives.iter().find(|d| d.0 == c && matches!(d.1, 2 | 3))?;
+        let old = std::mem::replace(&mut a.drive_space[k], v);
+        let tip = drive_tip(c, kind, v);
+        Some((h, bar_key(old) != bar_key(v), (drive_tip(c, kind, old) != tip).then_some(tip)))
+    }) else {
+        return;
+    };
+    if redraw {
+        _ = InvalidateRect(Some(h), None, false);
+    }
+    if let Some(tip) = tip {
+        tip_text(h, &tip, TTM_UPDATETIPTEXTW);
+    }
 }
 
 // Left click, and Open / Explore in the drive menu: the drive in the active pane.
@@ -1982,6 +2097,12 @@ pub(crate) unsafe fn refresh_drives() -> bool {
         }
         let (keep, gone): (Vec<_>, Vec<_>) = a.drives.drain(..).partition(|d| mask >> (d.0 - b'A') & 1 != 0);
         a.drives = keep;
+        // a letter that went or came starts with no bar: another USB stick under it is asked afresh
+        for k in 0..26 {
+            if (old ^ mask) >> k & 1 != 0 {
+                a.drive_space[k] = None;
+            }
+        }
         Some((a.main, a.hover, gone, mask_letters(mask & !old), old & !mask))
     }) else {
         return false;
@@ -1998,7 +2119,7 @@ pub(crate) unsafe fn refresh_drives() -> bool {
         cache_drive_icon(kind);
         let name = HSTRING::from(format!("{}:", c as char)); // also the accessible name
         let h = child(main, w!("BUTTON"), PCWSTR(name.as_ptr()), BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0), ID_DRIVE + (c - b'A') as i32, HFONT::default());
-        add_tip(h, &drive_tip(c, kind));
+        add_tip(h, &drive_tip(c, kind, None));
         button_drop(h, format!("{}:\\", c as char)); // files dropped on it go to that drive, as in Explorer
         app(|a| {
             a.drives.push((c, kind, h));
@@ -2009,6 +2130,7 @@ pub(crate) unsafe fn refresh_drives() -> bool {
     if went | back != 0 {
         drives_changed(went, back);
     }
+    ask_space(false); // the bars of the letters that came (and the rest again)
     true
 }
 
@@ -2831,8 +2953,8 @@ pub(crate) unsafe fn set_language(ko: bool) {
     if let Ok(b) = GetDlgItem(Some(main), ID_TB_LAYOUT) {
         layout_a11y(b);
     }
-    for (c, kind, h) in app(|a| a.drives.clone()) {
-        tip_text(h, &drive_tip(c, kind), TTM_UPDATETIPTEXTW);
+    for (c, kind, h, space) in app(|a| a.drives.iter().map(|&(c, kind, h)| (c, kind, h, a.drive_space[(c - b'A') as usize])).collect::<Vec<_>>()) {
+        tip_text(h, &drive_tip(c, kind, space), TTM_UPDATETIPTEXTW);
     }
     for (tip, h) in app(|a| a.clouds.iter().map(|c| (cloud_tip(&c.reg.name, &c.reg.path), c.h)).collect::<Vec<_>>()) {
         tip_text(h, &tip, TTM_UPDATETIPTEXTW);

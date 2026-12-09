@@ -335,11 +335,21 @@ unsafe fn draw_button_face(d: &DRAWITEMSTRUCT) {
         return text(dc, RECT { left: icon.right + s(4), ..rc }, &text_of(d.hwndItem), font, pal().text, DT_LEFT);
     }
     if (ID_DRIVE..ID_DRIVE + 26).contains(&id) {
-        // the active pane's drive: full-strength letter over a selection colour underline
-        let (mark, accent) = app(|a| (a.drive_mark, a.s.accent_now()));
-        let marked = mark == Some(b'A' + (id - ID_DRIVE) as u8);
-        if marked {
-            fill(dc, RECT { left: rc.left + s(7), top: rc.bottom - s(2), right: rc.right - s(7), bottom: rc.bottom }, accent);
+        // the active pane's drive: full-strength letter over a selection colour underline. Where the underline goes, a
+        // local drive shows how full it is (red from 90%; drive_bar_colors); a drive with no answer as before.
+        let k = (id - ID_DRIVE) as usize;
+        let (mark, accent, space) = app(|a| (a.drive_mark, a.s.accent_now(), a.drive_space[k]));
+        let marked = mark == Some(b'A' + k as u8);
+        let under = RECT { left: rc.left + s(7), top: rc.bottom - s(2), right: rc.right - s(7), bottom: rc.bottom };
+        match space.and_then(|(free, total)| drive_use(free, total)) {
+            Some((used, warn)) if under.right > under.left => {
+                let (track, ink) = drive_bar_colors(&pal(), accent, marked, warn);
+                let track_rc = RECT { top: rc.bottom - s(if marked { 3 } else { 2 }), ..under };
+                fill(dc, track_rc, track);
+                fill(dc, RECT { right: under.left + bar_len(under.right - under.left, used), ..track_rc }, ink);
+            }
+            _ if marked => fill(dc, under, accent),
+            _ => {}
         }
         let (label, ink) = (text_of(d.hwndItem), if marked { pal().text } else { fg });
         // the drive kind's icon before the letter on a wide button (panes.rs narrows them all when they don't fit);

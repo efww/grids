@@ -245,6 +245,7 @@ pub(crate) struct App {
     pub(crate) drives: Vec<(u8, u32, HWND)>, // top toolbar drive buttons, A→Z: letter, drive type, button
     pub(crate) drive_mask: u32,              // GetLogicalDrives() they were made for
     pub(crate) drive_mark: Option<u8>,       // the active pane's drive (underlined)
+    pub(crate) drive_space: [Option<(u64, u64)>; 26], // A→Z: a local drive's (free, total) for its button bar (set_space)
     pub(crate) clouds: Vec<Cloud>,           // cloud folder buttons after the drives, by name (refresh_clouds)
     pub(crate) cloud_mark: HWND,             // the cloud (or device) button of the active pane's folder (underlined, not its drive)
     pub(crate) devices: Vec<Device>,         // phone / camera buttons between the drives and the clouds, by name (devices_found)
@@ -383,6 +384,7 @@ thread_local! {
         drives: Vec::new(),
         drive_mask: 0,
         drive_mark: None,
+        drive_space: [None; 26],
         clouds: Vec::new(),
         cloud_mark: HWND::default(),
         devices: Vec::new(),

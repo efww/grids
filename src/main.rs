@@ -711,7 +711,7 @@ mod tests {
             WM_NARROW_AGAIN, WM_DROP_OPEN, WM_PEEK_DONE, WM_PANE_ICON, WM_DRIVES, WM_KIDS, WM_THEME_SYNC, WM_PEEK_LOST, WM_PEEK_HOSTED,
             WM_HASH, WM_SHELL_CHANGE, WM_GROUPED, WM_TOUR, WM_TRAY, WM_COPY_DONE, WM_USAGE, WM_FONT_SYNC, WM_BIN_COUNT, WM_BIN_CHANGE,
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
-            WM_MENDED, WM_WSL_UP, WM_PANE_REDO,
+            WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
     }
@@ -3045,6 +3045,43 @@ mod tests {
             assert_eq!(bar_fill(p, p.line, false), p.sub); // a custom colour equal to the track
             assert_eq!(bar_fill(p, p.warn, false), p.sub); // a custom colour equal to the warning red
         }
+    }
+
+    // The bars under the drive buttons: their length (shared with the status line), colours and tooltip words.
+    #[test]
+    fn drive_button_bar() {
+        let len = |free, total| drive_use(free, total).map(|(u, _)| bar_len(40, u));
+        assert_eq!(len(1000, 1000), Some(0)); // empty
+        assert_eq!(len(999_999, 1_000_000), Some(1)); // one byte used: still 1 px
+        assert_eq!(len(500, 1000), Some(20));
+        assert_eq!(len(0, 1000), Some(40)); // full
+        assert_eq!(len(0, 0), None); // no total: no bar, the button as before
+        assert_eq!((bar_len(0, 0.5), bar_len(-3, 1.0), bar_len(10, 0.0)), (0, 0, 0)); // a button too narrow: nothing
+        // 90% used is red, just under it is not, on the active drive and the others alike
+        for marked in [false, true] {
+            let fill = |free| drive_bar_colors(&LIGHT, LIGHT.accents[0].1, marked, drive_use(free, 1000).unwrap().1).1;
+            assert_eq!(fill(100), LIGHT.warn);
+            assert_ne!(fill(101), LIGHT.warn);
+        }
+        for p in [&LIGHT, &DARK] {
+            for (name, c) in p.accents {
+                let (track, ink) = drive_bar_colors(p, c, true, false);
+                assert!(contrast(ink, track) >= 1.5, "{name}"); // the fill reads on the tinted track
+                assert_ne!(track, p.line, "{name}"); // and the active drive's track is not the others'
+            }
+            assert_eq!(drive_bar_colors(p, p.accents[0].1, true, false).1, p.accents[0].1); // Sky: the selection colour itself
+            let (track, ink) = drive_bar_colors(p, p.accents[0].1, false, false);
+            assert_eq!((track, ink), (p.line, p.sub)); // the others: grey on the line
+        }
+        // high contrast: the selection colour is the warning one, so the active drive's usual fill is not red
+        let hc = hc_palette(&SysColors { face: 0, face_text: 0xFFFFFF, window: 0, window_text: 0xFFFFFF, gray: 0x3FF23F, hl: 0x1AEBFF, hl_text: 0 });
+        assert_ne!(drive_bar_colors(&hc, hc.warn, true, false).1, drive_bar_colors(&hc, hc.warn, true, true).1);
+        let (gb, tb) = (120u64 << 30, 512u64 << 30);
+        assert_eq!(space_words(false, gb, tb), "120.0 GB free of 512.0 GB");
+        assert_eq!(space_words(true, gb, tb), "남은 공간 120.0 GB / 전체 512.0 GB");
+        let tip = drive_tip(b'C', 3, Some((gb, tb)));
+        assert!(tip.starts_with(&format!("{} (C:) · ", tr("Local disk", "로컬 디스크"))) && tip.contains(" — "), "{tip}");
+        assert_eq!(drive_tip(b'C', 3, Some((gb, 0))), drive_tip(b'C', 3, None)); // no total: no words
     }
 
     // Every text-on-fill pair painted from a palette, in CONTRAST_FLOOR's order.
