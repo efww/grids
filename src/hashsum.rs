@@ -595,6 +595,83 @@ mod tests {
         }
     }
 
+    // hash_file on real files: what both the checksum and the duplicate finder (dupes.rs) get back.
+    // Everything is read into locals first and the files are cleaned up before any assert, so a failure leaves nothing behind.
+    #[test]
+    fn hash_file_real_files() {
+        use std::cell::Cell;
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("grids-hashfile-test-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let never = || false;
+        // empty file: the empty hash, no progress
+        std::fs::write(p("empty.bin"), b"").unwrap();
+        let mut empty_each = 0;
+        let empty = hash_file(&p("empty.bin"), &never, &mut |_| empty_each += 1);
+        // across chunk borders: the whole file's hash, progress only grows and ends at the size
+        let big: Vec<u8> = (0..2 * CHUNK + 1).map(|i| (i % 251) as u8).collect();
+        std::fs::write(p("big.bin"), &big).unwrap();
+        let mut seen = Vec::new();
+        let big_got = hash_file(&p("big.bin"), &never, &mut |b| seen.push(b));
+        let folder = hash_file(&dir.to_string_lossy(), &never, &mut |_| {});
+        let gone = hash_file(&p("not-there.bin"), &never, &mut |_| {});
+        // held by another handle that shares nothing
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(p("big.bin")).unwrap();
+        let locked = hash_file(&p("big.bin"), &never, &mut |_| {});
+        drop(held);
+        // grows by one byte while it is read (once: every time would never end)
+        let grown = Cell::new(false);
+        let changed = hash_file(&p("big.bin"), &never, &mut |_| {
+            if !grown.replace(true) {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().append(true).open(p("big.bin")).unwrap();
+                f.write_all(b"!").unwrap();
+            }
+        });
+        // stopped before the first read, and after the first chunk: no result either way
+        let stopped_first = hash_file(&p("empty.bin"), &|| true, &mut |_| {});
+        let halt = Cell::new(false);
+        let mut halt_each = 0;
+        let stopped_later = hash_file(&p("big.bin"), &|| halt.get(), &mut |_| {
+            halt_each += 1;
+            halt.set(true);
+        });
+        _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(empty, Some(Got::Sum(EMPTY.into())));
+        assert_eq!(empty_each, 0);
+        assert_eq!(big_got, Some(Got::Sum(sha256_hex(&big).unwrap())));
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "progress only grows: {seen:?}");
+        assert_eq!(seen.last().copied(), Some(big.len() as u64));
+        assert_eq!(folder, Some(Got::Skip(Why::Folder)));
+        assert_eq!(gone, Some(Got::Skip(Why::Gone)));
+        assert_eq!(locked, Some(Got::Skip(Why::Locked)));
+        assert!(grown.get());
+        assert_eq!(changed, Some(Got::Skip(Why::Changed)));
+        assert_eq!(stopped_first, None);
+        assert_eq!(stopped_later, None);
+        assert_eq!(halt_each, 1);
+    }
+
+    #[test]
+    fn io_why_table() {
+        let why = |code: i32| io_why(&std::io::Error::from_raw_os_error(code));
+        assert_eq!(why(2), Why::Gone); // file not found
+        assert_eq!(why(3), Why::Gone); // path not found
+        assert_eq!(why(5), Why::Denied); // access denied
+        assert_eq!(why(32), Why::Locked); // sharing violation
+        assert_eq!(why(33), Why::Locked); // lock violation
+        assert_eq!(why(21), Why::Failed); // device not ready
+        assert_eq!(why(1117), Why::Failed); // I/O device error
+        // every reason has its own words (in the current language; KO is left alone, tests run in parallel)
+        let all = [Why::Folder, Why::Online, Why::Changed, Why::Gone, Why::Denied, Why::Locked, Why::Failed];
+        let texts: Vec<&str> = all.iter().map(why_text).collect();
+        assert!(texts.iter().all(|t| !t.trim().is_empty()));
+        assert!(texts.iter().enumerate().all(|(i, t)| !texts[..i].contains(t)), "{texts:?}");
+    }
+
     #[test]
     fn copied_lines_read_back() {
         let names = vec!["setup.iso".to_string(), "bad.bin".to_string(), "b c.txt".to_string()];
