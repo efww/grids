@@ -89,6 +89,7 @@ pub(crate) const TIMER_PANE_FX: usize = 1170; // on main: next frame of the ring
 pub(crate) const TVM_GETNEXTITEM: u32 = 0x110A;
 pub(crate) const TVM_ENSUREVISIBLE: u32 = 0x1114;
 pub(crate) const TVM_GETITEMRECT: u32 = 0x1104;
+pub(crate) const TVM_GETINDENT: u32 = 0x1106;
 pub(crate) const TVGN_CARET: usize = 9;
 pub(crate) const TVM_SETBKCOLOR: u32 = 0x111D;
 pub(crate) const TVM_GETTOOLTIPS: u32 = 0x1119;

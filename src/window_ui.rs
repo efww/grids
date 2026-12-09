@@ -404,12 +404,15 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if away {
                     pane_fx_off(); // an owned popup would show over the app now in front
                 }
-                let pane = app(|a| {
+                let (pane, changed) = app(|a| {
                     let was = std::mem::replace(&mut a.app_away, away);
-                    a.panes.get(a.s.active).and_then(|p| p.as_ref()).map(|p| p.hwnd).filter(|_| was != away)
+                    (a.panes.get(a.s.active).and_then(|p| p.as_ref()).map(|p| p.hwnd), was != away)
                 });
-                if let Some(p) = pane {
-                    repaint_header(p);
+                if changed {
+                    if let Some(p) = pane {
+                        repaint_header(p);
+                    }
+                    redraw_tree_pill(); // and the bar on the tree's selected row
                 }
                 if wp.0 != 0 {
                     copy_done_back(); // a copy that ended meanwhile: on the status line now

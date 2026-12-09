@@ -299,6 +299,103 @@ pub(crate) unsafe fn reveal_tree_selection() {
     }
 }
 
+// ---------- the selection colour's bar at the left end of the tree's selected row ----------
+
+// The tree's sideways scroll at its last paint: when it moved, the bar (pinned to the tree's left edge)
+// was scrolled away with the rows, so the whole tree is painted once more.
+static TREE_HSCROLL: AtomicI32 = AtomicI32::new(0);
+
+/// Where the bar goes on a tree row: s(2) in from the tree's left edge, s(3) wide, about 45% of the row
+/// high and centred on it. None when it would touch the row's expand arrow or icon (a root row, or a deep
+/// folder scrolled sideways: `label_left` is the name's left edge, `indent` one nesting step) or leave the row.
+pub(crate) fn tree_pill(row: RECT, label_left: i32, indent: i32, dpi: i32) -> Option<RECT> {
+    let s = |v: i32| v * dpi / 96;
+    let h = row.bottom - row.top;
+    if h <= 0 {
+        return None;
+    }
+    let tall = (h * 45 / 100).clamp(1, h);
+    let top = row.top + (h - tall) / 2;
+    let pill = RECT { left: s(2), top, right: s(2) + s(3).max(2), bottom: top + tall };
+    // the icon starts about s(22) before the name, the expand arrow one indent before the icon
+    let clear = label_left - s(22) - indent.max(s(16));
+    let fits = pill.left >= row.left && pill.right <= row.right && pill.right + s(2) <= clear;
+    fits.then_some(pill)
+}
+
+/// The tree's host window (the NSTC around its SysTreeView32), subclassed: the tree's custom draw goes on as
+/// the NSTC does it (only flags added to its answer), and after the selected row is drawn the bar goes on it
+/// in the active pane's focus colour (focus_accent): quieted while another app is in front.
+pub(crate) unsafe extern "system" fn tree_host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    let r = DefSubclassProc(h, msg, wp, lp);
+    if msg != WM_NOTIFY || lp.0 == 0 || (*(lp.0 as *const NMHDR)).code != NM_CUSTOMDRAW || r.0 & CDRF_SKIPDEFAULT as isize != 0 {
+        return r;
+    }
+    let cd = &*(lp.0 as *const NMCUSTOMDRAW);
+    let tv = cd.hdr.hwndFrom;
+    if FindWindowExW(Some(h), None, w!("SysTreeView32"), PCWSTR::null()).ok() != Some(tv) {
+        return r;
+    }
+    let stage = cd.dwDrawStage.0;
+    if stage == CDDS_PREPAINT.0 {
+        let x = GetScrollPos(tv, SB_HORZ);
+        if TREE_HSCROLL.swap(x, Ordering::Relaxed) != x {
+            _ = InvalidateRect(Some(tv), None, false);
+        }
+        return LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize);
+    }
+    if stage == CDDS_ITEMPREPAINT.0 {
+        return LRESULT(r.0 | CDRF_NOTIFYPOSTPAINT as isize);
+    }
+    if stage == CDDS_ITEMPOSTPAINT.0 {
+        draw_tree_pill(cd);
+    }
+    r
+}
+
+unsafe fn draw_tree_pill(cd: &NMCUSTOMDRAW) {
+    let tv = cd.hdr.hwndFrom;
+    let item = cd.dwItemSpec;
+    if item == 0 || SendMessageW(tv, TVM_GETNEXTITEM, Some(WPARAM(TVGN_CARET)), None).0 as usize != item {
+        return;
+    }
+    // the tree paints while it selects or expands, which Grids may ask for with App borrowed: then no bar
+    // this time (the next paint has it) rather than a second borrow
+    let Some((accent, away, dpi, shown)) = APP.with(|a| a.try_borrow().ok().map(|a| (a.s.accent_now(), a.app_away, a.dpi, a.s.tree))) else { return };
+    if !shown {
+        return;
+    }
+    let mut label = RECT::default();
+    *(&mut label as *mut RECT as *mut isize) = item as isize; // TVM_GETITEMRECT takes the item in the RECT
+    if SendMessageW(tv, TVM_GETITEMRECT, Some(WPARAM(1)), Some(LPARAM(&mut label as *mut _ as isize))).0 == 0 {
+        return;
+    }
+    let indent = SendMessageW(tv, TVM_GETINDENT, None, None).0 as i32;
+    let Some(p) = tree_pill(cd.rc, label.left, indent, dpi) else { return };
+    let px = GetPixel(cd.hdc, (p.left + p.right) / 2, (p.top + p.bottom) / 2);
+    let under = if px.0 == 0xFFFF_FFFF { pal().card } else { cref(px.0).0 }; // CLR_INVALID; cref swaps BGR back to RGB
+    // as focus_accent; under high contrast the highlight text, the row itself being in the highlight
+    let c = match hc_colors() {
+        Some(hc) => hc.hl_text,
+        None if away => quiet_accent(accent, pal().card),
+        None => accent,
+    };
+    // a colour lost on the selection band (a pale accent, or the quiet grey on a grey band) takes the text colour
+    let c = if contrast(c, under) < 1.5 { pal().text } else { c };
+    round_fill(cd.hdc, p, (p.right - p.left) / 2, c, under);
+}
+
+// The bar's colour changed (selection colour, theme, another app in front or back): the tree paints again.
+pub(crate) unsafe fn redraw_tree_pill() {
+    let (th, shown) = app(|a| (a.tree_hwnd, a.s.tree && a.tree.is_some()));
+    if !shown || th.0.is_null() {
+        return;
+    }
+    if let Ok(tv) = FindWindowExW(Some(th), None, w!("SysTreeView32"), PCWSTR::null()) {
+        _ = InvalidateRect(Some(tv), None, false);
+    }
+}
+
 // The tree expands down to a new folder asynchronously, so the reveal runs a few times as it settles.
 pub(crate) unsafe fn start_reveal(main: HWND) {
     app(|a| a.reveal_tries = 3);
@@ -315,6 +412,36 @@ mod tests {
         assert!(!tree_sync_due(false, true, false)); // hidden: nothing expanded
         assert!(!tree_sync_due(true, false, false)); // nothing asked (already done, or cancelled)
         assert!(!tree_sync_due(true, true, true)); // a click/key in the tree: its own pick wins
+    }
+
+    #[test]
+    fn tree_pill_stays_in_its_row_and_clear_of_arrow_and_icon() {
+        let row = |top: i32, h: i32| RECT { left: 0, top, right: 300, bottom: top + h };
+        for dpi in [96, 144, 192] {
+            let s = |v: i32| v * dpi / 96;
+            let (indent, h) = (s(19), s(24));
+            // a folder one level down: the bar sits inside the row, centred, left of the expand arrow
+            let r = row(s(48), h);
+            let p = tree_pill(r, 2 * indent + s(20), indent, dpi).expect("level 1");
+            assert!(p.left >= r.left && p.right <= r.right && p.top >= r.top && p.bottom <= r.bottom, "{dpi}");
+            assert_eq!(p.left, s(2));
+            assert!(p.right - p.left >= 2 && p.bottom > p.top);
+            assert!((p.top - r.top - (r.bottom - p.bottom)).abs() <= 1, "centred at {dpi}");
+            assert!(p.right + s(2) <= 2 * indent + s(20) - s(22) - indent, "clear of the arrow at {dpi}");
+            // a root row (Desktop, Quick access): its arrow is at the left end, so no bar
+            assert_eq!(tree_pill(r, indent + s(20), indent, dpi), None, "{dpi}");
+            // a deep folder scrolled sideways: its icon is at the left end, so no bar
+            assert_eq!(tree_pill(r, s(24), indent, dpi), None, "{dpi}");
+            // rows too low for 45% still get a bar inside them; an empty row none
+            for h in 1..6 {
+                let r = row(10, h);
+                let p = tree_pill(r, 200, indent, dpi).expect("low row");
+                assert!(p.top >= r.top && p.bottom <= r.bottom && p.bottom > p.top, "{dpi} {h}");
+            }
+            assert_eq!(tree_pill(row(10, 0), 200, indent, dpi), None);
+            // a tree narrower than the bar
+            assert_eq!(tree_pill(RECT { right: s(3), ..r }, 200, indent, dpi), None);
+        }
     }
 
     #[test]

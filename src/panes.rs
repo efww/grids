@@ -1103,6 +1103,7 @@ pub(crate) unsafe fn paint_accent(c: u32) {
         _ = InvalidateRect(Some(h), None, false); // the active drive's (or cloud folder's, or device's) underline
     }
     status_dirty(); // the note chip and the drive bar
+    redraw_tree_pill(); // the bar on the tree's selected row
 }
 
 // The hosted Explorer list ignores the app-wide dark mode, so its (new, per folder) list view is dyed here.
