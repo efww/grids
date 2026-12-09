@@ -340,10 +340,29 @@ pub(crate) fn hwpx_body(xml: &str) -> String {
             ("hp:p", true) => { if table > 0 { if !cell.is_empty() { cell.push(' '); } } else { out.push('\n'); } },
             ("hp:tab", false) => { if table > 0 { cell.push(' '); } else { out.push('\t'); } },
             ("hp:lineBreak", false) => { if table > 0 { cell.push(' '); } else { out.push('\n'); } },
+            ("hp:nbSpace" | "hp:fwSpace", false) => { if table > 0 { cell.push(' '); } else { out.push(' '); } },
             _ => {}
         }
     }
     out
+}
+
+/// One "| a | b |" table row line of a document body back into its cells.
+/// A row cut short (no closing '|') still loses its leading bar; "\|" inside a cell is a '|'.
+pub(crate) fn table_cells(line: &str) -> Vec<String> {
+    let body = line.strip_prefix("| ").unwrap_or(line).trim_end();
+    let body = body.strip_suffix('|').unwrap_or(body);
+    body.split(" | ").map(|cell| cell.trim().replace("\\|", "|")).collect()
+}
+
+// The open row of an HWP5 table as one "| a | b |" line, cells trimmed like HWPX ones.
+fn hwp5_close_row(out: &mut String, row: &mut Option<(u64, Vec<String>)>) {
+    if let Some((_, cells)) = row.take() {
+        let cells: Vec<String> = cells.iter().map(|c| c.trim().replace('|', "\\|")).collect();
+        out.push_str("| ");
+        out.push_str(&cells.join(" | "));
+        out.push_str(" |\n");
+    }
 }
 
 // HWP5 BodyText records, with cell boundaries indicated by table LIST_HEADER records.
@@ -352,7 +371,8 @@ pub(crate) fn hwp5_body(data: &[u8]) -> String {
     let mut p = 0usize;
     let mut table_level: Option<usize> = None;
     let mut cell_level: Option<usize> = None;
-    let mut row = None;
+    // row address and its cells so far; the last cell is the one being filled
+    let mut row: Option<(u64, Vec<String>)> = None;
     while p + 4 <= data.len() {
         let h = le32(data, p) as u32; p += 4;
         let tag = h & 1023; let level = ((h >> 10) & 1023) as usize;
@@ -360,29 +380,40 @@ pub(crate) fn hwp5_body(data: &[u8]) -> String {
         if len == 0xfff { if p + 4 > data.len() { break; } len = le32(data, p) as usize; p += 4; }
         let Some(end) = p.checked_add(len).filter(|&end| end <= data.len()) else { break };
         let b = &data[p..end]; p = end;
-        if table_level.is_some_and(|l| level < l) && tag != 77 { table_level = None; cell_level = None; row = None; out.push('\n'); }
-        if tag == 77 { table_level = Some(level); cell_level = None; row = None; out.push('\n'); continue; }
+        if table_level.is_some_and(|l| level < l) && tag != 77 { hwp5_close_row(&mut out, &mut row); table_level = None; cell_level = None; out.push('\n'); }
+        if tag == 77 { hwp5_close_row(&mut out, &mut row); table_level = Some(level); cell_level = None; out.push('\n'); continue; }
         if tag == 72 && table_level.is_some_and(|l| level == l) && b.len() >= 12 {
             let r = le16(b, 10);
-            if row != Some(r) { if row.is_some() { out.push_str(" |\n"); } out.push_str("| "); row = Some(r); } else { out.push_str(" | "); }
+            if row.as_ref().map(|x| x.0) != Some(r) { hwp5_close_row(&mut out, &mut row); row = Some((r, Vec::new())); }
+            if let Some((_, cells)) = row.as_mut() { cells.push(String::new()); }
             cell_level = Some(level); continue;
         }
         if tag == 67 {
+            let in_cell = row.is_some() && cell_level.is_some_and(|l| level > l);
+            if !in_cell { hwp5_close_row(&mut out, &mut row); }
             let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0],c[1]])).collect();
             let mut v = Vec::new(); let mut i = 0;
             while i < u.len() {
                 let c = u[i];
                 match c {
-                    9 => { v.push(9); i += 8; },
-                    10 | 13 => { i += 1; },
+                    // tab, line break (Shift+Enter): kept in body text, a space inside a cell
+                    9 => { v.push(if in_cell { 32 } else { 9 }); i += 8; },
+                    10 => { v.push(if in_cell { 32 } else { 10 }); i += 1; },
+                    // non-breaking and fixed-width spaces
+                    30 | 31 => { v.push(32); i += 1; },
                     0..=31 => { i += if matches!(c, 1..=8 | 11 | 12 | 14..=23) { 8 } else { 1 }; },
                     _ => { v.push(c); i += 1; }
                 }
             }
-            out.push_str(&String::from_utf16_lossy(&v));
-            if cell_level.is_some_and(|l| level > l) { out.push(' '); } else { out.push('\n'); }
+            let s = String::from_utf16_lossy(&v);
+            match row.as_mut().and_then(|(_, cells)| cells.last_mut()).filter(|_| in_cell) {
+                Some(cell) => { cell.push_str(&s); cell.push(' '); }
+                None => { out.push_str(&s); out.push('\n'); }
+            }
         }
     }
+    // a table that runs to the end still ends its last row, so the next section starts on its own line
+    hwp5_close_row(&mut out, &mut row);
     out
 }
 
@@ -393,6 +424,151 @@ mod hwp_tests {
         let x = "<hp:p><hp:t>앞</hp:t></hp:p><hp:tbl><hp:tr><hp:tc><hp:p><hp:t>가</hp:t></hp:p></hp:tc><hp:tc><hp:p><hp:t>나</hp:t></hp:p></hp:tc></hp:tr></hp:tbl>";
         let result = super::hwpx_body(x);
         assert!(result.contains("앞") && result.contains("| 가 | 나 |"));
+    }
+
+    use super::{hwp5_body, hwpx_body, table_cells};
+
+    // One HWP5 record: tag | level<<10 | size<<20, with the 0xFFF extended size for long ones.
+    fn rec(tag: u32, level: u32, b: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        if b.len() >= 0xfff {
+            v.extend((tag | level << 10 | 0xfff << 20).to_le_bytes());
+            v.extend((b.len() as u32).to_le_bytes());
+        } else {
+            v.extend((tag | level << 10 | (b.len() as u32) << 20).to_le_bytes());
+        }
+        v.extend(b);
+        v
+    }
+    fn units(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
+    // PARA_TEXT of these UTF-16 units and a paragraph end
+    fn para(level: u32, u: &[u16]) -> Vec<u8> {
+        let b: Vec<u8> = u.iter().chain([13u16].iter()).flat_map(|c| c.to_le_bytes()).collect();
+        rec(67, level, &b)
+    }
+    fn text(level: u32, s: &str) -> Vec<u8> { para(level, &units(s)) }
+    fn table() -> Vec<u8> { rec(77, 2, &[0; 8]) }
+    // a table cell's LIST_HEADER, its row address at offset 10
+    fn cell(row: u16) -> Vec<u8> {
+        let mut b = [0u8; 34];
+        b[10..12].copy_from_slice(&row.to_le_bytes());
+        rec(72, 2, &b)
+    }
+    fn cells_text(c: &[&str]) -> Vec<String> { c.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn hwp5_paragraphs_and_controls() {
+        assert_eq!(hwp5_body(&[text(0, "가나"), text(0, "다")].concat()), "가나\n다\n");
+        // tab (8 units), table control 11 and field 3 (extended, 8 units each)
+        let mut u = units("가");
+        u.extend([9, 0, 0, 0, 0, 0, 0, 9]);
+        u.extend(units("나"));
+        u.extend([11, 0x6c74, 0x2062, 0, 0, 0, 0, 11]);
+        u.extend(units("다"));
+        u.extend([3, 1, 2, 3, 4, 5, 6, 3]);
+        u.extend(units("라"));
+        assert_eq!(hwp5_body(&para(0, &u)), "가\t나다라\n");
+        // line break (10), non-breaking (30) and fixed-width (31) spaces
+        let mut u = units("홍");
+        u.push(31);
+        u.extend(units("길동"));
+        u.push(10);
+        u.extend(units("둘"));
+        u.push(30);
+        u.extend(units("째"));
+        assert_eq!(hwp5_body(&para(0, &u)), "홍 길동\n둘 째\n");
+    }
+
+    #[test]
+    fn hwp5_table_rows_close() {
+        let doc = [
+            text(0, "앞"), rec(71, 1, b" lbt"), table(),
+            cell(0), rec(66, 2, &[0; 22]), text(3, "가"), cell(0), text(3, "나"),
+            cell(1), text(3, "다"), cell(1), text(3, "라"),
+            rec(66, 0, &[0; 22]), text(1, "뒤"),
+        ].concat();
+        let out = hwp5_body(&doc);
+        assert!(out.contains("\n| 가 | 나 |\n| 다 | 라 |\n"), "{out:?}");
+        assert!(out.ends_with("\n뒤\n"), "{out:?}");
+        let rows: Vec<Vec<String>> = out.lines().filter(|l| l.starts_with("| ")).map(table_cells).collect();
+        assert_eq!(rows, vec![cells_text(&["가", "나"]), cells_text(&["다", "라"])]);
+    }
+
+    #[test]
+    fn hwp5_cell_contents() {
+        let mut u = units("하");
+        u.push(10);
+        u.extend(units("나"));
+        u.extend([9, 0, 0, 0, 0, 0, 0, 9]);
+        u.extend(units("둘"));
+        let doc = [
+            table(),
+            cell(0), cell(0), text(3, " 한"), text(3, "a|b"),
+            cell(1), para(3, &u), cell(1),
+        ].concat();
+        let out = hwp5_body(&doc);
+        assert!(out.ends_with("|  | 한 a\\|b |\n| 하 나 둘 |  |\n"), "{out:?}");
+        let rows: Vec<Vec<String>> = out.lines().filter(|l| l.starts_with("| ")).map(table_cells).collect();
+        assert_eq!(rows, vec![cells_text(&["", "한 a|b"]), cells_text(&["하 나 둘", ""])]);
+    }
+
+    #[test]
+    fn hwp5_table_at_end_and_long_record() {
+        // a section that ends inside a table still closes its last row
+        let sec = [table(), cell(0), text(3, "가")].concat();
+        let joined = hwp5_body(&sec) + &hwp5_body(&text(0, "다음"));
+        assert!(joined.ends_with("| 가 |\n다음\n"), "{joined:?}");
+        // records of 4095 bytes or more carry their size in the next 4 bytes
+        let long = "가".repeat(3000);
+        let out = hwp5_body(&[text(0, &long), text(0, "끝")].concat());
+        assert_eq!(out, format!("{long}\n끝\n"));
+    }
+
+    #[test]
+    fn hwp5_truncated_records_stop() {
+        let good = [text(0, "가"), text(0, "나")].concat();
+        assert_eq!(hwp5_body(&good[..good.len() - 1]), "가\n");
+        assert_eq!(hwp5_body(&[&good[..], &[1, 2]].concat()), "가\n나\n");
+        let ext = (67u32 | 0xfff << 20).to_le_bytes();
+        assert_eq!(hwp5_body(&[&good[..], &ext[..], &[9]].concat()), "가\n나\n");
+        // any cut of a table document: no panic, every row line closed
+        let doc = [text(0, "앞"), table(), cell(0), text(3, "가"), cell(0), text(3, "나"), cell(1), text(3, "다"), text(0, "뒤")].concat();
+        for n in 0..=doc.len() {
+            let out = hwp5_body(&doc[..n]);
+            assert!(out.lines().filter(|l| l.starts_with("| ")).all(|l| l.ends_with(" |")), "{n}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn hwp5_nested_table_closes_outer_row() {
+        let doc = [
+            table(), cell(0), text(3, "가"),
+            rec(77, 4, &[0; 8]), rec(72, 4, &[0; 34]), text(5, "안"),
+            cell(0), text(3, "나"), text(0, "뒤"),
+        ].concat();
+        let out = hwp5_body(&doc);
+        assert!(out.contains("| 가 |\n"), "{out:?}");
+        assert!(out.lines().filter(|l| l.starts_with("| ")).all(|l| l.ends_with(" |")), "{out:?}");
+    }
+
+    #[test]
+    fn hwpx_spaces_and_cell_breaks() {
+        let x = "<hp:p><hp:t>홍<hp:nbSpace/>길<hp:fwSpace/>동</hp:t></hp:p><hp:tbl><hp:tr><hp:tc><hp:p><hp:t>가<hp:lineBreak/>나<hp:nbSpace/>다</hp:t></hp:p></hp:tc><hp:tc><hp:p><hp:t>a|b</hp:t></hp:p></hp:tc></hp:tr></hp:tbl>";
+        let out = hwpx_body(x);
+        assert!(out.contains("홍 길 동\n"), "{out:?}");
+        let rows: Vec<Vec<String>> = out.lines().filter(|l| l.starts_with("| ")).map(table_cells).collect();
+        assert_eq!(rows, vec![cells_text(&["가 나 다", "a|b"])]);
+    }
+
+    #[test]
+    fn table_cells_split() {
+        assert_eq!(table_cells("| a | b |"), cells_text(&["a", "b"]));
+        assert_eq!(table_cells("| a | b |  "), cells_text(&["a", "b"]));
+        // cut short: no closing bar, and no stray bar on the first cell
+        assert_eq!(table_cells("| 다 | 라"), cells_text(&["다", "라"]));
+        assert_eq!(table_cells("|  | b |"), cells_text(&["", "b"]));
+        assert_eq!(table_cells("| a |  |"), cells_text(&["a", ""]));
+        assert_eq!(table_cells("| a\\|b | c |"), cells_text(&["a|b", "c"]));
     }
 }
 

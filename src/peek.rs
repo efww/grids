@@ -1176,14 +1176,10 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, fo
     while let Some((no, (t, st))) = source.next() {
         if kind == TextKind::Document && t.starts_with("| ") {
             let mut rows = Vec::new();
-            let parse = |line: &str| -> Vec<String> {
-                line.strip_prefix("| ").unwrap_or(line).strip_suffix('|').unwrap_or(line)
-                    .split(" | ").map(|cell| cell.trim().to_string()).collect()
-            };
-            rows.push(parse(&t));
+            rows.push(table_cells(&t));
             while source.peek().is_some_and(|(_, (line, _))| line.starts_with("| ")) {
                 if let Some((_, (line, _))) = source.next() {
-                    rows.push(parse(&line));
+                    rows.push(table_cells(&line));
                 }
             }
             let mut widths = Vec::<i32>::new();
