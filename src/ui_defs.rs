@@ -461,6 +461,7 @@ F2, Del, Ctrl+C/X/V, F5\tSame as Explorer\n\
 F2\tWhile renaming in a pane: select the name without its extension → the whole name → only the extension, in turn (a folder, or a name whose extension isn't shown, keeps the whole name)\n\
 # Find and preview\n\
 Ctrl+F\tFilter (*.pdf;*.txt or part of a name; folders always show)\n\
+/\tQuick find in the file list: type any part of a name (several words: all of them) and the focus goes to that item, the list as it is; ↓ or F3 / ↑ or Shift+F3 next / previous match (the count shows 3/12), Enter stays there, Esc goes back to where you were\n\
 Alt+↓ in the filter\tFile types: pictures, videos, documents ... (or click the filter's icon)\n\
 Ctrl+Shift+F\tSearch the whole PC with Everything, while it runs (or the orange magnifier): ↑/↓ choose, Enter shows the item in the active pane, Ctrl+Enter opens a folder, Alt+O only under this folder\n\
 Alt+F7\tFind text inside the files of this folder and its subfolders: each file with its line number and the matching line, ↑/↓ choose, Enter shows the file selected in this pane, Esc closes (also Y in the ⇄ menu)\n\
@@ -551,6 +552,7 @@ F2, Del, Ctrl+C/X/V, F5\t탐색기와 동일\n\
 F2\t패널에서 이름 바꾸는 중: 누를 때마다 확장명 뺀 이름 → 이름 전체 → 확장명만 차례로 선택 (폴더나 확장명이 안 보이는 이름은 전체 선택 그대로)\n\
 # 찾기·미리보기\n\
 Ctrl+F\t필터 (*.pdf;*.txt 또는 이름 일부, 폴더는 항상 표시)\n\
+/\t파일 목록에서 빠른 찾기: 이름의 아무 부분이나 치면(낱말 여러 개는 모두 든 것) 목록은 그대로 둔 채 그 항목으로 포커스가 감, ↓ 또는 F3 / ↑ 또는 Shift+F3 다음 / 이전 일치 항목(개수 3/12 표시), Enter는 그 자리에 머물기, Esc는 원래 자리로\n\
 필터 칸에서 Alt+↓\t파일 종류: 사진·동영상·문서 … (필터 칸 아이콘 클릭도 가능)\n\
 Ctrl+Shift+F\tEverything으로 PC 전체 검색, Everything이 실행 중일 때 (주황 돋보기도 가능): ↑/↓ 고르기, Enter는 지금 패널에서 그 항목 보기, Ctrl+Enter는 폴더 열기, Alt+O는 이 폴더 아래에서만\n\
 Alt+F7\t이 폴더와 하위 폴더의 파일 내용에서 글자 찾기: 파일마다 줄 번호와 맞은 줄을 보여 줌, ↑/↓ 고르기, Enter는 이 패널에서 그 파일을 선택해 보여 줌, Esc는 닫기 (⇄ 메뉴의 Y도 같음)\n\

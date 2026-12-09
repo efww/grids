@@ -91,6 +91,7 @@ mod grep;
 mod photos;
 mod dupes;
 mod touch;
+mod quickfind;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -137,6 +138,7 @@ use grep::*;
 use photos::*;
 use dupes::*;
 use touch::*;
+use quickfind::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -370,6 +372,14 @@ fn main() -> Result<()> {
             hInstance: hinst,
             hCursor: arrow,
             lpszClassName: w!("GridsMatch"),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(qf_proc),
+            hInstance: hinst,
+            hCursor: arrow,
+            lpszClassName: w!("GridsFind"),
             ..Default::default()
         });
         RegisterClassW(&WNDCLASSW {
@@ -4376,7 +4386,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 47] = [
+    const SOURCES: [(&str, &str); 48] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -4405,6 +4415,7 @@ mod tests {
         ("peek.rs", include_str!("peek.rs")),
         ("photos.rs", include_str!("photos.rs")),
         ("preview.rs", include_str!("preview.rs")),
+        ("quickfind.rs", include_str!("quickfind.rs")),
         ("rename.rs", include_str!("rename.rs")),
         ("rename_rules.rs", include_str!("rename_rules.rs")),
         ("select_pattern.rs", include_str!("select_pattern.rs")),
@@ -7337,7 +7348,7 @@ mod tests { tr("in", "안") }
     fn route_with(at: &str, cap: &str, tabs: bool, panes: usize, typed_ago: Option<Duration>) -> KeyRoute {
         let (vk, ctrl, shift, alt) = cap_key(cap);
         let (list, in_main, renaming) = (|| at.is_empty(), || true, || at == "rename");
-        key_route(vk, ctrl, shift, alt, &KeyCtx { addr: at == "addr", filt: at == "filter", tabs, panes, typed_ago, list: &list, in_main: &in_main, renaming: &renaming })
+        key_route(vk, ctrl, shift, alt, &KeyCtx { addr: at == "addr", filt: at == "filter", tabs, panes, typed_ago, slash: true, list: &list, in_main: &in_main, renaming: &renaming })
     }
 
     fn route(at: &str, cap: &str) -> KeyRoute {
@@ -7477,10 +7488,17 @@ mod tests { tr("in", "안") }
         assert_eq!((route("addr", "Tab"), route("addr", "Shift+Tab"), route("filter", "Tab"), l("Tab")), (AddrComplete(false), AddrComplete(true), BoxKey, Shell));
         assert_eq!((route("addr", "Ctrl+Tab"), route("addr", "Alt+Tab"), route("rename", "Tab")), (CyclePane(1), BoxKey, Shell));
         let (no, yes) = (|| false, || true);
-        let away = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, list: &no, in_main: &no, renaming: &no };
+        let away = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &no, in_main: &no, renaming: &no };
         assert_eq!(key_route(VK_F11, false, false, false, &away), Shell);
-        let main_only = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, list: &no, in_main: &yes, renaming: &no };
+        let main_only = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &no, in_main: &yes, renaming: &no };
         assert_eq!(key_route(VK_F11, false, false, false, &main_only), FullScreen);
+        // '/': quick find in the list only; the boxes and a rename box type it, Ctrl+/ and Num/ stay as they were
+        assert_eq!((l("/"), route("addr", "/"), route("filter", "/"), route("rename", "/")), (QuickFind, BoxKey, BoxKey, Shell));
+        assert_eq!((l("Ctrl+/"), l("Num/"), l("Shift+/"), l("Alt+/")), (Keys, RestoreSel, Shell, Shell));
+        // a layout where that key is no '/' (German '#'): typing, as before
+        let list = || true;
+        let hash = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: false, list: &list, in_main: &list, renaming: &no };
+        assert_eq!(key_route(VK_OEM_2, false, false, false, &hash), Shell);
     }
 
     // The address bar's Tab: the readings of the text (path, then a command's last word), the names that match
@@ -7716,7 +7734,7 @@ mod tests { tr("in", "안") }
             calls.set(calls.get() + 1);
             true
         };
-        let ctx = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, list: &ask, in_main: &ask, renaming: &ask };
+        let ctx = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &ask, in_main: &ask, renaming: &ask };
         for k in ["Ctrl+Tab", "Ctrl+T", "Alt+←", "Ctrl+L", "Ctrl+Shift+F", "F5", "Ctrl+1", "F1"] {
             let (vk, ctrl, shift, alt) = cap_key(k);
             key_route(vk, ctrl, shift, alt, &ctx);

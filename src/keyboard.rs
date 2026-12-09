@@ -65,7 +65,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
     if let Some(used) = usage_key(m) {
         return used;
     }
-    let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+    // '/' quick find: ↓/↑, F3, Enter, Esc are its own; the rest is typing (no pane shortcut behind it)
+    if let Some(used) = qf_key(m) {
+        return used;
+    }
+    let down =|k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     // the pattern box takes Enter / Esc; everything else is typing, so pane shortcuts stay out of it
     if app(|a| a.matcher.as_ref().is_some_and(|x| x.edit == m.hwnd)) {
@@ -148,7 +152,9 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         String::from_utf16_lossy(&c[..n]).eq_ignore_ascii_case("Edit")
             && view_of::<IShellView>(a).and_then(|v| v.GetWindow().ok()).is_some_and(|v| !v.0.is_null() && IsChild(v, m.hwnd).as_bool())
     };
-    let ctx = KeyCtx { addr, filt, tabs: tabs_on(), panes: app(|x| x.s.panes()), typed_ago, list: &list, in_main: &in_main, renaming: &renaming };
+    // the key Windows calls VK_OEM_2 types '/' on this layout (a German one's is '#': typing, as before)
+    let slash = vk == VK_OEM_2 && MapVirtualKeyW(VK_OEM_2.0 as u32, MAPVK_VK_TO_CHAR) == '/' as u32;
+    let ctx = KeyCtx { addr, filt, tabs: tabs_on(), panes: app(|x| x.s.panes()), typed_ago, slash, list: &list, in_main: &in_main, renaming: &renaming };
     // key_route picks where the key goes; the arms here do it (and say whether it was used)
     match key_route(vk, ctrl, shift, alt, &ctx) {
         KeyRoute::Typing => return !(addr || filt) && shell(),
@@ -416,6 +422,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             app(|x| x.held = Some(vk.0));
             invert_selection(a);
         }
+        // held, it opens once: the '/' still down doesn't type into the box
+        KeyRoute::QuickFind => {
+            app(|x| x.held = Some(vk.0));
+            open_quickfind(a);
+        }
         // held, it restores once (a repeat would go straight back)
         KeyRoute::RestoreSel => {
             app(|x| x.held = Some(vk.0));
@@ -545,6 +556,7 @@ pub(crate) enum KeyRoute {
     MoveMenu,
     Match(bool),
     Invert,
+    QuickFind,
     RestoreSel,
     Diff,
     Lock,
@@ -569,6 +581,7 @@ pub(crate) struct KeyCtx<'a> {
     pub(crate) tabs: bool,
     pub(crate) panes: usize,
     pub(crate) typed_ago: Option<Duration>,
+    pub(crate) slash: bool, // VK_OEM_2 types '/' on the keyboard layout in use
     pub(crate) list: &'a dyn Fn() -> bool,
     pub(crate) in_main: &'a dyn Fn() -> bool,
     pub(crate) renaming: &'a dyn Fn() -> bool,
@@ -689,6 +702,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         },
         // Num/: the selection lost last in this folder back, as in Total Commander (Ctrl+Num/ stays the view's)
         VK_DIVIDE if !ctrl && !alt && list() => RestoreSel,
+        // '/': go to an item by any part of its name, the list as it is (Firefox's and vim's find; no file name has a '/',
+        // so Explorer's type-to-find never wanted it)
+        VK_OEM_2 if !ctrl && !shift && !alt && c.slash && list() => QuickFind,
         // Shift+F2: select the files that differ from another pane's (Total Commander's Compare Directories); only
         // in the list, so a rename box's Shift+F2 stays its own
         VK_F2 if shift && !ctrl && !alt && list() => Diff,

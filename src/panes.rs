@@ -1390,7 +1390,7 @@ pub(crate) unsafe fn retheme() {
 // set again for the new theme or contrast; the tour's speech bubble keeps its own shape.
 pub(crate) unsafe fn redraw_popups() {
     let popups = app(|a| [a.fav_popup, a.load, a.grid, a.keys_popup, a.peek, a.matcher.as_ref().map_or(HWND::default(), |m| m.h)]);
-    let others = [ev_hwnd(), usage_hwnd(), switcher_hwnd(), grep_hwnd()];
+    let others = [ev_hwnd(), usage_hwnd(), switcher_hwnd(), grep_hwnd(), quickfind_hwnd()];
     for h in popups.into_iter().chain(others).filter(|h| IsWindow(Some(*h)).as_bool()) {
         popup_chrome(h);
         _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -1996,6 +1996,7 @@ pub(crate) unsafe fn swap_panes(i: usize, j: usize) {
         si.store(j, Ordering::SeqCst);
         sj.store(i, Ordering::SeqCst);
     }
+    qf_gone(None); // the quick find box closes rather than follow its pane
     app(|a| {
         a.panes.swap(i, j);
         swap_in(&mut a.s, a.base.as_mut(), i, j);
@@ -2179,6 +2180,7 @@ unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Op
     for (j, &k) in perm.iter().enumerate() {
         SEL_REV[j].store(revs[k], Ordering::Relaxed);
     }
+    qf_gone(None); // the quick find box closes rather than follow its pane
     let gone = app(|a| {
         let (old_h, old_active) = (a.s.heights.clone(), a.s.active);
         let mut taken: Vec<Option<Pane>> = a.panes.iter_mut().map(Option::take).collect();

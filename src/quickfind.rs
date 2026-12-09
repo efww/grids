@@ -1,0 +1,430 @@
+use crate::*;
+use windows::Win32::UI::Controls::EM_SETCUEBANNER;
+
+// ---------- / quick find: the cursor goes to an item by any part of its name, the list stays as it is ----------
+// Directory Opus' find-as-you-type, Firefox's '/', vim's and less' '/' with n / N, VS Code's file tree find. Explorer's
+// own type-to-find only matches a name's start, within a second of the last key; the Ctrl+F filter hides the rest and
+// Num+ selects every match. This box only moves the focus: ↓ / F3 the next match, ↑ / Shift+F3 the one before (both
+// wrap), Enter stays there, Esc goes back to the focus and selection it had. Names are read once on opening.
+
+const QF_MAX: usize = SEND_MAX as usize; // items looked in, as bulk_select's limit
+
+/// What the find box looks in, lower case: the name as shown, and the parsing name too when it says more (an extension
+/// hidden by Windows' setting). A virtual item's parsing name (a GUID) never takes part.
+pub(crate) fn qf_hay(disp: &str, parse: &str) -> String {
+    let extra = !parse.is_empty() && !parse.starts_with("::") && !parse.starts_with('{') && parse != disp;
+    if extra { format!("{disp}\n{parse}") } else { disp.to_string() }.to_lowercase()
+}
+
+/// The match of `query` (every word, any case, anywhere in the name) from item `from` in `hay`: dir 0 at `from` or
+/// after, 1 after it, -1 before it; past an end it wraps. (item, which match counting from 1, how many match)
+pub(crate) fn quick_find(hay: &[String], query: &str, from: usize, dir: i32) -> Option<(usize, usize, usize)> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return None;
+    }
+    let hits: Vec<usize> = (0..hay.len()).filter(|&k| words.iter().all(|w| hay[k].contains(w.as_str()))).collect();
+    if hits.is_empty() {
+        return None;
+    }
+    let p = match dir {
+        0 => hits.iter().position(|&k| k >= from).unwrap_or(0),
+        d if d > 0 => hits.iter().position(|&k| k > from).unwrap_or(0),
+        _ => hits.iter().rposition(|&k| k < from).unwrap_or(hits.len() - 1),
+    };
+    Some((hits[p], p + 1, hits.len()))
+}
+
+/// The count at the box's right: "3/12", "No match", nothing before a word is typed; over 10,000 items it says only
+/// the first ones are looked in.
+pub(crate) fn qf_count(found: Option<(usize, usize, usize)>, typed: bool, capped: bool, ko: bool) -> String {
+    let cap = match (capped, ko) {
+        (false, _) => "",
+        (true, false) => " · first 10,000",
+        (true, true) => " · 앞 1만 개",
+    };
+    match found {
+        Some((_, k, n)) => format!("{k}/{n}{cap}"),
+        None if typed => format!("{}{cap}", if ko { "없음" } else { "No match" }),
+        None => String::new(),
+    }
+}
+
+pub(crate) struct QfGeo {
+    pub(crate) h: i32,
+    pub(crate) label: RECT,
+    pub(crate) field: RECT,
+    pub(crate) edit: RECT,
+    pub(crate) info: RECT,
+}
+
+// `w` wide: the label, a field of 180 DIP at most (90 at least), then the count and the name found.
+pub(crate) fn qf_geo(label_w: i32, fh: i32, dpi: i32, w: i32) -> QfGeo {
+    let s = |v: i32| v * dpi / 96;
+    let h = s(32).max(fh + s(14));
+    let label = RECT { left: s(12), top: 0, right: s(12) + label_w, bottom: h };
+    let fl = label.right + s(10);
+    let fw = s(180).min(w - fl - s(90)).max(s(90));
+    let field = RECT { left: fl, top: s(5), right: fl + fw, bottom: h - s(5) };
+    let top = (h - fh) / 2;
+    let edit = RECT { left: field.left + s(8), top, right: field.right - s(8), bottom: top + fh };
+    let info = RECT { left: field.right + s(10), top: 0, right: w - s(10), bottom: h };
+    QfGeo { h, label, field, edit, info }
+}
+
+#[derive(Default)]
+struct Qf {
+    h: HWND,
+    edit: HWND,
+    w: i32,
+    pane: usize,
+    path: String,
+    count: usize,       // the view's ItemCount when the names were read
+    hay: Vec<String>,   // qf_hay of each item read (the first QF_MAX)
+    disp: Vec<String>,  // its name as shown
+    parse: Vec<String>, // its parsing name: the same item after the view changed
+    start: usize,       // the item focused on opening: the first search starts there
+    cur: Option<usize>, // the item found now
+    found: Option<(usize, usize, usize)>,
+    moved: bool,             // the focus / selection was changed: Esc puts it back
+    sel: Vec<String>,        // parsing names selected on opening
+    focus: Option<String>,   // and the one focused
+    said: String,            // the last result read out
+}
+
+thread_local! {
+    static QF: RefCell<Qf> = RefCell::new(Qf::default());
+}
+
+fn qf<R>(f: impl FnOnce(&mut Qf) -> R) -> R {
+    QF.with(|s| f(&mut s.borrow_mut()))
+}
+
+pub(crate) fn quickfind_hwnd() -> HWND {
+    qf(|s| s.h)
+}
+
+fn label() -> &'static str {
+    tr("Find", "찾기")
+}
+
+// (count, as shown, parsing names) of the view's first QF_MAX items
+unsafe fn read_names(fv: &IFolderView2) -> (usize, Vec<String>, Vec<String>) {
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0) as usize;
+    let (mut disp, mut parse) = (Vec::new(), Vec::new());
+    for k in 0..n.min(QF_MAX) {
+        let it = fv.GetItem::<IShellItem>(k as i32).ok();
+        let name = |kind| it.as_ref().and_then(|it| it.GetDisplayName(kind).ok()).map(|p| pwstr(p)).unwrap_or_default();
+        disp.push(name(SIGDN_NORMALDISPLAY));
+        parse.push(name(SIGDN_PARENTRELATIVEPARSING));
+    }
+    (n, disp, parse)
+}
+
+// The names read again (an item made or deleted meanwhile: the view updates itself); the item found stays found.
+unsafe fn reread(fv: &IFolderView2) {
+    let (n, disp, parse) = read_names(fv);
+    qf(|s| {
+        let was = s.cur.and_then(|k| s.parse.get(k).cloned());
+        s.cur = was.and_then(|p| parse.iter().position(|x| *x == p));
+        s.start = s.start.min(parse.len().saturating_sub(1));
+        s.hay = disp.iter().zip(&parse).map(|(d, p)| qf_hay(d, p)).collect();
+        (s.count, s.disp, s.parse) = (n, disp, parse);
+    });
+}
+
+// The names still those read: the same count, item k the same one.
+unsafe fn fresh(fv: &IFolderView2, k: Option<usize>) -> bool {
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(-1);
+    if n < 0 || qf(|s| s.count) != n as usize {
+        return false;
+    }
+    let Some(k) = k else { return true };
+    let now = fv.GetItem::<IShellItem>(k as i32).ok().and_then(|it| it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()).map(|p| pwstr(p));
+    now.is_some() && qf(|s| s.parse.get(k).cloned()) == now
+}
+
+// The pane's view while it still shows the folder the box opened on.
+unsafe fn qf_view() -> Option<IFolderView2> {
+    let (i, path) = qf(|s| (s.pane, s.path.clone()));
+    view_of::<IFolderView2>(i).filter(|_| app(|a| i < a.s.panes() && a.s.paths[i] == path))
+}
+
+// '/' in pane i's file list: the box opens over the bottom-left of the list, kept inside the work area.
+pub(crate) unsafe fn open_quickfind(i: usize) {
+    let open = qf(|s| s.edit);
+    if !open.0.is_null() {
+        _ = SetFocus(Some(open));
+        return;
+    }
+    let (main, font, fh, dpi, path) = app(|a| (a.main, a.font, a.fh, a.dpi, a.s.paths[i].clone()));
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let (n, disp, parse) = read_names(&fv);
+    let start = fv.GetFocusedItem().ok().filter(|&k| k >= 0).map_or(0, |k| k as usize).min(parse.len().saturating_sub(1));
+    let focus = fv.GetFocusedItem().ok().filter(|&k| k >= 0).and_then(|k| fv.GetItem::<IShellItem>(k).ok()).and_then(|it| it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()).map(|p| pwstr(p));
+    let mut sel = Vec::new();
+    if let Ok(arr) = fv.Items::<IShellItemArray>(SVGIO_SELECTION) {
+        for k in 0..arr.GetCount().unwrap_or(0).min(QF_MAX as u32) {
+            if let Some(p) = arr.GetItemAt(k).ok().and_then(|it| it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()) {
+                sel.push(pwstr(p));
+            }
+        }
+    }
+    let s = |v: i32| v * dpi / 96;
+    let mut rc = RECT::default();
+    // a DirectUIHWND list: view_list finds nothing, so the shell view's window, in the same place
+    let list = view_list(&fv);
+    let list = if list.0.is_null() { fv.cast::<IShellView>().and_then(|v| v.GetWindow()).unwrap_or_default() } else { list };
+    _ = GetWindowRect(list, &mut rc);
+    let w = s(460).min(rc.right - rc.left).max(s(300));
+    let dc = GetDC(None);
+    let old = SelectObject(dc, font.into());
+    let mut sz = SIZE::default();
+    _ = GetTextExtentPoint32W(dc, &label().encode_utf16().collect::<Vec<_>>(), &mut sz);
+    SelectObject(dc, old);
+    ReleaseDC(None, dc);
+    let g = qf_geo(sz.cx, fh, dpi, w);
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    _ = GetMonitorInfoW(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST), &mut mi);
+    let at = fit(RECT { left: rc.left, top: rc.bottom - g.h, right: rc.left + w, bottom: rc.bottom }, mi.rcWork);
+    let style = WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN;
+    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsFind"), w!(""), style, at.left, at.top, w, g.h, Some(main), None, None, None) else {
+        return;
+    };
+    popup_chrome(h);
+    let hay = disp.iter().zip(&parse).map(|(d, p)| qf_hay(d, p)).collect();
+    qf(|x| *x = Qf { h, w, pane: i, path, count: n, hay, disp, parse, start, sel, focus, ..Qf::default() });
+    let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), 1, font);
+    _ = MoveWindow(edit, g.edit.left, g.edit.top, g.edit.right - g.edit.left, g.edit.bottom - g.edit.top, false);
+    let cue = HSTRING::from(tr("Part of a name", "이름 일부"));
+    SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+    // taken off in WM_DESTROY, however the box goes
+    a11y_name(edit, Some(&if KO.load(Ordering::Relaxed) { format!("패널 {} 빠른 찾기", i + 1) } else { format!("Pane {} quick find", i + 1) }));
+    a11y_desc(edit, Some(tr("↓ or F3 next match · ↑ or Shift+F3 previous · Enter stay there · Esc go back", "↓ 또는 F3 다음 일치 · ↑ 또는 Shift+F3 이전 · Enter 그 자리에 · Esc 되돌리기")));
+    qf(|x| x.edit = edit);
+    _ = SetFocus(Some(edit));
+}
+
+// Typing (dir 0, from the item found, else the one focused on opening), ↓ / F3 (1), ↑ / Shift+F3 (-1): the match is
+// focused and selected alone, shown, and read out. Names gone stale are read again first; the folder left: it closes.
+unsafe fn qf_run(dir: i32) {
+    let (h, edit) = qf(|s| (s.h, s.edit));
+    if h.0.is_null() {
+        return;
+    }
+    let Some(fv) = qf_view() else { return qf_close(false) };
+    let q = text_of(edit);
+    let find = || qf(|s| quick_find(&s.hay, &q, s.cur.unwrap_or(s.start), dir));
+    let mut found = find();
+    if !fresh(&fv, found.map(|f| f.0)) {
+        reread(&fv);
+        found = find();
+    }
+    qf(|s| s.found = found);
+    if let Some((k, _, _)) = found {
+        let flags = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0;
+        if fv.SelectItem(k as i32, flags as u32).is_ok() {
+            qf(|s| (s.cur, s.moved) = (Some(k), true));
+        }
+    } else if dir != 0 && !q.trim().is_empty() {
+        _ = MessageBeep(MB_ICONWARNING);
+    }
+    _ = InvalidateRect(Some(h), None, false);
+    let ko = KO.load(Ordering::Relaxed);
+    let line = qf(|s| {
+        let count = qf_count(found, !q.trim().is_empty(), s.count > QF_MAX, ko);
+        match found.and_then(|f| s.disp.get(f.0)) {
+            Some(name) => format!("{count} · {name}"),
+            None => count,
+        }
+    });
+    // each new result once (a step to the only match again is read again: dir != 0)
+    if !line.is_empty() && (dir != 0 || qf(|s| s.said != line)) {
+        qf(|s| s.said = line.clone());
+        say_only(&line);
+    }
+}
+
+// The focus and selection the list had on opening, by name (the items may have moved meanwhile).
+unsafe fn qf_restore() {
+    if !qf(|s| s.moved) {
+        return;
+    }
+    let Some(fv) = qf_view() else { return };
+    // always read again: the same count can hide items renamed or reordered, and stale indexes select the wrong ones
+    reread(&fv);
+    let (ks, focus) = qf(|s| {
+        let at: std::collections::HashMap<&str, usize> = s.parse.iter().enumerate().map(|(k, p)| (p.as_str(), k)).collect();
+        let mut ks: Vec<usize> = s.sel.iter().filter_map(|p| at.get(p.as_str()).copied()).collect();
+        ks.sort_unstable();
+        (ks, s.focus.as_ref().and_then(|p| at.get(p.as_str()).copied()))
+    });
+    let Some(first) = focus.or(ks.first().copied()).or(qf(|s| s.cur)) else { return };
+    let mine = if ks.binary_search(&first).is_ok() { SVSI_SELECT.0 } else { 0 };
+    _ = fv.SetRedraw(false);
+    _ = fv.SelectItem(first as i32, (mine | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32);
+    for &k in ks.iter().filter(|&&k| k != first) {
+        _ = fv.SelectItem(k as i32, SVSI_SELECT.0 as u32);
+    }
+    _ = fv.SetRedraw(true);
+}
+
+// Enter (back: false) and Esc (back: true, the old focus and selection put back) go to the list; the box taken away
+// by anything else (a click elsewhere, the folder left) closes quietly with no focus change.
+pub(crate) unsafe fn qf_close(back: bool) {
+    let (h, i) = qf(|s| (s.h, s.pane));
+    if h.0.is_null() {
+        return;
+    }
+    if back {
+        qf_restore();
+    }
+    _ = DestroyWindow(h);
+    if app(|a| i < a.s.panes()) {
+        focus_view(i);
+    }
+}
+
+// Pane i went to another folder, or panes changed places: the names read are another folder's. Posted: may be
+// called from inside app().
+pub(crate) unsafe fn qf_gone(i: Option<usize>) {
+    let (h, pane) = qf(|s| (s.h, s.pane));
+    if !h.0.is_null() && i.map_or(true, |i| i == pane) {
+        _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Keys in the box: ↓ / F3, ↑ / Shift+F3, Enter, Esc (Tab does nothing); the rest is typing, no pane shortcut acts
+/// behind it. None: not the box's key, key() goes on.
+pub(crate) unsafe fn qf_key(m: &MSG) -> Option<bool> {
+    let (h, edit) = qf(|s| (s.h, s.edit));
+    if h.0.is_null() || !(m.hwnd == edit || m.hwnd == h) {
+        return None;
+    }
+    let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    match VIRTUAL_KEY(m.wParam.0 as u16) {
+        VK_ESCAPE => qf_close(true),
+        // its repeats must not open the item found
+        VK_RETURN if !alt => {
+            app(|a| a.held = Some(VK_RETURN.0));
+            qf_close(false);
+        }
+        VK_DOWN if !ctrl && !alt => qf_run(1),
+        VK_UP if !ctrl && !alt => qf_run(-1),
+        VK_F3 if !ctrl && !alt => qf_run(if shift { -1 } else { 1 }),
+        VK_TAB => {}
+        _ => return Some(false),
+    }
+    Some(true)
+}
+
+unsafe fn qf_paint(h: HWND) {
+    let (font, fh, dpi) = app(|a| (a.font, a.fh, a.dpi));
+    let typed = !text_of(qf(|s| s.edit)).trim().is_empty();
+    let (w, found, capped, name) = qf(|s| (s.w, s.found, s.count > QF_MAX, s.found.and_then(|f| s.disp.get(f.0).cloned()).unwrap_or_default()));
+    let ko = KO.load(Ordering::Relaxed);
+    let count = qf_count(found, typed, capped, ko);
+    buffered(h, |dc, rc| {
+        let mut sz = SIZE::default();
+        let old = SelectObject(dc, font.into());
+        _ = GetTextExtentPoint32W(dc, &label().encode_utf16().collect::<Vec<_>>(), &mut sz);
+        let g = qf_geo(sz.cx, fh, dpi, w);
+        _ = GetTextExtentPoint32W(dc, &count.encode_utf16().collect::<Vec<_>>(), &mut sz);
+        SelectObject(dc, old);
+        fill(dc, rc, pal().card);
+        frame(dc, rc, 1, pal().line);
+        text(dc, g.label, label(), font, pal().sub, DT_LEFT);
+        fill(dc, g.field, pal().pill);
+        let ink = if found.is_none() && typed { pal().warn } else { pal().text };
+        text(dc, g.info, &count, font, ink, DT_LEFT);
+        // the name found beside its count: the list's selection is drawn faint while the box has the focus
+        let s = |v: i32| v * dpi / 96;
+        let rest = RECT { left: g.info.left + sz.cx + s(8), ..g.info };
+        if !name.is_empty() && rest.left + s(24) < rest.right {
+            text(dc, rest, &name, font, pal().sub, DT_LEFT);
+        }
+    });
+}
+
+pub(crate) extern "system" fn qf_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => qf_paint(h),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_CTLCOLOREDIT => return edit_colors(wp),
+            WM_COMMAND if (wp.0 >> 16 & 0xffff) as u32 == EN_CHANGE => qf_run(0),
+            WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
+            WM_DESTROY => {
+                // the box's name comes off out of the state borrow (the reader may call back in)
+                let edit = qf(|s| s.edit);
+                if !edit.0.is_null() {
+                    a11y_clear(edit);
+                }
+                qf(|s| *s = Qf::default());
+            }
+            _ => return DefWindowProcW(h, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hay(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| qf_hay(n, n)).collect()
+    }
+
+    #[test]
+    fn quick_find_matches() {
+        let h = hay(&["IMG_2024_0815_여권.jpg", "2023_결산_최종.xlsx", "Notes.txt", "여권 사본.pdf", "Report FINAL.docx"]);
+        // part of a name, anywhere in it; any case; Korean as typed
+        assert_eq!(quick_find(&h, "여권", 0, 0), Some((0, 1, 2)));
+        assert_eq!(quick_find(&h, "최종", 0, 0), Some((1, 1, 1)));
+        assert_eq!(quick_find(&h, "final", 0, 0), Some((4, 1, 1)));
+        assert_eq!(quick_find(&h, "NOTES", 0, 0), Some((2, 1, 1)));
+        // every word typed, in any order
+        assert_eq!(quick_find(&h, "사본 여권", 0, 0), Some((3, 1, 1)));
+        assert_eq!(quick_find(&h, "여권 xlsx", 0, 0), None);
+        // from the focused item on (itself included), wrapping past the end
+        assert_eq!(quick_find(&h, "여권", 3, 0), Some((3, 2, 2)));
+        assert_eq!(quick_find(&h, "여권", 4, 0), Some((0, 1, 2)));
+        // next / previous, wrapping both ways; one match steps to itself
+        assert_eq!(quick_find(&h, "여권", 0, 1), Some((3, 2, 2)));
+        assert_eq!(quick_find(&h, "여권", 3, 1), Some((0, 1, 2)));
+        assert_eq!(quick_find(&h, "여권", 3, -1), Some((0, 1, 2)));
+        assert_eq!(quick_find(&h, "여권", 0, -1), Some((3, 2, 2)));
+        assert_eq!(quick_find(&h, "최종", 1, 1), Some((1, 1, 1)));
+        // nothing typed or only blanks: no search; no match: None
+        assert_eq!(quick_find(&h, "", 0, 0), None);
+        assert_eq!(quick_find(&h, "   ", 0, 1), None);
+        assert_eq!(quick_find(&h, "zzz", 0, 0), None);
+        assert_eq!(quick_find(&[], "a", 0, 0), None);
+    }
+
+    #[test]
+    fn quick_find_hidden_extensions() {
+        // extensions hidden: the parsing name still finds "pdf"; a GUID parsing name never matches
+        let h = [qf_hay("Contract", "Contract.pdf"), qf_hay("This PC", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), qf_hay("Recycle", "{645FF040}")];
+        assert_eq!(quick_find(&h, "pdf", 0, 0), Some((0, 1, 1)));
+        assert_eq!(quick_find(&h, "contract", 0, 0), Some((0, 1, 1)));
+        assert_eq!(quick_find(&h, "20d0", 0, 0), None);
+        assert_eq!(quick_find(&h, "645", 0, 0), None);
+        assert_eq!(qf_hay("a.txt", "a.txt"), "a.txt");
+    }
+
+    #[test]
+    fn quick_find_count() {
+        assert_eq!(qf_count(Some((7, 3, 12)), true, false, false), "3/12");
+        assert_eq!(qf_count(None, true, false, false), "No match");
+        assert_eq!(qf_count(None, true, false, true), "없음");
+        assert_eq!(qf_count(None, false, false, true), "");
+        assert_eq!(qf_count(Some((0, 1, 2)), true, true, false), "1/2 · first 10,000");
+        assert_eq!(qf_count(Some((0, 1, 2)), true, true, true), "1/2 · 앞 1만 개");
+        // the field keeps 90 DIP and the count room in a narrow pane; never wider than the box
+        let g = qf_geo(40, 16, 96, 300);
+        assert!(g.field.right - g.field.left >= 90 && g.info.right <= 300 && g.info.left > g.field.right);
+    }
+}

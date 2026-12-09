@@ -2701,6 +2701,10 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     if let Some(main) = pass_on {
         _ = PostMessageW(Some(main), WM_LOCK_GO, WPARAM(i), LPARAM(0));
     }
+    // the quick find box read this pane's old folder: it closes
+    if moved {
+        qf_gone(Some(i));
+    }
     let Some((h, eb, view, cols, ticket)) = res else {
         return;
     };
