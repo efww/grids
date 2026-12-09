@@ -539,6 +539,367 @@ pub(crate) unsafe fn restore_selection(i: usize) {
     set_note(restore_note(KO.load(Ordering::Relaxed), hits.len(), want.len()));
 }
 
+// ---------- ⇄ menu V: the items a copied list names (Total Commander's "Load selection from clipboard",
+// XYplorer's Select Items): a client's photo numbers from a mail, a column of names from Excel, files Ctrl+C'd elsewhere ----------
+
+pub(crate) const ID_CLIPSEL: usize = 1162; // ⇄ menu (1161 is ID_GREP)
+pub(crate) const LIST_MAX: usize = 10_000; // names taken from one list
+
+// The last run of digits, leading zeros off ("0" for all zeros): IMG_01234 → "1234". None: no digit.
+fn last_digits(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let end = b.iter().rposition(u8::is_ascii_digit)? + 1;
+    let start = b[..end].iter().rposition(|c| !c.is_ascii_digit()).map_or(0, |k| k + 1);
+    let d = s[start..end].trim_start_matches('0');
+    Some(if d.is_empty() { "0" } else { d })
+}
+
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// A view's items looked up by name, built once (no list × folder loop): lower-case name, name without its
+/// extension (files only) and that name's last number, each to the items it stands for.
+pub(crate) struct ListIndex {
+    exact: std::collections::HashMap<String, Vec<usize>>,
+    stem: std::collections::HashMap<String, Vec<usize>>,
+    num: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl ListIndex {
+    // items: (parsing name, is a folder), in view order
+    pub(crate) fn new<'a>(items: impl IntoIterator<Item = (&'a str, bool)>) -> Self {
+        let mut x = ListIndex { exact: Default::default(), stem: Default::default(), num: Default::default() };
+        for (k, (name, folder)) in items.into_iter().enumerate() {
+            let low = name.to_lowercase();
+            // a folder's dot isn't an extension: "2026.backup" keeps its whole name
+            let stem = match low.rfind('.') {
+                Some(d) if d > 0 && !folder => low[..d].to_string(),
+                _ => low.clone(),
+            };
+            if let Some(n) = last_digits(&stem) {
+                x.num.entry(n.to_string()).or_default().push(k);
+            }
+            if stem != low {
+                x.stem.entry(stem).or_default().push(k);
+            }
+            x.exact.entry(low).or_default().push(k);
+        }
+        x
+    }
+
+    // The first way that finds anything, and no further: the whole name, then without its extension (IMG_1234 →
+    // .JPG and .CR3), then a bare number against each name's last number (1234 → DSC01234.jpg). A word cut out of a
+    // sentence (`word`) is only taken without its extension when it has a digit: "Report" in a mail picks no file.
+    pub(crate) fn find(&self, t: &str, word: bool) -> Option<&[usize]> {
+        let k = t.to_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        if let Some(v) = self.exact.get(&k) {
+            return Some(v);
+        }
+        if !word || k.bytes().any(|c| c.is_ascii_digit()) {
+            if let Some(v) = self.stem.get(&k) {
+                return Some(v);
+            }
+        }
+        // compared as text, leading zeros off: a 30-digit number never overflows
+        if all_digits(&k) {
+            return last_digits(&k).and_then(|d| self.num.get(d)).map(|v| &v[..]);
+        }
+        None
+    }
+}
+
+// A name as listed: blanks and quotes off; a path gives its last part (only with a '\' or a file name after the '/':
+// "12/15" in a mail stays a date).
+fn list_name(t: &str) -> &str {
+    let t = t.trim().trim_matches(['"', '\'', '“', '”', '‘', '’']).trim();
+    let last = t.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(t);
+    if t.contains('\\') || (t.contains('/') && last.contains('.')) {
+        last.trim()
+    } else {
+        t
+    }
+}
+
+// Where a path starts: "X:\", "X:/" or a share's "\\".
+fn path_starts(t: &str) -> usize {
+    let drives = t.as_bytes().windows(3).filter(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && matches!(w[2], b'\\' | b'/')).count();
+    drives + t.matches(r"\\").count()
+}
+
+// A line of several paths ("C:\x\a.jpg; C:\x\b.jpg", "\"C:\x\a.jpg\" \"C:\x\b.jpg\""): taken whole, only its last
+// name would be kept and the others lost, so it goes piece by piece.
+fn many_paths(line: &str) -> bool {
+    let t = line.trim().trim_matches(['"', '\'', '“', '”', '‘', '’']).trim();
+    if list_name(line) == t {
+        return false; // no folders cut off
+    }
+    let cut = t.trim_end_matches(['\\', '/']).rfind(['\\', '/']).unwrap_or(0);
+    t[..cut].contains([',', ';', '\t']) || path_starts(t) >= 2
+}
+
+// One word on its own line: "Alpha", "1234" (not "Summer party", nor "a, b")
+fn one_word(line: &str) -> bool {
+    let t = list_name(line);
+    !t.is_empty() && !t.contains(char::is_whitespace) && !t.contains([',', ';'])
+}
+
+// Punctuation around a word in a sentence: "(1234)", "#1250,", "1302."
+fn bare(t: &str) -> &str {
+    t.trim_start_matches(['(', '[', '{', '<', '#']).trim_end_matches(['.', ',', ':', ';', ')', ']', '}', '>', '!', '?'])
+}
+
+// Ends in an extension: "IMG_1.jpg", "notes.txt" (not "e.g." once its last '.' is off, nor "v1.0 final").
+fn has_ext(t: &str) -> bool {
+    t.rfind('.').is_some_and(|d| d > 0 && (2..=11).contains(&(t.len() - d)) && t[d + 1..].chars().all(char::is_alphanumeric))
+}
+
+// Looks like a listed name rather than a word around the list: a digit, or an extension.
+fn name_like(t: &str) -> bool {
+    t.bytes().any(|c| c.is_ascii_digit()) || has_ext(t)
+}
+
+/// What a list picked in a view: item indexes (ascending), the names in the list (each once, any case) and those
+/// of them not found, in list order.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ListPick {
+    pub(crate) hits: Vec<usize>,
+    pub(crate) want: usize,
+    pub(crate) missing: Vec<String>,
+}
+
+struct Tally<'a> {
+    idx: &'a ListIndex,
+    hits: Vec<usize>,
+    found: std::collections::HashSet<String>,
+    missing: Vec<String>,
+    lost: std::collections::HashSet<String>,
+}
+
+impl Tally<'_> {
+    fn full(&self) -> bool {
+        self.found.len() + self.missing.len() >= LIST_MAX
+    }
+
+    // true: `t` found something (as it is, else without the punctuation around it)
+    fn take(&mut self, t: &str, word: bool) -> bool {
+        let t = list_name(t);
+        let b = bare(t);
+        let got = self.idx.find(t, word).or_else(|| if b != t { self.idx.find(b, word) } else { None });
+        let Some(v) = got else { return false };
+        self.hits.extend_from_slice(v);
+        // counted as miss() would name it, so "1302." and "1302" are one name
+        self.found.insert(if b.is_empty() { t } else { b }.to_lowercase());
+        true
+    }
+
+    fn miss(&mut self, t: &str, any: bool) {
+        let t = bare(list_name(t)).trim();
+        if !t.is_empty() && (any || name_like(t)) && self.lost.insert(t.to_lowercase()) {
+            self.missing.push(t.to_string());
+        }
+    }
+
+    fn done(mut self) -> ListPick {
+        self.hits.sort_unstable();
+        self.hits.dedup();
+        let found = &self.found;
+        self.missing.retain(|m| !found.contains(&m.to_lowercase()));
+        ListPick { want: found.len() + self.missing.len(), hits: self.hits, missing: self.missing }
+    }
+}
+
+fn tally(idx: &ListIndex) -> Tally<'_> {
+    Tally { idx, hits: Vec::new(), found: Default::default(), missing: Vec::new(), lost: Default::default() }
+}
+
+// Copied files: each name as it is, every one counted.
+pub(crate) fn files_pick(names: &[String], idx: &ListIndex) -> ListPick {
+    let mut t = tally(idx);
+    for n in names.iter().take(LIST_MAX) {
+        let k = n.to_lowercase();
+        match idx.exact.get(&k) {
+            Some(v) => {
+                t.hits.extend_from_slice(v);
+                t.found.insert(k);
+            }
+            None => t.miss(n, true),
+        }
+    }
+    t.done()
+}
+
+// Copied text, line by line: the whole line first (a name with commas or spaces in it; not a line of several
+// paths), else its pieces between ',' ';' and tabs, else a piece's words. A word left over is counted missing only
+// when it looks like a name (a digit or an extension), so the words of a mail around the list don't; a piece where
+// no word was found and that ends in a file name counts once, as a whole. A line where nothing was found counts
+// once, whole, when the list matched a plain name (no digit, no extension: "Alpha") as a whole line, or, when
+// nothing at all was found, when it is one word: a list of folder names is still a list.
+pub(crate) fn list_pick(text: &str, idx: &ListIndex) -> ListPick {
+    let mut t = tally(idx);
+    let mut plain = false; // a whole line found that doesn't look like a name
+    let mut hit = false;
+    // lines in list order: (the line if nothing in it was found, the words of it left over)
+    let mut left_over: Vec<(Option<&str>, Vec<&str>)> = Vec::new();
+    for line in text.lines() {
+        if t.found.len() + left_over.len() >= LIST_MAX {
+            break;
+        }
+        if list_name(line).is_empty() {
+            continue;
+        }
+        if !many_paths(line) && t.take(line, false) {
+            hit = true;
+            plain |= !name_like(bare(list_name(line)));
+            continue;
+        }
+        let before = t.hits.len();
+        let mut left = Vec::new();
+        let pieces: Vec<&str> = line.split([',', ';', '\t']).filter(|p| !list_name(p).is_empty()).collect();
+        for piece in &pieces {
+            if pieces.len() > 1 && t.take(piece, false) {
+                continue;
+            }
+            let words: Vec<&str> = piece.split_whitespace().collect();
+            if words.len() <= 1 {
+                left.push(*piece);
+                continue;
+            }
+            let rest: Vec<&str> = words.iter().copied().filter(|w| !t.take(w, true)).collect();
+            // nothing found and it ends in a file name: one name with spaces in it ("Summer party 2024.jpg")
+            if rest.len() == words.len() && words.last().is_some_and(|w| has_ext(bare(w))) {
+                left.push(*piece);
+            } else {
+                left.extend(rest);
+            }
+        }
+        let none = t.hits.len() == before;
+        hit |= !none;
+        left_over.push((none.then_some(line), left));
+    }
+    for (line, left) in left_over {
+        if t.full() {
+            break;
+        }
+        match line {
+            Some(l) if plain || (!hit && one_word(l)) => t.miss(l, true),
+            _ => left.iter().for_each(|w| t.miss(w, false)),
+        }
+    }
+    t.done()
+}
+
+// The status line after a list was selected: `got` items for the `want` names, `missing` of them not here. The
+// filter mark comes before the names, and the names (up to 3, each cut short) only as many as keep the note within
+// a chip's 80 characters, so nothing that matters is cut off at its end.
+pub(crate) fn clipsel_note(ko: bool, got: usize, want: usize, missing: &[String], filtered: bool) -> String {
+    const NOTE_MAX: usize = 80;
+    let m = missing.len();
+    let filter = clipsel_filter(ko, filtered);
+    let mut note = match (ko, m) {
+        (false, 0) if want == 1 => return format!("Selected {got} from the copied list (1 name){filter}"),
+        (false, 0) => return format!("Selected {got} from the copied list ({want} names){filter}"),
+        (true, 0) => return format!("복사한 목록에서 {got}개 선택 (이름 {want}개){filter}"),
+        (false, _) => format!("Selected {got}{filter} · {m} of {want} names not here: "),
+        (true, _) => format!("{got}개 선택{filter} · 목록 {want}개 중 {m}개 없음: "),
+    };
+    let short = |s: &str, n: usize| if s.chars().count() > n { s.chars().take(n - 1).chain(['…']).collect() } else { s.to_string() };
+    for (k, s) in missing.iter().take(3).enumerate() {
+        let sep = if k == 0 { "" } else { ", " };
+        // room kept for the " …" after it when more follow
+        let more = if k + 1 < m { 2 } else { 0 };
+        let room = NOTE_MAX.saturating_sub(note.chars().count() + sep.len() + more);
+        // the first name always shows, cut to what's left (8 at least)
+        let s = short(s, if k == 0 { room.clamp(8, 20) } else { 20 });
+        if k > 0 && s.chars().count() > room {
+            break;
+        }
+        note.push_str(sep);
+        note.push_str(&s);
+        if k + 1 == m {
+            return note;
+        }
+    }
+    note + " …"
+}
+
+// A filter hides files from the view: a name it hides is counted "not here"
+fn clipsel_filter(ko: bool, filtered: bool) -> &'static str {
+    match (filtered, ko) {
+        (false, _) => "",
+        (true, false) => " · filter on",
+        (true, true) => " · 필터 적용 중",
+    }
+}
+
+// The ⇄ menu's item: grey where the pane doesn't show a folder on disk.
+pub(crate) unsafe fn clipsel_menu(menu: HMENU, on_disk: bool) {
+    let flags = if on_disk { MF_STRING } else { MF_STRING | MF_GRAYED };
+    _ = AppendMenuW(menu, flags, ID_CLIPSEL, &HSTRING::from(tr2(M_CLIPSEL)));
+}
+
+// Ctrl+M, V in pane i: the items the clipboard's list names are selected, the rest not, the first one focused and
+// shown; what was selected before (2 or more) is kept for Num/. Nothing found, no list, over 10,000 items in the
+// view or the clipboard held: the selection stays as it is, and the status line says why.
+pub(crate) unsafe fn select_from_clip(i: usize) {
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let (dir, main) = app(|a| (a.s.paths[i].clone(), a.main));
+    let ko = KO.load(Ordering::Relaxed);
+    let list = match clip_list(main) {
+        Ok(list) => list,
+        Err(ClipBusy(who)) => return warn(clip_busy_note(ko, &who)),
+    };
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+    if n as u32 > SEND_MAX {
+        _ = bulk_select(&fv, |_| false); // touches nothing: only says why
+        return;
+    }
+    // parsing names: with extensions hidden, IMG_1.jpg and IMG_1.cr3 are both "IMG_1" on display
+    let items: Vec<(i32, String, bool)> = (0..n)
+        .filter_map(|k| {
+            let it = fv.GetItem::<IShellItem>(k).ok()?;
+            let name = pwstr(it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()?);
+            let attr = it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).unwrap_or_default().0;
+            Some((k, name, real_folder(attr)))
+        })
+        .collect();
+    let idx = ListIndex::new(items.iter().map(|(_, name, folder)| (name.as_str(), *folder)));
+    let pick = match &list {
+        Some(ClipList::Files(names)) => files_pick(names, &idx),
+        Some(ClipList::Text(text)) => list_pick(text, &idx),
+        None => ListPick::default(),
+    };
+    if pick.want == 0 {
+        return warn(tr("No list of names on the clipboard · copy file names or numbers first", "클립보드에 이름 목록 없음 · 파일 이름이나 번호를 먼저 복사하세요").into());
+    }
+    let filtered = !filter_of(i).is_empty();
+    // items is in view order, so these stay ascending
+    let hits: Vec<i32> = pick.hits.iter().map(|&j| items[j].0).collect();
+    let Some(&first) = hits.first() else {
+        // the names not found aren't shown: the text may not be a list of files at all
+        let none = tr("No names from the copied list are in this folder", "클립보드 목록의 이름이 이 폴더에 없음");
+        return warn(none.to_string() + clipsel_filter(ko, filtered));
+    };
+    let now = selected_size(&fv);
+    let paths: Vec<String> = hits.iter().filter_map(|&k| Some(pwstr(fv.GetItem::<IShellItem>(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?))).collect();
+    app(|a| remember_sel(&mut a.sel_prev, &dir, now, &paths));
+    // the first one clears the rest (SVSI_DESELECTOTHERS), so nothing is deselected one by one
+    _ = bulk_select(&fv, |k| {
+        let flags = if k == first {
+            SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0
+        } else if hits.binary_search(&k).is_ok() {
+            SVSI_SELECT.0
+        } else {
+            return false;
+        };
+        fv.SelectItem(k, flags as u32).is_ok()
+    });
+    set_note(clipsel_note(ko, hits.len(), pick.want, &pick.missing, filtered));
+}
+
 // Insert, as in Total Commander: (the focused item's flags, the next item's). The focused item flips and keeps
 // the focus (so the last item stays focused); the next one takes the focus without losing its own selection,
 // since SelectItem without SVSI_SELECT deselects (SVSI_DESELECT is 0).
@@ -962,6 +1323,98 @@ mod tests {
         assert_eq!(restore_note(false, 28, 30), "Restored 28 of 30 (2 not here)");
         assert_eq!(restore_note(true, 30, 30), "이전 선택 30개 되살림");
         assert_eq!(restore_note(true, 28, 30), "이전 선택 30개 중 28개 되살림 (2개 없음)");
+    }
+
+    // (names of the items picked, names in the list, those not found) against a folder of `names` (a trailing '\' a folder)
+    fn listed(text: &str, names: &[&str]) -> (Vec<String>, usize, Vec<String>) {
+        let items: Vec<(&str, bool)> = names.iter().map(|n| (n.trim_end_matches('\\'), n.ends_with('\\'))).collect();
+        let p = list_pick(text, &ListIndex::new(items.iter().copied()));
+        (p.hits.iter().map(|&k| items[k].0.to_string()).collect(), p.want, p.missing)
+    }
+
+    #[test]
+    fn list_names_and_numbers() {
+        let dir = ["IMG_1234.JPG", "IMG_1234.CR3", "DSC01250.jpg", "IMG_0123.jpg", "a, b.txt", "Report 2026.docx", "2026.pdf", "Report.pdf", "2026.backup\\"];
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // whole name, any case; without the extension both files; a bare number against the last number, zeros off
+        assert_eq!(listed("img_1234.jpg", &dir), (s(&["IMG_1234.JPG"]), 1, s(&[])));
+        assert_eq!(listed("IMG_1234", &dir), (s(&["IMG_1234.JPG", "IMG_1234.CR3"]), 1, s(&[])));
+        assert_eq!(listed("1250\r\n0123", &dir), (s(&["DSC01250.jpg", "IMG_0123.jpg"]), 2, s(&[])));
+        // '12' is not 0123's number; a long number never overflows
+        assert_eq!(listed("12, 99999999999999999999999", &dir), (s(&[]), 2, s(&["12", "99999999999999999999999"])));
+        // a name with a comma is taken whole before the line is split
+        assert_eq!(listed("\"a, b.txt\"", &dir), (s(&["a, b.txt"]), 1, s(&[])));
+        // commas, semicolons, tabs and spaces; quotes and a path's folders off; each name once
+        assert_eq!(listed("1234;\t1250, '0123'\nC:\\x\\IMG_1234.CR3\n1250", &dir).1, 4);
+        assert_eq!(listed("D:/shoot/DSC01250.jpg", &dir).0, s(&["DSC01250.jpg"]));
+        // the first way that finds something: 2026 is 2026.pdf, not every name ending in 2026; a folder keeps its dot
+        assert_eq!(listed("2026", &dir).0, s(&["2026.pdf"]));
+        assert_eq!(listed("2026.backup", &dir).0, s(&["2026.backup"]));
+        // a mail: numbers with punctuation are found; its other words neither pick nor count ("Report" picks no file)
+        let mail = "Hi, please pick these for Report:\n#1234 (1250), 1299 and 1301.\nThanks";
+        assert_eq!(listed(mail, &dir), (s(&["IMG_1234.JPG", "IMG_1234.CR3", "DSC01250.jpg"]), 4, s(&["1299", "1301"])));
+        // only numbers on a line, none here: each counts
+        assert_eq!(listed("1299 1301", &dir), (s(&[]), 2, s(&["1299", "1301"])));
+        // a name with spaces not here counts once, whole
+        assert_eq!(listed("1234\nSummer party 2024.jpg", &dir).2, s(&["Summer party 2024.jpg"]));
+        // nothing that looks like a list
+        assert_eq!(listed("hello there\n\n  \n", &dir), (s(&[]), 0, s(&[])));
+        assert_eq!(listed("", &dir), (s(&[]), 0, s(&[])));
+        // several paths on a line: every one of them, not just the last
+        let both = s(&["DSC01250.jpg", "IMG_0123.jpg"]);
+        assert_eq!(listed("C:\\x\\IMG_0123.jpg; C:\\x\\DSC01250.jpg", &dir), (both.clone(), 2, s(&[])));
+        assert_eq!(listed("\"C:\\x\\IMG_0123.jpg\" \"C:\\x\\DSC01250.jpg\"", &dir), (both.clone(), 2, s(&[])));
+        assert_eq!(listed("\\\\nas\\x\\IMG_0123.jpg, \\\\nas\\x\\gone.jpg", &dir), (s(&["IMG_0123.jpg"]), 2, s(&["gone.jpg"])));
+        // one path whose folder has a comma, and one with a comma in its name
+        assert_eq!(listed("C:\\Clients, 2026\\IMG_0123.jpg", &dir).0, s(&["IMG_0123.jpg"]));
+        assert_eq!(listed("C:\\x\\a, b.txt", &dir).0, s(&["a, b.txt"]));
+        // names without digits or extensions (folders): those not here count, whole
+        let plain = ["Alpha\\", "Beta\\", "Gamma\\"];
+        assert_eq!(listed("Alpha\nBeta\nDelta\nOld projects", &plain), (s(&["Alpha", "Beta"]), 4, s(&["Delta", "Old projects"])));
+        // none of them here: still a list (not "no list on the clipboard")
+        assert_eq!(listed("Delta\nEpsilon", &plain), (s(&[]), 2, s(&["Delta", "Epsilon"])));
+        // a mail's lines around numbers on their own lines don't count
+        assert_eq!(listed("Hi\nplease pick\n1234\n1299\nThanks", &dir).1, 2);
+    }
+
+    #[test]
+    fn list_copied_files() {
+        let names = ["x.txt".to_string(), "Y.TXT".to_string(), "gone, 2.txt".to_string()];
+        let p = files_pick(&names, &ListIndex::new([("y.txt", false), ("x.txt", false), ("x", true)]));
+        // copied files go by their whole name only: x.txt isn't the folder x
+        assert_eq!(p, ListPick { hits: vec![0, 1], want: 3, missing: vec!["gone, 2.txt".to_string()] });
+    }
+
+    #[test]
+    fn list_limits() {
+        let text: String = (0..LIST_MAX + 50).map(|k| format!("{k}\n")).collect();
+        assert_eq!(list_pick(&text, &ListIndex::new([("7.jpg", false)])).want, LIST_MAX);
+        assert_eq!(last_digits("IMG_0000.jpg"), Some("0"));
+        assert_eq!(last_digits("v2 final"), Some("2"));
+        assert_eq!(last_digits("한글"), None);
+        assert_eq!(list_name("12/15"), "12/15");
+    }
+
+    #[test]
+    fn list_notes() {
+        let m = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(clipsel_note(false, 48, 50, &m(&["1299", "1301"]), false), "Selected 48 · 2 of 50 names not here: 1299, 1301");
+        assert_eq!(clipsel_note(true, 48, 50, &m(&["1299", "1301"]), false), "48개 선택 · 목록 50개 중 2개 없음: 1299, 1301");
+        assert_eq!(clipsel_note(false, 52, 50, &[], true), "Selected 52 from the copied list (50 names) · filter on");
+        assert_eq!(clipsel_note(true, 2, 1, &[], true), "복사한 목록에서 2개 선택 (이름 1개) · 필터 적용 중");
+        assert_eq!(clipsel_note(false, 1, 1, &[], false), "Selected 1 from the copied list (1 name)");
+        // a few names, each cut short: one chip
+        let long = m(&["a", "b", "c", "d", "0123456789012345678901234567"]);
+        assert_eq!(clipsel_note(false, 1, 6, &long, false), "Selected 1 · 5 of 6 names not here: a, b, c …");
+        assert_eq!(clipsel_note(true, 1, 2, &long[4..], false), "1개 선택 · 목록 2개 중 1개 없음: 0123456789012345678…");
+        // the filter mark before the names; long names only as many as fit in 80 characters
+        assert_eq!(clipsel_note(true, 48, 50, &m(&["1299"]), true), "48개 선택 · 필터 적용 중 · 목록 50개 중 1개 없음: 1299");
+        let wide = m(&["abcdefghijklmnopqrstuvwxyz"; 3]);
+        for ko in [false, true] {
+            let n = clipsel_note(ko, 10000, 10000, &wide, true);
+            assert!(n.chars().count() <= 80, "{n}");
+            assert!(n.contains(clipsel_filter(ko, true)) && n.ends_with(" …"), "{n}");
+        }
     }
 
     fn item(name: &str, size: Option<u64>, time: Option<u64>) -> DiffItem {

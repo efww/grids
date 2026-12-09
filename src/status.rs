@@ -1363,6 +1363,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_LIST => ("Names, sizes and dates as a table, to paste into Excel", "이름·크기·날짜를 표로 복사해 엑셀에 붙여 넣게 합니다"),
             ID_CLIPADD => ("Adds the selection to what's already copied, for one paste", "이미 복사한 것에 선택을 더해 한 번에 붙여 넣게 합니다"),
             ID_RESTORE => ("Selects again what was selected in this folder before", "이 폴더에서 전에 고른 항목을 다시 선택합니다"),
+            ID_CLIPSEL => ("Selects the names or numbers copied from a mail, Excel or another pane", "메일·엑셀·다른 패널에서 복사한 이름·번호대로 선택합니다"),
             ID_EXPLORER => ("This folder in an Explorer window, with the selection if it can", "이 폴더를 탐색기 창으로 엽니다 (되면 선택도 그대로)"),
             p if is_org_pick(p) => ("Moves the selected files, not folders, into year, month or day folders", "선택한 파일을 연·월·일 폴더로 옮깁니다 (파일만, 폴더 제외)"),
             p if is_photo_pick(p) => ("Smaller copies of the selected photos beside them; originals stay", "선택한 사진의 작은 사본을 옆에 만듭니다 (원본은 그대로)"),

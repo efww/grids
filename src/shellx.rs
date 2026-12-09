@@ -1432,6 +1432,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     list_menu(menu, src); // the selection, or with none the whole view
     clip_menu(menu, picked); // before the WinMerge lookup too
     restore_menu(menu, src, picked); // only while this folder keeps another selection
+    clipsel_menu(menu, is_fs(&here));
     diff_submenu(menu, src, others); // Shift+F2's, without WinMerge too
     explorer_menu(menu, src);
     let exe = winmerge_exe()?;
@@ -1525,7 +1526,7 @@ pub(crate) unsafe fn reveal_in_explorer(src: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_INUSE || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_EXPLORER || is_org_pick(p) || is_photo_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_INUSE || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_EXPLORER || is_org_pick(p) || is_photo_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -1545,6 +1546,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_LIST, _, _) => copy_list(src), // the view's selection (or all its items), read again now
         (ID_CLIPADD, picked, _) => add_to_clip(picked), // the selection the menu counted
         (ID_RESTORE, _, _) => restore_selection(src), // the menu's pane, looked up again in its folder now
+        (ID_CLIPSEL, _, _) => select_from_clip(src), // the clipboard and the pane's folder, read now
         (ID_EXPLORER, _, _) => reveal_in_explorer(src), // the pane's folder and selection, read again now
         (ID_WM_PAIR, Ok(two), Some(exe)) if two.len() == 2 => run_winmerge(&exe, &two[0], &two[1]),
         (p, _, Some(exe)) if p >= ID_WM_PANE => {

@@ -991,6 +991,7 @@ pub(crate) const M_CLIPADD: (&str, &str) = ("&Add the selected items to the clip
 pub(crate) const M_EXPLORER_SEL: (&str, &str) = ("Open in E&xplorer (with the selection)", "탐색기에서 열기(&X) (선택 그대로)");
 pub(crate) const M_EXPLORER: (&str, &str) = ("Open in E&xplorer", "탐색기에서 열기(&X)");
 pub(crate) const M_RESTORE: (&str, &str) = ("Res&tore the earlier selection ({n})  (Num/)", "이전 선택 {n}개 되살리기(&T)  (Num/)");
+pub(crate) const M_CLIPSEL: (&str, &str) = ("Select items gi&ven in a copied list", "복사한 목록의 항목 선택(&V)");
 pub(crate) const M_DIFF: (&str, &str) = ("Select the files d&ifferent from  (Shift+F2)", "다른 패널과 비교해 다른 파일 선택(&I)  (Shift+F2)");
 pub(crate) const M_GREP: (&str, &str) = ("Find files b&y the text inside  (Alt+F7)", "파일 내용에서 찾기(&Y)  (Alt+F7)");
 pub(crate) const M_USAGE: (&str, &str) = ("Folder &usage: what takes up space here  (Ctrl+Shift+U)", "이 폴더 용량 분석(&U)  (Ctrl+Shift+U)");

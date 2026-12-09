@@ -635,6 +635,51 @@ pub(crate) fn text_only(has_hdrop_items: bool, has_idlist: bool, has_fgd: bool, 
     has_text && !(has_hdrop_items || has_idlist || has_fgd || private)
 }
 
+// ---------- the clipboard read as a list of names (the ⇄ menu's "Select items given in a copied list") ----------
+
+pub(crate) const LIST_TEXT_MAX: usize = 1 << 20; // UTF-16 units of copied text read (2 MB); a list of 10,000 names fits
+
+/// What the clipboard holds to select by: copied files' names (Ctrl+C in a pane or in Explorer), or text.
+pub(crate) enum ClipList {
+    Files(Vec<String>),
+    Text(String),
+}
+
+// Every copied file's name (up to LIST_MAX), else the text; never text a password manager marked to be kept out of
+// clipboard monitors. None: nothing of the sort. The clipboard is open only while they are read.
+pub(crate) unsafe fn clip_list(owner: HWND) -> std::result::Result<Option<ClipList>, ClipBusy> {
+    let _open = clip_open(owner)?;
+    if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
+        let drop = HDROP(h.0);
+        let mut names = Vec::new();
+        for k in 0..DragQueryFileW(drop, u32::MAX, None).min(LIST_MAX as u32) {
+            let mut buf = vec![0u16; DragQueryFileW(drop, k, None) as usize + 1];
+            let n = DragQueryFileW(drop, k, Some(&mut buf)) as usize;
+            let path = String::from_utf16_lossy(&buf[..n]);
+            if let Some(name) = Path::new(&path).file_name() {
+                names.push(name.to_string_lossy().into_owned());
+            }
+        }
+        if !names.is_empty() {
+            return Ok(Some(ClipList::Files(names)));
+        }
+    }
+    if clip_private() {
+        return Ok(None);
+    }
+    let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) else { return Ok(None) };
+    let h = HGLOBAL(h.0);
+    let p = GlobalLock(h) as *const u16;
+    if p.is_null() {
+        return Ok(None);
+    }
+    let all = std::slice::from_raw_parts(p, (GlobalSize(h) / 2).min(LIST_TEXT_MAX));
+    let n = all.iter().position(|&c| c == 0).unwrap_or(all.len());
+    let text = String::from_utf16_lossy(&all[..n]);
+    _ = GlobalUnlock(h);
+    Ok(Some(ClipList::Text(text)))
+}
+
 // "ExcludeClipboardContentFromMonitorProcessing" present, or "CanIncludeInClipboardHistory" set to 0. Clipboard open.
 unsafe fn clip_private() -> bool {
     if IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))).is_ok() {
