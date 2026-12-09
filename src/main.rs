@@ -4368,6 +4368,103 @@ mod tests {
         assert!(wrong.is_empty(), "README limits that differ from the code:\n{}", wrong.join("\n"));
     }
 
+    // The status-line notes and prompts the READMEs quote are the ones Grids shows: each row makes the text with
+    // the function that builds it, at the README's example values, or reads it from the app code (a tr("…", "…")
+    // pair; the start-up box's literal), and looks for the quote on the README line starting with that feature's
+    // name. The text then starts with the quote (READMEs often quote just the start), or, for the rows marked
+    // IN, holds it. Rewording a note without both READMEs, or a README quote that never was the note, fails here.
+    #[test]
+    fn readme_status_notes_match_the_code() {
+        const START: bool = true;
+        const IN: bool = false;
+        let pairs: Vec<(String, String)> = SOURCES.iter().flat_map(|(_, src)| ui_pairs(src)).map(|(_, en, ko)| (en, ko)).collect();
+        let pair = |en: &str, ko: &str| -> (String, String) {
+            pairs.iter().find(|(e, k)| e.starts_with(en) && k.starts_with(ko)).cloned().unwrap_or_else(|| panic!("no tr({en:?}…, {ko:?}…) in the app code"))
+        };
+        let (slow_en, slow_ko) = pair("Slow folder: ", "느린 폴더: ");
+        let (stuck_en, stuck_ko) = pair("This place is not responding", "이 위치가 응답하지 않습니다");
+        let (load_en, load_ko) = pair("Loading…", "불러오는 중…");
+        let (wait_en, wait_ko) = pair("Opens once the dialog or menu is closed", "대화 상자나 메뉴를 닫으면 엽니다");
+        // asked before the language is known: both in one literal over several source lines, its words spaced as read
+        let src = include_str!("sessions_ui.rs");
+        let at = src.find("w!(\"Grids is not responding.").expect("no w!(\"Grids is not responding.…\") in sessions_ui.rs");
+        let restart = str_lit(&src[at + 3..]).expect("the not-responding box's literal doesn't close").0;
+        let restart = restart.split_whitespace().collect::<Vec<_>>().join(" ");
+        let done = |n: usize, missing: usize, first: &str, to: &str| paste::CopyDone { mv: false, n, to: to.into(), aborted: false, missing, first_missing: first.into(), took: Duration::ZERO };
+        let copied = |ko: bool, n, missing, first, to| paste::done_text(ko, &done(n, missing, first, to));
+        let full = |ko: bool| toggle_note(ID_FULL, true, ko).unwrap_or_default().to_string();
+        let tip = |ko: bool| key_tip(TIP_UP, 0, true, ko).unwrap_or_default();
+        let (tool_en, tool_ko) = ("- **Per-pane toolbar**", "- **패널별 도구줄**");
+        let (bar_en, bar_ko) = ("- **Status line**", "- **상태줄**");
+        let (peek_en, peek_ko) = ("- **Quick preview (F3 or Space)**", "- **빠른 미리보기 (F3 또는 스페이스)**");
+        let (drive_en, drive_ko) = ("- **Drive buttons**", "- **드라이브 버튼**");
+        let (done_en, done_ko) = ("- **Done notice**", "- **복사 끝 알림**");
+        let addr = "| Ctrl+L, Alt+D, F4 |";
+        // (what, line start in README.md, its quote, the code's English, line start in README.ko.md, its quote, the code's Korean, START / IN)
+        let rows: Vec<(&str, &str, &str, String, &str, &str, String, bool)> = vec![
+            ("empty_text", tool_en, "Nothing here matches the name filter “*pdf*” · Press Ctrl+F, then Esc to clear it", empty_text("*pdf*", false),
+                tool_ko, "이름 필터 “*pdf*”에 맞는 항목이 없습니다 · Ctrl+F 뒤 Esc로 필터를 지우면 모두 보입니다", empty_text("*pdf*", true), START),
+            ("slow folder", tool_en, "Slow folder: filters once you pause · Enter applies now", slow_en, tool_ko, "느린 폴더: 다 친 뒤 거르기 · Enter로 바로 적용", slow_ko, START),
+            ("follow_text", "- **Panes follow renamed folders**", "Followed renamed folder", nav::follow_text(false, r"C:\Work\Report"),
+                "- **이름이 바뀐 폴더 따라가기**", "폴더 이름이 바뀌어 따라감", nav::follow_text(true, r"C:\Work\Report"), START),
+            ("follow_text", bar_en, "Followed renamed folder", nav::follow_text(false, r"C:\Work\Report"), bar_ko, "폴더 이름이 바뀌어 따라감", nav::follow_text(true, r"C:\Work\Report"), START),
+            ("gone_text", bar_en, "Not found: …", nav::gone_text(false, 1, "…", "…"), bar_ko, "없는 폴더: …", nav::gone_text(true, 1, "…", "…"), START),
+            ("unplug_text", "- **Drive removed, drive back**", "Drive E: was removed · moved to This PC", nav::unplug_text(false, false, "E:", 1),
+                "- **드라이브가 빠지면", "E: 드라이브가 빠져 내 PC로 옮김", nav::unplug_text(true, false, "E:", 1), START),
+            ("stuck preview", peek_en, "This place is not responding", stuck_en, peek_ko, "이 위치가 응답하지 않습니다", stuck_ko, START),
+            ("loading preview", peek_en, "Loading…", load_en, peek_ko, "불러오는 중…", load_ko, START),
+            ("wsl_starting", drive_en, "Starting Ubuntu…", window_ui::wsl_starting(false, "Ubuntu"), drive_ko, "Ubuntu 시작 중…", window_ui::wsl_starting(true, "Ubuntu"), START),
+            ("net_connecting", drive_en, "Connecting to photos…", window_ui::net_connecting(false, "photos"), drive_ko, "photos 연결 중…", window_ui::net_connecting(true, "photos"), START),
+            ("ask_restart", "- **Single instance**", "Grids is not responding. End it and open a new Grids with the panes as last saved?", restart.clone(),
+                "- **단일 인스턴스**", "Grids가 응답하지 않습니다. 끝내고 마지막으로 저장된 패널로 새로 열까요?", restart, IN),
+            ("open waits", "- **Jump list**", "Opens once the dialog or menu is closed", wait_en, "- **점프 목록**", "대화 상자나 메뉴를 닫으면 엽니다", wait_ko, START),
+            ("copy_note", "- **No idle sleep mid-copy**", "Copying / moving… · sleep held off", status::copy_note(false, true, 0),
+                "- **복사 중엔 저절로 잠들지 않음**", "복사·이동 중… · 절전 안 함", status::copy_note(true, true, 0), START),
+            ("done_text", done_en, "Copied 12 items to Backup", copied(false, 12, 0, "", "Backup"), done_ko, "복사 끝: 12개 → Backup", copied(true, 12, 0, "", "Backup"), START),
+            ("done_text", done_en, "Copied 3 items to Docs · 1 not found, skipped (report.docx)", copied(false, 3, 1, "report.docx", "Docs"),
+                done_ko, "복사 끝: 3개 → Docs · 1개는 찾을 수 없어 건너뜀 (report.docx)", copied(true, 3, 1, "report.docx", "Docs"), START),
+            ("copy_note", "- **Copies to one disk go one at a time**", "Copying / moving… · 1 waiting", status::copy_note(false, false, 1),
+                "- **같은 디스크로 가는 복사는 차례로", "복사·이동 중… · 대기 1개", status::copy_note(true, false, 1), START),
+            ("clip_note", "- **Add to the clipboard**", "Added 3 to the clipboard — 7 items from 3 folders", clipadd::clip_note(false, 3, 7, 3, 0),
+                "- **클립보드에 더하기**", "클립보드에 3개 더함 — 모두 7개 · 폴더 3곳", clipadd::clip_note(true, 3, 7, 3, 0), START),
+            ("restore_note", "- **Restore the earlier selection**", "Restored 28 of 30 (2 not here)", select_pattern::restore_note(false, 28, 30),
+                "- **이전 선택 되살리기**", "이전 선택 30개 중 28개 되살림 (2개 없음)", select_pattern::restore_note(true, 28, 30), START),
+            ("diff_note", "- **Compare two panes**", "Selected the different files: 5 here · 3 in pane 2 (120 the same)", select_pattern::diff_note(false, 5, 3, 1, 120, false),
+                "- **두 패널 비교**", "다른 파일 선택: 여기 5개 · 패널 2에 3개 (같은 파일 120개)", select_pattern::diff_note(true, 5, 3, 1, 120, false), START),
+            ("lock_missing_text", "- **Navigate together**", "Navigate together: pane 2 has no folder 'Reports'", nav::lock_missing_text(false, 1, r"D:\Work\Reports"),
+                "- **함께 이동**", "함께 이동: 패널 2에는 'Reports' 폴더가 없음", nav::lock_missing_text(true, 1, r"D:\Work\Reports"), START),
+            ("dupes_note", "- **Find duplicate files**", "Selected 7 duplicate copies in 3 groups · 1.2 GB can be freed (the oldest of each kept)", dupes::dupes_note(false, 7, 3, 1_300_000_000, 0, false),
+                "- **중복 파일 찾기**", "중복 사본 7개 선택 (3묶음) · 1.2 GB 확보 가능 (묶음마다 가장 오래된 것은 남김)", dupes::dupes_note(true, 7, 3, 1_300_000_000, 0, false), START),
+            ("session_foreign_note", "- **Session files open with Grids**", "isn't a Grids session file — nothing changed", sessions_ui::session_foreign_note(false, Path::new(r"C:\Notes\todo.grids")),
+                "- **세션 파일을 Grids로 열기**", "Grids 세션 파일이 아님 — 아무것도 바꾸지 않음", sessions_ui::session_foreign_note(true, Path::new(r"C:\Notes\todo.grids")), IN),
+            ("gr_status", "- **Find text in files**", "Done · 17 files · skipped: 3 large, 2 online-only", grep::gr_status(grep::GrState::Done, [900, 3, 2], 17, false),
+                "- **파일 내용에서 찾기**", "끝 · 17개 파일 · 건너뜀: 큰 파일 3, 온라인 전용 2", grep::gr_status(grep::GrState::Done, [900, 3, 2], 17, true), START),
+            ("sibling_note", "| Alt+PgDn / Alt+PgUp |", "Folder 4/12", paint::sibling_note(false, 3, 12, false, r"C:\Users\me\Photos"),
+                "| Alt+PgDn / Alt+PgUp |", "폴더 4/12", paint::sibling_note(true, 3, 12, false, r"C:\Users\me\Photos"), START),
+            ("tab_note", addr, "Tab 3/12", nav::tab_note(2, 12, "Documents", false), addr, "Tab 3/12", nav::tab_note(2, 12, "문서", true), START),
+            ("run_sel_note", addr, "Handed 3 items to code", nav::run_sel_note("code", 3, 0, false), addr, "code에 3개 넘김", nav::run_sel_note("code", 3, 0, true), START),
+            ("toggle_note", "| F11 |", "Full screen · F11 to return", full(false), "| F11 |", "전체 화면 · F11로 돌아가기", full(true), START),
+            ("key_tip", "Shortcut tips:", "Tip: Alt+↑ does this too", tip(false), "단축키 팁:", "팁: Alt+↑ 로도 할 수 있어요", tip(true), START),
+        ];
+        let docs = [("README.md", include_str!("../README.md")), ("README.ko.md", include_str!("../README.ko.md"))];
+        let mut wrong = Vec::new();
+        for (what, en_at, en_q, en, ko_at, ko_q, ko, start) in &rows {
+            for ((file, md), (at, quote, text)) in docs.iter().zip([(en_at, en_q, en), (ko_at, ko_q, ko)]) {
+                match md.lines().enumerate().find(|(_, l)| l.starts_with(*at)) {
+                    None => wrong.push(format!("{what}: {file} has no line starting {at:?}")),
+                    Some((n, l)) if !l.contains(*quote) => wrong.push(format!("{what}: {file} line {} ({at:?}) doesn't quote {quote:?}", n + 1)),
+                    _ => {}
+                }
+                let fits = if *start { text.starts_with(*quote) } else { text.contains(*quote) };
+                if !fits {
+                    let how = if *start { "start with" } else { "hold" };
+                    wrong.push(format!("{what}: the code's {text:?} doesn't {how} {file}'s quote {quote:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "README quotes of notes that differ from the code:\n{}", wrong.join("\n"));
+    }
+
     // The Build sections of README.md / README.ko.md tell a contributor how to run the tests and cross-build:
     // both name cargo test, the GNU target, build.cmd and every variable build.rs reads, with the same commands.
     #[test]

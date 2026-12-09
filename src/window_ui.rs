@@ -2783,8 +2783,8 @@ pub(crate) fn wsl_tip(name: &str) -> String {
     )
 }
 
-fn wsl_starting(name: &str) -> String {
-    if KO.load(Ordering::Relaxed) {
+pub(crate) fn wsl_starting(ko: bool, name: &str) -> String {
+    if ko {
         format!("{name} 시작 중…")
     } else {
         format!("Starting {name}…")
@@ -2861,7 +2861,7 @@ thread_local! {
 // status line says so.
 pub(crate) unsafe fn wake_wsl(k: usize, menu: Option<POINT>) {
     if let Some(name) = app(|a| a.wsls.get(k).map(|w| w.reg.name.clone())) {
-        let (path, note) = (wsl_path(&name), wsl_starting(&name));
+        let (path, note) = (wsl_path(&name), wsl_starting(KO.load(Ordering::Relaxed), &name));
         wake_place(name, path, note, menu);
     }
 }
@@ -2869,7 +2869,7 @@ pub(crate) unsafe fn wake_wsl(k: usize, menu: Option<POINT>) {
 // The same for a network location: a NAS that sleeps or is off takes seconds (or fails) before it answers.
 pub(crate) unsafe fn wake_net(k: usize, menu: Option<POINT>) {
     if let Some((name, path)) = app(|a| a.nets.get(k).map(|n| (n.reg.name.clone(), n.reg.path.clone()))) {
-        let note = net_connecting(&name);
+        let note = net_connecting(KO.load(Ordering::Relaxed), &name);
         wake_place(name, path, note, menu);
     }
 }
@@ -2984,8 +2984,8 @@ pub(crate) fn net_tip(name: &str, path: &str) -> String {
     format!("{name} — {path} · {}", tr("open in the active pane · Right-click: folder menu", "지금 패널에서 열기 · 오른쪽 클릭: 폴더 메뉴"))
 }
 
-fn net_connecting(name: &str) -> String {
-    if KO.load(Ordering::Relaxed) {
+pub(crate) fn net_connecting(ko: bool, name: &str) -> String {
+    if ko {
         format!("{name} 연결 중…")
     } else {
         format!("Connecting to {name}…")

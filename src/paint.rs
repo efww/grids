@@ -816,6 +816,15 @@ pub(crate) fn pick_sibling(names: &[String], cur: &str, step: i32, cut: bool) ->
     }
 }
 
+// "Folder 4/12 · Photos" after Alt+PgDn / Alt+PgUp: `n` from 0 of `len` subfolders of `dir` (12+ when the list
+// was cut short), and that parent folder's name (the drive, "C:", at a root).
+pub(crate) fn sibling_note(ko: bool, n: usize, len: usize, cut: bool, dir: &str) -> String {
+    let total = if cut { format!("{len}+") } else { len.to_string() };
+    let dir = dir.trim_end_matches('\\');
+    let parent = dir.rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or(dir);
+    format!("{} {}/{total} · {parent}", if ko { "폴더" } else { "Folder" }, n + 1)
+}
+
 unsafe fn sibling_go(k: &KidsAsk, list: &KidsList) {
     let Ok((names, cut)) = list else { return warn(tr("Can't read this folder list", "이 폴더 목록을 읽을 수 없음").into()) };
     match pick_sibling(names, k.next.as_deref().unwrap_or_default(), k.step, *cut) {
@@ -823,10 +832,7 @@ unsafe fn sibling_go(k: &KidsAsk, list: &KidsList) {
             if !navigate(k.i, &format!("{}\\{}", k.dir.trim_end_matches('\\'), names[n])) {
                 return warn(tr("Can't open that folder", "그 폴더를 열 수 없음").into());
             }
-            let total = if *cut { format!("{}+", names.len()) } else { names.len().to_string() };
-            let dir = k.dir.trim_end_matches('\\');
-            let parent = dir.rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or(dir);
-            set_note(format!("{} {}/{total} · {parent}", tr("Folder", "폴더"), n + 1));
+            set_note(sibling_note(KO.load(Ordering::Relaxed), n, names.len(), *cut, &k.dir));
         }
         Sibling::First => warn(tr("First folder", "첫 폴더").into()),
         Sibling::Last => warn(tr("Last folder", "마지막 폴더").into()),
@@ -1076,6 +1082,15 @@ pub(crate) unsafe fn paint_pane(h: HWND) {
 mod tests {
     use super::*;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+
+    // The parent's name as sibling_go always built it: a drive root keeps "C:", a share its own name.
+    #[test]
+    fn sibling_notes() {
+        assert_eq!(sibling_note(false, 3, 12, false, r"C:\Users\me\Photos"), "Folder 4/12 · Photos");
+        assert_eq!(sibling_note(true, 0, 500, true, r"D:\Big\"), "폴더 1/500+ · Big");
+        assert_eq!(sibling_note(false, 1, 5, false, r"C:\"), "Folder 2/5 · C:");
+        assert_eq!(sibling_note(false, 1, 5, false, r"\\nas\share"), "Folder 2/5 · share");
+    }
 
     #[test]
     fn list_for_size() {
