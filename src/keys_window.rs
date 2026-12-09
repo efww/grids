@@ -9,21 +9,27 @@ use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 pub(crate) struct KeyRow {
     pub(crate) keys: Vec<String>, // keycaps; in the mouse section, one plain name
     pub(crate) desc: String,
+    pub(crate) group: String, // the keyboard row's topic ("Tabs"), from the "# " line above it; "" in the mouse section
 }
 
 // KEYS_EN / KEYS_KO split into [keyboard, mouse & buttons]. Keys break only at ", " and " / ",
 // so "Ctrl+C/X/V" and "Ctrl+/" stay one cap; a mouse line without ": " continues the one above.
+// A keyboard line "# Tabs" (no tab) names the group of the rows under it.
 pub(crate) fn key_rows(text: &str) -> [Vec<KeyRow>; 2] {
     let (keys, mouse) = text.split_once("\n\n").unwrap_or((text, ""));
-    let kb = keys
-        .lines()
-        .filter_map(|l| l.split_once('\t'))
-        .map(|(k, d)| KeyRow { keys: k.split(", ").flat_map(|p| p.split(" / ")).map(String::from).collect(), desc: d.into() })
-        .collect();
+    let mut group = "";
+    let mut kb = Vec::new();
+    for l in keys.lines() {
+        if let Some(g) = l.strip_prefix("# ") {
+            group = g;
+        } else if let Some((k, d)) = l.split_once('\t') {
+            kb.push(KeyRow { keys: k.split(", ").flat_map(|p| p.split(" / ")).map(String::from).collect(), desc: d.into(), group: group.into() });
+        }
+    }
     let mut ms: Vec<KeyRow> = Vec::new();
     for l in mouse.lines() {
         match (l.split_once(": "), ms.last_mut()) {
-            (Some((k, d)), _) => ms.push(KeyRow { keys: vec![k.into()], desc: d.into() }),
+            (Some((k, d)), _) => ms.push(KeyRow { keys: vec![k.into()], desc: d.into(), group: String::new() }),
             (None, Some(last)) => {
                 last.desc.push('\n');
                 last.desc.push_str(l);
@@ -39,6 +45,7 @@ pub(crate) struct KeyGeoRow {
     pub(crate) row: RECT,
     pub(crate) keys: Vec<RECT>, // keycaps, or the text of a mouse-section name
     pub(crate) desc: RECT,      // description text
+    pub(crate) group: RECT,     // the group's title above a group's first row; empty on the others
 }
 
 pub(crate) struct KeysGeo {
@@ -65,7 +72,21 @@ pub(crate) fn keys_layout_in(secs: &[Vec<KeyRow>; 2], key_src: &[KeyRow], width:
 }
 
 // titled false: no section titles (their rects stay empty), for a found row that with its title outgrows an item.
+// A keyboard row whose group differs from the row above it (in the rows given, so a filtered list too) gets the
+// group's title above it, unless that title is what would push its item past KEYS_ITEM_MAX: then that one row
+// goes without it (the read-out item keeps the group's name) and the rest of the list stays as it is.
 pub(crate) fn keys_layout_at(secs: &[Vec<KeyRow>; 2], key_src: &[KeyRow], width: i32, dpi: i32, stacked: bool, titled: bool, measure: &dyn Fn(&str, i32, bool) -> (i32, i32)) -> KeysGeo {
+    let g = keys_layout_pass(secs, key_src, width, dpi, stacked, titled, &[], measure);
+    let over: Vec<usize> = keys_bands(&g, dpi).iter().enumerate().filter(|&(i, &(t, b))| b - t > KEYS_ITEM_MAX && g.rows[i].group.bottom > g.rows[i].group.top).map(|(i, _)| i).collect();
+    if over.is_empty() {
+        return g;
+    }
+    keys_layout_pass(secs, key_src, width, dpi, stacked, titled, &over, measure)
+}
+
+// keys_layout_at's one pass; bare: the rows (numbered across both sections) laid out without their group title.
+#[allow(clippy::too_many_arguments)]
+fn keys_layout_pass(secs: &[Vec<KeyRow>; 2], key_src: &[KeyRow], width: i32, dpi: i32, stacked: bool, titled: bool, bare: &[usize], measure: &dyn Fn(&str, i32, bool) -> (i32, i32)) -> KeysGeo {
     let s = |v: i32| v * dpi / 96;
     let (pad, gap, cx, cy, cgap) = (s(KEYS_PAD), s(16), s(7), s(3), s(5));
     let inner = (width - 2 * pad).max(s(80));
@@ -94,7 +115,17 @@ pub(crate) fn keys_layout_at(secs: &[Vec<KeyRow>; 2], key_src: &[KeyRow], width:
             titles[sec] = RECT { left: pad, top: y, right: pad + inner, bottom: y + lh };
             y += lh + s(6);
         }
+        let mut last: Option<&str> = None;
         for r in list {
+            let mut group = RECT::default();
+            if !r.group.is_empty() && last != Some(r.group.as_str()) && !bare.contains(&rows.len()) {
+                if last.is_some() {
+                    y += s(10); // a group after another one: a wider gap above its title
+                }
+                group = RECT { left: pad, top: y, right: pad + inner, bottom: y + lh };
+                y += lh + s(4);
+            }
+            last = Some(r.group.as_str());
             let mut keys = Vec::new();
             if sec == 0 {
                 let (mut x, mut line) = (0, 0);
@@ -115,7 +146,7 @@ pub(crate) fn keys_layout_at(secs: &[Vec<KeyRow>; 2], key_src: &[KeyRow], width:
             let dtop = if stacked { keys.iter().map(|k| k.bottom).max().unwrap_or(y) + cgap } else { y + cy };
             let desc = RECT { left: dx, top: dtop, right: dx + dw, bottom: dtop + dh };
             let bottom = keys.iter().map(|k| k.bottom + if sec == 0 { 0 } else { cy }).chain([desc.bottom + cy]).max().unwrap_or(y);
-            rows.push(KeyGeoRow { sec, row: RECT { left: pad, top: y, right: pad + inner, bottom }, keys, desc });
+            rows.push(KeyGeoRow { sec, row: RECT { left: pad, top: y, right: pad + inner, bottom }, keys, desc, group });
             y = bottom + s(6);
         }
     }
@@ -154,9 +185,11 @@ pub(crate) fn keys_close(width: i32, dpi: i32) -> RECT {
 }
 
 // One list item per row, as a screen reader reads it: "keys: description". The first item of a section
-// starts with the section's name; a mouse line's continuation joins it with a space. Same rows as key_rows.
+// starts with the section's name, the first of a group with the group's; a mouse line's continuation joins
+// it with a space. Same rows as key_rows.
 pub(crate) fn key_items(text: &str, names: [&str; 2]) -> Vec<String> {
-    named_items(key_texts(text), names)
+    let groups: Vec<String> = key_rows(text)[0].iter().map(|r| r.group.clone()).collect();
+    named_items(key_texts(text), &groups, names)
 }
 
 // key_items before the section names: [keyboard, mouse & buttons], one string per row.
@@ -177,19 +210,41 @@ pub(crate) fn key_texts(text: &str) -> [Vec<String>; 2] {
     [kb, ms]
 }
 
-// The first item of each section that has any rows starts with the section's name.
-pub(crate) fn named_items(secs: [Vec<String>; 2], names: [&str; 2]) -> Vec<String> {
+// The first item of each section that has any rows starts with the section's name; a keyboard item whose group
+// (groups: the keyboard rows', row for row) differs from the item before it, with the group's, after the section's:
+// "Keyboard. Tabs. Ctrl+T / Ctrl+W: …".
+pub(crate) fn named_items(secs: [Vec<String>; 2], groups: &[String], names: [&str; 2]) -> Vec<String> {
     let mut out = Vec::new();
-    for (name, list) in names.iter().zip(secs) {
+    for (sec, (name, list)) in names.iter().zip(secs).enumerate() {
         for (i, t) in list.into_iter().enumerate() {
-            out.push(if i == 0 { format!("{name}. {t}") } else { t });
+            let group = if sec == 0 { groups.get(i).map_or("", |g| g.as_str()) } else { "" };
+            let mut item = if i == 0 { format!("{name}. ") } else { String::new() };
+            if !group.is_empty() && (i == 0 || groups.get(i - 1).map(|g| g.as_str()) != Some(group)) {
+                item += group;
+                item += ". ";
+            }
+            item += &t;
+            out.push(item);
         }
     }
     out
 }
 
+// Ctrl+↓ / Ctrl+↑ in the list: the first row of the next group / of this group, or from its first row, of the one
+// before. marks: each shown row's (section, group), so the mouse & buttons section is one group after the last.
+// None: no such row (the list stays where it is).
+pub(crate) fn keys_group_step(marks: &[(usize, &str)], cur: usize, down: bool) -> Option<usize> {
+    let mut starts = (0..marks.len()).filter(|&i| i == 0 || marks[i] != marks[i - 1]);
+    if down {
+        starts.find(|&i| i > cur)
+    } else {
+        starts.take_while(|&i| i < cur).last()
+    }
+}
+
 // Each row's slice of the content as a list item (top, bottom): from halfway into the gap above it to halfway
-// into the gap below. The first item of a section also holds its title; the first and last reach the padding.
+// into the gap below. The first item of a section also holds its title, the first of a group the group's; the first
+// and last reach the padding.
 pub(crate) fn keys_bands(g: &KeysGeo, dpi: i32) -> Vec<(i32, i32)> {
     let half = 3 * dpi / 96;
     let n = g.rows.len();
@@ -399,7 +454,10 @@ unsafe fn keys_refilter(h: HWND) {
     });
     let items = match &none {
         Some((t, _)) => vec![t.clone()],
-        None => named_items(texts, [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")]),
+        None => {
+            let groups: Vec<String> = secs[0].iter().map(|r| r.group.clone()).collect();
+            named_items(texts, &groups, [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")])
+        }
     };
     let lb = keys_list(h);
     SendMessageW(lb, WM_SETREDRAW, Some(WPARAM(0)), None);
@@ -444,6 +502,25 @@ unsafe fn keys_to_list(h: HWND) {
     _ = SetFocus(Some(lb));
 }
 
+// Ctrl+↓ / Ctrl+↑ in the list: to the first row of the next / this or the previous group, scrolled to the top so
+// the group's title shows above it. Nothing when nothing matched.
+unsafe fn keys_group_jump(h: HWND, down: bool) {
+    let lb = keys_list(h);
+    let cur = SendMessageW(lb, LB_GETCURSEL, None, None).0;
+    let to = KEYS_LIST.with_borrow(|kl| {
+        let kl = kl.as_ref().filter(|kl| kl.none.is_none())?;
+        let marks: Vec<(usize, &str)> = kl.g.rows.iter().zip(&kl.rows).map(|(g, r)| (g.sec, r.group.as_str())).collect();
+        match usize::try_from(cur) {
+            Ok(cur) => keys_group_step(&marks, cur, down),
+            Err(_) => (!marks.is_empty()).then_some(0), // nothing chosen yet: the first row
+        }
+    });
+    if let Some(i) = to {
+        SendMessageW(lb, LB_SETCURSEL, Some(WPARAM(i)), None);
+        SendMessageW(lb, LB_SETTOPINDEX, Some(WPARAM(i)), None);
+    }
+}
+
 // To the find box, its words selected so typing replaces them.
 unsafe fn keys_to_find(h: HWND) {
     let find = keys_find(h);
@@ -454,11 +531,14 @@ unsafe fn keys_to_find(h: HWND) {
 // The shortcut window's keys, from key() (keyboard.rs): what isn't taken here is the list's or the find box's
 // (typing, IME included), never a pane shortcut behind it. true: taken.
 // Ctrl+/ closes from anywhere. Esc first empties the find box, then closes. The box's Enter / ↓ / Tab go to the list's
-// first row; the list's Tab and Ctrl+F (anywhere) go to the box.
+// first row; the list's Tab and Ctrl+F (anywhere) go to the box. In the list Ctrl+↓ / Ctrl+↑ go from group to group
+// (the box's own Ctrl+arrows stay its).
 pub(crate) unsafe fn keys_key(m: &MSG, keys: HWND, ctrl: bool, shift: bool, alt: bool) -> bool {
     let find = keys_find(keys);
     let in_find = !find.0.is_null() && m.hwnd == find;
+    let in_list = m.hwnd == keys_list(keys);
     match VIRTUAL_KEY(m.wParam.0 as u16) {
+        k @ (VK_DOWN | VK_UP) if in_list && ctrl && !shift && !alt => keys_group_jump(keys, k == VK_DOWN),
         // auto-repeat (bit 30) is swallowed: holding Ctrl+/ toggles once
         VK_OEM_2 if ctrl && !shift && !alt => {
             if m.lParam.0 & (1 << 30) == 0 {
@@ -548,8 +628,22 @@ unsafe fn draw_key_item(d: &DRAWITEMSTRUCT) {
         }
         let title_rc = kl.g.titles[gr.sec]; // empty when laid out without titles
         if (i == 0 || kl.g.rows[i - 1].sec != gr.sec) && title_rc.bottom > title_rc.top {
+            // the section's name in the list's own font and colour, over the smaller group titles under it
             let names = [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")];
-            text(dc, mv(kl.g.titles[gr.sec]), names[gr.sec], small, pal().sub, DT_LEFT);
+            text(dc, mv(kl.g.titles[gr.sec]), names[gr.sec], font, pal().text, DT_LEFT);
+        }
+        // a group's title: its name, muted and small, then a hairline across to the edge
+        if gr.group.bottom > gr.group.top {
+            let g = mv(gr.group);
+            text(dc, g, &r.group, small, pal().sub, DT_LEFT);
+            let old = SelectObject(dc, small.into());
+            let mut sz = SIZE::default();
+            _ = GetTextExtentPoint32W(dc, &r.group.encode_utf16().collect::<Vec<_>>(), &mut sz);
+            SelectObject(dc, old);
+            let (left, mid) = (g.left + sz.cx + s(10), (g.top + g.bottom) / 2);
+            if left < g.right {
+                fill(dc, RECT { left, top: mid, right: g.right, bottom: mid + 1 }, pal().line);
+            }
         }
         for (k, kr) in r.keys.iter().zip(&gr.keys) {
             let kr = mv(*kr);

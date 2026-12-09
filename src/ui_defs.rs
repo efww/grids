@@ -397,7 +397,8 @@ pub(crate) const FILE_KINDS: [(&str, &str, &str); 6] = [
     ("Programs", "프로그램", "*.exe;*.msi;*.bat;*.cmd;*.ps1"),
 ];
 
-pub(crate) const KEYS_EN: &str = "Ctrl+Tab / Ctrl+Shift+Tab\tNext / previous pane\n\
+pub(crate) const KEYS_EN: &str = "# Panes and layout\n\
+Ctrl+Tab / Ctrl+Shift+Tab\tNext / previous pane\n\
 Ctrl+1 … Ctrl+9\tGo to pane 1–9 (the number at the left of each pane header; hidden in very narrow panes)\n\
 Ctrl+`\tBack to the pane you used before (the key left of 1); again, back here: two panes, one key (10–16 too)\n\
 Ctrl+P\tGo to an open folder: type part of its name or path, ↑/↓ choose, Enter goes to that pane (10–16 too) or another pane's tab, Esc closes\n\
@@ -407,6 +408,12 @@ Ctrl+Alt+← / → / ↑ / ↓\tMove the active pane's splitter that way (hold t
 Alt+Shift+-\tSplit the active pane down: a new pane under it opens the same folder and takes the focus (up to 4 in a column)\n\
 Alt+Shift+=\tSplit the active pane right: a new column after it opens the same folder and takes the focus (up to 4 columns)\n\
 Ctrl+Shift+W\tClose the active pane: the pane next to it (above or left first) takes its room and the focus; the others keep their place and size\n\
+Ctrl+Shift+M\tMaximize / restore the active pane (or double-click its header)\n\
+F11\tFull screen: Grids fills its monitor with no title bar, border or taskbar; F11 again goes back to the size and place it had (maximized if it was)\n\
+Ctrl+Shift+E\tHide / show the folder tree (its width is kept)\n\
+Ctrl+Shift+Y\tNavigate together: link the active pane with another one, so going into a subfolder, up or to the next folder in one takes the other to the same place relative to its own folder (a link mark shows under both numbers); again unlinks. With more than one other pane, pick it by its number (also G in the ⇄ menu)\n\
+F6 / Shift+F6\tMove between file list, address bar, filter, folder tree and the top toolbar (on the toolbar: ←/→ pick a button (its name and keys show under it), Enter press, Shift+F10 drive / Recycle Bin menu, Esc back to the list)\n\
+# Going to folders\n\
 Alt+← / Alt+→\tBack / forward\n\
 Alt+↑\tParent folder\n\
 Alt+PgDn / Alt+PgUp\tNext / previous folder in the same parent folder (Explorer's order; the status line shows which one, e.g. Folder 4/12)\n\
@@ -415,30 +422,11 @@ Ctrl+G\tGo to a Windows folder in the active pane: Home, Desktop, Documents, Dow
 Ctrl+L, Alt+D, F4\tAddress bar: also .. or a subfolder name, a file to open, or a command such as cmd, wt, powershell (runs in this pane's folder), or part of a recent or favourite folder's name; Ctrl+Shift+Enter runs it as administrator, and on a folder opens an administrator terminal there; Alt+Enter opens a folder in a new tab and goes there, with tabs on (the folder shown stays in its tab)\n\
 Ctrl+B\tFavourites list (↑/↓ or Home/End to choose, Enter to open, 1 … 9 opens the numbered row at once, Del to remove, Alt+↑/↓ or drag to reorder); with tabs on, Ctrl+Enter, Ctrl+click or a middle click opens one in a new tab behind this one and the list stays for the next, Ctrl+Shift+Enter opens it in a new tab and goes there\n\
 Ctrl+Shift+B\tAdd the active pane's folder to favourites, or remove it if it is one (as ☆+ in its header)\n\
-Ctrl+O\tSaved sessions, the one you're in picked (arrow keys or Home/End to choose, Enter to switch, 1 … 9 opens the numbered card at once, F2 to rename, Del to delete, Esc or Ctrl+O to close)\n\
-Ctrl+/\tKeyboard shortcuts (this list; Ctrl+F or Tab: find box, in English or Korean words)\n\
-Ctrl+Shift+I\tRecent notifications: the status line's last 15 notes of this run, newest first with how long ago (⚠ marks a failure); pick one to copy its words, or Clear history (or click the status line)\n\
-Ctrl+Shift+M\tMaximize / restore the active pane (or double-click its header)\n\
-F11\tFull screen: Grids fills its monitor with no title bar, border or taskbar; F11 again goes back to the size and place it had (maximized if it was)\n\
-Ctrl+Shift+E\tHide / show the folder tree (its width is kept)\n\
 Ctrl+Shift+O\tOpen the folders of Explorer windows and tabs in panes (panes already showing one stay put)\n\
-Ctrl+Shift+C\tCopy the full path of the selected items (or of the current folder)\n\
 Ctrl+Shift+V\tGo to the path on the clipboard: a folder opens, a file is shown selected in its folder, never run (a copied path, file:/// address or file with :line, or a file copied with Ctrl+C)\n\
 Ctrl+Shift+J\tGo to a shortcut's original: on a .lnk (Start menu, desktop, Recent), a symbolic link or a junction, the pane opens the folder of the file or folder it points to with that selected, no Explorer window (also J in the ⇄ menu)\n\
-Ctrl+E\tOpen the selected files (or the focused one) in an editor instead of running them: .bat, .ps1, .reg, .json, .log, config files … (the file type's Edit, else your text editor or Notepad; up to 10 at a time; binary files are skipped)\n\
-Ctrl+Shift+U\tFolder usage: what takes up space in this folder, biggest first with bars, filled in as the subfolders are summed (→ into a folder, ← up, Enter selects the item in the pane, Ctrl+Enter opens the folder, Esc closes; also in the ⇄ menu)\n\
-Ctrl+M\t⇄ menu from the file list: open in another pane, copy / move the selected items to one, swap places and the other ⇄ items. Then one key: a pane's number opens there, C / M then a number copies / moves, S swaps, W which program is using the files, K checksum (files only), D date folders (files only; then Y / M / D), H smaller copies of the selected photos (then S / M / L), N into a new folder, B dated backup copies, E removes empty folders, F selects duplicate files (same content), Y finds files by the text inside (Alt+F7), U folder usage, L copies the file list as a table, A adds the selected items to the clipboard, T restores the earlier selection, V selects the items a copied list names (file names or photo numbers), I then a number selects the files different from that pane's (Shift+F2), G then a number navigates together with that pane (Ctrl+Shift+Y), X opens it in Explorer with the selection, J goes to a shortcut's original (Ctrl+Shift+J), R WinMerge (when installed)\n\
-Ctrl+Shift+R\tBatch rename the selected items (none selected: every file in the folder): rules such as replace, numbering, date, case; live preview, Undo, presets. In the window: Ctrl+Enter renames, Esc closes; in the rule list Space switches a rule on/off, Ins adds, Del removes, Alt+↑/↓ moves it\n\
-Num+ / Ctrl+Shift+A\tSelect files by pattern (*.jpg;*.png or part of a name; by size or date modified too: >10MB, <7d; Shift+Enter deselects)\n\
-Num−\tDeselect files by pattern\n\
-Num*\tInvert the selection\n\
-Num/\tRestore the earlier selection in this folder: the items selected before a stray click, Esc or a trip to another folder (again: back to the one before; also T in the ⇄ menu)\n\
-Shift+F2\tCompare with another pane's folder: the files only on one side or newer there are selected in both panes (by name, size and date modified; then Ctrl+M, C copies them; also I in the ⇄ menu)\n\
-Ctrl+Shift+Y\tNavigate together: link the active pane with another one, so going into a subfolder, up or to the next folder in one takes the other to the same place relative to its own folder (a link mark shows under both numbers); again unlinks. With more than one other pane, pick it by its number (also G in the ⇄ menu)\n\
-Insert\tSelect or deselect the focused item and move to the next (hold to mark several in a row)\n\
-Ctrl+F\tFilter (*.pdf;*.txt or part of a name; folders always show)\n\
-Alt+↓ in the filter\tFile types: pictures, videos, documents ... (or click the filter's icon)\n\
-Ctrl+Shift+F\tSearch the whole PC with Everything, while it runs (or the orange magnifier): ↑/↓ choose, Enter shows the item in the active pane, Ctrl+Enter opens a folder, Alt+O only under this folder\n\
+Enter / Esc\tApply / cancel the address or filter\n\
+# Tabs\n\
 Ctrl+T / Ctrl+W\tNew tab (same folder) / close tab, with tabs on (View menu)\n\
 Ctrl+K\tDuplicate the current tab\n\
 Ctrl+Shift+T\tReopen the last closed tab at its old place (again: the one before it)\n\
@@ -446,26 +434,44 @@ Ctrl+Enter / Ctrl+Shift+Enter\tIn the file list, with tabs on: open the selected
 Ctrl+PgDn / Ctrl+PgUp\tNext / previous tab\n\
 Alt+1 … Alt+9\tGo to tab 1–8 of the active pane; Alt+9: its last tab\n\
 Ctrl+Shift+PgDn / Ctrl+Shift+PgUp\tMove the current tab right / left (also on a tab's right-click menu)\n\
+# Files and selection\n\
+Ctrl+Shift+C\tCopy the full path of the selected items (or of the current folder)\n\
+Ctrl+E\tOpen the selected files (or the focused one) in an editor instead of running them: .bat, .ps1, .reg, .json, .log, config files … (the file type's Edit, else your text editor or Notepad; up to 10 at a time; binary files are skipped)\n\
+Ctrl+M\t⇄ menu from the file list: open in another pane, copy / move the selected items to one, swap places and the other ⇄ items. Then one key: a pane's number opens there, C / M then a number copies / moves, S swaps, W which program is using the files, K checksum (files only), D date folders (files only; then Y / M / D), H smaller copies of the selected photos (then S / M / L), N into a new folder, B dated backup copies, E removes empty folders, F selects duplicate files (same content), Y finds files by the text inside (Alt+F7), U folder usage, L copies the file list as a table, A adds the selected items to the clipboard, T restores the earlier selection, V selects the items a copied list names (file names or photo numbers), I then a number selects the files different from that pane's (Shift+F2), G then a number navigates together with that pane (Ctrl+Shift+Y), X opens it in Explorer with the selection, J goes to a shortcut's original (Ctrl+Shift+J), R WinMerge (when installed)\n\
+Ctrl+Shift+R\tBatch rename the selected items (none selected: every file in the folder): rules such as replace, numbering, date, case; live preview, Undo, presets. In the window: Ctrl+Enter renames, Esc closes; in the rule list Space switches a rule on/off, Ins adds, Del removes, Alt+↑/↓ moves it\n\
+Num+ / Ctrl+Shift+A\tSelect files by pattern (*.jpg;*.png or part of a name; by size or date modified too: >10MB, <7d; Shift+Enter deselects)\n\
+Num−\tDeselect files by pattern\n\
+Num*\tInvert the selection\n\
+Num/\tRestore the earlier selection in this folder: the items selected before a stray click, Esc or a trip to another folder (again: back to the one before; also T in the ⇄ menu)\n\
+Shift+F2\tCompare with another pane's folder: the files only on one side or newer there are selected in both panes (by name, size and date modified; then Ctrl+M, C copies them; also I in the ⇄ menu)\n\
+Insert\tSelect or deselect the focused item and move to the next (hold to mark several in a row)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\tSort by name / date modified / size (again: reverse; the pane keeps it)\n\
 F7\tNew folder\n\
 Shift+F7\tNew text file (named, selected and ready to rename)\n\
 Ctrl+F7\tMove the selected items into a new folder named after them, ready to rename (Ctrl+Z moves them back)\n\
-Alt+F7\tFind text inside the files of this folder and its subfolders: each file with its line number and the matching line, ↑/↓ choose, Enter shows the file selected in this pane, Esc closes (also Y in the ⇄ menu)\n\
 Shift+F5\tCopy the selected items next to them with the date and time added: Report.docx → Report (2026-11-27 14.30).docx (Ctrl+Z removes the copies)\n\
-F6 / Shift+F6\tMove between file list, address bar, filter, folder tree and the top toolbar (on the toolbar: ←/→ pick a button (its name and keys show under it), Enter press, Shift+F10 drive / Recycle Bin menu, Esc back to the list)\n\
-Enter / Esc\tApply / cancel the address or filter\n\
 Ctrl+H\tShow hidden files\n\
+Ctrl+V\tWith a copied picture (screenshot, browser image): save it here as a PNG file; with copied text: save it as a text file named after its first line, ready to rename\n\
+F2, Del, Ctrl+C/X/V, F5\tSame as Explorer\n\
+F2\tWhile renaming in a pane: select the name without its extension → the whole name → only the extension, in turn (a folder, or a name whose extension isn't shown, keeps the whole name)\n\
+# Find and preview\n\
+Ctrl+F\tFilter (*.pdf;*.txt or part of a name; folders always show)\n\
+Alt+↓ in the filter\tFile types: pictures, videos, documents ... (or click the filter's icon)\n\
+Ctrl+Shift+F\tSearch the whole PC with Everything, while it runs (or the orange magnifier): ↑/↓ choose, Enter shows the item in the active pane, Ctrl+Enter opens a folder, Alt+O only under this folder\n\
+Alt+F7\tFind text inside the files of this folder and its subfolders: each file with its line number and the matching line, ↑/↓ choose, Enter shows the file selected in this pane, Esc closes (also Y in the ⇄ menu)\n\
+Ctrl+Shift+U\tFolder usage: what takes up space in this folder, biggest first with bars, filled in as the subfolders are summed (→ into a folder, ← up, Enter selects the item in the pane, Ctrl+Enter opens the folder, Esc closes; also in the ⇄ menu)\n\
 F3, Space\tQuick preview of the focused file: pictures, text and code, Markdown, CSV tables, Office / PDF / HTML / mail (files up to 10 MB), HWP / HWPX, ZIP contents, folders; anything else as a card of facts (arrows or the wheel: previous / next file without closing; on long text the wheel scrolls first and moves on past the end; PgUp / PgDn: scroll; Enter on an online-only cloud file: download it and preview; Esc: close, also while it is still opening)\n\
 Del / Shift+Del, F2\tIn the preview: the file shown to the Recycle Bin / deleted for good (Windows asks as in Explorer; the preview moves on to the next file), or renamed in its header (Enter / Esc)\n\
 Ctrl+wheel, Ctrl+= / Ctrl+- / Ctrl+0\tIn the preview: zoom a picture or PDF in / out (the wheel zooms on the cursor) / back to fit; zoomed in, drag it or its scrollbars to move around\n\
-Ctrl+V\tWith a copied picture (screenshot, browser image): save it here as a PNG file; with copied text: save it as a text file named after its first line, ready to rename\n\
+# Grids and help\n\
+Ctrl+O\tSaved sessions, the one you're in picked (arrow keys or Home/End to choose, Enter to switch, 1 … 9 opens the numbered card at once, F2 to rename, Del to delete, Esc or Ctrl+O to close)\n\
+Ctrl+/\tKeyboard shortcuts (this list; Ctrl+F or Tab: find box, in English or Korean words; Ctrl+↑/↓: previous / next group)\n\
+Ctrl+Shift+I\tRecent notifications: the status line's last 15 notes of this run, newest first with how long ago (⚠ marks a failure); pick one to copy its words, or Clear history (or click the status line)\n\
 Alt / F10\tView menu (Alt pressed and let go alone): settings, change layout, light / dark theme, language, help; ↑/↓ and Enter to choose, or let Alt go and press an item's underlined letter (X: Show file name extensions), Esc to close\n\
 Ctrl\tHeld alone for about a second: every button, field and pane number on screen shows its shortcut as a keycap, gone when Ctrl is let go (View > Hold Ctrl to show shortcut hints)\n\
 F1\tHelp (opens the README on GitHub)\n\
 Win+Alt+E\tBring Grids to front from any app (again: minimize)\n\
-Ctrl+Alt+G\tIn another app's Open / Save dialog: jump to a folder open in Grids\n\
-F2, Del, Ctrl+C/X/V, F5\tSame as Explorer\n\
-F2\tWhile renaming in a pane: select the name without its extension → the whole name → only the extension, in turn (a folder, or a name whose extension isn't shown, keeps the whole name)\n\n\
+Ctrl+Alt+G\tIn another app's Open / Save dialog: jump to a folder open in Grids\n\n\
 Address bar: click a folder in the path to go there; click a › to list the folders inside; click the current folder or empty space, or press Ctrl+L, to type a path; drag the folder icon in front to drop the current folder into another app, Explorer, the desktop or another pane's header\n\
 Layout button: click for an even grid, press and drag for rows per column (arrow keys + Enter work too)\n\
 ⇄ button: open the selected folder (or the current one) in another pane, with this pane's columns; or copy / move the selected files (up to 10,000) to another pane's folder, a favourite or recent folder, or any folder you choose; swap places with another pane; navigate together with another pane (Ctrl+Shift+Y); which program is using the selected files; SHA-256 checksum of the selected files; sort the selected files into date folders; move the selected items into a new folder (Ctrl+F7); make dated backup copies of the selected items (Shift+F5); remove empty folders in this folder; what takes up space in this folder (Ctrl+Shift+U); copy the file list (name, date modified, type, size, full path) as a table for Excel; select the files that differ from another pane's folder (Shift+F2); open this folder in Explorer with the selection; Compare with WinMerge (2 selected items, or this folder with another pane's) when WinMerge is installed\n\
@@ -481,7 +487,8 @@ Tabs: click to switch, × or middle-click to close, + or double-click the empty 
 Arguments: grids.exe C:\\a D:\\b ... or grids.exe work.grids; a file (grids.exe C:\\a\\b.txt, or Explorer's grids.exe /select,C:\\a\\b.txt) opens its folder with it selected\n\
 If Grids is already running, they open in that window.";
 
-pub(crate) const KEYS_KO: &str = "Ctrl+Tab / Ctrl+Shift+Tab\t다음 / 이전 패널\n\
+pub(crate) const KEYS_KO: &str = "# 패널·레이아웃\n\
+Ctrl+Tab / Ctrl+Shift+Tab\t다음 / 이전 패널\n\
 Ctrl+1 … Ctrl+9\t1~9번 패널로 이동 (패널 머리줄 왼쪽의 번호, 아주 좁은 패널에서는 생략)\n\
 Ctrl+`\t바로 전에 쓰던 패널로 돌아가기 (숫자 1 왼쪽 키), 다시 누르면 원래 패널로: 두 패널을 키 하나로 오감 (10~16번도)\n\
 Ctrl+P\t열어 둔 폴더로 가기: 이름이나 경로 일부를 입력, ↑/↓ 고르기, Enter는 그 패널(10~16번도)이나 다른 패널의 탭으로 이동, Esc는 닫기\n\
@@ -491,6 +498,12 @@ Ctrl+Alt+← / → / ↑ / ↓\t지금 패널의 경계선을 그쪽으로 옮�
 Alt+Shift+-\t지금 패널을 위아래로 나누기: 바로 아래 새 패널에 같은 폴더가 열리고 포커스가 감 (한 열에 4개까지)\n\
 Alt+Shift+=\t지금 패널을 좌우로 나누기: 바로 오른쪽 새 열에 같은 폴더가 열리고 포커스가 감 (열 4개까지)\n\
 Ctrl+Shift+W\t지금 패널 닫기: 이웃 패널(위·왼쪽 먼저)이 그 자리를 채우고 포커스를 받음, 다른 패널의 자리와 크기는 그대로\n\
+Ctrl+Shift+M\t선택한 패널 크게 보기 / 복원 (머리줄 더블클릭도 가능)\n\
+F11\t전체 화면: 제목 표시줄·테두리·작업 표시줄 없이 Grids가 모니터를 꽉 채움, F11을 다시 누르면 원래 크기와 위치로 (최대화였으면 최대화로)\n\
+Ctrl+Shift+E\t폴더 트리 숨기기 / 보이기 (폭은 그대로 유지)\n\
+Ctrl+Shift+Y\t함께 이동: 선택한 패널을 다른 패널과 묶어, 한쪽에서 하위 폴더로 들어가거나 위로 가거나 옆 폴더로 가면 다른 쪽도 제 폴더에서 같은 상대 위치로 따라감 (두 패널 번호 아래에 연결 표시). 다시 누르면 풀림. 다른 패널이 둘 이상이면 번호로 고름 (⇄ 메뉴 G도 같음)\n\
+F6 / Shift+F6\t파일 목록·주소창·필터·폴더 트리·상단 도구줄 사이 이동 (도구줄에서 ←/→ 고르기 — 고른 버튼의 이름·단축키가 아래에 뜸, Enter 누르기, Shift+F10 드라이브·휴지통 메뉴, Esc 목록으로)\n\
+# 폴더 이동\n\
 Alt+← / Alt+→\t뒤로 / 앞으로\n\
 Alt+↑\t상위 폴더\n\
 Alt+PgDn / Alt+PgUp\t같은 상위 폴더 안의 다음 / 이전 폴더 (탐색기 순서, 상태줄에 '폴더 4/12'처럼 몇 번째인지 표시)\n\
@@ -499,30 +512,11 @@ Ctrl+G\t지금 패널을 Windows 기본 폴더로 이동: 홈·바탕 화면·�
 Ctrl+L, Alt+D, F4\t주소창: .. 이나 하위 폴더 이름, 열 파일, cmd·wt·powershell 같은 명령도 가능(이 패널 폴더에서 실행), 다녀온 폴더·즐겨찾기 이름 일부. Ctrl+Shift+Enter는 관리자 권한으로 실행, 폴더에서는 그 폴더에서 관리자 터미널 열기. 탭을 켰을 때 Alt+Enter는 폴더를 새 탭으로 열고 바로 그 탭으로 (보던 폴더는 원래 탭에 그대로)\n\
 Ctrl+B\t즐겨찾기 목록 (↑/↓·Home/End 고르기, Enter 열기, 1 … 9는 번호가 붙은 줄 바로 열기, Del 빼기, Alt+↑/↓ 또는 끌어서 순서 바꾸기). 탭을 켰을 때 Ctrl+Enter·Ctrl+클릭·가운데 클릭은 지금 탭 뒤에 새 탭으로 열고 목록은 남겨 다음 것을 고를 수 있음, Ctrl+Shift+Enter는 새 탭으로 열고 바로 그 탭으로\n\
 Ctrl+Shift+B\t선택한 패널의 폴더를 즐겨찾기에 추가, 이미 있으면 빼기 (머리줄 ☆+와 같음)\n\
-Ctrl+O\t저장한 세션 (지금 세션이 골라진 채 열림, 방향키·Home/End 고르기, Enter 바꾸기, 1 … 9는 번호가 붙은 카드 바로 열기, F2 이름 바꾸기, Del 삭제, Esc 또는 Ctrl+O 닫기)\n\
-Ctrl+/\t단축키 목록 (이 창, Ctrl+F 또는 Tab: 찾기 칸, 영어·한국어 낱말 모두)\n\
-Ctrl+Shift+I\t최근 알림: 이번에 상태줄에 떴던 알림 최근 15개를 최근 순으로, 몇 분 전인지와 함께 (실패 알림은 ⚠), 고르면 그 문구를 복사, 기록 지우기도 가능 (상태줄 클릭도 같음)\n\
-Ctrl+Shift+M\t선택한 패널 크게 보기 / 복원 (머리줄 더블클릭도 가능)\n\
-F11\t전체 화면: 제목 표시줄·테두리·작업 표시줄 없이 Grids가 모니터를 꽉 채움, F11을 다시 누르면 원래 크기와 위치로 (최대화였으면 최대화로)\n\
-Ctrl+Shift+E\t폴더 트리 숨기기 / 보이기 (폭은 그대로 유지)\n\
 Ctrl+Shift+O\t탐색기 창·탭의 폴더를 패널로 가져오기 (이미 그 폴더를 연 패널은 그대로)\n\
-Ctrl+Shift+C\t선택한 항목(없으면 현재 폴더)의 전체 경로 복사\n\
 Ctrl+Shift+V\t클립보드의 경로로 이동: 폴더는 열고, 파일은 실행하지 않고 그 폴더에서 선택해 보여 줌 (복사한 경로, file:/// 주소, :줄 번호가 붙은 파일, Ctrl+C로 복사한 파일)\n\
 Ctrl+Shift+J\t바로 가기 원본 위치로 가기: .lnk(시작 메뉴·바탕 화면·최근 항목), 심볼릭 링크, 정션에서 누르면 탐색기 창 없이 패널이 가리키는 파일·폴더가 있는 폴더를 열고 그 항목을 선택함 (⇄ 메뉴의 J도 같음)\n\
-Ctrl+E\t선택한 파일(또는 포커스한 파일)을 실행하지 않고 편집기로 열기: .bat·.ps1·.reg·.json·.log·설정 파일 … (그 형식의 '편집', 없으면 쓰는 텍스트 편집기나 메모장, 한 번에 10개까지, 이진 파일은 건너뜀)\n\
-Ctrl+Shift+U\t이 폴더 용량 분석: 공간을 차지하는 항목을 큰 순서로 막대와 함께, 하위 폴더를 계산하는 대로 채움 (→ 폴더 안으로, ← 위로, Enter는 패널에서 그 항목 선택, Ctrl+Enter는 폴더 열기, Esc 닫기, ⇄ 메뉴에도 있음)\n\
-Ctrl+M\t파일 목록에서 ⇄ 메뉴 열기: 다른 패널에서 열기, 선택 항목 복사·이동, 자리 바꾸기와 그 밖의 ⇄ 항목. 이어서 키 하나로: 패널 번호는 그 패널에서 열기, C / M 다음 번호는 복사 / 이동, S는 자리 바꾸기, W는 파일을 쓰고 있는 프로그램, K는 체크섬(파일만), D는 날짜별 폴더(파일만, 이어서 Y / M / D), H는 사진 크기 줄인 사본(이어서 S / M / L), N은 새 폴더로 묶기, B는 날짜 붙인 사본, E는 빈 폴더 지우기, F는 중복 파일 찾아 선택(내용 기준), Y는 파일 내용에서 찾기(Alt+F7), U는 용량 분석, L은 파일 목록을 표로 복사, A는 선택 항목을 클립보드에 더하기, T는 이전 선택 되살리기, V는 복사한 목록(파일 이름·사진 번호)의 항목 선택, I 다음 번호는 그 패널과 비교해 다른 파일 선택(Shift+F2), G 다음 번호는 그 패널과 함께 이동(Ctrl+Shift+Y), X는 탐색기에서 선택 그대로 열기, J는 바로 가기 원본 위치로 가기(Ctrl+Shift+J), R은 WinMerge 비교(설치된 경우)\n\
-Ctrl+Shift+R\t선택한 항목(선택 없으면 폴더의 모든 파일) 일괄 이름 바꾸기: 바꾸기·번호·날짜·대소문자 같은 규칙, 실시간 미리보기, 되돌리기, 프리셋. 창 안에서 Ctrl+Enter 바꾸기, Esc 닫기, 규칙 목록에서 Space 켜기/끄기, Ins 추가, Del 빼기, Alt+↑/↓ 순서 바꾸기\n\
-Num+ / Ctrl+Shift+A\t패턴으로 파일 선택 (*.jpg;*.png 또는 이름 일부, 크기·수정한 날짜로도: >10MB, <7d, Shift+Enter는 선택 해제)\n\
-Num−\t패턴으로 파일 선택 해제\n\
-Num*\t선택 반전\n\
-Num/\t이 폴더의 이전 선택 되살리기: 잘못 누른 클릭·Esc·다른 폴더에 다녀오기 전에 골라 둔 항목 (다시 누르면 그 전 선택으로, ⇄ 메뉴 T도 같음)\n\
-Shift+F2\t다른 패널 폴더와 비교: 한쪽에만 있거나 더 새 파일을 양쪽 패널에서 선택 (이름·크기·수정한 날짜 기준, 이어서 Ctrl+M, C로 복사, ⇄ 메뉴 I도 같음)\n\
-Ctrl+Shift+Y\t함께 이동: 선택한 패널을 다른 패널과 묶어, 한쪽에서 하위 폴더로 들어가거나 위로 가거나 옆 폴더로 가면 다른 쪽도 제 폴더에서 같은 상대 위치로 따라감 (두 패널 번호 아래에 연결 표시). 다시 누르면 풀림. 다른 패널이 둘 이상이면 번호로 고름 (⇄ 메뉴 G도 같음)\n\
-Insert\t포커스한 항목 선택·해제 후 다음 항목으로 (누르고 있으면 연달아 선택)\n\
-Ctrl+F\t필터 (*.pdf;*.txt 또는 이름 일부, 폴더는 항상 표시)\n\
-필터 칸에서 Alt+↓\t파일 종류: 사진·동영상·문서 … (필터 칸 아이콘 클릭도 가능)\n\
-Ctrl+Shift+F\tEverything으로 PC 전체 검색, Everything이 실행 중일 때 (주황 돋보기도 가능): ↑/↓ 고르기, Enter는 지금 패널에서 그 항목 보기, Ctrl+Enter는 폴더 열기, Alt+O는 이 폴더 아래에서만\n\
+Enter / Esc\t주소창·필터 적용 / 취소\n\
+# 탭\n\
 Ctrl+T / Ctrl+W\t새 탭(같은 폴더) / 탭 닫기, 탭을 켰을 때 (보기 메뉴)\n\
 Ctrl+K\t지금 탭 복제\n\
 Ctrl+Shift+T\t마지막으로 닫은 탭을 원래 자리에 다시 열기 (다시 누르면 그 전에 닫은 탭)\n\
@@ -530,26 +524,44 @@ Ctrl+Enter / Ctrl+Shift+Enter\t파일 목록에서, 탭을 켰을 때: 선택한
 Ctrl+PgDn / Ctrl+PgUp\t다음 / 이전 탭\n\
 Alt+1 … Alt+9\t지금 패널의 1~8번째 탭으로 이동, Alt+9는 마지막 탭\n\
 Ctrl+Shift+PgDn / Ctrl+Shift+PgUp\t지금 탭을 오른쪽 / 왼쪽으로 옮기기 (탭 오른쪽 클릭 메뉴에도 있음)\n\
+# 파일·선택\n\
+Ctrl+Shift+C\t선택한 항목(없으면 현재 폴더)의 전체 경로 복사\n\
+Ctrl+E\t선택한 파일(또는 포커스한 파일)을 실행하지 않고 편집기로 열기: .bat·.ps1·.reg·.json·.log·설정 파일 … (그 형식의 '편집', 없으면 쓰는 텍스트 편집기나 메모장, 한 번에 10개까지, 이진 파일은 건너뜀)\n\
+Ctrl+M\t파일 목록에서 ⇄ 메뉴 열기: 다른 패널에서 열기, 선택 항목 복사·이동, 자리 바꾸기와 그 밖의 ⇄ 항목. 이어서 키 하나로: 패널 번호는 그 패널에서 열기, C / M 다음 번호는 복사 / 이동, S는 자리 바꾸기, W는 파일을 쓰고 있는 프로그램, K는 체크섬(파일만), D는 날짜별 폴더(파일만, 이어서 Y / M / D), H는 사진 크기 줄인 사본(이어서 S / M / L), N은 새 폴더로 묶기, B는 날짜 붙인 사본, E는 빈 폴더 지우기, F는 중복 파일 찾아 선택(내용 기준), Y는 파일 내용에서 찾기(Alt+F7), U는 용량 분석, L은 파일 목록을 표로 복사, A는 선택 항목을 클립보드에 더하기, T는 이전 선택 되살리기, V는 복사한 목록(파일 이름·사진 번호)의 항목 선택, I 다음 번호는 그 패널과 비교해 다른 파일 선택(Shift+F2), G 다음 번호는 그 패널과 함께 이동(Ctrl+Shift+Y), X는 탐색기에서 선택 그대로 열기, J는 바로 가기 원본 위치로 가기(Ctrl+Shift+J), R은 WinMerge 비교(설치된 경우)\n\
+Ctrl+Shift+R\t선택한 항목(선택 없으면 폴더의 모든 파일) 일괄 이름 바꾸기: 바꾸기·번호·날짜·대소문자 같은 규칙, 실시간 미리보기, 되돌리기, 프리셋. 창 안에서 Ctrl+Enter 바꾸기, Esc 닫기, 규칙 목록에서 Space 켜기/끄기, Ins 추가, Del 빼기, Alt+↑/↓ 순서 바꾸기\n\
+Num+ / Ctrl+Shift+A\t패턴으로 파일 선택 (*.jpg;*.png 또는 이름 일부, 크기·수정한 날짜로도: >10MB, <7d, Shift+Enter는 선택 해제)\n\
+Num−\t패턴으로 파일 선택 해제\n\
+Num*\t선택 반전\n\
+Num/\t이 폴더의 이전 선택 되살리기: 잘못 누른 클릭·Esc·다른 폴더에 다녀오기 전에 골라 둔 항목 (다시 누르면 그 전 선택으로, ⇄ 메뉴 T도 같음)\n\
+Shift+F2\t다른 패널 폴더와 비교: 한쪽에만 있거나 더 새 파일을 양쪽 패널에서 선택 (이름·크기·수정한 날짜 기준, 이어서 Ctrl+M, C로 복사, ⇄ 메뉴 I도 같음)\n\
+Insert\t포커스한 항목 선택·해제 후 다음 항목으로 (누르고 있으면 연달아 선택)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\t이름 / 수정한 날짜 / 크기순 정렬 (다시 누르면 반대 순서, 패널이 기억)\n\
 F7\t새 폴더\n\
 Shift+F7\t새 텍스트 파일 (이름 짓기 바로 시작)\n\
 Ctrl+F7\t선택한 항목을 공통 이름의 새 폴더로 묶고 이름 짓기 바로 시작 (Ctrl+Z로 이동 되돌리기)\n\
-Alt+F7\t이 폴더와 하위 폴더의 파일 내용에서 글자 찾기: 파일마다 줄 번호와 맞은 줄을 보여 줌, ↑/↓ 고르기, Enter는 이 패널에서 그 파일을 선택해 보여 줌, Esc는 닫기 (⇄ 메뉴의 Y도 같음)\n\
 Shift+F5\t선택한 항목 옆에 날짜·시각을 붙인 사본 만들기: 보고서.docx → 보고서 (2026-11-27 14.30).docx (Ctrl+Z로 사본 지우기)\n\
-F6 / Shift+F6\t파일 목록·주소창·필터·폴더 트리·상단 도구줄 사이 이동 (도구줄에서 ←/→ 고르기 — 고른 버튼의 이름·단축키가 아래에 뜸, Enter 누르기, Shift+F10 드라이브·휴지통 메뉴, Esc 목록으로)\n\
-Enter / Esc\t주소창·필터 적용 / 취소\n\
 Ctrl+H\t숨김 파일 표시\n\
+Ctrl+V\t복사한 그림(스크린샷, 브라우저 이미지)이 있으면 이 폴더에 PNG 파일로 저장, 복사한 글은 텍스트 파일로 저장(첫 줄이 이름, 바로 이름 바꾸기)\n\
+F2, Del, Ctrl+C/X/V, F5\t탐색기와 동일\n\
+F2\t패널에서 이름 바꾸는 중: 누를 때마다 확장명 뺀 이름 → 이름 전체 → 확장명만 차례로 선택 (폴더나 확장명이 안 보이는 이름은 전체 선택 그대로)\n\
+# 찾기·미리보기\n\
+Ctrl+F\t필터 (*.pdf;*.txt 또는 이름 일부, 폴더는 항상 표시)\n\
+필터 칸에서 Alt+↓\t파일 종류: 사진·동영상·문서 … (필터 칸 아이콘 클릭도 가능)\n\
+Ctrl+Shift+F\tEverything으로 PC 전체 검색, Everything이 실행 중일 때 (주황 돋보기도 가능): ↑/↓ 고르기, Enter는 지금 패널에서 그 항목 보기, Ctrl+Enter는 폴더 열기, Alt+O는 이 폴더 아래에서만\n\
+Alt+F7\t이 폴더와 하위 폴더의 파일 내용에서 글자 찾기: 파일마다 줄 번호와 맞은 줄을 보여 줌, ↑/↓ 고르기, Enter는 이 패널에서 그 파일을 선택해 보여 줌, Esc는 닫기 (⇄ 메뉴의 Y도 같음)\n\
+Ctrl+Shift+U\t이 폴더 용량 분석: 공간을 차지하는 항목을 큰 순서로 막대와 함께, 하위 폴더를 계산하는 대로 채움 (→ 폴더 안으로, ← 위로, Enter는 패널에서 그 항목 선택, Ctrl+Enter는 폴더 열기, Esc 닫기, ⇄ 메뉴에도 있음)\n\
 F3, Space\t포커스한 파일 빠른 미리보기: 사진, 텍스트·코드, 마크다운, CSV 표, Office·PDF·HTML·메일(10 MB까지), HWP·HWPX, ZIP 목록, 폴더. 나머지는 정보 카드 (방향키·휠: 닫지 않고 이전·다음 파일, 긴 텍스트에서는 휠이 먼저 스크롤하고 끝에서 넘어감, PgUp/PgDn: 스크롤, 온라인 전용 클라우드 파일에서 Enter: 내려받아 미리보기, Esc: 닫기, 여는 중에도 바로)\n\
 Del / Shift+Del, F2\t미리보기에서: 보고 있는 파일을 휴지통으로 / 완전히 삭제 (탐색기처럼 Windows가 확인, 미리보기는 다음 파일로), 또는 머리줄에서 이름 바꾸기 (Enter / Esc)\n\
 Ctrl+휠, Ctrl+= / Ctrl+- / Ctrl+0\t미리보기에서: 사진·PDF 확대 / 축소 (휠은 커서 위치 기준) / 화면에 맞춤, 확대한 상태에서는 끌거나 스크롤바로 이동\n\
-Ctrl+V\t복사한 그림(스크린샷, 브라우저 이미지)이 있으면 이 폴더에 PNG 파일로 저장, 복사한 글은 텍스트 파일로 저장(첫 줄이 이름, 바로 이름 바꾸기)\n\
+# Grids·도움말\n\
+Ctrl+O\t저장한 세션 (지금 세션이 골라진 채 열림, 방향키·Home/End 고르기, Enter 바꾸기, 1 … 9는 번호가 붙은 카드 바로 열기, F2 이름 바꾸기, Del 삭제, Esc 또는 Ctrl+O 닫기)\n\
+Ctrl+/\t단축키 목록 (이 창, Ctrl+F 또는 Tab: 찾기 칸, 영어·한국어 낱말 모두, Ctrl+↑/↓: 이전·다음 묶음)\n\
+Ctrl+Shift+I\t최근 알림: 이번에 상태줄에 떴던 알림 최근 15개를 최근 순으로, 몇 분 전인지와 함께 (실패 알림은 ⚠), 고르면 그 문구를 복사, 기록 지우기도 가능 (상태줄 클릭도 같음)\n\
 Alt / F10\t보기 메뉴 (Alt는 혼자 눌렀다 떼기): 설정, 레이아웃 바꾸기, 라이트/다크 테마, 언어, 도움말. ↑/↓와 Enter로 고르거나 Alt를 뗀 뒤 밑줄 친 글자 하나로 바로 고르기 (X: 파일 확장명 표시), Esc로 닫기\n\
 Ctrl\t혼자 1초쯤 누르고 있기: 화면의 버튼·칸·패널 번호마다 단축키가 키캡으로 뜨고, Ctrl을 떼면 사라짐 (보기 > Ctrl을 길게 눌러 단축키 보기)\n\
 F1\t도움말 (GitHub README 열기)\n\
 Win+Alt+E\t어디서나 Grids 앞으로 (다시 누르면 최소화)\n\
-Ctrl+Alt+G\t다른 앱의 열기·저장 대화 상자에서: Grids에 열린 폴더로 이동\n\
-F2, Del, Ctrl+C/X/V, F5\t탐색기와 동일\n\
-F2\t패널에서 이름 바꾸는 중: 누를 때마다 확장명 뺀 이름 → 이름 전체 → 확장명만 차례로 선택 (폴더나 확장명이 안 보이는 이름은 전체 선택 그대로)\n\n\
+Ctrl+Alt+G\t다른 앱의 열기·저장 대화 상자에서: Grids에 열린 폴더로 이동\n\n\
 주소 칸: 경로의 폴더를 누르면 그리로 이동, › 를 누르면 그 안의 폴더 목록, 현재 폴더·빈 곳을 누르거나 Ctrl+L이면 경로 입력, 맨 앞 폴더 아이콘을 끌면 지금 폴더를 다른 앱·탐색기·바탕 화면·다른 패널 머리줄에 놓을 수 있음\n\
 레이아웃 버튼: 클릭 = 균등 배치, 누른 채 끌기 = 열마다 칸 수 (방향키+Enter도 가능)\n\
 ⇄ 버튼: 선택한 폴더(없으면 현재 폴더)를 다른 패널에서 열기, 열 순서·폭·정렬도 함께. 또는 선택한 파일을 다른 패널 폴더·즐겨찾기·최근 폴더·직접 고른 폴더로 복사·이동 (최대 10,000개). 다른 패널과 자리 바꾸기. 다른 패널과 함께 이동 (Ctrl+Shift+Y). 선택한 파일을 쓰고 있는 프로그램 확인. 선택한 파일의 체크섬(SHA-256). 선택한 파일을 날짜별 폴더로 정리. 선택한 항목을 새 폴더로 묶기 (Ctrl+F7). 선택한 항목의 날짜 붙인 사본 만들기 (Shift+F5). 이 폴더 안의 빈 폴더 지우기. 이 폴더 용량 분석 (Ctrl+Shift+U). 파일 목록(이름·수정한 날짜·유형·크기·전체 경로)을 엑셀용 표로 복사. 다른 패널 폴더와 비교해 다른 파일 선택 (Shift+F2). 이 폴더를 탐색기에서 선택 그대로 열기. WinMerge가 있으면 WinMerge로 비교 (선택한 2개, 또는 이 폴더와 다른 패널 폴더)\n\

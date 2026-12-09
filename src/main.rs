@@ -4875,6 +4875,10 @@ mod tests { tr("in", "안") }
                         if i == 0 || g.rows[i - 1].sec != r.sec {
                             assert!(b.0 <= g.titles[r.sec].top);
                         }
+                        // a group's title sits in its first row's item, above the row; never the one that overfills it
+                        if r.group != RECT::default() {
+                            assert!(b.0 <= r.group.top && r.group.bottom <= r.row.top && b.1 - b.0 <= KEYS_ITEM_MAX, "group title of item {i}");
+                        }
                         end = b.1;
                     }
                     assert_eq!(end, g.h);
@@ -4886,7 +4890,7 @@ mod tests { tr("in", "안") }
             let items = key_items(text, ["Keyboard", "Mouse"]);
             let rows = key_rows(text);
             assert_eq!(items.len(), rows[0].len() + rows[1].len());
-            assert_eq!(items[0], "Keyboard. Ctrl+Tab / Ctrl+Shift+Tab: ".to_string() + &rows[0][0].desc);
+            assert_eq!(items[0], format!("Keyboard. {}. Ctrl+Tab / Ctrl+Shift+Tab: {}", rows[0][0].group, rows[0][0].desc));
             assert!(items[1].starts_with("Ctrl+1"));
             assert!(items[rows[0].len()].starts_with("Mouse. "));
             assert!(items.iter().all(|t| !t.contains('\n') && !t.contains('\t')));
@@ -4898,7 +4902,7 @@ mod tests { tr("in", "안") }
     // The shortcut window's find box: every word, any case, in either language's keys or description.
     #[test]
     fn shortcut_find() {
-        let row = |k: &str, d: &str| KeyRow { keys: vec![k.into()], desc: d.into() };
+        let row = |k: &str, d: &str| KeyRow { keys: vec![k.into()], desc: d.into(), group: String::new() };
         let (en, ko) = (row("Ctrl+Shift+R", "Batch rename the selected items"), row("Ctrl+Shift+R", "선택한 항목 일괄 이름 바꾸기"));
         for q in ["", "  ", "RENAME", "rename  batch", "이름 바꾸기", "ctrl+shift+r 일괄", "Rename 이름"] {
             assert!(keys_match(q, &en, &ko) && keys_match(q, &ko, &en), "{q:?}");
@@ -4944,10 +4948,11 @@ mod tests { tr("in", "안") }
         assert_eq!(g.rows[0].desc.left, full.rows[ren].desc.left);
         let bands = keys_bands(&g, dpi);
         assert_eq!((bands[0].0, bands[1].1, bands[0].1), (0, g.h, bands[1].0));
-        // without titles: the first row starts at the padding and its item is shorter by the title and its gap
+        // without section titles: the first row starts below its group title (kept, it fits), and its item is
+        // shorter by the section title and its gap
         let bare = keys_layout_at(&pick(&[ren], &[0]), &en[0], width, dpi, false, false, &measure);
         assert_eq!(bare.titles, [RECT::default(); 2]);
-        assert_eq!(bare.rows[0].row.top, pad);
+        assert_eq!(bare.rows[0].row.top, pad + lh + s(4));
         assert_eq!(keys_bands(&bare, dpi)[0].1 + lh + s(6), bands[0].1);
         // nothing left: no rows, no items
         let g = keys_layout_in(&pick(&[], &[]), &en[0], width, dpi, false, &measure);
@@ -4958,6 +4963,99 @@ mod tests { tr("in", "안") }
         assert!(field.left >= pad + s(130) && field.right < close.left && field.right - field.left >= s(200));
         assert!(edit.left > field.left && edit.right < field.right && edit.top >= field.top && edit.bottom <= field.bottom);
         assert!(field.bottom <= keys_head(dpi));
+    }
+
+    // The shortcut window's keyboard rows under topic titles ("# Tabs" lines in KEYS_EN / KEYS_KO).
+    #[test]
+    fn shortcut_groups() {
+        let (en, ko) = (key_rows(KEYS_EN), key_rows(KEYS_KO));
+        // each group one run of rows (none comes back further down), named, the same sizes in both languages
+        let runs = |rows: &[KeyRow]| {
+            let mut v: Vec<(String, usize)> = Vec::new();
+            for r in rows {
+                match v.last_mut() {
+                    Some((g, n)) if *g == r.group => *n += 1,
+                    _ => v.push((r.group.clone(), 1)),
+                }
+            }
+            v
+        };
+        let (re, rk) = (runs(&en[0]), runs(&ko[0]));
+        assert_eq!(re.len(), 6);
+        assert_eq!(re.iter().map(|r| r.1).collect::<Vec<_>>(), rk.iter().map(|r| r.1).collect::<Vec<_>>());
+        for v in [&re, &rk] {
+            let mut names: Vec<&str> = v.iter().map(|r| r.0.as_str()).collect();
+            names.sort();
+            names.dedup();
+            assert!(names.len() == v.len() && !names.contains(&""), "{v:?}");
+        }
+        assert!(en[1].iter().chain(&ko[1]).all(|r| r.group.is_empty()));
+        // a "# " line in each language at the same line, the first one before every row, none in the mouse section
+        let heads = |t: &str| t.split_once("\n\n").unwrap().0.lines().enumerate().filter(|(_, l)| l.starts_with("# ")).map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(heads(KEYS_EN), heads(KEYS_KO));
+        assert_eq!((heads(KEYS_EN).len(), heads(KEYS_EN)[0]), (6, 0));
+        assert!(!KEYS_EN.split_once("\n\n").unwrap().1.contains("\n# ") && !KEYS_KO.split_once("\n\n").unwrap().1.contains("\n# "));
+        // the tab keys together
+        let group_of = |k: &str| en[0].iter().find(|r| r.keys[0] == k).unwrap_or_else(|| panic!("no {k} row")).group.as_str();
+        for k in ["Ctrl+T", "Ctrl+K", "Ctrl+Shift+T", "Ctrl+PgDn", "Alt+1 … Alt+9", "Ctrl+Shift+PgDn"] {
+            assert_eq!(group_of(k), "Tabs", "{k}");
+        }
+        assert_eq!([group_of("Ctrl+Tab"), group_of("Alt+←"), group_of("Ctrl+F"), group_of("Ctrl+O")], ["Panes and layout", "Going to folders", "Find and preview", "Grids and help"]);
+        // a group's first row is never one of the long ones (Ctrl+M, F3, Ctrl+G …): with the title above it, it would
+        // be the item a list box can't hold, and the group would lose its title in the full list
+        for rows in [&en[0], &ko[0]] {
+            for (i, r) in rows.iter().enumerate() {
+                if i == 0 || rows[i - 1].group != r.group {
+                    assert!(r.desc.chars().count() <= 240, "{:?} opens its group but is long", r.keys);
+                }
+            }
+        }
+
+        let dpi = 96;
+        let s = |v: i32| v * dpi / 96;
+        let (cw, lh) = (7, 16);
+        let measure = |t: &str, max_w: i32, cap: bool| {
+            let w = t.chars().count() as i32 * cw;
+            let lines = if cap { 1 } else { t.split('\n').map(|l| ((l.chars().count() as i32 * cw + max_w - 1) / max_w).max(1)).sum::<i32>() };
+            (if cap { w } else { w.min(max_w) }, lines * lh)
+        };
+        let width = s(760);
+        // the whole list: a title over each group's first row, the first right under the section's title
+        let full = keys_layout_in(&en, &en[0], width, dpi, false, &measure);
+        for (i, r) in full.rows.iter().enumerate() {
+            let starts = r.sec == 0 && (i == 0 || en[0][i - 1].group != en[0][i].group);
+            assert_eq!(r.group != RECT::default(), starts, "row {i}");
+        }
+        assert_eq!(full.rows[0].group.top, full.titles[0].bottom + s(6));
+        // a found list: titles only where the rows left change group
+        let at = |k: &str| en[0].iter().position(|r| r.keys[0] == k).unwrap();
+        let picked: Vec<usize> = ["Ctrl+T", "Ctrl+K", "Ctrl+Shift+C", "Ctrl+E"].iter().map(|k| at(k)).collect();
+        let secs = [picked.iter().map(|&j| en[0][j].clone()).collect::<Vec<_>>(), vec![en[1][0].clone()]];
+        let g = keys_layout_in(&secs, &en[0], width, dpi, false, &measure);
+        let titled: Vec<bool> = g.rows.iter().map(|r| r.group != RECT::default()).collect();
+        assert_eq!(titled, [true, false, true, false, false]);
+        assert_eq!(g.rows[2].group.top, g.rows[1].row.bottom + s(6) + s(10));
+        assert_eq!(g.rows[2].row.top, g.rows[2].group.bottom + s(4));
+        // and read out the same way, the section's name before the group's
+        let texts = key_texts(KEYS_EN);
+        let groups: Vec<String> = secs[0].iter().map(|r| r.group.clone()).collect();
+        let items = named_items([picked.iter().map(|&j| texts[0][j].clone()).collect(), vec![texts[1][0].clone()]], &groups, ["Keyboard", "Mouse"]);
+        assert!(items[0].starts_with("Keyboard. Tabs. Ctrl+T / Ctrl+W: ") && items[1].starts_with("Ctrl+K: "), "{items:?}");
+        assert!(items[2].starts_with("Files and selection. Ctrl+Shift+C: ") && items[3].starts_with("Ctrl+E: ") && items[4].starts_with("Mouse. "), "{items:?}");
+        // a row too long for an item with its group's title above it goes without that one title; the rest keep theirs
+        let row = |g: &str, d: String| KeyRow { keys: vec!["K".into()], desc: d, group: g.into() };
+        let secs = [vec![row("A", "short".into()), row("B", "word ".repeat(400)), row("B", "short".into()), row("C", "short".into())], vec![]];
+        let g = keys_layout_in(&secs, &secs[0], width, dpi, false, &measure);
+        let titled: Vec<bool> = g.rows.iter().map(|r| r.group != RECT::default()).collect();
+        assert_eq!(titled, [true, false, false, true]);
+        assert!(g.titles[0] != RECT::default());
+        assert_eq!(g.rows[1].row.top, g.rows[0].row.bottom + s(6));
+        // Ctrl+↓ / Ctrl+↑: the next group's first row / this group's, or from there the one before
+        let marks = [(0, "A"), (0, "A"), (0, "B"), (0, "B"), (1, ""), (1, "")];
+        let step = |cur: usize, down: bool| keys_group_step(&marks, cur, down);
+        assert_eq!([step(0, true), step(1, true), step(2, true), step(4, true), step(5, true)], [Some(2), Some(2), Some(4), None, None]);
+        assert_eq!([step(3, false), step(2, false), step(1, false), step(0, false), step(5, false)], [Some(2), Some(0), Some(0), None, Some(4)]);
+        assert_eq!(keys_group_step(&[], 0, true), None);
     }
 
     #[test]
