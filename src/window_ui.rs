@@ -511,6 +511,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 awake_tick(); // before the status line, which says when sleep is held off
                 update_ready_tick(); // just updated and running 5 s: the old version watching stops waiting
+                start_mark_tick(app(|a| !a.load_q.is_empty())); // panes open and 30 s gone: this start got all the way
                 if p.status {
                     ev_watch(); // Everything started or quit: its button comes or goes
                     ini_nag_tick(); // settings can't be kept: a waiting warning goes up on this update
@@ -865,7 +866,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 PHOTOS_STOP.store(true, Ordering::Relaxed);
                 return query_end_session(h, lp);
             }
-            WM_ENDSESSION if wp.0 != 0 => save_session(),
+            WM_ENDSESSION if wp.0 != 0 => {
+                save_session();
+                start_mark_clear(); // ended by Windows, not a start that went wrong
+            }
             WM_ENDSESSION => release_shutdown(h), // the restart was cancelled
             WM_TOUR => open_tour(),
             // a second start (main.rs) asks before handing over its paths: its own process can't move this window
@@ -884,6 +888,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_HOTKEY if wp.0 == dialog_jump::DLG_HOTKEY_ID as usize => dialog_jump::on_hotkey(),
             WM_TIMER if wp.0 == dialog_jump::TIMER_DLG_RETRY || wp.0 == dialog_jump::TIMER_DLG_RESTORE => dialog_jump::on_timer(wp.0),
             WM_DESTROY => {
+                start_mark_clear(); // closed normally: the next start opens the saved folders as ever
                 _ = KillTimer(Some(h), TIMER_STATUS);
                 _ = KillTimer(Some(h), TIMER_PANE_LOAD);
                 _ = KillTimer(Some(h), TIMER_DEVICES);

@@ -444,6 +444,10 @@ unsafe fn quiet_wake(main: HWND, kind: u32) {
             go_near(i, &p);
         }
     }
+    let pending = SAFE_NOTE.lock().map_or(None, |mut n| n.take());
+    if let Some(first) = pending {
+        safe_start_note(false, first);
+    }
 }
 
 /// A late pane's path before anything else opened there: This PC, or empty (go_near clears a missing
@@ -463,9 +467,229 @@ pub(crate) fn keep_late(s: &Session, late: &[(usize, String)]) -> Session {
     s
 }
 
+// ---------- safe start: Grids closing again and again as it starts ----------
+// The panes' Explorer views run inside Grids, so a shell extension (thumbnails, properties, previews) that dies
+// reading one folder takes Grids with it, and every start opened that folder again. (Firefox's safe mode after
+// crashes at start, Chrome / Edge keeping the tabs of a session that didn't close properly without opening them.)
+
+/// Next to grids.ini while a start is under way: how many starts in a row have not got all the way. It goes once
+/// the panes have opened and SAFE_SETTLE has gone by, and when Grids closes normally (WM_DESTROY, WM_ENDSESSION).
+pub(crate) const START_MARK: &str = "grids.starting";
+/// Starts in a row that ended before getting all the way, from which the next one is a safe start.
+pub(crate) const SAFE_AFTER: u8 = 2;
+/// How long after the last pane began opening its first folder a start counts as having got all the way.
+const SAFE_SETTLE: Duration = Duration::from_secs(30);
+
+/// This start's mark and since when no pane has been waiting to open its first folder; None once it is gone.
+static MARK: Mutex<Option<(PathBuf, Option<Instant>)>> = Mutex::new(None);
+/// A safe start at sign-in (minimized): its note waits for the window to be shown (quiet_wake), with the note
+/// it goes after (a session file given that didn't open), if any.
+static SAFE_NOTE: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+/// The mark's text: the starts in a row that didn't get all the way. Anything but a number is 0; a huge one, the most.
+pub(crate) fn start_mark_count(text: &str) -> u8 {
+    text.trim().parse::<u64>().map_or(0, |n| n.min(u8::MAX as u64) as u8)
+}
+
+pub(crate) fn safe_start_due(count: u8) -> bool {
+    count >= SAFE_AFTER
+}
+
+/// A pane's tabs for a safe start: its folder kept as a tab (the current tab's stale entry made `path` first,
+/// as tab_list does), and This PC as the current tab, a This PC tab already there taken rather than another
+/// added. A pane on This PC or nothing stays as it is.
+pub(crate) fn safe_tabs(path: &str, tabs: &[String], tab: usize) -> (Vec<String>, usize) {
+    if path.is_empty() || path == THIS_PC {
+        return (tabs.to_vec(), tab);
+    }
+    let mut t = tabs.to_vec();
+    match tab {
+        k if t.len() > 1 && k < t.len() => t[k] = path.to_string(),
+        _ => t = vec![path.to_string()],
+    }
+    match t.iter().position(|p| p == THIS_PC) {
+        Some(k) => (t, k),
+        None => {
+            t.push(THIS_PC.to_string());
+            let k = t.len() - 1;
+            (t, k)
+        }
+    }
+}
+
+/// Every pane on show opens This PC instead of its saved folder, which stays as a tab (autosave keeps it too);
+/// a folder a tab can't hold (tab_path_ok) goes to the front of the recent folders instead. Hidden slots are
+/// left alone. The panes changed.
+pub(crate) fn safe_start(s: &mut Session) -> usize {
+    let mut n = 0;
+    for i in 0..s.panes().min(MAXP) {
+        let path = s.paths[i].clone();
+        if path.is_empty() || path == THIS_PC {
+            continue;
+        }
+        if tab_path_ok(&path) {
+            (s.tabs[i], s.tab[i]) = safe_tabs(&path, &s.tabs[i], s.tab[i]);
+        } else {
+            s.recent.retain(|r| *r != path);
+            s.recent.insert(0, path);
+            s.recent.truncate(RECENT);
+        }
+        s.paths[i] = THIS_PC.to_string();
+        n += 1;
+    }
+    n
+}
+
+/// The safe start's note after another start note (a session file given that didn't open), so neither hides the other.
+pub(crate) fn safe_note_after(first: Option<&str>, note: String) -> String {
+    match first {
+        Some(f) if !f.is_empty() => format!("{f}. {note}"),
+        _ => note,
+    }
+}
+
+/// Why the saved folders didn't open, and where they are.
+pub(crate) fn safe_note(ko: bool, tabs_on: bool) -> String {
+    let (en, kr) = (
+        "Grids closed while starting the last two times, so this time it didn't open your saved folders — open them again one at a time from each pane's tabs",
+        "Grids가 지난 두 번 시작하다 꺼져, 이번에는 저장한 폴더를 열지 않았습니다 — 각 패널의 탭에서 하나씩 다시 여세요",
+    );
+    let (en_off, kr_off) = (" (turn on View > Tabs in panes to see them)", " (탭이 안 보이면 보기 > 패널 탭을 켜세요)");
+    let mut t = if ko { kr } else { en }.to_string();
+    if !tabs_on {
+        t += if ko { kr_off } else { en_off };
+    }
+    t
+}
+
+/// main, once grids.ini is read and no other Grids took the arguments: this start is counted in the mark.
+/// The starts before it that didn't get all the way; None when the mark can't be written (settings that can't
+/// be kept there): then nothing is tracked and no start is a safe one.
+pub(crate) fn start_mark_take(dir: &Path) -> Option<u8> {
+    let path = dir.join(START_MARK);
+    let n = std::fs::read_to_string(&path).map(|t| start_mark_count(&t)).unwrap_or(0);
+    std::fs::write(&path, n.saturating_add(1).to_string()).ok()?;
+    *MARK.lock().ok()? = Some((path, None));
+    Some(n)
+}
+
+/// Every TIMER_STATUS tick: once no pane has waited to open its first folder for SAFE_SETTLE (timed, as ticks
+/// slow down while minimized), this start got all the way and its mark goes.
+pub(crate) fn start_mark_tick(waiting: bool) {
+    let Ok(mut m) = MARK.lock() else { return };
+    let Some((_, since)) = m.as_mut() else { return };
+    if waiting {
+        *since = None;
+    } else if since.get_or_insert_with(Instant::now).elapsed() >= SAFE_SETTLE {
+        if let Some((p, _)) = m.take() {
+            _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Grids closing normally (or Windows ending the session): not a start that went wrong.
+pub(crate) fn start_mark_clear() {
+    if let Some((p, _)) = MARK.lock().ok().and_then(|mut m| m.take()) {
+        _ = std::fs::remove_file(p);
+    }
+}
+
+/// The safe start's note: now, or (a minimized sign-in start, whose note would be gone before anyone saw it)
+/// once the window is first shown. `first`: another start note it would overwrite (a session file given that
+/// didn't open), shown ahead of it in the same note.
+pub(crate) unsafe fn safe_start_note(later: bool, first: Option<String>) {
+    if later {
+        if let Ok(mut n) = SAFE_NOTE.lock() {
+            *n = Some(first);
+        }
+        return;
+    }
+    let text = app(|a| safe_note_after(first.as_deref(), safe_note(a.s.ko, a.s.tabs_on)));
+    _ = MessageBeep(MB_ICONWARNING);
+    warn_note(text, 30);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn v(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn start_mark_text() {
+        for (t, n) in [("", 0), ("\n", 0), ("abc", 0), ("-1", 0), ("1.5", 0), ("\u{feff}2", 0), ("0", 0), ("1", 1), (" 2\r\n", 2), ("255", 255), ("999", 255), ("18446744073709551615", 255), ("99999999999999999999999", 0)] {
+            assert_eq!(start_mark_count(t), n, "{t:?}");
+        }
+        // two starts in a row that didn't get all the way: the next is a safe start
+        assert!(!safe_start_due(0) && !safe_start_due(1));
+        assert!(safe_start_due(2) && safe_start_due(3) && safe_start_due(u8::MAX));
+    }
+
+    #[test]
+    fn safe_start_tabs() {
+        let pc = THIS_PC;
+        // no tabs: the folder and This PC, This PC current
+        assert_eq!(safe_tabs(r"D:\bad", &[], 0), (v(&[r"D:\bad", pc]), 1));
+        // three tabs, the middle one current: its stale entry is the folder on display, This PC added last
+        let t = v(&[r"C:\a", r"C:\stale", r"C:\c"]);
+        assert_eq!(safe_tabs(r"D:\bad", &t, 1), (v(&[r"C:\a", r"D:\bad", r"C:\c", pc]), 3));
+        // a current tab past the end (a broken b line) counts as no tabs, as tab_list
+        assert_eq!(safe_tabs(r"D:\bad", &t, 7), (v(&[r"D:\bad", pc]), 1));
+        // a This PC tab already there becomes current, none added
+        let t = v(&[pc, r"C:\x"]);
+        assert_eq!(safe_tabs(r"D:\bad", &t, 1), (v(&[pc, r"D:\bad"]), 0));
+        // a pane on This PC or nothing stays as it was
+        assert_eq!(safe_tabs(pc, &v(&[r"C:\a", pc]), 1), (v(&[r"C:\a", pc]), 1));
+        assert_eq!(safe_tabs("", &[], 0), (vec![], 0));
+    }
+
+    #[test]
+    fn safe_start_session() {
+        let mut s = Session::default(); // 2 × 2: panes 0..4 on show
+        s.paths[0] = r"D:\bad".into();
+        s.paths[1] = THIS_PC.into();
+        s.paths[2] = r"E:\a|b".into(); // a tab can't hold it: kept in the recent folders
+        s.paths[5] = r"F:\hidden".into(); // a hidden slot: left alone
+        s.recent = v(&[r"C:\r", r"E:\a|b"]);
+        s.tabs[3] = v(&[r"C:\t0", r"C:\t1"]);
+        s.tab[3] = 0;
+        s.paths[3] = r"C:\now".into();
+        assert_eq!(safe_start(&mut s), 3);
+        assert_eq!(s.paths[..4], v(&[THIS_PC, THIS_PC, THIS_PC, THIS_PC])[..]);
+        assert_eq!(s.paths[5], r"F:\hidden");
+        assert!(s.tabs[5].is_empty());
+        assert_eq!((s.tabs[0].clone(), s.tab[0]), (v(&[r"D:\bad", THIS_PC]), 1));
+        assert!(s.tabs[1].is_empty() && s.tabs[2].is_empty());
+        assert_eq!(s.recent, v(&[r"E:\a|b", r"C:\r"]));
+        assert_eq!((s.tabs[3].clone(), s.tab[3]), (v(&[r"C:\now", r"C:\t1", THIS_PC]), 2));
+        // saved and read back (grids.ini, autosave): the folders are still there as tabs, This PC current
+        let back = Session::parse(&s.to_ini());
+        assert_eq!(back.paths[..4], s.paths[..4]);
+        assert_eq!(back.tab_list(0), v(&[r"D:\bad", THIS_PC]));
+        assert_eq!(back.tab_list(3), v(&[r"C:\now", r"C:\t1", THIS_PC]));
+        assert_eq!((back.tab[0], back.tab[3]), (1, 2));
+        // a second safe start in a row adds no more This PC tabs
+        let mut again = back.clone();
+        assert_eq!(safe_start(&mut again), 0);
+        assert_eq!(again, back);
+    }
+
+    #[test]
+    fn safe_note_text() {
+        for ko in [false, true] {
+            let on = safe_note(ko, true);
+            let off = safe_note(ko, false);
+            assert!(off.starts_with(&on) && off.len() > on.len());
+            assert!(off.contains(if ko { "보기 > 패널 탭" } else { "View > Tabs in panes" }));
+            // a session file given that didn't open: its note leads the same note
+            assert_eq!(safe_note_after(None, on.clone()), on);
+            assert_eq!(safe_note_after(Some(""), on.clone()), on);
+            let both = safe_note_after(Some("Couldn't open session file: a.grids"), on.clone());
+            assert!(both.starts_with("Couldn't open session file: a.grids. ") && both.ends_with(&on));
+        }
+    }
 
     #[test]
     fn run_value_text() {

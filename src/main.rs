@@ -257,6 +257,9 @@ fn main() -> Result<()> {
                 }
             }
         };
+        // this start counted in grids.starting (after the hand-over and a cancelled read above, which aren't starts);
+        // the starts before it that never got all the way decide a safe start below
+        let failed = start_mark_take(ini_path().parent().unwrap_or(Path::new(".")));
         let fresh = ini.is_none(); // a new install: the getting started tour once the window is up
         // a new install (no settings yet) follows Windows' light/dark and starts in Windows' display language
         // (Korean if Korean, else English); an existing grids.ini keeps its own (no lang= line: English)
@@ -272,6 +275,7 @@ fn main() -> Result<()> {
         let bare = args.is_empty(); // no folder or session given
         // a session file becomes the save target; one that can't be read or isn't a session is named on the status line once the window is up
         let named = session_arg(&args).map(PathBuf::from);
+        let saved_layout = bare || named.is_some(); // the panes' folders are the saved ones, none given
         // folders from "Open in Grids" fill panes 1.. (apply_args); more selected folders, each its own start, go on after them
         let burst = Some(args.len().saturating_sub(1).min(MAXP)).filter(|&k| k > 0 && args[0] == FOLDER_FLAG);
         let (opened, pick) = startup_args(&mut s, args, |f| std::fs::read_to_string(f).ok());
@@ -286,6 +290,9 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // the last starts closed before getting all the way (a folder whose shell extension takes Grids down):
+        // the panes open This PC, their folders kept as tabs to open one at a time
+        let safe = saved_layout && !fresh && failed.is_some_and(safe_start_due) && safe_start(&mut s) > 0;
 
         _ = BufferedPaintInit();
 
@@ -575,9 +582,13 @@ fn main() -> Result<()> {
         let saved = std::fs::read_to_string(&file).ok();
         app(|a| a.base = Some(startup_base(&a.s, saved.as_deref())));
         refresh_save_button();
-        if let Some(path) = unread {
-            // not there, locked, or there but not a Grids session (startup_args left grids.ini's state for it)
-            let text = session_unopened_note(KO.load(Ordering::Relaxed), &path);
+        // not there, locked, or there but not a Grids session (startup_args left grids.ini's state for it)
+        let unread = unread.map(|path| session_unopened_note(KO.load(Ordering::Relaxed), &path));
+        if safe {
+            // one note for both, so the safe start's doesn't hide that the session file didn't open;
+            // a sign-in start still minimized: once it is first shown
+            safe_start_note(app(|a| a.quiet != Quiet::No), unread);
+        } else if let Some(text) = unread {
             app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(5))));
             _ = MessageBeep(MB_ICONWARNING);
         }
@@ -4368,6 +4379,7 @@ mod tests {
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
         both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR)]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
+        both.push(format!("`{}`", autostart::START_MARK));
         let item = |id: usize| VIEW_TOP.iter().chain(&VIEW_END).find(|v| v.0 == id).copied().unwrap_or_else(|| panic!("view item {id} not found"));
         let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC].map(item);
         let mut missing = Vec::new();
