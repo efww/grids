@@ -1,6 +1,7 @@
 // ---------- batch rename: the pure part (rules -> new names, checks, move order, presets) ----------
 // No Win32 here, so all of it is covered by the tests at the bottom. The window is rename.rs.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -152,12 +153,46 @@ fn chars_at(s: &str, k: usize) -> usize {
     s.char_indices().nth(k).map_or(s.len(), |(b, _)| b)
 }
 
-// One rule on one name part. Regexes are built once per batch (re: one per rule, None when not one).
-fn apply_one(r: &Rule, re: Option<&regex_lite::Regex>, s: &str, src: &Src, k: usize, count: usize) -> String {
+/// regex-lite reads `$1_` as the group named "1_" (always empty), so make number references explicit:
+/// `$2_$1` -> `${2}_${1}`, `$1abc` -> `${1}abc`, `$10` -> `${10}`. A group name can't start with a digit,
+/// so only references that were always empty change. `$$`, `${…}`, `$name` and a trailing `$` stay as they are.
+fn group_refs(rep: &str) -> Cow<'_, str> {
+    let b = rep.as_bytes();
+    let mut out = String::new();
+    let (mut i, mut done) = (0, 0); // rep[..done] is already in out
+    while i < b.len() {
+        if b[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        match b.get(i + 1) {
+            Some(b'$') => i += 2,
+            Some(b'{') => i = rep[i..].find('}').map_or(b.len(), |e| i + e + 1),
+            Some(c) if c.is_ascii_digit() => {
+                let end = i + 1 + b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                out.push_str(&rep[done..i]);
+                out.push_str("${");
+                out.push_str(&rep[i + 1..end]);
+                out.push('}');
+                (i, done) = (end, end);
+            }
+            _ => i += 1,
+        }
+    }
+    if done == 0 {
+        Cow::Borrowed(rep)
+    } else {
+        out.push_str(&rep[done..]);
+        Cow::Owned(out)
+    }
+}
+
+// One rule on one name part. Regexes are built once per batch (re: one per rule with its replacement, None when not one).
+fn apply_one(r: &Rule, re: Option<(&regex_lite::Regex, &str)>, s: &str, src: &Src, k: usize, count: usize) -> String {
     let len = s.chars().count();
     match r.kind {
         Kind::Replace => match re {
-            Some(re) => re.replace_all(s, r.f[1].as_str()).into_owned(),
+            Some((re, rep)) => re.replace_all(s, rep).into_owned(),
             None => replace_plain(s, &r.f[0], &r.f[1], r.x),
         },
         Kind::Insert => {
@@ -197,7 +232,8 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
     for r in rules {
         res.push(match (r.on, r.kind, r.y) {
             (true, Kind::Replace, true) if !r.f[0].is_empty() => {
-                Some(regex_lite::RegexBuilder::new(&r.f[0]).case_insensitive(!r.x).build().map_err(|e| e.to_string())?)
+                let re = regex_lite::RegexBuilder::new(&r.f[0]).case_insensitive(!r.x).build().map_err(|e| e.to_string())?;
+                Some((re, group_refs(&r.f[1])))
             }
             _ => None,
         });
@@ -210,7 +246,7 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
             let (stem, ext) = if ext_too { (it.name.as_str(), "") } else { split_ext(&it.name, it.is_dir) };
             let mut s = stem.to_string();
             for (r, re) in rules.iter().zip(&res).filter(|(r, _)| r.on) {
-                s = apply_one(r, re.as_ref(), &s, it, k, n);
+                s = apply_one(r, re.as_ref().map(|(re, rep)| (re, rep.as_ref())), &s, it, k, n);
             }
             s + ext
         })
@@ -526,6 +562,29 @@ mod tests {
         let bad = Rule { y: true, ..rule(Kind::Replace, ["(", "", "", ""], 0) };
         assert!(new_names(&[bad.clone()], false, &[src("a")]).is_err());
         assert_eq!(run(&[Rule { on: false, ..bad }], false, &["a"]), ["a"]);
+        // a group number followed by a letter or '_' is still that group ("$1_" is not a group named "1_")
+        let rx = |find: &str, rep: &str| Rule { y: true, ..rule(Kind::Replace, [find, rep, "", ""], 0) };
+        assert_eq!(run(&[rx(r"(\d+)-(\d+)", "$2_$1")], false, &["a 12-34.txt"]), ["a 34_12.txt"]);
+        assert_eq!(run(&[rx(r"^(\d+)-(\d+)", "IMG_$1_$2")], false, &["12-34.jpg"]), ["IMG_12_34.jpg"]);
+        let num = r"(\d+)";
+        assert_eq!(run(&[rx(num, "$1abc")], false, &["a12.txt"]), ["a12abc.txt"]);
+        assert_eq!(run(&[rx(num, "$$1")], false, &["a12.txt"]), ["a$1.txt"]);
+        assert_eq!(run(&[rx(num, "${1}_")], false, &["a12.txt"]), ["a12_.txt"]);
+        assert_eq!(run(&[rx(num, "$1$")], false, &["a12.txt"]), ["a12$.txt"]);
+        assert_eq!(run(&[rx(num, "사진_$1번")], false, &["a12.txt"]), ["a사진_12번.txt"]);
+        // named groups as before: "$y_x" is the group "y_x" (empty), "${y}_x" is y then "_x"
+        assert_eq!(run(&[rx(r"(?P<y>\d{4})", "$y_x")], false, &["a2024b.txt"]), ["ab.txt"]);
+        assert_eq!(run(&[rx(r"(?P<y>\d{4})", "${y}_x")], false, &["a2024b.txt"]), ["a2024_xb.txt"]);
+        // "$10" is group 10, not group 1 then "0" (empty when there are fewer groups)
+        assert_eq!(run(&[rx("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", "$10-$1")], false, &["abcdefghij.txt"]), ["j-a.txt"]);
+        assert_eq!(run(&[rx("(a)(b)", "$10")], false, &["xaby.txt"]), ["xy.txt"]);
+        // the text itself: what the user typed stays untouched where nothing changes
+        assert_eq!(group_refs("$2_$1"), "${2}_${1}");
+        assert_eq!(group_refs("${a$1}x$1"), "${a$1}x${1}");
+        assert_eq!(group_refs("${1 $1_"), "${1 $1_");
+        assert_eq!(group_refs("$$$1$"), "$$${1}$");
+        assert!(matches!(group_refs("$2-$1"), Cow::Owned(_)));
+        assert!(matches!(group_refs("사진 $y ${1}"), Cow::Borrowed(_)));
         // insert / remove
         assert_eq!(run(&[rule(Kind::Insert, ["x", "", "", ""], 0)], false, &["ab.c"]), ["xab.c"]);
         assert_eq!(run(&[rule(Kind::Insert, ["x", "", "", ""], 1)], false, &["ab.c"]), ["abx.c"]);
