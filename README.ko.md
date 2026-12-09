@@ -184,6 +184,31 @@ Windows용 빠르고 가벼운 다중 패널 파일 관리자입니다. 한 창�
 1. **권장**: Grids를 관리자 권한 없이 실행. `grids.exe`를 우클릭 → **관리자 권한으로 실행**으로 열지 말고, 바로 가기나 `grids.exe`의 **속성 → 호환성**에서 **관리자 권한으로 이 프로그램 실행** 체크를 해제합니다.
 2. Grids를 꼭 관리자로 써야 한다면 PowerToys도 관리자로: **PowerToys 설정 → 일반 → 항상 관리자 권한으로 실행**을 켜고 PowerToys를 다시 시작합니다.
 
+## Grids 지우기
+
+Grids는 설치하지 않으므로 폴더를 지우면 됩니다. 다만 보기 메뉴의 네 항목은 레지스트리의 내 Windows 사용자 영역에 값을 쓰고, 폴더만 지우면 그 값이 남습니다. 폴더를 지우기 전에 아래 가운데 켜져 있는 것을 끄세요.
+
+- 보기 > Windows 시작 시 실행 (최소화)
+- 보기 > 탐색기 오른쪽 클릭 메뉴에 "Grids에서 열기" 추가
+- 보기 > 폴더를 탐색기 대신 Grids로 열기
+- 보기 > 세션 파일(.grids)을 Grids로 열기
+
+이미 지웠다면 Grids를 다시 받아 아무 위치에서나 실행해 위 항목을 끄고 다시 지우는 것이 안전합니다. 다른 폴더에서 실행하면 예전 경로로 등록된 항목은 체크가 안 보이니, 체크가 안 보이는 항목은 한 번 켰다가 다시 꺼야 남은 값이 실제로 지워집니다. 그렇게 못 하면 레지스트리 편집기(`regedit`, 주소 표시줄에 경로를 붙여 넣기)에서 Grids의 것만 정리합니다.
+
+- `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`: 이름이 `Grids`인 값을 지웁니다. 작업 관리자의 시작 앱이 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`에 남긴 `Grids` 값은 그대로 둬도 해가 없습니다.
+- `HKEY_CURRENT_USER\Software\Classes\Directory\shell\Grids`, `HKEY_CURRENT_USER\Software\Classes\Directory\Background\shell\Grids`, `HKEY_CURRENT_USER\Software\Classes\Drive\shell\Grids`: 키 안에 `GridsMenu` 값이 있을 때만 그 키를 지웁니다. 없으면 다른 프로그램의 키입니다.
+- `HKEY_CURRENT_USER\Software\Classes\Directory\shell`, `HKEY_CURRENT_USER\Software\Classes\Drive\shell`: 이 키 자체는 절대 지우지 마세요. 다른 프로그램 항목이 들어 있습니다. (기본값)이 `Grids`일 때만 되돌립니다: `GridsPrevDefault`에 글자가 있으면 (기본값)을 그 글자로 바꾸고, 비어 있으면 (기본값)을 지웁니다. 그다음 `GridsPrevDefault`를 지웁니다.
+- `HKEY_CURRENT_USER\Software\Classes\Grids.Session`: `GridsMenu` 값이 있을 때만 키를 지웁니다. 그리고 `HKEY_CURRENT_USER\Software\Classes\.grids\OpenWithProgids`의 `Grids.Session` 값을 지우고, `HKEY_CURRENT_USER\Software\Classes\.grids`의 (기본값)이 `Grids.Session`이면 그것도 지웁니다.
+
+grids.exe 옆에 생기는 파일은 모두 폴더와 함께 사라집니다. 설정을 남기려면 `grids.ini`와 `sessions` 폴더를 백업하세요. 다른 grids.exe 옆에 복사하면 설정·패널·이름 붙인 세션이 돌아옵니다.
+
+- `grids.ini`: 설정, 패널, 즐겨찾기, 이름 바꾸기 프리셋. `sessions`: 이름 붙인 세션.
+- `grids-jumplist-removed.txt`: 작업 표시줄 점프 목록에서 뺀 세션.
+- `grids.new.exe`와 `grids.old.exe`, `grids.old2.exe`, `grids.old3.exe`, `grids.old4.exe`, `grids.old5.exe`: 업데이트가 남긴 파일(받은 exe, 바뀌기 전 exe)이고, 옆에 체크섬 기록이 하나씩 있습니다(`grids.new.exe.sha256`, `grids.old.exe.sha256` …). 나중에 Grids가 시작할 때 스스로 지웁니다. 직접 지우려면 Grids를 닫고 `.sha256`과 함께 지우되, `grids.exe`가 있을 때만 지우세요(없으면 Grids가 이 파일로 다시 시작합니다).
+- `grids-rename-journal-*.txt`: 일괄 이름 바꾸기가 중간에 끊겼을 때만(드라이브를 뽑음, 전원이 나감) 생깁니다. `~grids-rename-….tmp` 이름으로 남은 파일의 이름을 되돌리는 근거이니 지우지 마세요. 그 드라이브를 연결한 채 Grids를 한 번 실행하면 일괄 작업을 마무리하고 이 파일을 지웁니다.
+
+폴더 밖에 남는 것: 바탕 화면에 바로 가기 만들기로 만든 세션 바로 가기(바탕 화면의 `<이름> (Grids).lnk`)는 직접 지우고, `%TEMP%\grids-hwp`(HWP 미리 보기 페이지, Grids가 하루 지나면 정리)는 언제 지워도 됩니다.
+
 ## 빌드
 
 Rust GNU 툴체인(`x86_64-pc-windows-gnu`)과 MSYS2의 MinGW 도구(`C:\msys64\mingw64\bin`의 `windres`, `dlltool`, `as`)가 필요합니다.

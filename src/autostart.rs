@@ -7,10 +7,10 @@ use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetK
 
 /// The Run value's argument: start minimized and without taking the focus.
 pub(crate) const STARTUP_FLAG: &str = "--startup";
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub(crate) const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 // Task Manager's Startup apps on/off switch for the same name
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const RUN_NAME: &str = "Grids";
+pub(crate) const RUN_NAME: &str = "Grids";
 // Windows skips Run commands longer than this
 const RUN_MAX: usize = 260;
 

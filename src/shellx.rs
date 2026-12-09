@@ -884,11 +884,11 @@ unsafe fn run_winmerge(exe: &str, left: &str, right: &str) {
 // ---------- "Open in Grids" in Explorer's right-click menu ----------
 // Per user only (HKCU\Software\Classes): no admin rights. The registry is the only record, nothing in grids.ini.
 
-const CTX_BASE: &str = r"Software\Classes";
+pub(crate) const CTX_BASE: &str = r"Software\Classes";
 // fixed names: only these three verbs are ever written or deleted
-const CTX_KEYS: [&str; 3] = [r"Directory\shell\Grids", r"Directory\Background\shell\Grids", r"Drive\shell\Grids"];
+pub(crate) const CTX_KEYS: [&str; 3] = [r"Directory\shell\Grids", r"Directory\Background\shell\Grids", r"Drive\shell\Grids"];
 // value on Grids' own keys: a "Grids" verb without it belongs to something else and is left alone
-const CTX_MARK: &str = "GridsMenu";
+pub(crate) const CTX_MARK: &str = "GridsMenu";
 
 /// The menu's command: folder mode (never a session), and `\.` after %V so a drive root "D:\"
 /// does not end in `\"` and eat its closing quote. menu_args takes the `\.` off again.
@@ -1046,9 +1046,9 @@ fn ctx_label() -> &'static str {
 // The (Default) value of HKCU's Directory\shell and Drive\shell names the verb a double-click runs: "Grids" is
 // the "Open in Grids" verb above. What was there before is kept beside it in DEF_PREV and put back on off.
 
-const DEF_KEYS: [&str; 2] = [r"Directory\shell", r"Drive\shell"];
+pub(crate) const DEF_KEYS: [&str; 2] = [r"Directory\shell", r"Drive\shell"];
 const DEF_VERB: &str = "Grids";
-const DEF_PREV: &str = "GridsPrevDefault";
+pub(crate) const DEF_PREV: &str = "GridsPrevDefault";
 
 /// A (Default) Grids may take: none, empty, Windows' own "none", or Grids already. Anything else is another
 /// file manager's and is left alone.
@@ -1233,8 +1233,8 @@ pub(crate) unsafe fn toggle_default_open(owner: HWND) {
 // carrying CTX_MARK, and .grids pointed at it only where no other program has it (else just listed in OpenWithProgids).
 // Windows' own choice (FileExts\.grids\UserChoice) is only ever read. .qdr is not registered: panes alone open those.
 
-const ASSOC_PROGID: &str = "Grids.Session";
-const ASSOC_EXT: &str = ".grids";
+pub(crate) const ASSOC_PROGID: &str = "Grids.Session";
+pub(crate) const ASSOC_EXT: &str = ".grids";
 const USER_CHOICE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.grids\UserChoice";
 
 /// The open command: one argument and no --folder flag, so session_arg reads it as a session to load.

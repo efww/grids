@@ -119,8 +119,10 @@ thread_local! {
 }
 
 // Next to grids.ini, so each portable copy keeps its own. Only written once something is taken off the list.
+pub(crate) const JUMP_REMOVED: &str = "grids-jumplist-removed.txt";
+
 fn removed_path() -> PathBuf {
-    ini_path().with_file_name("grids-jumplist-removed.txt")
+    ini_path().with_file_name(JUMP_REMOVED)
 }
 
 fn session_files() -> Vec<PathBuf> {

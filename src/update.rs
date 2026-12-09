@@ -27,9 +27,9 @@ pub(crate) const WM_UPDATE: u32 = WM_APP + 3210; // wParam: 0 a release was foun
 pub(crate) const UPDATE_BLUE: u32 = 0x0A6CD6; // white text reads at 5:1 on it, on both themes' toolbars
 const EXE_MAX: usize = 64 << 20;
 const EXE: &str = "grids.exe";
-const NEW_EXE: &str = "grids.new.exe";
+pub(crate) const NEW_EXE: &str = "grids.new.exe";
 // where the replaced exe goes; the next free one when an earlier one is still locked (a quick second update)
-const OLD_EXES: [&str; 5] = ["grids.old.exe", "grids.old2.exe", "grids.old3.exe", "grids.old4.exe", "grids.old5.exe"];
+pub(crate) const OLD_EXES: [&str; 5] = ["grids.old.exe", "grids.old2.exe", "grids.old3.exe", "grids.old4.exe", "grids.old5.exe"];
 const GITHUB_HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
 
 #[derive(Clone, Debug, PartialEq)]

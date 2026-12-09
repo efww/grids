@@ -26,8 +26,11 @@ fn key(path: &str) -> Option<u64> {
     Some(h.finish())
 }
 
+// The folder under %TEMP% (README's "Removing Grids" names it).
+pub(crate) const HWP_TEMP_DIR: &str = "grids-hwp";
+
 fn dir() -> PathBuf {
-    std::env::temp_dir().join("grids-hwp")
+    std::env::temp_dir().join(HWP_TEMP_DIR)
 }
 
 // Laid out documents are cheap to remake: anything older than a day goes when a new one is written.

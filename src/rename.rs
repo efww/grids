@@ -1719,6 +1719,9 @@ unsafe fn finished(h: HWND, id: usize) {
 // Like a database journal: a batch with temporary names writes its steps next to grids.ini first
 // (grids-rename-journal-<nonce>.txt, rename_rules::journal_text) and removes them once it is over.
 
+// The journals' file names: this, a nonce, ".txt" (README's "Removing Grids" names them).
+pub(crate) const JOURNAL_PREFIX: &str = "grids-rename-journal-";
+
 // A journal may be there (left by a batch, or not looked for yet this run): the next recover looks.
 static PENDING: AtomicBool = AtomicBool::new(false);
 // A tidy-up thread is running: no second one starts meanwhile.
@@ -1737,7 +1740,7 @@ pub(crate) const WM_MENDED: u32 = WM_APP + 71; // to main: a tidy-up is over, it
 fn write_journal(nonce: u128, dirs: &[String], steps: &[Move]) -> Option<(std::fs::File, PathBuf)> {
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
-    let path = ini_path().with_file_name(format!("grids-rename-journal-{nonce}.txt"));
+    let path = ini_path().with_file_name(format!("{JOURNAL_PREFIX}{nonce}.txt"));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&path).ok()?;
     if f.write_all(journal_text(nonce, dirs, steps).as_bytes()).and_then(|_| f.sync_all()).is_err() {
         drop(f);
@@ -1784,7 +1787,7 @@ unsafe fn mend_journals() -> Option<(String, Vec<String>)> {
     let (mut notes, mut left) = (Vec::new(), Vec::new());
     for e in std::fs::read_dir(ini_path().parent()?).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("grids-rename-journal-") || !name.ends_with(".txt") {
+        if !name.starts_with(JOURNAL_PREFIX) || !name.ends_with(".txt") {
             continue;
         }
         // a batch still running (here or in another Grids) holds it: not touched

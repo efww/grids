@@ -4295,6 +4295,44 @@ mod tests {
         assert_eq!(be, bk, "the build sections' code blocks differ between README.md and README.ko.md");
     }
 
+    // The "Removing Grids" sections name, as the code has them, the four view menu items that write to the
+    // registry, every key and value those write (whole paths in backticks, so one that is the start of another
+    // can't pass on the other's account) and every file Grids leaves beside the exe or in %TEMP%.
+    #[test]
+    fn readme_removal_section() {
+        let section = |md: &str, heading: &str| -> String {
+            let md = md.replace("\r\n", "\n");
+            let (before, sec) = md.split_once(heading).unwrap_or_else(|| panic!("no {heading:?} heading"));
+            assert!(!before.contains("\n## Build\n") && !before.contains("\n## 빌드\n"), "{heading:?} comes after the build section");
+            sec.split("\n## ").next().unwrap().to_string()
+        };
+        let en = section(include_str!("../README.md"), "\n## Removing Grids\n");
+        let ko = section(include_str!("../README.ko.md"), "\n## Grids 지우기\n");
+        let hkcu = |k: &str| format!("`HKEY_CURRENT_USER\\{k}`");
+        let classes = |k: &str| hkcu(&format!("{}\\{k}", shellx::CTX_BASE));
+        let mut both: Vec<String> = vec![hkcu(autostart::RUN_KEY), format!("`{}`", autostart::RUN_NAME)];
+        both.extend(shellx::CTX_KEYS.iter().chain(&shellx::DEF_KEYS).map(|k| classes(k)));
+        both.extend([format!("`{}`", shellx::CTX_MARK), format!("`{}`", shellx::DEF_PREV)]);
+        both.extend([classes(shellx::ASSOC_PROGID), classes(shellx::ASSOC_EXT), classes(&format!("{}\\OpenWithProgids", shellx::ASSOC_EXT))]);
+        both.push(format!("`{}`", shellx::ASSOC_PROGID));
+        both.extend(update::OLD_EXES.iter().chain(&[update::NEW_EXE]).map(|n| format!("`{n}`")));
+        both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
+        both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR)]);
+        both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
+        let item = |id: usize| VIEW_TOP.iter().chain(&VIEW_END).find(|v| v.0 == id).copied().unwrap_or_else(|| panic!("view item {id} not found"));
+        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC].map(item);
+        let mut missing = Vec::new();
+        for (file, sec, view, ko_side) in [("README.md", &en, "View > ", false), ("README.ko.md", &ko, "보기 > ", true)] {
+            let menu = items.iter().map(|&(_, e, k)| format!("{view}{}", menu_shown(if ko_side { k } else { e })));
+            for want in both.iter().cloned().chain(menu) {
+                if !sec.contains(want.as_str()) {
+                    missing.push(format!("{file}: {want}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "the Removing Grids sections don't name:\n{}", missing.join("\n"));
+    }
+
     // ---------- English / Korean UI text pairs ----------
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
