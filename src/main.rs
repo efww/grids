@@ -2874,6 +2874,7 @@ mod tests {
         let st = StatusLine {
             note: Some("No match: *.tmp".into()),
             hint: false,
+            warn: true,
             head: format!("12 items{ZONE_DOT}3 selected"),
             mid: vec!["Filter pdf".into()],
             drive: Some(("C:".into(), 1 << 30, 4 << 30)),
@@ -2884,6 +2885,50 @@ mod tests {
         // no note, nothing in the middle, no drive: no empty pieces
         let st = StatusLine { head: "0 items".into(), ..Default::default() };
         assert_eq!(status_speech(&st), "0 items");
+    }
+
+    // A failure's note is marked by its end time: a note set since, an expired one or none is plain.
+    #[test]
+    fn warning_note_mark() {
+        let t = Instant::now() + Duration::from_secs(5);
+        let note = ("No match: *.tmp".to_string(), t);
+        assert!(note_is_warn(Some(&note), Some(t)));
+        let later = ("Path copied".to_string(), t + Duration::from_millis(1)); // set over it (Key Promoter tip, copy)
+        assert!(!note_is_warn(Some(&later), Some(t)));
+        assert!(!note_is_warn(None, Some(t))); // expired: update_status dropped it
+        assert!(!note_is_warn(Some(&note), None)); // a plain note (set_note)
+    }
+
+    // The note chip: its words read on it, its ⚠ shows on it, and in the light and dark themes a failure's chip
+    // differs from every plain one; under high contrast the ⚠ alone may tell them apart.
+    #[test]
+    fn warning_note_chip() {
+        let sys = |face, face_text, window, window_text, gray, hl, hl_text| SysColors { face, face_text, window, window_text, gray, hl, hl_text };
+        let hc = [
+            sys(0x202020, 0xFFFFFF, 0x202020, 0xFFFFFF, 0xA6A6A6, 0x8EE3F0, 0x263B50), // aquatic
+            sys(0xFFFAEF, 0x3D3D3D, 0xFFFAEF, 0x3D3D3D, 0x676767, 0x903909, 0xFFF5E3), // desert
+            sys(0x000000, 0xFFFFFF, 0x000000, 0xFFFFFF, 0x3FF23F, 0x1AEBFF, 0x000000), // hc black
+            sys(0xFFFFFF, 0x000000, 0xFFFFFF, 0x000000, 0x600000, 0x37006E, 0xFFFFFF), // hc white
+            sys(0x000000, 0xFFFFFF, 0x000000, 0xFFFFFF, 0xA6A6A6, 0x0000C0, 0xFFFFFF), // made up: a dark blue highlight on black
+        ];
+        let mut pals: Vec<Palette> = vec![LIGHT, DARK];
+        pals.extend(hc.iter().map(hc_palette));
+        for (k, p) in pals.iter().enumerate() {
+            for (name, c) in p.accents {
+                for warn in [false, true] {
+                    let (fill, ink) = note_chip_colors(p, c, warn);
+                    assert!(contrast(p.text, fill) >= 4.5, "{k} {name} {warn}: text on {fill:06X}");
+                    assert!(contrast(ink, fill) >= 3.0, "{k} {name} {warn}: ⚠ {ink:06X} on {fill:06X}");
+                }
+                if k < 2 {
+                    assert_ne!(note_chip_colors(p, c, true).0, note_chip_colors(p, c, false).0, "{k} {name}");
+                }
+            }
+        }
+        // where the highlight fades into the chip the ⚠ takes the text colour
+        let p = hc_palette(&hc[4]);
+        assert_eq!(note_chip_colors(&p, p.warn, true).1, p.text);
+        assert_eq!(note_chip_colors(&LIGHT, LIGHT.accents[0].1, true).1, LIGHT.warn);
     }
 
     #[test]

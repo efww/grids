@@ -388,12 +388,11 @@ unsafe fn shortcut_card(k: usize) {
     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let ko = KO.load(Ordering::Relaxed);
     let fail = desktop_shortcut(&path, ko).err();
-    if fail.is_some() {
-        _ = MessageBeep(MB_ICONWARNING);
-    }
     let text = shortcut_note(ko, &name, fail.as_ref());
-    let secs = if fail.is_some() { 5 } else { 3 };
-    app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(secs))));
+    if fail.is_some() {
+        return warn(text);
+    }
+    app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(3))));
     update_status();
 }
 

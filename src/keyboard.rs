@@ -197,8 +197,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                         pane_said(a, false);
                     }
                     None => {
-                        _ = MessageBeep(MB_ICONWARNING);
-                        set_note(no_prev_pane_note(KO.load(Ordering::Relaxed)).into());
+                        warn(no_prev_pane_note(KO.load(Ordering::Relaxed)).into());
                     }
                 }
             }

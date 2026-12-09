@@ -149,7 +149,7 @@ pub(crate) unsafe fn toggle_tray(main: HWND) {
         let text = tr("Could not add the notification area icon", "알림 영역 아이콘을 만들지 못함");
         app(|a| {
             a.s.tray = false;
-            a.note = Some((text.into(), Instant::now() + Duration::from_secs(3)));
+            put_warn(a, text.into(), 3);
         });
     }
 }

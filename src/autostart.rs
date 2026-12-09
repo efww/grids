@@ -92,8 +92,7 @@ pub(crate) unsafe fn toggle_autostart() {
     }
     _ = MessageBeep(MB_ICONWARNING);
     let text = if on { tr("Could not add to startup", "시작 프로그램 등록 실패") } else { tr("Could not remove from startup", "시작 프로그램 해제 실패") };
-    app(|a| a.note = Some((text.into(), Instant::now() + Duration::from_secs(3))));
-    update_status();
+    warn_note(text.into(), 3);
 }
 
 // ---------- Windows' app restart (update reboot, "restartable apps" sign-in option) ----------

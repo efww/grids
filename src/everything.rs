@@ -430,8 +430,7 @@ unsafe fn geo_now() -> EvGeo {
 
 pub(crate) unsafe fn open_ev() {
     if ev_window().is_none() {
-        _ = MessageBeep(MB_ICONWARNING);
-        set_note(tr("Everything is not running · start it to search the whole PC", "Everything이 실행 중이 아님 · 실행하면 PC 전체에서 찾을 수 있음").into());
+        warn(tr("Everything is not running · start it to search the whole PC", "Everything이 실행 중이 아님 · 실행하면 PC 전체에서 찾을 수 있음").into());
         return;
     }
     let (open, edit, closed, last) = ev(|e| (e.h, e.edit, e.closed, e.last.clone()));
@@ -726,8 +725,7 @@ pub(crate) unsafe fn show_in_pane(i: usize, to: String, name: Option<String>) {
     let main = app(|a| a.main);
     let here = app(|a| same_dir(&a.s.paths[i], &to));
     if !here && !navigate(i, &to) {
-        _ = MessageBeep(MB_ICONWARNING);
-        set_note(format!("{}: {to}", tr("Can't open", "열 수 없음")));
+        warn(format!("{}: {to}", tr("Can't open", "열 수 없음")));
         focus_view(i);
         return;
     }

@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 // Ground, the sidebar plate and the status line. Pane plates are child windows (paint_pane).
 pub(crate) unsafe fn paint_main(h: HWND) {
-    let (g, status, font, dpi, hot, accent) = app(|a| {
+    let (g, status, font, icon_font, dpi, hot, accent) = app(|a| {
         let g = geo(a);
         let hot = a.gap_hot.filter(|_| a.drag.is_none() && a.nudge.is_none()).and_then(|d| gap_line(&g, d, 2 * a.dpi / 96));
         // with its own control (draw_status) the line is not painted here
         let status = a.status_hwnd.0.is_null().then(|| a.status.clone());
-        (g, status, a.font, a.dpi, hot.map(|r| (r, a.s.accent_now())), a.s.accent_now())
+        (g, status, a.font, a.icon_font, a.dpi, hot.map(|r| (r, a.s.accent_now())), a.s.accent_now())
     });
     buffered(h, |dc, rc| {
         fill(dc, rc, pal().bg);
@@ -23,32 +23,33 @@ pub(crate) unsafe fn paint_main(h: HWND) {
             fill(dc, r, c); // where to grab; dragging swaps it for the guide bar in the same colour
         }
         if let Some(st) = &status {
-            paint_status(dc, &g, status_rect(&g), st, font, dpi, accent);
+            paint_status(dc, &g, status_rect(&g), st, (font, icon_font), dpi, accent);
         }
     });
 }
 
 // WM_DRAWITEM for the status line control, which sits on status_rect: the same zones, from its own top.
 pub(crate) unsafe fn draw_status(d: &DRAWITEMSTRUCT) {
-    let (g, status, font, dpi, accent) = app(|a| (geo(a), a.status.clone(), a.font, a.dpi, a.s.accent_now()));
+    let (g, status, font, icon_font, dpi, accent) = app(|a| (geo(a), a.status.clone(), a.font, a.icon_font, a.dpi, a.s.accent_now()));
     let rc = d.rcItem;
     let mut mem = HDC::default();
     let pb = BeginBufferedPaint(d.hDC, &rc, BPBF_TOPDOWNDIB, None, &mut mem);
     let dc = if pb == 0 { d.hDC } else { mem };
     fill(dc, rc, pal().bg);
-    paint_status(dc, &g, RECT { left: 0, right: g.w, ..rc }, &status, font, dpi, accent);
+    paint_status(dc, &g, RECT { left: 0, right: g.w, ..rc }, &status, (font, icon_font), dpi, accent);
     if pb != 0 {
         _ = EndBufferedPaint(pb, true);
     }
 }
 
-// The status line in zones (status_fit): the note in an accent-tinted chip, items and selection, a thin line,
-// filter / copying / maximized, and the drive with its usage bar at the right end.
-unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, st: &StatusLine, font: HFONT, dpi: i32, accent: u32) {
+// The status line in zones (status_fit): the note in an accent-tinted chip (a failure's: red-tinted, with ⚠),
+// items and selection, a thin line, filter / copying / maximized, and the drive with its usage bar at the right end.
+unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, st: &StatusLine, (font, icon_font): (HFONT, HFONT), dpi: i32, accent: u32) {
     let s = |v: i32| v * dpi / 96;
     let p = pal();
     let (left, right) = (g.pad + s(4), g.w - g.pad - s(4));
     let (gap, chip_pad, bar_w, bar_gap) = (s(12), s(8), s(64), s(6));
+    let icon_w = if st.warn { s(16) + s(4) } else { 0 }; // the ⚠'s cell and the space after it
     let w = |t: &str| text_w(dc, t, font);
     let span = |(l, r): (i32, i32)| RECT { left: l, right: r, ..line };
     let mid = st.mid.join(ZONE_DOT);
@@ -68,7 +69,7 @@ unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, st: &StatusLine, font: HFON
     let widths: Vec<i32> = drive.as_ref().map(|d| d.3.iter().map(|f| f.2).collect()).unwrap_or_default();
     let (head_w, mid_w) = (w(&st.head), (!mid.is_empty()).then(|| w(&mid)));
     // an edit's hint only takes what nothing else needs (cut short there); too little room for a few words: none
-    let note_w = st.note.as_ref().map(|n| w(n) + 2 * chip_pad).and_then(|nw| match st.hint {
+    let note_w = st.note.as_ref().map(|n| w(n) + 2 * chip_pad + icon_w).and_then(|nw| match st.hint {
         false => Some(nw),
         true => Some(nw.min(hint_room(left, right, gap, head_w, mid_w, widths.first().copied()))).filter(|&r| r >= s(96)),
     });
@@ -76,8 +77,15 @@ unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, st: &StatusLine, font: HFON
     let rule = |x: i32| fill(dc, RECT { left: x, right: x + 1, top: line.top + s(6), bottom: line.bottom - s(6) }, p.line);
     if let (Some(n), Some(r)) = (&st.note, fit.note) {
         let chip = RECT { top: line.top + s(3), bottom: line.bottom - s(3), ..span(r) };
-        round_fill(dc, chip, s(3), blend(p.bg, accent, 0.18), p.bg);
-        text(dc, RECT { left: chip.left + chip_pad, right: chip.right - chip_pad, ..chip }, n, font, p.text, DT_LEFT);
+        let (fill, ink) = note_chip_colors(&p, accent, st.warn);
+        round_fill(dc, chip, s(3), fill, p.bg);
+        let mut x = chip.left + chip_pad;
+        // a chip cut too narrow for the ⚠ and its padding goes without it rather than letting it spill out
+        if icon_w > 0 && chip.right - chip.left >= 2 * chip_pad + icon_w {
+            text(dc, RECT { left: x, right: x + s(16), ..chip }, ICON_WARN, icon_font, ink, DT_CENTER);
+            x += icon_w;
+        }
+        text(dc, RECT { left: x, right: chip.right - chip_pad, ..chip }, n, font, p.text, DT_LEFT);
     }
     text(dc, span(fit.head), &st.head, font, p.sub, DT_LEFT);
     if let Some(r) = fit.mid {

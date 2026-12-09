@@ -218,8 +218,7 @@ pub(crate) unsafe fn add_to_clip(picked: std::result::Result<Vec<String>, Pick>)
         Ok(Added::Failed) => tr("Could not write to the clipboard", "클립보드에 쓰지 못함").into(),
         Err(ClipBusy(who)) => clip_busy_note(ko, &who),
     };
-    _ = MessageBeep(MB_ICONWARNING);
-    set_note(note);
+    warn(note);
 }
 
 #[cfg(test)]

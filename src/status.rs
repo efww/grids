@@ -716,6 +716,7 @@ pub(crate) unsafe fn update_status() {
         a.note = a.note.take().filter(|(_, t)| Instant::now() < *t);
         if a.note.is_none() {
             a.lost = 0;
+            a.note_warn = None;
         }
         // every zone's value (the note, the size progress, raw free/total bytes) takes part in the compare
         // a lit menu item's help (with_menu_help) stands in the note's place while its menu is up; the note itself,
@@ -727,7 +728,8 @@ pub(crate) unsafe fn update_status() {
             Some(n) => (Some(n), false),
             None => (hint.map(str::to_string), hint.is_some()),
         };
-        let line = StatusLine { note, hint, head: format!("{head}{size}"), mid: mid.clone(), drive: drive.clone() };
+        let warn = a.menu_help.is_none() && note_is_warn(a.note.as_ref(), a.note_warn);
+        let line = StatusLine { note, hint, warn, head: format!("{head}{size}"), mid: mid.clone(), drive: drive.clone() };
         // each note set anew (its own end time) is read out once, the same words too; expiry, counts and size don't
         let fresh = a.note.as_ref().filter(|n| a.said != Some(n.1)).map(|(s, t)| (s.clone(), *t));
         if let Some((_, t)) = &fresh {
@@ -950,9 +952,25 @@ pub(crate) fn status_speech(st: &StatusLine) -> String {
 pub(crate) struct StatusLine {
     pub(crate) note: Option<String>,
     pub(crate) hint: bool, // the note is an edit's hint (field_help_text): it only takes room nothing else needs
+    pub(crate) warn: bool, // the note says something failed (note_is_warn): warning chip with ⚠
     pub(crate) head: String,
     pub(crate) mid: Vec<String>,
     pub(crate) drive: Option<(String, u64, u64)>, // label, free and total bytes
+}
+
+// The shown note is a failure's (put_warn) only while it is the very note that was marked: same end time. Any
+// note set since (another end time), or none, is plain.
+pub(crate) fn note_is_warn(note: Option<&(String, Instant)>, warn: Option<Instant>) -> bool {
+    matches!((note, warn), (Some((_, t)), Some(w)) if *t == w)
+}
+
+// The note chip's fill and its ⚠'s colour. Plain: the selection colour tinted into the frame; a failure: the
+// theme's red tinted the same way, the ⚠ in that red, or in the text colour where the red fades into the chip
+// (under high contrast the red is the highlight, so the chip may match a plain one and the ⚠ tells them apart).
+pub(crate) fn note_chip_colors(p: &Palette, accent: u32, warn: bool) -> (u32, u32) {
+    let fill = blend(p.bg, if warn { p.warn } else { accent }, 0.18);
+    let icon = if contrast(p.warn, fill) >= 3.0 { p.warn } else { p.text };
+    (fill, icon)
 }
 
 // Inside a zone items are joined by a dot; zones are split by a thin line.

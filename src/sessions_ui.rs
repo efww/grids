@@ -302,7 +302,9 @@ pub(crate) unsafe fn ini_nag_tick() {
             return;
         }
         if let Some(w) = a.ini_nag.next() {
-            a.note = Some((ini_warning(w, &dir, ko), now + Duration::from_secs(20)));
+            let until = now + Duration::from_secs(20);
+            a.note = Some((ini_warning(w, &dir, ko), until));
+            a.note_warn = Some(until); // a warning chip, like put_warn
             a.lost = 0;
         }
     });
@@ -460,9 +462,7 @@ pub(crate) fn not_found(e: &std::io::Error) -> bool {
 pub(crate) unsafe fn load_session_file(path: &Path) -> bool {
     let ko = KO.load(Ordering::Relaxed);
     let refuse = |note: String| {
-        _ = MessageBeep(MB_ICONWARNING);
-        app(|a| a.note = Some((note, Instant::now() + Duration::from_secs(5))));
-        update_status();
+        warn(note);
         false
     };
     let text = match std::fs::read_to_string(path) {
@@ -623,7 +623,7 @@ pub(crate) unsafe fn open_args(mut args: Vec<String>) {
             _ = MessageBeep(MB_ICONWARNING); // the burst's first miss only: one start per folder, one beep
         }
         let m = next.missed;
-        set_note(if KO.load(Ordering::Relaxed) { format!("패널이 모자라 폴더 {m}개를 열지 못함") } else { format!("Not enough panes: {m} folder(s) not opened") });
+        warn_note(if KO.load(Ordering::Relaxed) { format!("패널이 모자라 폴더 {m}개를 열지 못함") } else { format!("Not enough panes: {m} folder(s) not opened") }, 5);
     }
 }
 
@@ -730,12 +730,14 @@ pub(crate) unsafe fn gather_explorer() {
     }
     if plan.is_empty() || failed + short > 0 {
         _ = MessageBeep(MB_ICONWARNING);
+        warn_note(parts.join(" · "), 3);
+    } else {
+        app(|x| {
+            x.note = Some((parts.join(" · "), Instant::now() + Duration::from_secs(3)));
+            x.lost = 0;
+        });
+        update_status();
     }
-    app(|x| {
-        x.note = Some((parts.join(" · "), Instant::now() + Duration::from_secs(3)));
-        x.lost = 0;
-    });
-    update_status();
     GATHERING.store(false, Ordering::Relaxed);
 }
 

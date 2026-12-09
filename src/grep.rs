@@ -218,8 +218,7 @@ pub(crate) unsafe fn open_grep(i: usize) {
     }
     let (main, font, fh, dpi, root, pane) = app(|a| (a.main, a.font, a.fh, a.dpi, a.s.paths[i].clone(), a.panes[i].as_ref().map(|p| p.hwnd)));
     if !disk_folder(&root) {
-        _ = MessageBeep(MB_ICONWARNING);
-        return set_note(tr("Find in files: only in a folder on a disk or a network share", "파일 내용에서 찾기: 디스크나 네트워크 공유의 폴더에서만 됩니다").into());
+        return warn(tr("Find in files: only in a folder on a disk or a network share", "파일 내용에서 찾기: 디스크나 네트워크 공유의 폴더에서만 됩니다").into());
     }
     let s = |v: i32| v * dpi / 96;
     let (mut cr, mut pr) = (RECT::default(), RECT::default());

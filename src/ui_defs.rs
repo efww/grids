@@ -347,6 +347,7 @@ fn plain_on_color(bg: u32) -> u32 {
 pub(crate) const ICON_SEARCH: &str = "\u{E721}";
 pub(crate) const ICON_FILTER: &str = "\u{E71C}";
 pub(crate) const ICON_CLOSE: &str = "\u{E711}";
+pub(crate) const ICON_WARN: &str = "\u{E7BA}"; // a failure note's chip (MDL2 and Fluent alike)
 pub(crate) const ICON_PREV: &str = "\u{E76B}";
 pub(crate) const ICON_NEXT: &str = "\u{E76C}";
 pub(crate) const ICON_LINK: &str = "\u{E71B}"; // two panes navigating together, by their numbers

@@ -215,11 +215,25 @@ pub(crate) fn fail_text(kind: Fail, arg: &str, ko: bool) -> String {
     if ko { k } else { en }.replace("{name}", &arg)
 }
 
-// A beep with its reason in the status line (read out like any note). Not from inside app(): set_note borrows it.
+// A beep with its reason in the status line (read out like any note). Not from inside app(): warn_note borrows it.
 pub(crate) unsafe fn warn(text: String) {
     _ = MessageBeep(MB_ICONWARNING);
-    app(|a| a.lost = 0); // a "Not found" note right after starts its own count
-    set_note(text);
+    warn_note(text, 5);
+}
+
+// A failure's reason for `secs` seconds in the status line's warning chip (note_is_warn); the caller beeps.
+pub(crate) unsafe fn warn_note(text: String, secs: u64) {
+    app(|a| put_warn(a, text, secs));
+    update_status();
+}
+
+// The same inside an app() borrow: the note and its warning mark share one end time, so any later note
+// (another end time) shows plain again.
+pub(crate) fn put_warn(a: &mut App, text: String, secs: u64) {
+    let until = Instant::now() + Duration::from_secs(secs);
+    a.note = Some((text, until));
+    a.note_warn = Some(until);
+    a.lost = 0; // a "Not found" note right after starts its own count
 }
 
 pub(crate) unsafe fn fail(kind: Fail, arg: &str) {
@@ -374,8 +388,7 @@ pub(crate) unsafe fn run_match(flip: bool) {
     let Some(n) = n else { return };
     let ko = KO.load(Ordering::Relaxed);
     if n == 0 {
-        _ = MessageBeep(MB_ICONWARNING);
-        set_note(if ko { format!("맞는 파일 없음: {text}") } else { format!("No match: {text}") });
+        warn(if ko { format!("맞는 파일 없음: {text}") } else { format!("No match: {text}") });
         return;
     }
     _ = DestroyWindow(h);

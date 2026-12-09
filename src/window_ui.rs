@@ -2655,13 +2655,13 @@ pub(crate) unsafe fn set_language(ko: bool) {
     if ctx_menu_on() && !set_ctx_menu(true) {
         _ = MessageBeep(MB_ICONWARNING);
         let text = tr("Could not add \"Open in Grids\" to Explorer's menu", "탐색기 메뉴에 \"Grids에서 열기\"를 등록하지 못함");
-        app(|a| a.note = Some((text.into(), Instant::now() + Duration::from_secs(3))));
+        app(|a| put_warn(a, text.into(), 3));
     }
     // the session files' type name too, only while they are Grids'; a failed rewrite removed it (its own note)
     if assoc_on() && !set_assoc(true) {
         _ = MessageBeep(MB_ICONWARNING);
         let text = tr("Could not register .grids files with Grids again", ".grids 파일 연결을 다시 등록하지 못함");
-        app(|a| a.note = Some((text.into(), Instant::now() + Duration::from_secs(3))));
+        app(|a| put_warn(a, text.into(), 3));
     }
     for (id, _, hint) in toolbar_tips() {
         if let Ok(b) = GetDlgItem(Some(main), id) {

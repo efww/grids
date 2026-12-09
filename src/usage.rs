@@ -286,8 +286,7 @@ fn cells(r: RECT, dpi: i32) -> [RECT; 6] {
 pub(crate) unsafe fn open_usage(i: usize) {
     let path = app(|a| a.s.paths[i].clone());
     if !is_fs(&path) {
-        _ = MessageBeep(MB_ICONWARNING);
-        set_note(tr("Folder usage works in a folder on a disk or a share", "용량 분석은 디스크나 공유 폴더에서만 쓸 수 있음").into());
+        warn(tr("Folder usage works in a folder on a disk or a share", "용량 분석은 디스크나 공유 폴더에서만 쓸 수 있음").into());
         return;
     }
     let prev = GetFocus();

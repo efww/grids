@@ -534,8 +534,7 @@ pub(crate) unsafe fn open_rename(i: usize) {
         return;
     };
     if items.is_empty() {
-        _ = MessageBeep(MB_ICONWARNING);
-        set_note(tr("Nothing to rename here", "이름을 바꿀 파일이 없음").into());
+        warn(tr("Nothing to rename here", "이름을 바꿀 파일이 없음").into());
         return;
     }
     let existing = dirs.iter().map(|d| folder_names(d)).collect();

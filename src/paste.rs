@@ -608,8 +608,7 @@ pub(crate) unsafe fn paste_go(a: usize) {
             let local = miss.get(1..3) == Some(":\\") && matches!(GetDriveTypeW(&HSTRING::from(&miss[..3])), 2 | 3); // DRIVE_REMOVABLE, DRIVE_FIXED
             match local.then(|| near_dir(miss, |p| std::fs::metadata(p).map(|m| m.is_dir()))).flatten() {
                 Some(up) => {
-                    _ = MessageBeep(MB_ICONWARNING);
-                    set_note(match KO.load(Ordering::Relaxed) {
+                    warn(match KO.load(Ordering::Relaxed) {
                         true => format!("없는 경로: {miss} · {up} 엶"),
                         false => format!("Not found: {miss} · opened {up}"),
                     });

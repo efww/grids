@@ -1179,7 +1179,7 @@ pub(crate) unsafe fn repair_default_open() {
             "Grids was moved and could not take folder opening over again: Explorer opens folders now",
             "Grids 위치가 바뀌어 폴더 열기를 다시 맡지 못함: 지금은 탐색기가 폴더를 엶",
         );
-        app(|a| a.note = Some((text.into(), Instant::now() + Duration::from_secs(5))));
+        app(|a| put_warn(a, text.into(), 5));
     }
 }
 
