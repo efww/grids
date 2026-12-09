@@ -466,6 +466,12 @@ pub(crate) fn size_job() -> std::sync::MutexGuard<'static, SizeJob> {
     DIR_SIZE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// The selection whose size is still being summed (none when done or idle).
+pub(crate) fn size_summing() -> Vec<String> {
+    let j = size_job();
+    if j.done { Vec::new() } else { j.target.clone() }
+}
+
 pub(crate) fn want_size(paths: &[String], busy: bool) {
     let mut j = size_job();
     let fresh = j.want(paths, busy);

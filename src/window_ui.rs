@@ -1,4 +1,5 @@
 use crate::*;
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::{
     TTF_ABSOLUTE, TTF_TRACK, TTF_TRANSPARENT, TTM_GETBUBBLESIZE, TTM_GETTEXTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
@@ -375,6 +376,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // A drive came or went (any kind). Only queued: no disk calls while the system waits on the reply,
             // and TRUE grants a removal query.
             WM_DEVICECHANGE => {
+                eject_watch_msg(h, wp, lp); // "Safely Remove" / Explorer's Eject asks about a drive a pane shows
                 _ = PostMessageW(Some(h), WM_DRIVES, WPARAM(0), LPARAM(0));
                 // a phone or camera has no drive letter: looked for once the notices stop for 700 ms, and again
                 // 2.5 s on (an Android phone shows up only once File transfer is picked on it)
@@ -389,6 +391,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 find_devices();
                 recover(h); // a drive back that a batch rename was cut off on: finished now (only if one was)
             }
+            // asked to let a drive go: its panes step off to This PC (posted by eject_watch_msg)
+            WM_EJECT_GO => _ = release_drive(wp.0 as u8, true),
+            WM_EJECT_SYNC => eject_watch_sync(),
+            WM_TIMER if wp.0 == TIMER_EJECT => eject_tick(h),
             // mid-drag or mid-resize, end_drag / WM_EXITSIZEMOVE pick it up instead
             WM_DEVICES => {
                 if !app(|a| a.drag.is_some() || a.sizing) && devices_found() {
@@ -525,6 +531,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 net_tick(h); // network folders' stamps, every 5 s while on screen (behind another app too)
                 shutdown_tick(h); // a refused restart's reason goes once the copy is over
+                eject_watch_sync(); // a pane closed or a session opened: a USB drive no pane shows is let go
                 // every tick, minimized too: a hand-over held back under a dialog or menu opens once that is gone
                 if app(|a| !a.open_queue.is_empty()) {
                     open_queued(false);
@@ -893,6 +900,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 _ = KillTimer(Some(h), TIMER_PANE_LOAD);
                 _ = KillTimer(Some(h), TIMER_DEVICES);
                 _ = KillTimer(Some(h), TIMER_DEVICES_AGAIN);
+                eject_end(); // no handle left on a USB drive
                 drop_status();
                 unwatch_folders();
                 dialog_jump::shutdown();
@@ -1945,8 +1953,169 @@ unsafe fn drive_menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 // Explorer's "This PC" menu of a drive (Eject, Properties, Format, Disconnect, …) at a screen point. Open / Explore
 // open it in the active pane instead of an Explorer window. Only on a right-click: making the item and filling the
 // menu can wait on a dead share, as in Explorer.
+// Eject first moves the panes on that drive off it (eject_held).
 pub(crate) unsafe fn drive_menu(c: u8, at: POINT) {
-    shell_menu(&format!("{}:\\", c as char), at, &[], || open_drive(c));
+    let item = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(format!("{}:\\", c as char)), None);
+    if item.ok().and_then(|item| shell_menu_of(&item, at, &[], Some(c), |_| {}, || open_drive(c))).is_none() {
+        _ = MessageBeep(MB_ICONWARNING); // gone since
+    }
+}
+
+// The shell runs command `id` of `cm`'s menu, as if picked there.
+unsafe fn invoke_id(cm: &IContextMenu, id: usize) {
+    let ci = CMINVOKECOMMANDINFO {
+        cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+        hwnd: app(|a| a.main),
+        lpVerb: PCSTR(id as *const u8),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    _ = cm.InvokeCommand(&ci); // refused (in use, cancelled): the shell already said so
+}
+
+// Eject (`id` of `cm`'s `menu`) picked on drive `c`'s button: the panes on it step off to This PC first and the
+// command waits for them (TIMER_EJECT). False: nothing to wait for (no pane there, a CD/DVD, whose letter stays
+// once ejected and so never brings the panes back): the caller runs it now.
+unsafe fn eject_held(c: u8, cm: &IContextMenu, menu: HMENU, id: usize) -> bool {
+    if app(|a| a.drives.iter().any(|d| d.0 == c && d.1 == 5)) {
+        return false; // DRIVE_CDROM
+    }
+    let panes = release_drive(c, false);
+    if panes.is_empty() {
+        return false;
+    }
+    let main = app(|a| {
+        a.eject_wait = Some(EjectWait { c, cm: cm.clone(), menu, id, panes, since: Instant::now() });
+        a.main
+    });
+    SetTimer(Some(main), TIMER_EJECT, 100, None);
+    true
+}
+
+// A held Eject dropped unrun: its drive went meanwhile (`gone`: its letter's bit, or all bits), another shell menu
+// opened, or Grids closes.
+pub(crate) unsafe fn eject_drop(gone: u32) {
+    let Some(w) = app(|a| a.eject_wait.take_if(|w| gone >> (w.c - b'A') & 1 != 0)) else { return };
+    _ = KillTimer(Some(app(|a| a.main)), TIMER_EJECT);
+    _ = DestroyMenu(w.menu);
+}
+
+// TIMER_EJECT: the held Eject runs once its panes are on This PC (or 2 s on).
+pub(crate) unsafe fn eject_tick(h: HWND) {
+    let ready = app(|a| {
+        let w = a.eject_wait.as_ref()?;
+        let marks: Vec<Option<bool>> = w.panes.iter().map(|&i| a.panes.get(i)?.as_ref()?.unplugged.as_ref().map(|m| m.1)).collect();
+        Some(eject_ready(&marks, w.since.elapsed()))
+    });
+    if ready == Some(false) {
+        return;
+    }
+    _ = KillTimer(Some(h), TIMER_EJECT);
+    if let Some(w) = app(|a| a.eject_wait.take()) {
+        // 2 s on with a pane still there: Grids' own watch on the drive closes first, so the shell's eject doesn't
+        // wait on this window's answer (eject_watch_sync opens it again if a pane still shows the drive)
+        let mine: Vec<_> = app(|a| {
+            let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut a.eject_watch).into_iter().partition(|x| x.0 == w.c);
+            a.eject_watch = keep;
+            go
+        });
+        for (_, file, note, _) in mine {
+            unwatch(file, note);
+        }
+        invoke_id(&w.cm, w.id);
+        _ = DestroyMenu(w.menu);
+    }
+}
+
+// From WM_DEVICECHANGE, inside the system's call: a removal query (or its end) on a drive Grids watches. Only the
+// handle is closed here and the panes' move is posted (no COM calls while the system waits on the reply).
+pub(crate) unsafe fn eject_watch_msg(h: HWND, wp: WPARAM, lp: LPARAM) {
+    let ev = wp.0 as u32;
+    if lp.0 == 0 || !matches!(ev, DBT_DEVICEQUERYREMOVE | DBT_DEVICEQUERYREMOVEFAILED | DBT_DEVICEREMOVEPENDING | DBT_DEVICEREMOVECOMPLETE) {
+        return;
+    }
+    if (*(lp.0 as *const DEV_BROADCAST_HDR)).dbch_devicetype != DBT_DEVTYP_HANDLE {
+        return;
+    }
+    let note = (*(lp.0 as *const DEV_BROADCAST_HANDLE)).dbch_hdevnotify;
+    let query = ev == DBT_DEVICEQUERYREMOVE;
+    let Some((c, file)) = app(|a| {
+        let w = a.eject_watch.iter_mut().find(|w| !w.2.is_invalid() && w.2 == note)?;
+        w.3 |= !query; // refused or removed: unregistered by eject_watch_sync, out of this call
+        Some((w.0, w.1.take()))
+    }) else {
+        return;
+    };
+    if let Some(f) = file {
+        _ = CloseHandle(f); // first: Grids' own handle must not be what holds the drive
+    }
+    let (msg, wp) = if query { (WM_EJECT_GO, c as usize) } else { (WM_EJECT_SYNC, 0) };
+    _ = PostMessageW(Some(h), msg, WPARAM(wp), LPARAM(0));
+}
+
+// A removable drive's handle and its removal registration, closed.
+unsafe fn unwatch(file: Option<HANDLE>, note: HDEVNOTIFY) {
+    if let Some(f) = file {
+        _ = CloseHandle(f);
+    }
+    if !note.is_invalid() {
+        _ = UnregisterDeviceNotification(note);
+    }
+}
+
+// The removable drives a pane shows get a removal watch, those no pane shows any more (or whose removal ended)
+// lose theirs. After a pane moved (WM_EJECT_SYNC), on the status tick (a pane closed, a session) and at the end.
+pub(crate) unsafe fn eject_watch_sync() {
+    let (main, open, close) = app(|a| {
+        let mut close = Vec::new();
+        a.eject_watch.retain(|w| {
+            if w.3 {
+                close.push((w.1, w.2));
+            }
+            !w.3
+        });
+        let watched: Vec<u8> = a.eject_watch.iter().map(|w| w.0).collect();
+        let drives: Vec<(u8, u32)> = a.drives.iter().map(|d| (d.0, d.1)).collect();
+        let (open, gone) = watch_plan(&watched, &live_paths(a), &drives);
+        a.eject_watch.retain(|w| {
+            let keep = !gone.contains(&w.0);
+            if !keep {
+                close.push((w.1, w.2));
+            }
+            keep
+        });
+        (a.main, open, close)
+    });
+    for (file, note) in close {
+        unwatch(file, note);
+    }
+    for c in open {
+        let root = HSTRING::from(format!("{}:\\", c as char));
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let file = CreateFileW(&root, FILE_READ_ATTRIBUTES.0, share, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None).ok();
+        let note = file
+            .and_then(|f| {
+                let filter = DEV_BROADCAST_HANDLE { dbch_size: size_of::<DEV_BROADCAST_HANDLE>() as u32, dbch_devicetype: DBT_DEVTYP_HANDLE.0, dbch_handle: f, ..Default::default() };
+                RegisterDeviceNotificationW(HANDLE(main.0), &filter as *const _ as _, DEVICE_NOTIFY_WINDOW_HANDLE).ok()
+            })
+            .unwrap_or_default();
+        // no watch (no medium, no access): the handle goes too, and the letter isn't tried again while panes stay
+        let file = if note.is_invalid() {
+            unwatch(file, note);
+            None
+        } else {
+            file
+        };
+        app(|a| a.eject_watch.push((c, file, note, false)));
+    }
+}
+
+// WM_DESTROY: every watch closed, a held Eject dropped.
+pub(crate) unsafe fn eject_end() {
+    eject_drop(u32::MAX);
+    for (_, file, note, _) in app(|a| std::mem::take(&mut a.eject_watch)) {
+        unwatch(file, note);
+    }
 }
 
 // The shell's own menu of the item with parsing name `parse` at a screen point; Open / Explore run `open` instead
@@ -1981,7 +2150,7 @@ unsafe fn drop_verbs(menu: HMENU, cm: &IContextMenu, verbs: &[&str]) {
 // `skip`: verbs left off the menu (a cloud folder's: deleting it from a toolbar button would empty the cloud).
 unsafe fn shell_menu(parse: &str, at: POINT, skip: &[&str], on_open: impl FnOnce()) {
     let item = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(parse), None);
-    if item.ok().and_then(|item| shell_menu_of(&item, at, skip, |_| {}, on_open)).is_none() {
+    if item.ok().and_then(|item| shell_menu_of(&item, at, skip, None, |_| {}, on_open)).is_none() {
         _ = MessageBeep(MB_ICONWARNING); // gone since
     }
 }
@@ -1990,8 +2159,10 @@ unsafe fn shell_menu(parse: &str, at: POINT, skip: &[&str], on_open: impl FnOnce
 pub(crate) const SHELL_EXTRA: usize = 0x8000;
 
 // shell_menu for an item in hand. `extra` appends the caller's own rows (ids from SHELL_EXTRA) after the shell's.
+// `drive`: a drive button's letter, whose Eject first moves the panes off it (eject_held).
 // None: no menu could be made (nothing shown); Some(Some(id)): one of the caller's rows was picked.
-unsafe fn shell_menu_of(item: &IShellItem, at: POINT, skip: &[&str], extra: impl FnOnce(HMENU), on_open: impl FnOnce()) -> Option<Option<usize>> {
+unsafe fn shell_menu_of(item: &IShellItem, at: POINT, skip: &[&str], drive: Option<u8>, extra: impl FnOnce(HMENU), on_open: impl FnOnce()) -> Option<Option<usize>> {
+    eject_drop(u32::MAX); // a menu opened again: an Eject still held is let go
     let main = app(|a| a.main);
     let cm = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject).ok()?;
     let menu = CreatePopupMenu().ok()?;
@@ -2014,18 +2185,14 @@ unsafe fn shell_menu_of(item: &IShellItem, at: POINT, skip: &[&str], extra: impl
     }
     if pick > 0 {
         let id = pick as usize - 1;
-        let open = cm_verb(&cm, id).is_some_and(|v| v.eq_ignore_ascii_case("open") || v.eq_ignore_ascii_case("explore"));
+        let verb = cm_verb(&cm, id).unwrap_or_default();
+        let open = verb.eq_ignore_ascii_case("open") || verb.eq_ignore_ascii_case("explore");
         if open {
             on_open();
+        } else if drive.is_some_and(|c| verb.eq_ignore_ascii_case("eject") && eject_held(c, &cm, menu, id)) {
+            return Some(None); // the menu stays until the held Eject runs
         } else {
-            let ci = CMINVOKECOMMANDINFO {
-                cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
-                hwnd: main,
-                lpVerb: PCSTR(id as *const u8),
-                nShow: SW_SHOWNORMAL.0,
-                ..Default::default()
-            };
-            _ = cm.InvokeCommand(&ci); // refused (in use, cancelled): the shell already said so
+            invoke_id(&cm, id);
         }
     }
     _ = DestroyMenu(menu);
@@ -2056,7 +2223,7 @@ unsafe fn addr_menu(h: HWND, i: usize, p: POINT, screen: POINT) -> bool {
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(tr("Pane colour", "패널 색")));
     };
-    let shown = shell_menu_of(&item, screen, &["delete", "cut"], colours, || open = true);
+    let shown = shell_menu_of(&item, screen, &["delete", "cut"], None, colours, || open = true);
     match shown {
         None => return false,
         Some(Some(id)) if id - SHELL_EXTRA <= 6 => set_tint(h, i, (id - SHELL_EXTRA) as u8),
@@ -2330,6 +2497,7 @@ pub(crate) unsafe fn refresh_drives() -> bool {
             a.drives.sort_by_key(|d| d.0);
         });
     }
+    eject_drop(went); // an Eject held for a drive gone meanwhile (pulled by hand)
     // after the buttons: panes on a letter that went open This PC, ones moved off a letter that came back go home
     if went | back != 0 {
         drives_changed(went, back);

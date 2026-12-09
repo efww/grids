@@ -440,6 +440,108 @@ pub(crate) fn drive_moves(gone: u32, back: u32, paths: &[String], marks: &[Optio
     (away, home)
 }
 
+// ---------- stepping off a drive being ejected ----------
+// Windows won't eject a drive a pane shows ("in use"). Like Explorer and Total Commander, which close or move their
+// window off it first, the panes on it open This PC (marked as for a pulled drive, so plugging it back in reopens
+// their folders) before the drive menu's Eject runs, and when the notification area's "Safely Remove" or
+// Explorer's Eject asks (DBT_DEVICEQUERYREMOVE on a handle Grids holds only while a pane shows a removable drive).
+
+// The panes (by index) in a folder on drive letter `c`, any case: not \\server\E$, This PC or F:\E.
+pub(crate) fn panes_on_drive(paths: &[String], c: u8) -> Vec<usize> {
+    let bit = 1u32 << (c.to_ascii_uppercase().wrapping_sub(b'A') % 32);
+    (0..paths.len()).filter(|&i| drive_bit(&paths[i]) == Some(bit)).collect()
+}
+
+// The removable drives (type 2) to watch for a removal query: those a pane shows. (to open, to close) against the
+// letters watched now. Fixed drives never: a handle on an inner D: would block its format or chkdsk.
+pub(crate) fn watch_plan(watched: &[u8], paths: &[String], drives: &[(u8, u32)]) -> (Vec<u8>, Vec<u8>) {
+    let want: Vec<u8> = drives.iter().filter(|d| d.1 == 2 && !panes_on_drive(paths, d.0).is_empty()).map(|d| d.0).collect();
+    let open = want.iter().filter(|c| !watched.contains(c)).copied().collect();
+    let close = watched.iter().filter(|c| !want.contains(c)).copied().collect();
+    (open, close)
+}
+
+// The held Eject runs once every pane moved off has reached This PC (Some(true)) or gone its own way (None: its mark
+// dropped, or the pane closed), or after 2 s whatever they do.
+pub(crate) fn eject_ready(marks: &[Option<bool>], waited: Duration) -> bool {
+    waited >= Duration::from_secs(2) || marks.iter().all(|m| *m != Some(false))
+}
+
+// "Moved the pane on E: to This PC to eject the drive"; `asked`: the query came from outside (notification area,
+// Explorer), answered before the panes moved, so that first try may still be refused.
+pub(crate) fn eject_text(ko: bool, asked: bool, drive: &str, n: usize) -> String {
+    let (en, k) = if n == 1 {
+        ("Moved the pane on {d} to This PC to eject the drive", "꺼내기 위해 {d} 를 보던 패널을 내 PC로 옮김")
+    } else {
+        ("Moved {n} panes on {d} to This PC to eject the drive", "꺼내기 위해 {d} 를 보던 패널 {n}개를 내 PC로 옮김")
+    };
+    let more = if !asked {
+        ""
+    } else if ko {
+        " · '사용 중'이라 거절되었으면 한 번 더 꺼내세요"
+    } else {
+        " · if Windows said it is in use, eject again"
+    };
+    format!("{}{more}", (if ko { k } else { en }).replace("{d}", drive).replace("{n}", &n.to_string()))
+}
+
+// Pane i (in folder `from` on a drive going away) opens This PC, marked with `from`: false if it couldn't.
+unsafe fn step_off(i: usize, from: &str) -> bool {
+    // set before browsing: the mark must be there for this navigation's own events
+    app(|a| a.panes[i].as_mut().map(|p| p.unplugged = Some((from.to_string(), false))));
+    let ok = navigate(i, THIS_PC);
+    if !ok {
+        app(|a| a.panes[i].as_mut().map(|p| p.unplugged = None));
+    }
+    ok
+}
+
+// The folders of the live panes by index ("" for an empty slot).
+pub(crate) fn live_paths(a: &App) -> Vec<String> {
+    (0..a.panes.len()).map(|i| if a.panes[i].is_some() { a.s.paths.get(i).cloned().unwrap_or_default() } else { String::new() }).collect()
+}
+
+// Grids' own work that has drive `c`'s files open: a copy or move (COPYING counts them without their folders, and a
+// batch rename's too, so any one counts), a checksum, a duplicate search, a folder size or folder usage being summed.
+fn drive_busy(c: u8) -> bool {
+    if COPYING.load(Ordering::Relaxed) > 0 {
+        return true;
+    }
+    let mut paths = hash_paths();
+    paths.extend(size_summing());
+    paths.extend(dupes_dir());
+    paths.extend(usage_summing());
+    !panes_on_drive(&paths, c).is_empty()
+}
+
+// Drive `c` is about to be ejected: its panes step off to This PC, and a quick preview or '›' list reading it closes.
+// The panes moved; a note says so. `asked`: from a removal query (see eject_text). Nothing moves while Grids' own
+// work reads the drive (drive_busy): Windows refuses the eject as in use, and the panes stay where they are.
+pub(crate) unsafe fn release_drive(c: u8, asked: bool) -> Vec<usize> {
+    if drive_busy(c) {
+        return Vec::new();
+    }
+    let (on, paths, peek, kids) = app(|a| {
+        let paths = live_paths(a);
+        let on = panes_on_drive(&paths, c);
+        let peek = (!a.peek.is_invalid() && on.contains(&a.peek_pane)).then_some(a.peek);
+        let kids = a.kids.as_ref().is_some_and(|k| !panes_on_drive(std::slice::from_ref(&k.dir), c).is_empty());
+        (on, paths, peek, kids)
+    });
+    if let Some(h) = peek {
+        close_peek(h);
+    }
+    if kids {
+        kids_cancel();
+    }
+    let moved: Vec<usize> = on.into_iter().filter(|&i| step_off(i, &paths[i])).collect();
+    if !moved.is_empty() {
+        let d = format!("{}:", c.to_ascii_uppercase() as char);
+        set_note(eject_text(KO.load(Ordering::Relaxed), asked, &d, moved.len()));
+    }
+    moved
+}
+
 // A pulled drive's mark through the pane's navigation events: kept while its own This PC is opening (and once it
 // has), dropped by anything else, including a later This PC (a session, the user's pick), which a drive coming
 // back must not replace.
@@ -475,21 +577,11 @@ fn drive_names<'a>(paths: impl Iterator<Item = &'a str>) -> String {
 pub(crate) unsafe fn drives_changed(gone: u32, back: u32) {
     let (away, home, paths) = app(|a| {
         let marks: Vec<Option<&str>> = a.panes.iter().map(|p| p.as_ref().and_then(|p| p.unplugged.as_ref()).map(|m| m.0.as_str())).collect();
-        let paths: Vec<String> = (0..a.panes.len()).map(|i| if a.panes[i].is_some() { a.s.paths.get(i).cloned().unwrap_or_default() } else { String::new() }).collect();
+        let paths = live_paths(a);
         let (away, home) = drive_moves(gone, back, &paths, &marks);
         (away, home, paths)
     });
-    let mut moved = Vec::new();
-    for i in away {
-        let from = paths[i].clone();
-        // set before browsing: the mark must be there for this navigation's own events
-        app(|a| a.panes[i].as_mut().map(|p| p.unplugged = Some((from.clone(), false))));
-        if navigate(i, THIS_PC) {
-            moved.push(from);
-        } else {
-            app(|a| a.panes[i].as_mut().map(|p| p.unplugged = None));
-        }
-    }
+    let moved: Vec<String> = away.into_iter().filter(|&i| step_off(i, &paths[i])).map(|i| paths[i].clone()).collect();
     if !moved.is_empty() {
         let text = unplug_text(KO.load(Ordering::Relaxed), false, &drive_names(moved.iter().map(String::as_str)), moved.len());
         app(|a| (a.note, a.lost) = (Some((text, Instant::now() + Duration::from_secs(5))), 0));
@@ -2706,6 +2798,8 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     // the quick find box read this pane's old folder: it closes
     if moved {
         qf_gone(Some(i));
+        // onto or off a removable drive: its removal watch opens or closes (eject_watch_sync), out of this callback
+        _ = PostMessageW(Some(app(|a| a.main)), WM_EJECT_SYNC, WPARAM(0), LPARAM(0));
     }
     let Some((h, eb, view, cols, ticket)) = res else {
         return;

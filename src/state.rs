@@ -177,6 +177,17 @@ pub(crate) struct TabFill {
     pub(crate) n: usize,
 }
 
+// The drive menu's Eject picked while panes showed that drive: run with the same menu and id (TIMER_EJECT) once
+// the panes moved off have reached This PC.
+pub(crate) struct EjectWait {
+    pub(crate) c: u8,
+    pub(crate) cm: IContextMenu,
+    pub(crate) menu: HMENU, // the shell's menu, destroyed after the command runs (or is dropped)
+    pub(crate) id: usize,
+    pub(crate) panes: Vec<usize>,
+    pub(crate) since: Instant,
+}
+
 pub(crate) struct App {
     pub(crate) s: Session,
     pub(crate) main: HWND,
@@ -301,6 +312,11 @@ pub(crate) struct App {
     pub(crate) drive_mask: u32,              // GetLogicalDrives() they were made for
     pub(crate) drive_mark: Option<u8>,       // the active pane's drive (underlined)
     pub(crate) drive_space: [Option<(u64, u64)>; 26], // A→Z: a local drive's (free, total) for its button bar (set_space)
+    pub(crate) eject_wait: Option<EjectWait>, // a drive menu's Eject held while the panes on that drive move off (runtime only)
+    // removable drives a pane shows, watched for a removal query: letter, the root's handle (closed at the query),
+    // its registration (null: the root couldn't be opened, not tried again until the panes leave), over (refused or
+    // removed: dropped by eject_watch_sync)
+    pub(crate) eject_watch: Vec<(u8, Option<HANDLE>, HDEVNOTIFY, bool)>,
     pub(crate) clouds: Vec<Cloud>,           // cloud folder buttons after the drives, by name (refresh_clouds)
     pub(crate) cloud_mark: HWND,             // the cloud (or device) button of the active pane's folder (underlined, not its drive)
     pub(crate) devices: Vec<Device>,         // phone / camera buttons between the drives and the clouds, by name (devices_found)
@@ -448,6 +464,8 @@ thread_local! {
         drive_mask: 0,
         drive_mark: None,
         drive_space: [None; 26],
+        eject_wait: None,
+        eject_watch: Vec::new(),
         clouds: Vec::new(),
         cloud_mark: HWND::default(),
         devices: Vec::new(),

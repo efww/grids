@@ -43,6 +43,12 @@ pub(crate) fn dupes_busy() -> Option<u64> {
     j.busy.then(|| (j.done * 100 / j.total.max(1)).min(99))
 }
 
+/// The folder duplicates are being looked for in (none when idle).
+pub(crate) fn dupes_dir() -> Option<String> {
+    let j = job();
+    j.busy.then(|| j.dir.clone())
+}
+
 // One file of the re-read list: name, SHA-256, size, date modified (None: not read).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DupItem {

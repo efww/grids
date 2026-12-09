@@ -259,6 +259,11 @@ pub(crate) fn usage_hwnd() -> HWND {
     ui(|u| u.h)
 }
 
+// The folder the open usage window is still summing (none when closed or done).
+pub(crate) fn usage_summing() -> Option<String> {
+    ui(|u| (!u.h.0.is_null() && !u.done && !u.failed).then(|| u.dir.clone()))
+}
+
 struct Geo { h: i32, head: RECT, rows: Vec<RECT>, foot: RECT }
 
 fn geo(dpi: i32, n: usize, w: i32) -> Geo {

@@ -34,6 +34,9 @@ pub(crate) const MAX_NET: usize = 4;
 pub(crate) const TIMER_DEVICES: usize = 1550; // on main: a device came or went, looked for once the notices settle
 pub(crate) const TIMER_DEVICES_AGAIN: usize = 1551; // on main: and once more a little later (Android's File transfer)
 pub(crate) const TIMER_BIN: usize = 1530; // on main: the Recycle Bin is counted again after a short pause
+pub(crate) const TIMER_EJECT: usize = 1580; // on main: a held Eject runs once the panes have moved off its drive
+pub(crate) const WM_EJECT_GO: u32 = WM_APP + 76; // a removal query for drive wParam (a letter): its panes move off
+pub(crate) const WM_EJECT_SYNC: u32 = WM_APP + 77; // a pane moved, or a watched removal ended: eject_watch_sync
 pub(crate) const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 // menu ids
 pub(crate) const ID_HIDDEN: usize = 1100;

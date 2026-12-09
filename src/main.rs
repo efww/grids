@@ -743,14 +743,14 @@ mod tests {
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
-        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL]);
+        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT]);
         distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
             WM_NARROW_AGAIN, WM_DROP_OPEN, WM_PEEK_DONE, WM_PANE_ICON, WM_DRIVES, WM_KIDS, WM_THEME_SYNC, WM_PEEK_LOST, WM_PEEK_HOSTED,
             WM_HASH, WM_SHELL_CHANGE, WM_GROUPED, WM_TOUR, WM_TRAY, WM_COPY_DONE, WM_USAGE, WM_FONT_SYNC, WM_BIN_COUNT, WM_BIN_CHANGE,
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
-            WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP,
+            WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
@@ -2650,6 +2650,36 @@ mod tests {
         assert_eq!(unplug_text(true, false, "E:, F:", 3), "E:, F: 드라이브가 빠져 패널 3개를 내 PC로 옮김");
         assert_eq!(unplug_text(false, true, "E:", 2), "Drive E: is back · reopened the folders of 2 panes");
         assert_eq!(unplug_text(true, true, "E:", 1), "E: 드라이브가 돌아와 원래 폴더를 다시 엶");
+    }
+
+    // Ejecting a drive a pane shows: which panes step off, which removable drives are watched, when the held Eject runs.
+    #[test]
+    fn eject_steps_off() {
+        let v = |s: &[&str]| s.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        // E: in any case; not F:\E, a share named E$, This PC, an empty slot or "E:x"
+        let paths = v(&[r"E:\사진", r"F:\E", r"\\srv\E$", THIS_PC, "", r"e:\", "E:x", r"E:\a\b"]);
+        assert_eq!(panes_on_drive(&paths, b'E'), [0, 5, 7]);
+        assert_eq!(panes_on_drive(&paths, b'e'), [0, 5, 7]);
+        assert_eq!(panes_on_drive(&paths, b'F'), [1]);
+        assert!(panes_on_drive(&paths, b'G').is_empty());
+        // removable E: and F: shown, fixed D: shown too (never watched), removable G: shown by none
+        let drives = [(b'D', 3), (b'E', 2), (b'F', 2), (b'G', 2)];
+        let paths = v(&[r"D:\x", r"E:\a", r"f:\", THIS_PC]);
+        assert_eq!(watch_plan(&[], &paths, &drives), (vec![b'E', b'F'], vec![]));
+        assert_eq!(watch_plan(&[b'E', b'G'], &paths, &drives), (vec![b'F'], vec![b'G']));
+        assert_eq!(watch_plan(&[b'E', b'F'], &v(&[THIS_PC, r"C:\"]), &drives), (vec![], vec![b'E', b'F']));
+        // a letter gone from the drive list is let go even with a pane still on it
+        assert_eq!(watch_plan(&[b'E'], &paths, &[(b'F', 2)]), (vec![b'F'], vec![b'E']));
+        // the held Eject: every moved pane on This PC (or gone its own way), else 2 s
+        let ms = Duration::from_millis;
+        assert!(eject_ready(&[Some(true), None], ms(100)));
+        assert!(!eject_ready(&[Some(true), Some(false)], ms(1900)));
+        assert!(eject_ready(&[Some(false)], ms(2000)));
+        assert!(eject_ready(&[], ms(0)));
+        assert_eq!(eject_text(false, false, "E:", 1), "Moved the pane on E: to This PC to eject the drive");
+        assert_eq!(eject_text(true, false, "E:", 2), "꺼내기 위해 E: 를 보던 패널 2개를 내 PC로 옮김");
+        assert_eq!(eject_text(false, true, "E:", 1), "Moved the pane on E: to This PC to eject the drive · if Windows said it is in use, eject again");
+        assert_eq!(eject_text(true, true, "E:", 1), "꺼내기 위해 E: 를 보던 패널을 내 PC로 옮김 · '사용 중'이라 거절되었으면 한 번 더 꺼내세요");
     }
 
     #[test]

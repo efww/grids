@@ -250,6 +250,12 @@ pub(crate) fn hash_busy() -> Option<u64> {
     j.busy.then(|| (j.done * 100 / j.total.max(1)).min(99))
 }
 
+/// The files a running checksum reads (none when idle): a drive with one of them is not stepped off for an eject.
+pub(crate) fn hash_paths() -> Vec<String> {
+    let j = job();
+    if j.busy { j.paths.clone() } else { Vec::new() }
+}
+
 type Req = (isize, usize, Vec<String>); // (main window, gen, paths)
 static QUEUE: OnceLock<Mutex<std::sync::mpsc::Sender<Req>>> = OnceLock::new();
 
