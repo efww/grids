@@ -1682,8 +1682,8 @@ unsafe fn recent_files_menu(i: usize, h: HWND, x: i32, y: i32) {
 // so typing "report" re-reads it once, not once per pause between letters (VS Code's search, Everything; Directory
 // Opus and XYplorer filter a network folder once typing stops). Enter / Esc / the kind menu still apply at once.
 pub(crate) const FILTER_WAIT: u32 = 250;
-const FILTER_MANY: u32 = 5000;
-const FILTER_WAIT_MAX: u32 = 1500;
+pub(crate) const FILTER_MANY: u32 = 5000;
+pub(crate) const FILTER_WAIT_MAX: u32 = 1500;
 static SLOW_FILTER_SAID: AtomicBool = AtomicBool::new(false); // its status line hint, once a run
 
 pub(crate) fn filter_slow(list_ms: Option<u32>, items: Option<u32>, remote: bool) -> bool {

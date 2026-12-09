@@ -1463,7 +1463,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
 // ---------- open in Explorer ----------
 
 pub(crate) const ID_EXPLORER: usize = 1154; // ⇄ menu (1150–1153 are the view menu's, 1138 stays unused)
-const EXPLORER_MAX: u32 = 1000; // selected items handed over; Explorer slows down on more
+pub(crate) const EXPLORER_MAX: u32 = 1000; // selected items handed over; Explorer slows down on more
 
 // "Open in Explorer": grey only when the pane has no view yet; it says "(with the selection)" when that goes along.
 unsafe fn explorer_menu(menu: HMENU, src: usize) {

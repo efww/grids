@@ -4031,6 +4031,97 @@ mod tests {
         }
     }
 
+    // The limits the READMEs promise (how many, how big, how long) are the constants' values: each row builds the
+    // phrase from the constant as each README writes it (10,000 vs 1만, 16 MB vs 16MB) and looks for it on the line
+    // starting with that feature's name, so changing a constant without both READMEs fails here.
+    #[test]
+    fn readme_limits_match_the_code() {
+        let commas = |n: u64| -> String {
+            let s = n.to_string();
+            let mut out = String::new();
+            for (k, c) in s.chars().enumerate() {
+                if k > 0 && (s.len() - k) % 3 == 0 {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+            out
+        };
+        let exact = |n: u64, unit: u64, what: &str| -> u64 {
+            assert_eq!(n % unit, 0, "{what}={n} isn't a whole number of README units ({unit})");
+            n / unit
+        };
+        let man = |n: u64| format!("{}만", exact(n, 10_000, "a 만 count"));
+        let word = |n: usize| -> (&'static str, &'static str) {
+            let en = ["no", "one", "two", "three", "four"];
+            let ko = ["", "한", "두", "세", "네"];
+            (en.get(n).copied().unwrap_or_else(|| panic!("no word for {n}")), ko[n])
+        };
+        let (prev_en, prev_ko) = word(PREV_PER_DIR);
+        let (tool_en, tool_ko) = ("- **Per-pane toolbar**", "- **패널별 도구줄**");
+        let (peek_en, peek_ko) = ("- **Quick preview (F3 or Space)**", "- **빠른 미리보기 (F3 또는 스페이스)**");
+        let (drive_en, drive_ko) = ("- **Drive buttons**", "- **드라이브 버튼**");
+        let (prev_at_en, prev_at_ko) = ("- **Restore the earlier selection**", "- **이전 선택 되살리기**");
+        let (list_en, list_ko) = ("- **Select from a copied list**", "- **복사한 목록대로 선택**");
+        let (cmp_en, cmp_ko) = ("- **Compare two panes**", "- **두 패널 비교**");
+        let (dup_en, dup_ko) = ("- **Find duplicate files**", "- **중복 파일 찾기**");
+        let (grep_en, grep_ko) = ("- **Find text in files**", "- **파일 내용에서 찾기**");
+        let send = SEND_MAX as u64;
+        let heavy_mb = exact(HEAVY_MAX, 1 << 20, "HEAVY_MAX");
+        // the wait itself, then filter_due may put the apply off once more by up to the same again
+        let wait_s = exact(2 * FILTER_WAIT_MAX as u64, 1000, "2 × FILTER_WAIT_MAX");
+        // (constant = value, line start in README.md, phrase there, line start in README.ko.md, phrase there)
+        let rows: Vec<(String, &str, String, &str, String)> = vec![
+            (format!("FILTER_MANY={FILTER_MANY}"), tool_en, format!("holds {} items or more", commas(FILTER_MANY as u64)), tool_ko, format!("항목이 {}개 넘는", commas(FILTER_MANY as u64))),
+            (format!("FILTER_WAIT_MAX={FILTER_WAIT_MAX}"), tool_en, format!("pause typing (up to {wait_s} s)"), tool_ko, format!("입력을 멈춘 뒤(최대 {wait_s}초)")),
+            (format!("SEND_MAX={send}"), tool_en, format!("; up to {}; the same submenus", commas(send)), tool_ko, format!("최대 {}개. 같은 하위 메뉴", commas(send))),
+            (format!("SEND_FAVS={SEND_FAVS}, SEND_RECENT={SEND_RECENT}"), tool_en, format!("up to {SEND_FAVS} favourite folders and {SEND_RECENT} recent folders"), tool_ko, format!("즐겨찾기 폴더 {SEND_FAVS}개와 최근 폴더 {SEND_RECENT}개까지")),
+            (format!("PDF_MAX={PDF_MAX}"), peek_en, format!("(up to {PDF_MAX} pages, one at a time"), peek_ko, format!("{PDF_MAX}쪽까지 한 쪽씩")),
+            (format!("PDF_MAX={PDF_MAX}"), peek_en, format!("only the first {PDF_MAX} are previewed"), peek_ko, format!("'앞 {PDF_MAX}쪽만 미리보기'")),
+            (format!("HEAVY_MAX={HEAVY_MAX}"), peek_en, format!("Documents over {heavy_mb} MB are skipped"), peek_ko, format!("{heavy_mb} MB가 넘는 문서")),
+            (format!("HEAVY_MAX={HEAVY_MAX}"), "| F3 / Space |", format!("(files up to {heavy_mb} MB)"), "| F3 / Space |", format!("메일({heavy_mb} MB까지)")),
+            (format!("CLOSED_TABS_MAX={CLOSED_TABS_MAX}"), "- **Tabs**", format!("(up to {CLOSED_TABS_MAX} closed in this run"), "- **탭**", format!("(이번 실행에서 닫은 {CLOSED_TABS_MAX}개까지")),
+            (format!("CLOSED_TABS_MAX={CLOSED_TABS_MAX}"), "| Ctrl+Shift+T |", format!("(up to {CLOSED_TABS_MAX} this run"), "| Ctrl+Shift+T |", format!("(이번 실행에서 {CLOSED_TABS_MAX}개까지")),
+            (format!("OPEN_TABS_MAX={OPEN_TABS_MAX}"), "| Ctrl+Enter / Ctrl+Shift+Enter |", format!("up to {OPEN_TABS_MAX} at a time"), "| Ctrl+Enter / Ctrl+Shift+Enter |", format!("(한 번에 {OPEN_TABS_MAX}개까지)")),
+            (format!("MAX_CLOUD={MAX_CLOUD}"), drive_en, format!("(up to {MAX_CLOUD}, by name; the tooltip"), drive_ko, format!("(이름순 최대 {MAX_CLOUD}개, 툴팁")),
+            (format!("MAX_DEVICE={MAX_DEVICE}"), drive_en, format!("(up to {MAX_DEVICE}, by name; it comes when"), drive_ko, format!("(이름순 최대 {MAX_DEVICE}개, Windows가 기기를")),
+            (format!("MAX_WSL={MAX_WSL}"), drive_en, format!("(up to {MAX_WSL}, the default one first"), drive_ko, format!("(최대 {MAX_WSL}개, 기본 배포판")),
+            (format!("MAX_NET={MAX_NET}"), drive_en, format!("(up to {MAX_NET}, by name; a share that"), drive_ko, format!("(이름순 최대 {MAX_NET}개, 이미 드라이브")),
+            (format!("SESSIONS_MAX={SESSIONS_MAX}"), "- **Jump list**", format!("(the newest {SESSIONS_MAX} in the `sessions` folder)"), "- **점프 목록**", format!("`sessions` 폴더의 최근 {SESSIONS_MAX}개)")),
+            (format!("WIN_PLACES={WIN_PLACES}"), "- **Window place per monitor setup**", format!("the last {WIN_PLACES} setups"), "- **모니터 구성별 창 위치**", format!("(최근 {WIN_PLACES}개 구성)")),
+            (format!("SEND_MAX={send}"), "- **File list as a table**", format!("Up to {} items.", commas(send)), "- **파일 목록을 표로 복사**", format!("최대 {}개.", commas(send))),
+            (format!("SEND_MAX={send}"), "- **Add to the clipboard**", format!("Up to {} items.", commas(send)), "- **클립보드에 더하기**", format!("최대 {}개.", commas(send))),
+            (format!("EXPLORER_MAX={EXPLORER_MAX}"), "- **Open in Explorer**", format!("(up to {})", commas(EXPLORER_MAX as u64)), "- **탐색기에서 열기**", format!("(최대 {}개)", commas(EXPLORER_MAX as u64))),
+            (format!("PREV_PER_DIR={PREV_PER_DIR}"), prev_at_en, format!("the last {prev_en} selections"), prev_at_ko, format!("폴더마다 최근 {prev_ko} 개(")),
+            (format!("PREV_DIRS={PREV_DIRS}"), prev_at_en, format!("per folder ({PREV_DIRS} folders)"), prev_at_ko, format!("(폴더 {PREV_DIRS}개까지)")),
+            (format!("PREV_PER_DIR={PREV_PER_DIR}"), "| Num/ |", format!("{prev_en} per folder"), "| Num/ |", format!("폴더마다 {prev_ko} 개까지")),
+            (format!("LIST_MAX={LIST_MAX}"), list_en, format!("Up to {} names", commas(LIST_MAX as u64)), list_ko, format!("이름 {} 개,", man(LIST_MAX as u64))),
+            (format!("SEND_MAX={send}"), list_en, format!("folders of up to {} items", commas(send)), list_ko, format!("항목 {} 개 폴더", man(send))),
+            (format!("DIFF_SLACK={DIFF_SLACK}"), cmp_en, format!("(more than {} seconds", exact(DIFF_SLACK, 10_000_000, "DIFF_SLACK")), cmp_ko, format!("새로운({}초 넘게", DIFF_SLACK / 10_000_000)),
+            (format!("SEND_MAX={send}"), cmp_en, format!("Up to {} items per pane", commas(send)), cmp_ko, format!("패널마다 {}개까지", commas(send))),
+            (format!("dupes::HEAD={}", dupes::HEAD), dup_en, format!("their first {} KiB", exact(dupes::HEAD, 1024, "dupes::HEAD")), dup_ko, format!("앞 {}KiB", dupes::HEAD / 1024)),
+            (format!("SEND_MAX={send}"), dup_en, format!("Up to {} items. Like", commas(send)), dup_ko, format!("{}개까지. Directory", commas(send))),
+            (format!("HASH_MAX={HASH_MAX}"), "- **Checksum check**", format!("(up to {HASH_MAX})"), "- **체크섬 확인**", format!("(최대 {HASH_MAX}개)")),
+            (format!("TRAY_FAVS={TRAY_FAVS}"), "- **Minimize to the notification area**", format!("one of up to {TRAY_FAVS} favourite folders"), "- **최소화하면 알림 영역으로**", format!("즐겨찾기 폴더 {TRAY_FAVS}개까지")),
+            (format!("GR_FILE_MAX={GR_FILE_MAX}"), grep_en, format!("files over {} MB", exact(GR_FILE_MAX, 1 << 20, "GR_FILE_MAX")), grep_ko, format!("{}MB 넘는 파일", GR_FILE_MAX >> 20)),
+            (format!("GR_FILES_MAX={GR_FILES_MAX}, GR_HITS_MAX={GR_HITS_MAX}"), grep_en, format!("after {} files or {GR_HITS_MAX} results", commas(GR_FILES_MAX as u64)), grep_ko, format!("파일 {} 개나 결과 {GR_HITS_MAX}개", man(GR_FILES_MAX as u64))),
+            (format!("EDIT_MAX={EDIT_MAX}"), "| Ctrl+E |", format!("Up to {EDIT_MAX} at a time"), "| Ctrl+E |", format!("한 번에 {EDIT_MAX}개까지")),
+            (format!("TIP_MAX={TIP_MAX}"), "Shortcut tips:", format!("at most {TIP_MAX} times in all"), "단축키 팁:", format!("모두 합쳐 {TIP_MAX}번까지")),
+        ];
+        let docs = [("README.md", include_str!("../README.md")), ("README.ko.md", include_str!("../README.ko.md"))];
+        let mut wrong = Vec::new();
+        for (what, en_at, en, ko_at, ko) in &rows {
+            for ((file, md), (at, phrase)) in docs.iter().zip([(en_at, en), (ko_at, ko)]) {
+                match md.lines().enumerate().find(|(_, l)| l.starts_with(*at)) {
+                    None => wrong.push(format!("{what}: {file} has no line starting {at:?}")),
+                    Some((n, l)) if !l.contains(phrase.as_str()) => wrong.push(format!("{what}: {file} line {} ({at:?}) doesn't say {phrase:?}", n + 1)),
+                    _ => {}
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "README limits that differ from the code:\n{}", wrong.join("\n"));
+    }
+
     // The Build sections of README.md / README.ko.md tell a contributor how to run the tests and cross-build:
     // both name cargo test, the GNU target, build.cmd and every variable build.rs reads, with the same commands.
     #[test]

@@ -424,8 +424,8 @@ pub(crate) unsafe fn invert_selection(i: usize) {
 // ---------- Num/: the earlier selection back (Total Commander's / Directory Opus's "Restore selection") ----------
 
 pub(crate) const ID_RESTORE: usize = 1158; // ⇄ menu (1155–1157 are ID_PHOTO's)
-const PREV_PER_DIR: usize = 2; // two per folder: the one just lost and the one before, so Num/ goes back and forth
-const PREV_DIRS: usize = 16;
+pub(crate) const PREV_PER_DIR: usize = 2; // two per folder: the one just lost and the one before, so Num/ goes back and forth
+pub(crate) const PREV_DIRS: usize = 16;
 const PREV_PATHS: usize = 20_000; // in all folders; the oldest selections go first
 
 // The same items, in any order and case (the view hands them back in its own order).
@@ -953,7 +953,7 @@ pub(crate) unsafe fn mark_and_next(i: usize) {
 // on one side, or newer there, are selected in both panes, so Ctrl+M, C copies them over next.
 
 pub(crate) const ID_DIFF_TO: usize = 601; // ⇄ menu: + pane index (601–616)
-const DIFF_SLACK: u64 = 20_000_000; // 2 seconds in FILETIME's 100 ns steps: FAT keeps times to 2 seconds
+pub(crate) const DIFF_SLACK: u64 = 20_000_000; // 2 seconds in FILETIME's 100 ns steps: FAT keeps times to 2 seconds
 
 // One file of a pane: its name on disk (extension and all), size and date modified (FILETIME); None: not read.
 pub(crate) type DiffItem = (String, Option<u64>, Option<u64>);

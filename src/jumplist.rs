@@ -10,7 +10,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
 /// First argument of a jump-list folder link: the rest are folders, even one named like a session file.
 pub(crate) const FOLDER_FLAG: &str = "--folder";
-const SESSIONS_MAX: usize = 5;
+pub(crate) const SESSIONS_MAX: usize = 5;
 // recent folders reorder on every move: the list is written at most this often (saving a session is not held back)
 const THROTTLE: Duration = Duration::from_secs(3);
 

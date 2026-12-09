@@ -12,7 +12,7 @@ use std::os::windows::fs::MetadataExt;
 
 pub(crate) const ID_DUPES: usize = 1159; // ⇄ menu (1155–1157 ID_PHOTO, 1158 ID_RESTORE, 1160 a timer; 1138 stays unused)
 pub(crate) const WM_DUPES: u32 = WM_APP + 67; // wParam = gen, lParam = 1 finished / 0 progress
-const HEAD: u64 = 64 * 1024;
+pub(crate) const HEAD: u64 = 64 * 1024;
 
 // A file the worker was given, and what it got: (SHA-256, size it had when read); None = not read.
 type Row = (String, Option<(String, u64)>);
