@@ -192,12 +192,13 @@ Shortcut tips: when you do something with the mouse that also has a key — a pa
 
 ## Removing Grids
 
-Grids installs nothing, so removing it is deleting its folder. Four View menu items, though, write to your Windows user's part of the registry, and what they wrote stays if only the folder goes. Before deleting the folder, turn off whichever of these is ticked:
+Grids installs nothing, so removing it is deleting its folder. Five View menu items, though, leave things outside it: entries in your Windows user's part of the registry and, for the last one, a shortcut in your Start menu. What they left stays if only the folder goes. Before deleting the folder, turn off whichever of these is ticked:
 
 - View > Start with Windows (minimized)
 - View > Add "Open in Grids" to Explorer's right-click menu
 - View > Open folders in Grids instead of Explorer
 - View > Open session files (.grids) with Grids
+- View > Find Grids from the Start menu and Run box
 
 Already deleted it? The safe way is to download Grids again, run it from anywhere, turn those items off and delete it again. Run from another folder, an item still registered to the old path shows unchecked: turn it on once, then off, so its leftover entry is really removed. Otherwise, in Registry Editor (`regedit`; paste each path into its address bar), clean up only what is Grids':
 
@@ -205,6 +206,7 @@ Already deleted it? The safe way is to download Grids again, run it from anywher
 - `HKEY_CURRENT_USER\Software\Classes\Directory\shell\Grids`, `HKEY_CURRENT_USER\Software\Classes\Directory\Background\shell\Grids` and `HKEY_CURRENT_USER\Software\Classes\Drive\shell\Grids`: delete each of these keys only if it has a value named `GridsMenu`. Without it the key belongs to another program.
 - `HKEY_CURRENT_USER\Software\Classes\Directory\shell` and `HKEY_CURRENT_USER\Software\Classes\Drive\shell`: never delete these keys, other programs' items are in them. Only if a key's (Default) value is `Grids`, give it back: set (Default) to the text of `GridsPrevDefault`, or delete (Default) when `GridsPrevDefault` is empty. Then delete `GridsPrevDefault`.
 - `HKEY_CURRENT_USER\Software\Classes\Grids.Session`: delete the key only if it has a `GridsMenu` value. Then delete the value `Grids.Session` in `HKEY_CURRENT_USER\Software\Classes\.grids\OpenWithProgids`, and the (Default) value of `HKEY_CURRENT_USER\Software\Classes\.grids` if it is `Grids.Session`.
+- `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\App Paths\grids.exe`: the key is Grids' only if it has a value named `GridsAppPath`; without it the key belongs to another program. Before deleting it, look for a `GridsLnk` value: if there is one and the Start menu shortcut `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Grids.lnk` starts the exe in the key's (Default) value, Grids made that shortcut, so delete it too. Without `GridsLnk`, a Grids.lnk there is yours or another program's: leave it. Then delete the key (only if it has `GridsAppPath`). If, run from another folder, Find Grids from the Start menu and Run box won't turn on because the Start menu's Grids.lnk is one you made yourself that starts the old exe, the menu can't turn it off: deleting this key is all that item needs.
 
 Files next to grids.exe, all gone with the folder. To keep your setup, back up `grids.ini` and the `sessions` folder: copied next to another grids.exe they bring back your settings, panes and named sessions.
 
@@ -214,7 +216,7 @@ Files next to grids.exe, all gone with the folder. To keep your setup, back up `
 - `grids.new.exe` and `grids.old.exe`, `grids.old2.exe`, `grids.old3.exe`, `grids.old4.exe`, `grids.old5.exe`: left by an update (the downloaded exe, the replaced one), each with a record of its checksum beside it (`grids.new.exe.sha256`, `grids.old.exe.sha256` …). Grids removes them itself at a later start; to do it yourself, close Grids and delete each together with its `.sha256`, as long as `grids.exe` is there (if it is missing, Grids starts again from them).
 - `grids-rename-journal-*.txt`: only after a batch rename was cut off (a drive pulled, power gone). It is how Grids gives files left under a `~grids-rename-….tmp` name their names back, so don't delete it: start Grids once with that drive connected, and it finishes the batch and removes the file.
 
-Outside the folder: the session shortcuts made with Create desktop shortcut (`<name> (Grids).lnk` on the desktop), which you delete yourself, and `%TEMP%\grids-hwp`, the pages of HWP previews (Grids clears them after a day; the folder can go any time).
+Outside the folder: the session shortcuts made with Create desktop shortcut (`<name> (Grids).lnk` on the desktop), which you delete yourself; the Start menu's `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Grids.lnk` made by Find Grids from the Start menu and Run box, which turning that item off deletes (delete it yourself only if you couldn't, and only when it is Grids', as above); and `%TEMP%\grids-hwp`, the pages of HWP previews (Grids clears them after a day; the folder can go any time).
 
 ## Build
 

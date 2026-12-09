@@ -4561,9 +4561,10 @@ mod tests {
         assert_eq!(be, bk, "the build sections' code blocks differ between README.md and README.ko.md");
     }
 
-    // The "Removing Grids" sections name, as the code has them, the four view menu items that write to the
-    // registry, every key and value those write (whole paths in backticks, so one that is the start of another
-    // can't pass on the other's account) and every file Grids leaves beside the exe or in %TEMP%.
+    // The "Removing Grids" sections name, as the code has them, the five view menu items that leave something
+    // outside the folder, every key and value those write (whole paths in backticks, so one that is the start of
+    // another can't pass on the other's account), the Start menu shortcut and every file Grids leaves beside the
+    // exe or in %TEMP%.
     #[test]
     fn readme_removal_section() {
         let section = |md: &str, heading: &str| -> String {
@@ -4586,8 +4587,11 @@ mod tests {
         both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR)]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
         both.push(format!("`{}`", autostart::START_MARK));
+        // the Programs folder comes from SHGetKnownFolderPath, so only the shortcut's name ends a backticked path
+        both.extend([hkcu(&format!("{}\\{}", autostart::APP_PATHS, autostart::APP_KEY)), format!("\\{}`", autostart::LNK_NAME)]);
+        both.extend([format!("`{}`", autostart::APP_MARK), format!("`{}`", autostart::LNK_MARK)]);
         let item = |id: usize| VIEW_TOP.iter().chain(&VIEW_END).find(|v| v.0 == id).copied().unwrap_or_else(|| panic!("view item {id} not found"));
-        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC].map(item);
+        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC, ID_STARTMENU].map(item);
         let mut missing = Vec::new();
         for (file, sec, view, ko_side) in [("README.md", &en, "View > ", false), ("README.ko.md", &ko, "보기 > ", true)] {
             let menu = items.iter().map(|&(_, e, k)| format!("{view}{}", menu_shown(if ko_side { k } else { e })));

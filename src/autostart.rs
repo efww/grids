@@ -103,13 +103,13 @@ pub(crate) unsafe fn toggle_autostart() {
 // (the user's Programs folder and HKCU), no admin rights. The registry and the shortcut are the only record.
 // No AppUserModelID on the shortcut (see jumplist.rs): it shares the taskbar's jump list.
 
-const APP_PATHS: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
-const APP_KEY: &str = "grids.exe";
+pub(crate) const APP_PATHS: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
+pub(crate) const APP_KEY: &str = "grids.exe";
 // on Grids' own App Paths key: a grids.exe key without it is another program's and is left alone
-const APP_MARK: &str = "GridsAppPath";
+pub(crate) const APP_MARK: &str = "GridsAppPath";
 // on the same key: Grids made Programs\Grids.lnk itself (a Grids.lnk the user made is never changed or deleted)
-const LNK_MARK: &str = "GridsLnk";
-const LNK_NAME: &str = "Grids.lnk";
+pub(crate) const LNK_MARK: &str = "GridsLnk";
+pub(crate) const LNK_NAME: &str = "Grids.lnk";
 
 /// What Programs\Grids.lnk needs before Grids is findable there.
 #[derive(Clone, Copy, PartialEq, Debug)]
