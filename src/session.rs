@@ -48,6 +48,7 @@ pub(crate) struct Session {
     pub(crate) ctrl_hints: bool,       // Ctrl held alone shows each visible button's shortcut as a keycap (View menu), app-wide
     pub(crate) spot: bool,             // a folder come back to selects the item last selected there (View menu), app-wide
     pub(crate) net_refresh: bool,      // a network folder changed elsewhere is read again on its own (View menu), app-wide
+    pub(crate) queue_copies: bool,     // copies and moves to one drive or share go one at a time (View menu, paste.rs), app-wide
 }
 
 impl Default for Session {
@@ -97,6 +98,7 @@ impl Default for Session {
             ctrl_hints: true,
             spot: true,
             net_refresh: true,
+            queue_copies: true,
         }
     }
 }
@@ -298,6 +300,7 @@ impl Session {
                 "ctrl_hints" => s.ctrl_hints = v.trim() != "0",
                 "last_item" => s.spot = v.trim() != "0",
                 "net_refresh" => s.net_refresh = v.trim() != "0",
+                "queue_copies" => s.queue_copies = v.trim() != "0",
                 "lang" => s.ko = v.trim() == "ko",
                 "session" => s.file = v.trim().to_string(),
                 "fav" if !v.trim().is_empty() => s.favs.push(v.trim().to_string()),
@@ -386,6 +389,7 @@ impl Session {
         o += &format!("ctrl_hints={}\n", self.ctrl_hints as u8);
         o += &format!("last_item={}\n", self.spot as u8); // older Grids skip the key
         o += &format!("net_refresh={}\n", self.net_refresh as u8); // the same
+        o += &format!("queue_copies={}\n", self.queue_copies as u8); // the same
         o += &format!("lang={}\n", if self.ko { "ko" } else { "en" });
         if !self.file.is_empty() && one(&self.file) {
             o += &format!("session={}\n", self.file);
@@ -1358,6 +1362,7 @@ mod tests {
             ctrl_hints: false,
             spot: false,
             net_refresh: false,
+            queue_copies: false,
         }
     }
 
@@ -1409,6 +1414,7 @@ mod tests {
             "ctrl_hints=0",
             "last_item=0",
             "net_refresh=0",
+            "queue_copies=0",
             "lang=ko",
             r"session=C:\Grids\sessions\일.grids",
             "order=15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0",
@@ -1458,6 +1464,7 @@ mod tests {
             "ctrl_hints=1",
             "last_item=1",
             "net_refresh=1",
+            "queue_copies=1",
             "lang=en",
         ];
         assert_eq!(Session::default().to_ini(), lines(&want));
@@ -1559,6 +1566,7 @@ mod tests {
         assert!(s.ctrl_hints); // before ctrl_hints=: holding Ctrl shows the keycaps
         assert!(s.spot); // before last_item=: a folder come back to selects its last item
         assert!(s.net_refresh); // before net_refresh=: network folders are read again on their own
+        assert!(s.queue_copies); // before queue_copies=: copies to one disk go one at a time
         assert!(!s.tray); // before tray=: stays on the taskbar
         assert!(s.tree_quick); // before tree_quick=: Quick access shown atop the tree
         assert!(s.bring_here); // before follow_desktop=: called, Grids comes to the desktop in use
@@ -1666,6 +1674,8 @@ mod tests {
         assert!(Session::parse("last_item=1\n").spot);
         assert!(!Session::parse("net_refresh=0\n").net_refresh);
         assert!(Session::parse("net_refresh=1\n").net_refresh);
+        assert!(!Session::parse("queue_copies=0\n").queue_copies);
+        assert!(Session::parse("queue_copies=1\n").queue_copies);
         let s = Session { key_tips_seen: [0, 0, 0, 0, 0, 0, 0, 2, 0], ..Session::default() };
         assert!(s.to_ini().contains("key_tips_seen=000000020\n"));
         assert_eq!(Session::parse(&s.to_ini()), s);
@@ -1730,6 +1740,7 @@ mod tests {
             ctrl_hints: true,
             spot: true,
             net_refresh: true,
+            queue_copies: true,
         };
         let snap = b.snapshot();
         for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {

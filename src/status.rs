@@ -874,9 +874,11 @@ pub(crate) unsafe fn update_status() {
         // while a background copy runs, the disk is left alone (size and free space come back after)
         let busy = COPYING.load(Ordering::Relaxed) > 0;
         let awake = AWAKE.load(Ordering::Relaxed);
+        // a copy joining the line or getting its turn shows at once
+        let waiting = if busy { queued() } else { 0 };
         let zoom = app(|a| a.zoom);
         let rev = SEL_REV[i].load(Ordering::Relaxed);
-        let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{busy}|{awake}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1));
+        let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{busy}|{awake}|{waiting}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1));
         // a big selection still changing isn't settled: no key is kept (not the last settled one either:
         // the selection may go back to it), so the next look runs this again
         if app(|a| a.status_key != key) {
@@ -1386,14 +1388,17 @@ pub(crate) fn hint_room(left: i32, right: i32, gap: i32, head: i32, mid: Option<
     (right - left - gap - used).max(0)
 }
 
-// The middle zone during a background job; "sleep held off" only while the power request is really set.
-pub(crate) fn copy_note(ko: bool, awake: bool) -> &'static str {
-    match (ko, awake) {
-        (false, false) => "Copying / moving…",
-        (false, true) => "Copying / moving… · sleep held off",
-        (true, false) => "복사·이동 중…",
-        (true, true) => "복사·이동 중… · 절전 안 함",
+// The middle zone during a background job; "n waiting" while copies wait their turn for a disk (queue_copies),
+// "sleep held off" only while the power request is really set.
+pub(crate) fn copy_note(ko: bool, awake: bool, waiting: usize) -> String {
+    let mut t = String::from(if ko { "복사·이동 중…" } else { "Copying / moving…" });
+    if waiting > 0 {
+        t += &if ko { format!(" · 대기 {waiting}개") } else { format!(" · {waiting} waiting") };
     }
+    if awake {
+        t += if ko { " · 절전 안 함" } else { " · sleep held off" };
+    }
+    t
 }
 
 // The selection's size: Some(partial while collecting) = a size to show. The paths are asked from the shell
@@ -1480,7 +1485,7 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderV
         parts.push(format!("{} {spec}", tr("Filter", "필터")));
     }
     if busy {
-        parts.push(copy_note(ko, AWAKE.load(Ordering::Relaxed)).into());
+        parts.push(copy_note(ko, AWAKE.load(Ordering::Relaxed), queued()));
     } else if vol_key(path).is_some() {
         // asked off the UI thread (a dead share would stall it); the last answer for this drive stays meanwhile
         disk = known_disk(path);
@@ -1534,6 +1539,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_DBLUP => ("Double-click an empty part of a file list to go up a folder", "파일 목록 빈 곳을 더블클릭하면 위 폴더로 갑니다"),
         ID_SPOT => ("Back in a folder, the item you last had selected there is selected", "다시 들어간 폴더에서 마지막에 골랐던 항목을 골라 둡니다"),
         ID_NET_REFRESH => ("Shares and NAS folders show other PCs' changes on their own", "공유·NAS 폴더에 다른 PC가 바꾼 내용이 저절로 보입니다"),
+        ID_QUEUE => ("Copies to the same disk wait their turn instead of slowing each other", "같은 디스크로 가는 복사·이동을 동시에 말고 하나씩 차례로 합니다"),
         ID_HOTKEY => ("Win+Alt+E brings Grids to the front from any app", "다른 앱을 쓰다가도 Win+Alt+E로 Grids를 앞으로 부릅니다"),
         ID_BRING_HERE => ("Called up, Grids comes to the virtual desktop you're on", "불러내면 Grids가 지금 쓰는 가상 데스크톱으로 옵니다"),
         ID_TO_MOUSE => ("Win+Alt+E moves Grids to the monitor the mouse is on", "Win+Alt+E로 부르면 마우스가 있는 모니터로 옮깁니다"),
@@ -1588,6 +1594,8 @@ pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str>
         (ID_SPOT, false) => ("Revisited folders select the last item: off · View menu (Alt) to undo", "돌아온 폴더에서 마지막 항목 고르기 끔 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_NET_REFRESH, true) => ("Auto-refresh network folders: on · View menu (Alt) to undo", "네트워크 폴더 자동 새로 고침 켬 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_NET_REFRESH, false) => ("Auto-refresh network folders: off · View menu (Alt) to undo", "네트워크 폴더 자동 새로 고침 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_QUEUE, true) => ("Copies to one disk go one at a time · View menu (Alt) to undo", "같은 디스크 복사·이동은 차례로 켬 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_QUEUE, false) => ("Copies to one disk all start at once · View menu (Alt) to undo", "같은 디스크 복사·이동도 바로 시작 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_HOTKEY, true) => ("Win+Alt+E brings Grids to the front · View menu (Alt) to undo", "Win+Alt+E로 Grids를 불러옴 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_HOTKEY, false) => ("Win+Alt+E no longer calls Grids · View menu (Alt) to undo", "Win+Alt+E로 Grids를 부르지 않음 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_BRING_HERE, true) => ("Called up, Grids comes to your desktop · View menu (Alt) to undo", "불러내면 Grids가 지금 데스크톱으로 옴 · 보기 메뉴(Alt)에서 되돌리기"),
@@ -1633,6 +1641,7 @@ pub(crate) unsafe fn toggle_state(id: usize) -> Option<bool> {
                     ID_DBLUP => a.s.dblup,
                     ID_SPOT => a.s.spot,
                     ID_NET_REFRESH => a.s.net_refresh,
+                    ID_QUEUE => a.s.queue_copies,
                     ID_HOTKEY => a.hot_on,
                     ID_BRING_HERE => a.s.bring_here,
                     ID_TO_MOUSE => a.s.to_mouse,

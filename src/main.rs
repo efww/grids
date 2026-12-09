@@ -429,6 +429,7 @@ fn main() -> Result<()> {
         });
         KO.store(s.ko, Ordering::Relaxed);
         TABS_ON.store(s.tabs_on, Ordering::Relaxed);
+        QUEUE_ON.store(s.queue_copies, Ordering::Relaxed);
         refresh_hc(); // a contrast theme already on: its colours from the first paint
         let view_menu = make_menus()?;
         let main = CreateWindowExW(
@@ -2080,10 +2081,13 @@ mod tests {
         assert!(shell_op_maybe(2, 1));
         assert!(!shell_op_maybe(5, i32::MAX)); // hold_shell_refs failed: never
         // the status line says so only when the request is really set, in both languages
-        assert_eq!(copy_note(false, false), "Copying / moving…");
-        assert_eq!(copy_note(true, false), "복사·이동 중…");
-        assert!(copy_note(false, true).starts_with(copy_note(false, false)) && copy_note(false, true).ends_with("sleep held off"));
-        assert!(copy_note(true, true).starts_with(copy_note(true, false)) && copy_note(true, true).ends_with("절전 안 함"));
+        assert_eq!(copy_note(false, false, 0), "Copying / moving…");
+        assert_eq!(copy_note(true, false, 0), "복사·이동 중…");
+        assert!(copy_note(false, true, 0).starts_with(&copy_note(false, false, 0)) && copy_note(false, true, 0).ends_with("sleep held off"));
+        assert!(copy_note(true, true, 0).starts_with(&copy_note(true, false, 0)) && copy_note(true, true, 0).ends_with("절전 안 함"));
+        // copies waiting their turn for a disk are counted, before the sleep part
+        assert_eq!(copy_note(false, true, 2), "Copying / moving… · 2 waiting · sleep held off");
+        assert_eq!(copy_note(true, false, 1), "복사·이동 중… · 대기 1개");
         // Set / Clear only on a change, in pairs; the guard counts a run while it lives
         unsafe {
             stay_awake(true);
@@ -2099,6 +2103,40 @@ mod tests {
             assert_eq!(COPY_RUNS.load(Ordering::Relaxed), before + 1);
         }
         assert_eq!(COPY_RUNS.load(Ordering::Relaxed), before);
+    }
+
+    // Copies to one disk wait their turn (queue_copies): the key is the drive or share written to, a move within
+    // one volume (a rename) never waits, and only one asked for earlier with the same key holds a copy up.
+    #[test]
+    fn copy_queue() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let key = |srcs: &[&str], dst: &str, mv: bool| queue_key(&v(srcs), dst, mv);
+        // the target's drive or share, lower case
+        assert_eq!(key(&[r"C:\a"], r"E:\Photos", false).as_deref(), Some("e:"));
+        assert_eq!(key(&[r"C:\a"], r"\\NAS\Share\Photos", false).as_deref(), Some(r"\\nas\share"));
+        assert_eq!(key(&[r"C:\a"], r"\\nas\share", false), key(&[r"D:\b"], r"\\Nas\SHARE\x", false)); // UNC case
+        // a move on one volume is a rename: no wait; across volumes, or a copy, it waits like any other
+        assert_eq!(key(&[r"E:\a", r"e:\b"], r"E:\x", true), None);
+        assert_eq!(key(&[r"E:\a", r"C:\b"], r"E:\x", true).as_deref(), Some("e:"));
+        assert_eq!(key(&[r"E:\a"], r"E:\x", false).as_deref(), Some("e:"));
+        assert_eq!(key(&[r"C:\a"], THIS_PC, false), None); // not a drive or share
+        // only the target counts: the same source to another disk runs alongside
+        let line = |ks: &[&str]| ks.iter().enumerate().map(|(k, s)| (k as u64, s.to_string(), false)).collect::<Vec<_>>();
+        assert!(must_wait(&line(&["e:"]), "e:"));
+        assert!(!must_wait(&line(&["d:"]), "e:"));
+        assert!(!must_wait(&line(&[]), "e:"));
+        assert!(must_wait(&line(&["d:", r"\\nas\share"]), r"\\nas\share"));
+        // waiting: each one behind another to its disk; none with the switch off
+        let l = line(&["e:", "d:", "e:", "e:", "f:"]);
+        assert_eq!(queued_in(&l, true), 2);
+        assert_eq!(queued_in(&l, false), 0);
+        assert_eq!(queued_in(&line(&["c:", "d:"]), true), 0);
+        // one let through while the switch was off, still running when it comes back on: not counted as waiting
+        let mut l = line(&["e:", "e:", "e:"]);
+        l[1].2 = true;
+        assert_eq!(queued_in(&l, true), 1);
+        // the note while one waits, in both languages
+        assert!(wait_text(1).ends_with("1 waiting") || wait_text(1).ends_with("대기 1개"));
     }
 
     #[test]

@@ -662,6 +662,11 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         (a.net, a.net_at) = (Vec::new(), None); // turned on again: every watch starts over
                     })
                 }),
+                // turned off, copies waiting their turn start now (set_queue wakes them)
+                ID_QUEUE => toggle_said(ID_QUEUE, false, || set_queue(app(|a| {
+                    a.s.queue_copies ^= true;
+                    a.s.queue_copies
+                }))),
                 ID_KEY_TIPS => toggle_said(ID_KEY_TIPS, false, || app(|a| a.s.key_tips ^= true)),
                 ID_CTRL_HINTS => toggle_said(ID_CTRL_HINTS, false, || app(|a| a.s.ctrl_hints ^= true)),
                 ID_TABS => toggle_said(ID_TABS, false, || toggle_tabs()),
@@ -737,6 +742,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_DBLUP, dblup);
                 check(ID_SPOT, app(|a| a.s.spot));
                 check(ID_NET_REFRESH, app(|a| a.s.net_refresh));
+                check(ID_QUEUE, app(|a| a.s.queue_copies));
                 check(ID_TABS, TABS_ON.load(Ordering::Relaxed));
                 check(ID_HOTKEY, hot);
                 check(ID_BRING_HERE, app(|a| a.s.bring_here));
@@ -3184,7 +3190,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 21] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 22] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -3195,6 +3201,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 21] = [
     (ID_DBLUP, "Double-click &empty space: parent folder", "빈 곳 더블클릭: 위 폴더로(&E)"),
     (ID_SPOT, "Re&visited folders: select the last item", "돌아온 폴더에서 마지막 항목 고르기(&V)"),
     (ID_NET_REFRESH, "Auto-&refresh network folders", "네트워크 폴더 자동 새로 고침(&R)"),
+    (ID_QUEUE, "Copy and mo&ve one at a time per disk", "같은 디스크 복사·이동은 차례로(&V)"),
     (ID_HOTKEY, "Bring Grids to &front from anywhere\tWin+Alt+E", "어디서나 Grids 불러오기(&F)\tWin+Alt+E"),
     (ID_BRING_HERE, "&Bring Grids to the desktop I'm using", "Grids를 지금 쓰는 데스크톱으로 불러오기(&B)"),
     (ID_TO_MOUSE, "Win+Alt+E brings Grids to the &monitor with the mouse", "Win+Alt+E로 부르면 마우스가 있는 모니터로(&M)"),

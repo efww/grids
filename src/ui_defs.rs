@@ -57,6 +57,7 @@ pub(crate) const ID_NOTES: usize = 1117; // view menu: the status line's recent 
 pub(crate) const ID_SPOT: usize = 1118; // view menu: a folder come back to selects the item last selected there (nav.rs)
 pub(crate) const ID_NET_REFRESH: usize = 1119; // view menu: network folders changed elsewhere are read again (nav.rs net_tick)
 pub(crate) const ID_STARTMENU: usize = 1128; // view menu: Grids in Start search and the Run box (autostart.rs)
+pub(crate) const ID_QUEUE: usize = 1167; // view menu: copies to one disk go one at a time (paste.rs; 1164–1166 are ID_TOUCH's)
 pub(crate) const ID_FULL: usize = 1121; // view menu: full screen, F11 (window_ui.rs toggle_full)
 pub(crate) const ID_DLGJUMP: usize = 1140;
 pub(crate) const ID_ASSOC: usize = 1144; // view menu: session files (.grids) open with Grids (shellx.rs)

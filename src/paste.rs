@@ -920,19 +920,134 @@ pub(crate) fn keep_job(job: std::thread::JoinHandle<()>) {
     });
 }
 
+// ---------- copies to one disk go one at a time (TeraCopy, Total Commander's F2 queue, FreeFileSync) ----------
+
+// View menu switch (grids.ini queue_copies=), read by the workers: they can't use app().
+pub(crate) static QUEUE_ON: AtomicBool = AtomicBool::new(true);
+// start_copy's jobs in the order they were asked for, each with the drive or share it writes to and whether
+// it has started (one let through with the switch off still runs when the switch comes back on: not waiting).
+static QUEUE: Mutex<Vec<(u64, String, bool)>> = Mutex::new(Vec::new());
+static QUEUE_TURN: Condvar = Condvar::new();
+static QUEUE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn queue() -> std::sync::MutexGuard<'static, Vec<(u64, String, bool)>> {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// What a copy waits on: the drive or share it writes to (vol_key, no disk call: a dead share can't stall the UI).
+// None = never waits, nor holds others up: not a drive or share, or a move within one volume (a rename, done at once).
+pub(crate) fn queue_key(srcs: &[String], dst: &str, mv: bool) -> Option<String> {
+    let key = vol_key(dst)?;
+    (!(mv && srcs.iter().all(|s| vol_key(s).as_deref() == Some(key.as_str())))).then_some(key)
+}
+
+// A job waits while one asked for before it writes to the same drive or share.
+pub(crate) fn must_wait(ahead: &[(u64, String, bool)], key: &str) -> bool {
+    ahead.iter().any(|(_, k, _)| k == key)
+}
+
+// How many jobs in the line are waiting their turn (0 with the switch off: none waits; one already started isn't).
+pub(crate) fn queued_in(line: &[(u64, String, bool)], on: bool) -> usize {
+    if !on {
+        return 0;
+    }
+    (0..line.len()).filter(|&k| !line[k].2 && must_wait(&line[..k], &line[k].1)).count()
+}
+
+// For the status line: jobs waiting now.
+pub(crate) fn queued() -> usize {
+    queued_in(&queue(), QUEUE_ON.load(Ordering::Relaxed))
+}
+
+// A job's place in the line, taken on the UI thread (so the order is the order asked). Let go however the job ends
+// (done, failed, cancelled, a panic, the thread not starting), so the next one on that disk starts.
+struct Turn(u64);
+
+impl Turn {
+    fn take(key: String) -> Turn {
+        let id = QUEUE_NEXT.fetch_add(1, Ordering::Relaxed);
+        queue().push((id, key, false));
+        Turn(id)
+    }
+
+    // Blocks the worker until nothing before it writes to its disk, or the switch is turned off. Then marked
+    // started, so the switch turned back on doesn't count it as waiting.
+    fn wait(&self) {
+        let mut line = queue();
+        while QUEUE_ON.load(Ordering::Relaxed) && self.blocked(&line) {
+            line = QUEUE_TURN.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(me) = line.iter_mut().find(|(id, _, _)| *id == self.0) {
+            me.2 = true;
+        }
+    }
+
+    // One asked for before it writes to the same disk (switch aside).
+    fn blocked(&self, line: &[(u64, String, bool)]) -> bool {
+        line.iter().position(|(id, _, _)| *id == self.0).is_some_and(|me| must_wait(&line[..me], &line[me].1))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        queue().retain(|(id, _, _)| *id != self.0);
+        QUEUE_TURN.notify_all();
+    }
+}
+
+// The switch flipped (View menu): turned off, every waiting job starts now.
+pub(crate) fn set_queue(on: bool) {
+    QUEUE_ON.store(on, Ordering::Relaxed);
+    let _line = queue(); // a worker between its look and its wait still hears this
+    QUEUE_TURN.notify_all();
+}
+
+// Said (and read out) when a job has to wait: `n` jobs waiting, this one too.
+pub(crate) fn wait_text(n: usize) -> String {
+    tr("Starts when the copy before it ends · {n} waiting", "앞의 복사가 끝나면 시작합니다 · 대기 {n}개").replace("{n}", &n.to_string())
+}
+
 // Copies (or, with `mv`, moves) `srcs` into `dst` on a worker thread. False = the thread didn't start.
 // Once it is done (not after an error or a cancel), the main window hears of it: WM_COPY_DONE. Sources gone
 // since they were picked (a clipboard list from earlier) are skipped and named there, not a failure of the rest.
+// One waiting behind another copy to the same disk says so on the status line.
 pub(crate) unsafe fn start_copy(srcs: Vec<String>, dst: String, rename: bool, mv: bool) -> bool {
+    match queue_copy(srcs, dst, rename, mv) {
+        None => false,
+        Some(0) => true,
+        Some(n) => {
+            app(|a| a.note = Some((wait_text(n), Instant::now() + Duration::from_secs(3))));
+            update_status();
+            true
+        }
+    }
+}
+
+// start_copy without a word: Some(jobs waiting, this one too; 0 = it starts now), None = the thread didn't start.
+pub(crate) unsafe fn queue_copy(srcs: Vec<String>, dst: String, rename: bool, mv: bool) -> Option<usize> {
     let busy = Busy::new();
-    // the worker can't use app(): the main window and the start time are taken here, on the UI thread
-    let (main, start) = (app(|x| x.main.0 as isize), Instant::now());
+    // the worker can't use app(): the main window is taken here, on the UI thread
+    let main = app(|x| x.main.0 as isize);
+    // in line now, on the UI thread: the order asked is the order run
+    let turn = queue_key(&srcs, &dst, mv).map(Turn::take);
+    let waits = turn.as_ref().map_or(0, |t| {
+        let line = queue();
+        let on = QUEUE_ON.load(Ordering::Relaxed);
+        if on && t.blocked(&line) { queued_in(&line, on) } else { 0 }
+    });
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let res = {
-            let _run = CopyRun::new(); // no idle sleep meanwhile; let go before a failure waits on its message box
-            run_copy(&srcs, &dst, rename, mv)
+        let (res, start) = {
+            let _run = CopyRun::new(); // no idle sleep meanwhile (waiting too); let go before a failure waits on its message box
+            // let go here too: a failure's unanswered message box must not hold up the next copy to this disk
+            let _turn = turn;
+            if let Some(t) = &_turn {
+                t.wait();
+            }
+            // the time taken counts from the real start, not from the wait before it
+            let start = Instant::now();
+            (run_copy(&srcs, &dst, rename, mv), start)
         };
         match res {
             Ok((aborted, n, missing)) => {
@@ -954,9 +1069,9 @@ pub(crate) unsafe fn start_copy(srcs: Vec<String>, dst: String, rename: bool, mv
             CoUninitialize();
         }
     });
-    let Ok(job) = job else { return false };
+    let Ok(job) = job else { return None };
     keep_job(job);
-    true
+    Some(waits)
 }
 
 // No owner window: the progress and conflict dialogs belong to the worker thread.
@@ -1249,11 +1364,10 @@ pub(crate) fn folder_label(p: &str) -> String {
 pub(crate) unsafe fn send_elsewhere(srcs: Vec<String>, dst: &str, mv: bool) -> bool {
     let Some(rename) = send_check(&srcs, &src_keys(&srcs), dst, mv) else { return false };
     let n = srcs.len().to_string();
-    if !start_copy(srcs, dst.to_string(), rename, mv) {
-        return false;
-    }
+    let Some(waits) = queue_copy(srcs, dst.to_string(), rename, mv) else { return false };
     let text = if mv { tr("Moving {n} items to {to}", "{n}개 이동 시작 → {to}") } else { tr("Copying {n} items to {to}", "{n}개 복사 시작 → {to}") };
-    let text = text.replace("{n}", &n).replace("{to}", &short_name(dst));
+    // not "started" while it waits behind another copy to that disk
+    let text = if waits > 0 { wait_text(waits) } else { text.replace("{n}", &n).replace("{to}", &short_name(dst)) };
     app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(3))));
     update_status();
     true
