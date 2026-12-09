@@ -31,6 +31,8 @@ const EV_RH: i32 = 26; // row height at 96 dpi
 const TIMER_EV_QUERY: usize = 3201; // on the popup: a short pause in typing before asking
 pub(crate) const TIMER_EV_SELECT: usize = 3202; // on the main window: select the result once its folder shows
 const TIMER_EV_SAY: usize = 3203; // on the popup: the answer is read out once typing and answers settle
+const TIMER_EV_OPEN: usize = 3204; // on the popup: an Enter pressed before its answer came opens it (out of WM_COPYDATA)
+const EV_ENTER_WAIT: Duration = Duration::from_secs(2); // an answer later than this doesn't move the pane any more
 
 pub(crate) static EV_ON: AtomicBool = AtomicBool::new(false); // the toolbar button is shown
 
@@ -76,6 +78,32 @@ pub(crate) struct EvState {
     wheel: i32, // wheel delta short of a notch (touchpads send less than 120)
     said: String,    // last words sent to a screen reader, not sent twice in a row
     scope_new: bool, // Alt+O just turned "only under this folder" on/off: said before the next answer
+    stale: bool,     // typed since the last query went out (TIMER_EV_QUERY still to run): the list is the old text's
+    pending: Option<EvPending>, // Enter pressed before its answer came: opened when it comes
+}
+
+// An Enter waiting for the answer to query `gen` (into: Ctrl was down, a folder opens).
+#[derive(Clone, Copy)]
+pub(crate) struct EvPending {
+    gen: u32,
+    into: bool,
+    at: Instant,
+}
+
+/// What Enter in the search box does now.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum EvEnter {
+    Open,  // the list is the typed text's answer: open the chosen row
+    Defer, // the typed text's answer isn't in yet: open its first row when it comes
+    Beep,  // nothing to open (no results, Everything didn't answer)
+}
+
+pub(crate) fn ev_enter_plan(stale: bool, waiting: bool, failed: bool, has_sel: bool) -> EvEnter {
+    match () {
+        _ if stale || waiting => EvEnter::Defer,
+        _ if failed || !has_sel => EvEnter::Beep,
+        _ => EvEnter::Open,
+    }
 }
 
 thread_local! {
@@ -492,6 +520,7 @@ pub(crate) unsafe fn open_ev() {
         (e.said, e.scope_new) = (String::new(), false);
         (e.tip, e.tip_row, e.drag) = (tip, None, None);
         (e.waiting, e.failed) = (false, false);
+        (e.stale, e.pending) = (false, None); // setting the kept text below makes it stale again (EN_CHANGE)
     });
     // the last search comes back selected, its results with it (EN_CHANGE asks again)
     _ = SetWindowTextW(edit, &HSTRING::from(last));
@@ -529,6 +558,8 @@ unsafe fn ev_send() {
     if h.0.is_null() {
         return;
     }
+    // a typing timer still set would send again and drop a waiting Enter (Alt+O or a column title right after typing)
+    _ = KillTimer(Some(h), TIMER_EV_QUERY);
     let raw = text_of(edit);
     let under = app(|a| a.s.ev_here.then(|| a.s.paths[a.s.active].clone()));
     let text = ev_text(&raw, under.as_deref());
@@ -537,6 +568,11 @@ unsafe fn ev_send() {
         e.last = raw;
         e.said.clear(); // a new answer is read even when it says what the last one said
         e.gen = e.gen.wrapping_add(1);
+        e.stale = false;
+        // an Enter waits for this query only if it asked for it (Alt+O, a column title: the wait is off)
+        if e.pending.is_some_and(|p| p.gen != e.gen) {
+            e.pending = None;
+        }
         (e.hits, e.total, e.sel, e.top, e.failed) = (Vec::new(), 0, None, 0, false);
         e.waiting = text.is_some();
         REPLY_BASE.wrapping_add(e.gen)
@@ -695,8 +731,28 @@ pub(crate) unsafe fn ev_key(m: &MSG) -> Option<bool> {
         VK_ESCAPE => ev_close(true),
         VK_RETURN => {
             app(|a| a.held = Some(VK_RETURN.0)); // its repeats must not open the file in the list after
-            let k = ev(|e| e.sel);
-            ev_open(k, ctrl);
+            let (h, stale, plan, k) = ev(|e| (e.h, e.stale, ev_enter_plan(e.stale, e.waiting, e.failed, e.sel.is_some()), e.sel));
+            match plan {
+                EvEnter::Open => ev_open(k, ctrl),
+                EvEnter::Beep => _ = MessageBeep(MB_ICONWARNING),
+                // the list on screen is the old text's (or none yet): the typed text's first result opens once
+                // Everything answers. Marked before asking: the answer can come back inside ev_send.
+                EvEnter::Defer => {
+                    let at = Instant::now();
+                    if stale {
+                        _ = KillTimer(Some(h), TIMER_EV_QUERY);
+                        ev(|e| e.pending = Some(EvPending { gen: e.gen.wrapping_add(1), into: ctrl, at }));
+                        ev_send();
+                    } else {
+                        // already asked (Enter again while waiting): keep waiting for that answer, timed from this press
+                        ev(|e| e.pending = Some(EvPending { gen: e.gen, into: ctrl, at }));
+                    }
+                    // no answer to wait for (nothing typed, not sent) or it came during the send: settled here
+                    if !ev(|e| e.waiting) {
+                        ev_open_pending();
+                    }
+                }
+            }
         }
         VK_UP if !alt => ev_move(-1),
         VK_DOWN if !alt => ev_move(1),
@@ -706,6 +762,21 @@ pub(crate) unsafe fn ev_key(m: &MSG) -> Option<bool> {
         _ => return Some(false),
     }
     Some(true)
+}
+
+// An Enter that waited: its query's answer is in, so the first result opens (beep when there is none). Dropped
+// when another query went out since, the popup is gone, or the answer came too late to still move the pane.
+unsafe fn ev_open_pending() {
+    let go = ev(|e| {
+        let p = e.pending.take()?;
+        let plan = ev_enter_plan(e.stale, e.waiting, e.failed, e.sel.is_some());
+        (!e.h.0.is_null() && p.gen == e.gen).then_some((p, plan, e.sel))
+    });
+    match go {
+        Some((p, EvEnter::Open, k)) if p.at.elapsed() <= EV_ENTER_WAIT => ev_open(k, p.into),
+        Some((_, EvEnter::Beep, _)) => _ = MessageBeep(MB_ICONWARNING),
+        _ => {}
+    }
 }
 
 // Enter / click: the active pane shows the result's folder with the result selected (Ctrl: a folder opens).
@@ -920,6 +991,11 @@ pub(crate) extern "system" fn ev_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
                 _ = KillTimer(Some(h), TIMER_EV_SAY); // still typing: nothing is read until the answers settle
                 _ = SetTimer(Some(h), TIMER_EV_QUERY, 90, None);
+                ev(|e| (e.stale, e.pending) = (true, None)); // the list is the old text's; an Enter waiting is off
+            }
+            WM_TIMER if wp.0 == TIMER_EV_OPEN => {
+                _ = KillTimer(Some(h), TIMER_EV_OPEN);
+                ev_open_pending();
             }
             WM_TIMER if wp.0 == TIMER_EV_QUERY => {
                 _ = KillTimer(Some(h), TIMER_EV_QUERY);
@@ -946,6 +1022,10 @@ pub(crate) extern "system" fn ev_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     _ = InvalidateRect(Some(h), None, false);
                     // read out a little later, not here: Everything waits on this call, and more typing may follow
                     _ = SetTimer(Some(h), TIMER_EV_SAY, 400, None);
+                    // an Enter waited for this answer: opened just after, not while Everything waits on this call
+                    if ev(|e| e.pending.is_some_and(|p| p.gen == e.gen)) {
+                        _ = SetTimer(Some(h), TIMER_EV_OPEN, 0, None);
+                    }
                 }
                 return LRESULT(1);
             }
@@ -1042,6 +1122,7 @@ pub(crate) extern "system" fn ev_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     e.gen = e.gen.wrapping_add(1); // a reply still on its way finds nobody waiting
                     e.closed = Some(Instant::now());
                     e.scope_new = false;
+                    (e.stale, e.pending) = (false, None);
                 });
             }
             _ => return DefWindowProcW(h, msg, wp, lp),
@@ -1260,5 +1341,24 @@ mod tests {
         s.ev_here = false;
         assert!(!Session::parse(&s.to_ini()).ev_here);
         assert!(Session::parse(&Session { ev_here: true, ..Session::default() }.to_ini()).ev_here);
+    }
+
+    #[test]
+    fn ev_enter_waits_for_the_typed_texts_answer() {
+        use EvEnter::*;
+        // typed within the 90 ms pause: the list is the old text's, even with a row chosen in it
+        assert_eq!(ev_enter_plan(true, false, false, true), Defer);
+        // reopened: the kept text is set again (stale) while nothing is listed yet
+        assert_eq!(ev_enter_plan(true, false, false, false), Defer);
+        // asked, answer not in yet
+        assert_eq!(ev_enter_plan(false, true, false, false), Defer);
+        // answered: the chosen row (↑/↓ or the first) opens
+        assert_eq!(ev_enter_plan(false, false, false, true), Open);
+        // answered with nothing, or Everything didn't take it
+        assert_eq!(ev_enter_plan(false, false, false, false), Beep);
+        assert_eq!(ev_enter_plan(false, false, true, false), Beep);
+        // popup timers don't share a number with each other or the main window's TIMER_EV_SELECT
+        let ids = [TIMER_EV_QUERY, TIMER_EV_SELECT, TIMER_EV_SAY, TIMER_EV_OPEN];
+        assert!(ids.iter().enumerate().all(|(i, a)| ids[i + 1..].iter().all(|b| a != b)));
     }
 }
