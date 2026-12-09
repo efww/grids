@@ -879,6 +879,7 @@ unsafe fn head_hot_rect(h: HWND, t: HeadHot, dpi: i32) -> RECT {
 }
 
 pub(crate) unsafe fn head_hover(h: HWND, t: Option<HeadHot>) {
+    tab_card_follow(h, t); // off the tab its hover card is for (strip left, a drag's tab lit): the card goes
     let hot = t.map(|t| (h, t));
     let (old, dpi) = app(|a| (std::mem::replace(&mut a.head_hot, hot), a.dpi));
     if old == hot {

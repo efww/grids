@@ -1027,6 +1027,12 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         ctrl_hint_off(); // Ctrl+click, Ctrl+drag, Ctrl+wheel: no keycaps, and the input goes on as ever
         kbd_tip_hide(); // nor the tooltip of a toolbar button picked from the keys
     }
+    if matches!(
+        m.message,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN
+    ) {
+        tab_card_input(); // a tab's hover card goes at any click, wheel or key
+    }
     if matches!(m.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
         let t = in_tree();
         if app(|a| {

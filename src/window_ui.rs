@@ -259,6 +259,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_TRAY => tray_msg(h, wp, lp),
             WM_TIMER if wp.0 == TIMER_TRAY => tray_retry(h),
             WM_TIMER if wp.0 == TIMER_CTRL_HINT => ctrl_hint_tick(h),
+            WM_TIMER if wp.0 == TIMER_TAB_CARD => tab_card_tick(h),
             m if m != 0 && m == taskbar_msg() => taskbar_created(h),
             // WA_ACTIVE (Alt+Tab, taskbar, a popup closing, a second grids.exe): focus back where it was.
             // WA_CLICKACTIVE: as before, so the click lands on what was under it (crumbs stay crumbs); TIMER_FOCUS
@@ -268,6 +269,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let (state, min) = ((wp.0 & 0xffff) as u32, wp.0 >> 16 & 0xffff != 0);
                 if state == WA_INACTIVE {
                     ctrl_hint_off(); // its Ctrl let go elsewhere never comes here
+                    tab_card_off(); // nor a tab's hover card
                     end_nudge(); // Alt+Tab mid Ctrl+Alt+arrow: that key release never comes here
                     keep_focus(h);
                     toolbar_away();
@@ -1029,7 +1031,10 @@ pub(crate) extern "system" fn pane_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
                 let k = pane_of(h).and_then(|i| crumb_at(h, i, x, y)).flatten().map(|(k, ..)| k);
                 crumb_hover(h, k);
-                head_hover(h, head_hot_of(h, x, y));
+                let hot = head_hot_of(h, x, y);
+                let buttons = wp.0 & 0x73 != 0; // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2
+                tab_card_hover(h, hot, buttons); // first: a shown card moves on to this tab before head_hover
+                head_hover(h, hot);
             }
             // only this pane's: another pane's hot target is already that pane's
             WM_MOUSELEAVE => {

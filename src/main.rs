@@ -336,6 +336,12 @@ fn main() -> Result<()> {
             ..Default::default()
         });
         RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(card_proc), // a tab's hover card (tabs.rs tab_card_show)
+            hInstance: hinst,
+            lpszClassName: w!("GridsTabCard"),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
             style: CS_DROPSHADOW,
             lpfnWndProc: Some(fav_proc),
             hInstance: hinst,
@@ -746,7 +752,7 @@ mod tests {
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
-        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT]);
+        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_TAB_CARD]);
         distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
@@ -761,6 +767,61 @@ mod tests {
         log.push(ID_LOG_CLEAR);
         distinct("recent notes menu", &log);
         assert!(!log.contains(&0) && ID_LOG_CLEAR >= ID_LOG_ITEM + NOTE_LOG_MAX);
+    }
+
+    // A tab's hover card: under the tab from its left edge, moved inside the work area at its right and bottom
+    // ends without covering the tab, at 96, 144 and 192 DPI.
+    #[test]
+    fn tab_card_place() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let meets = |a: RECT, b: RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+        let within = |r: RECT| r.left >= work.left && r.top >= work.top && r.right <= work.right && r.bottom <= work.bottom;
+        for dpi in [96, 144, 192] {
+            let s = |v: i32| v * dpi / 96;
+            let size = (s(300), s(70));
+            let tab = RECT { left: s(200), top: s(100), right: s(320), bottom: s(128) };
+            let r = tab_card_rect(tab, work, size, dpi);
+            assert_eq!(r, RECT { left: tab.left, top: tab.bottom + s(4), right: tab.left + size.0, bottom: tab.bottom + s(4) + size.1 }, "dpi {dpi}");
+            // the right end: pulled left, still under the tab
+            let tab = RECT { left: 1900, top: s(100), right: 1920, bottom: s(128) };
+            let r = tab_card_rect(tab, work, size, dpi);
+            assert!(within(r) && r.right == work.right && r.top == tab.bottom + s(4) && !meets(r, tab), "dpi {dpi}: {r:?}");
+            // the bottom end: above the tab instead
+            let tab = RECT { left: s(10), top: 1040 - s(30), right: s(120), bottom: 1040 - s(2) };
+            let r = tab_card_rect(tab, work, size, dpi);
+            assert!(within(r) && r.bottom == tab.top - s(4) && !meets(r, tab), "dpi {dpi}: {r:?}");
+            // off the work area's left: pulled in
+            let tab = RECT { left: -50, top: s(100), right: s(40), bottom: s(128) };
+            assert_eq!(tab_card_rect(tab, work, size, dpi).left, 0, "dpi {dpi}");
+            // wider and taller than the work area: cut to it
+            let r = tab_card_rect(RECT { left: 10, top: 10, right: 50, bottom: 40 }, work, (5000, 5000), dpi);
+            assert!(within(r) && r.right - r.left == 1920 && r.bottom - r.top == 1040, "dpi {dpi}: {r:?}");
+        }
+    }
+
+    // The card's path: whole when it fits, else two lines broken after a '\', the second cut in its middle with '…'
+    // (keeping the folder's own name), never wider than allowed.
+    #[test]
+    fn tab_card_path() {
+        let w = |s: &str| s.chars().count() as i32 * 10;
+        assert_eq!(card_path_lines("C:\\Users\\Public", 300, w), vec!["C:\\Users\\Public"]);
+        assert!(card_path_lines("", 300, w).is_empty());
+        assert_eq!(card_path_lines("C:\\Users\\Public\\Documents", 160, w), vec!["C:\\Users\\Public\\", "Documents"]);
+        let long = "D:\\Projects\\2026\\clients\\very-long-client-name\\deliverables\\final\\Documents";
+        let lines = card_path_lines(long, 200, w);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with('\\') && long.starts_with(&lines[0]), "{lines:?}");
+        assert!(lines.iter().all(|l| w(l) <= 200), "{lines:?}");
+        assert!(lines[1].contains('…') && lines[1].ends_with("Documents"), "{lines:?}");
+        // a first folder longer than a line: broken by characters
+        let lines = card_path_lines("\\\\server-with-a-very-long-name\\share", 100, w);
+        assert_eq!(lines[0], "\\\\server-w");
+        assert!(lines.iter().all(|l| w(l) <= 100), "{lines:?}");
+        // Korean names count as characters, never split inside one
+        let lines = card_path_lines("C:\\사용자\\문서\\아주긴폴더이름입니다정말로깁니다", 80, w);
+        assert!(lines.len() == 2 && lines.iter().all(|l| w(l) <= 80), "{lines:?}");
+        assert_eq!(mid_cut_w("abcdefghij", 50, &w), "a…hij");
+        assert_eq!(mid_cut_w("abc", 50, &w), "abc");
     }
 
     // The recent notes (a status line click, Ctrl+Shift+I): numbers-only changes update the last line in place, at

@@ -620,3 +620,376 @@ pub(crate) unsafe fn paint_tabs(
     }
     text(dc, plus, "+", font, if hot_plus { pal().text } else { pal().sub }, DT_CENTER);
 }
+
+// ---------- tab hover card ----------
+// Chrome's and Edge's tab hover cards, Windows 11 Explorer's tab tooltips: a tab whose name is cut short (or two
+// 'Documents' on different drives) shows its icon, whole name and whole path once the pointer rests on it.
+
+pub(crate) const TIMER_TAB_CARD: usize = 1590; // on main: the pointer rested on a tab, then the shown card's watch
+const CARD_WAIT_MS: u32 = 500;
+const CARD_WATCH_MS: u32 = 100;
+const CARD_FADE_MS: u128 = 120;
+const CARD_FADE_TIMER: usize = 1; // on the card itself: next step of its fade-in
+
+// The tab the card is for: its pane window, number, folder and place on screen when it was aimed at.
+#[derive(Clone, PartialEq)]
+struct CardAim {
+    pane: HWND,
+    k: usize,
+    path: String,
+    tab: RECT,
+}
+
+// What the card shows, in its client coordinates (tab_card_show lays it out, card_proc paints it).
+struct CardBody {
+    icon: Option<(RECT, i32)>,
+    lines: Vec<(RECT, String, u8)>, // 0: the name (bold), 1: path, 2: "Tab 2 of 3"
+}
+
+thread_local! {
+    static CARD_AIM: RefCell<Option<CardAim>> = const { RefCell::new(None) };
+    static CARD_UP: Cell<Option<Instant>> = const { Cell::new(None) }; // shown since (the fade-in counts from it)
+    static CARD_QUIET: Cell<Option<(HWND, usize)>> = const { Cell::new(None) }; // a click or key hid it on this tab
+    static CARD_WND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static CARD_BODY: RefCell<Option<CardBody>> = const { RefCell::new(None) };
+    static CARD_BOLD: Cell<(HFONT, HFONT)> = const { Cell::new((HFONT(std::ptr::null_mut()), HFONT(std::ptr::null_mut()))) }; // (font, its bold)
+}
+
+/// Where the card goes: just under the tab, from its left edge, inside the work area; above the tab when below
+/// has no room, never wider or taller than the work area. `size`: the card's (width, height).
+pub(crate) fn tab_card_rect(tab: RECT, work: RECT, size: (i32, i32), dpi: i32) -> RECT {
+    let gap = 4 * dpi / 96;
+    let w = size.0.min(work.right - work.left).max(0);
+    let h = size.1.min(work.bottom - work.top).max(0);
+    let left = tab.left.min(work.right - w).max(work.left);
+    let below = tab.bottom + gap;
+    let top = if below + h <= work.bottom || tab.top - gap - h < work.top { below.min(work.bottom - h) } else { tab.top - gap - h };
+    let top = top.max(work.top);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// The text cut in the middle with '…' to fit `max_w` (`w` measures), keeping more of its end (the folder's
+/// own name) than of its start.
+pub(crate) fn mid_cut_w(s: &str, max_w: i32, w: &impl Fn(&str) -> i32) -> String {
+    if w(s) <= max_w {
+        return s.to_string();
+    }
+    let ch: Vec<char> = s.chars().collect();
+    let make = |keep: usize| {
+        let head = keep / 3;
+        let mut t: String = ch[..head].iter().collect();
+        t.push('…');
+        t.extend(&ch[ch.len() - (keep - head)..]);
+        t
+    };
+    // the most characters kept that still fit (width grows with them)
+    let (mut lo, mut hi) = (0, ch.len().saturating_sub(1));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if w(&make(mid)) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    make(lo)
+}
+
+/// A path in at most two lines of `max_w`: whole when it fits, else broken after the last '\' that keeps the
+/// first line within it (a first folder too long for that: broken at the last character that fits), the second
+/// line cut in the middle with '…' when it is still too long.
+pub(crate) fn card_path_lines(path: &str, max_w: i32, w: impl Fn(&str) -> i32) -> Vec<String> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    if w(path) <= max_w {
+        return vec![path.to_string()];
+    }
+    // (a '\' of a share's leading "\\" is no place to break: that line would hold nothing)
+    let cut = path.match_indices('\\').map(|(i, _)| i + 1).filter(|&i| i < path.len() && !path[..i].trim_start_matches('\\').is_empty()).take_while(|&i| w(&path[..i]) <= max_w).last();
+    let cut = cut
+        .or_else(|| path.char_indices().map(|(i, _)| i).skip(1).take_while(|&i| w(&path[..i]) <= max_w).last())
+        .unwrap_or_else(|| path.chars().next().map_or(0, char::len_utf8));
+    vec![path[..cut].to_string(), mid_cut_w(&path[cut..], max_w, &w)]
+}
+
+// The tab's index of its pane and its folder and rectangle on screen now (None: no such tab, tabs off, pane gone).
+unsafe fn tab_place(pane: HWND, k: usize) -> Option<(usize, String, RECT)> {
+    if !tabs_on() {
+        return None;
+    }
+    let i = app(|a| a.panes.iter().position(|p| p.as_ref().is_some_and(|p| p.hwnd == pane)))?;
+    let (list, font, dpi) = app(|a| (a.s.tab_list(i), a.font, a.dpi));
+    let path = list.get(k)?.clone();
+    let (rects, _) = tab_rects(pane_geo_of(pane, dpi).tabs, &tab_wants(&list, font, dpi), dpi);
+    let r = *rects.get(k)?;
+    let (mut a, mut b) = (POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom });
+    _ = ClientToScreen(pane, &mut a);
+    _ = ClientToScreen(pane, &mut b);
+    Some((i, path, RECT { left: a.x, top: a.y, right: b.x, bottom: b.y }))
+}
+
+fn card_tab(t: Option<HeadHot>) -> Option<usize> {
+    match t {
+        Some(HeadHot::Tab(k) | HeadHot::Close(k)) => Some(k), // the current tab's × is still that tab
+        _ => None,
+    }
+}
+
+/// The pointer moved in a pane window (WM_MOUSEMOVE, before head_hover): over a tab with no button down the wait
+/// starts, or a shown card moves to this tab at once; anywhere else it goes.
+pub(crate) unsafe fn tab_card_hover(pane: HWND, hot: Option<HeadHot>, buttons: bool) {
+    let on = card_tab(hot).filter(|_| tabs_on());
+    if CARD_QUIET.get().is_some_and(|q| Some(q) != on.map(|k| (pane, k))) {
+        CARD_QUIET.set(None); // off the tab it was for (a button held on that tab keeps it: no card after the click)
+    }
+    let Some(k) = on.filter(|_| !buttons) else {
+        tab_card_off();
+        return;
+    };
+    if CARD_QUIET.get() == Some((pane, k)) {
+        return; // clicked or typed on this tab: not again until the pointer leaves it
+    }
+    if CARD_AIM.with_borrow(|a| a.as_ref().is_some_and(|a| a.pane == pane && a.k == k)) {
+        return; // waiting or shown for this tab already
+    }
+    let Some((_, path, tab)) = tab_place(pane, k) else {
+        tab_card_off();
+        return;
+    };
+    let aim = CardAim { pane, k, path, tab };
+    let main = app(|a| a.main);
+    if CARD_UP.get().is_some() {
+        // shown: on to the next tab without the wait, as Chrome's
+        if !tab_card_show(main, &aim) {
+            tab_card_off();
+            return;
+        }
+        CARD_AIM.set(Some(aim));
+    } else {
+        CARD_AIM.set(Some(aim));
+        SetTimer(Some(main), TIMER_TAB_CARD, CARD_WAIT_MS, None);
+    }
+}
+
+/// head_hover: what is under the pointer in pane `h` changed. Off that tab (the strip left, a drag's tab lit),
+/// the card goes.
+pub(crate) unsafe fn tab_card_follow(h: HWND, t: Option<HeadHot>) {
+    // Off the tab a click quieted (into the list below, which sends this pane only WM_MOUSELEAVE): it may show again.
+    if CARD_QUIET.get().is_some_and(|(qh, qk)| qh == h && card_tab(t) != Some(qk)) {
+        CARD_QUIET.set(None);
+    }
+    let mine = CARD_AIM.with_borrow(|a| a.as_ref().map(|a| a.pane == h && card_tab(t) == Some(a.k)));
+    if mine == Some(false) {
+        tab_card_off();
+    }
+}
+
+/// A click, wheel or key (pre_translate): the card goes and stays away from that tab until the pointer leaves it.
+pub(crate) unsafe fn tab_card_input() {
+    let on = app(|a| a.head_hot.and_then(|(h, t)| card_tab(Some(t)).map(|k| (h, k))));
+    if on.is_some() {
+        CARD_QUIET.set(on);
+    }
+    tab_card_off();
+}
+
+/// The card gone, the wait or watch stopped. Cheap when there is nothing.
+pub(crate) unsafe fn tab_card_off() {
+    let aimed = CARD_AIM.take().is_some();
+    let up = CARD_UP.take().is_some();
+    if !aimed && !up {
+        return;
+    }
+    _ = KillTimer(Some(app(|a| a.main)), TIMER_TAB_CARD);
+    if up {
+        let w = CARD_WND.get();
+        _ = KillTimer(Some(w), CARD_FADE_TIMER);
+        _ = ShowWindow(w, SW_HIDE);
+    }
+}
+
+// TIMER_TAB_CARD: after the wait the card shows if all still holds; then the same check every CARD_WATCH_MS hides it
+// as soon as one fails (as Ctrl's keycaps): a button down, Grids not in front (Alt+Tab, a dialog, the switcher),
+// a menu, drag, move or resize, a drop being aimed, the tabs turned off, the pointer off that tab, or the tab no
+// longer that folder in that place (closed, moved, another session, a new layout, size, DPI or language).
+pub(crate) unsafe fn tab_card_tick(main: HWND) {
+    let Some(aim) = CARD_AIM.with_borrow(Clone::clone) else {
+        tab_card_off();
+        _ = KillTimer(Some(main), TIMER_TAB_CARD);
+        return;
+    };
+    let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].into_iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0);
+    let (enabled, menu, busy) = hold_state(main);
+    let front = GetForegroundWindow() == main && IsWindowVisible(main).as_bool() && !IsIconic(main).as_bool();
+    let mut p = POINT::default();
+    let over = GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == aim.pane && ScreenToClient(aim.pane, &mut p).as_bool();
+    let ok = !down
+        && front
+        && enabled
+        && !menu
+        && !busy
+        && app(|a| a.drop_hover.is_invalid())
+        && over
+        && card_tab(head_hot_of(aim.pane, p.x, p.y)) == Some(aim.k)
+        && tab_place(aim.pane, aim.k).is_some_and(|(_, path, tab)| path == aim.path && tab == aim.tab);
+    if !ok {
+        tab_card_off();
+    } else if CARD_UP.get().is_none() {
+        if tab_card_show(main, &aim) {
+            SetTimer(Some(main), TIMER_TAB_CARD, CARD_WATCH_MS, None);
+        } else {
+            tab_card_off();
+        }
+    }
+}
+
+// The bold of `font` for the card's name, made once per font.
+unsafe fn card_bold(font: HFONT) -> HFONT {
+    let (base, bold) = CARD_BOLD.get();
+    if base == font && !bold.is_invalid() {
+        return bold;
+    }
+    if !bold.is_invalid() {
+        _ = DeleteObject(bold.into());
+    }
+    let mut lf = LOGFONTW::default();
+    GetObjectW(font.into(), size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as _));
+    let made = CreateFontIndirectW(&LOGFONTW { lfWeight: 600, ..lf });
+    CARD_BOLD.set((font, made));
+    if made.is_invalid() {
+        font
+    } else {
+        made
+    }
+}
+
+// Lays the card out for the aimed tab and shows it there (fading in when Windows animates), or moves a shown one.
+// False: nothing could be shown.
+unsafe fn tab_card_show(main: HWND, aim: &CardAim) -> bool {
+    let Some((i, _, _)) = tab_place(aim.pane, aim.k) else { return false };
+    let (font, small, dpi, n, icon) = app(|a| {
+        let (list, cur) = (a.s.tab_list(i), a.s.tab[i]);
+        let icon = tab_icons_of(a, i, &list, cur).get(aim.k).copied().unwrap_or(-1);
+        (a.font, a.small_font, a.dpi, list.len(), icon)
+    });
+    let s = |v: i32| v * dpi / 96;
+    let bold = card_bold(font);
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let work = if GetMonitorInfoW(MonitorFromRect(&aim.tab, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && mi.rcWork.right > mi.rcWork.left {
+        mi.rcWork
+    } else {
+        RECT { left: i32::MIN / 4, top: i32::MIN / 4, right: i32::MAX / 4, bottom: i32::MAX / 4 }
+    };
+    let (pad_x, pad_y, ic) = (s(10), s(8), s(32));
+    let icon = (icon >= 0 && small_ilist().is_some()).then_some(icon);
+    let text_x = pad_x + icon.map_or(0, |_| ic + s(10));
+    let most = s(520).min(((work.right - work.left) as i64 * 9 / 10) as i32); // (i64: the stand-in area's ×9 is past i32)
+    let max_w = (most - text_x - pad_x).max(s(80));
+    // lines: (text, font kind); a shell place's path would be its name again (or a GUID), so it has none
+    let mut lines: Vec<(String, u8)> = vec![(tab_name(&aim.path), 0)];
+    let dc = GetDC(None);
+    let measure = |t: &str, f: HFONT| {
+        let u: Vec<u16> = t.encode_utf16().collect();
+        let old = SelectObject(dc, f.into());
+        let mut sz = SIZE::default();
+        _ = GetTextExtentPoint32W(dc, &u, &mut sz);
+        SelectObject(dc, old);
+        (sz.cx, sz.cy)
+    };
+    let shell = aim.path.starts_with("::") || shell_place(&aim.path, KO.load(Ordering::Relaxed)).is_some();
+    if !shell {
+        lines.extend(card_path_lines(&aim.path, max_w, |t| measure(t, font).0).into_iter().map(|l| (l, 1)));
+    }
+    if n > 1 {
+        lines.push((tr("Tab {k} of {n}", "탭 {k}/{n}").replace("{k}", &(aim.k + 1).to_string()).replace("{n}", &n.to_string()), 2));
+    }
+    let font_of = |kind: u8| match kind {
+        0 => bold,
+        1 => font,
+        _ => small,
+    };
+    let sizes: Vec<(i32, i32)> = lines.iter().map(|(t, kind)| measure(t, font_of(*kind))).collect();
+    ReleaseDC(None, dc);
+    let text_w = sizes.iter().map(|z| z.0).max().unwrap_or(0).min(max_w);
+    let mut y = pad_y;
+    let mut body = CardBody { icon: icon.map(|n| (RECT { left: pad_x, top: pad_y, right: pad_x + ic, bottom: pad_y + ic }, n)), lines: Vec::new() };
+    for (k, ((t, kind), (_, h))) in lines.into_iter().zip(sizes).enumerate() {
+        if kind == 2 && k > 0 {
+            y += s(4);
+        }
+        body.lines.push((RECT { left: text_x, top: y, right: text_x + text_w, bottom: y + h }, t, kind));
+        y += h + s(1);
+    }
+    let size = (text_x + text_w + pad_x, (y - s(1)).max(icon.map_or(0, |_| pad_y + ic)) + pad_y);
+    let r = tab_card_rect(aim.tab, work, size, dpi);
+    CARD_BODY.set(Some(body));
+    let mut w = CARD_WND.get();
+    if w.is_invalid() || !IsWindow(Some(w)).as_bool() {
+        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let Ok(made) = CreateWindowExW(ex, w!("GridsTabCard"), w!(""), WS_POPUP, 0, 0, 0, 0, Some(main), None, None, None) else { return false };
+        w = made;
+        CARD_WND.set(w);
+    }
+    popup_chrome(w); // not in redraw_popups: the theme's corners and edge each time it shows
+    let fresh = CARD_UP.get().is_none();
+    let fade = fresh && load_animate();
+    if fresh {
+        _ = SetLayeredWindowAttributes(w, COLORREF(0), if fade { 0 } else { 255 }, LWA_ALPHA);
+    }
+    _ = SetWindowPos(w, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    _ = InvalidateRect(Some(w), None, false);
+    _ = UpdateWindow(w);
+    if fresh {
+        CARD_UP.set(Some(Instant::now()));
+        if fade {
+            SetTimer(Some(w), CARD_FADE_TIMER, 15, None);
+        }
+    }
+    true
+}
+
+pub(crate) extern "system" fn card_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_TIMER if wp.0 == CARD_FADE_TIMER => {
+                let ms = CARD_UP.get().map_or(CARD_FADE_MS, |t| t.elapsed().as_millis());
+                let alpha = (ms.min(CARD_FADE_MS) * 255 / CARD_FADE_MS) as u8;
+                _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
+                if alpha == 255 {
+                    _ = KillTimer(Some(h), CARD_FADE_TIMER);
+                }
+            }
+            WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let (font, small) = app(|a| (a.font, a.small_font));
+                let bold = card_bold(font);
+                let ilist = small_ilist(); // outside app(..): the shell may send messages back
+                buffered(h, |dc, rc| {
+                    let p = pal();
+                    fill(dc, rc, p.card);
+                    frame(dc, rc, 1, p.line);
+                    // a copy: the shell may send messages back while it draws the icon
+                    let Some((icon, lines)) = CARD_BODY.with_borrow(|b| b.as_ref().map(|b| (b.icon, b.lines.clone()))) else { return };
+                    if let (Some((r, n)), Some(il)) = (icon, ilist.as_ref()) {
+                        shell_icon(dc, il, n, r);
+                    }
+                    for (r, t, kind) in lines {
+                        let (f, c) = match kind {
+                            0 => (bold, p.text),
+                            1 => (font, p.sub),
+                            _ => (small, p.sub),
+                        };
+                        text(dc, r, &t, f, c, DT_LEFT);
+                    }
+                });
+            }
+            // main minimised and back: an owned popup comes back with it; the card is not to (tab_card_tick took it off)
+            WM_SHOWWINDOW if lp.0 != 0 => {}
+            _ => return DefWindowProcW(h, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
