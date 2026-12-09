@@ -1736,6 +1736,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
         },
         OpenPick::Shell => match id {
             ID_INUSE => ("Shows which programs hold the selected files open", "선택한 파일을 열고 있는 프로그램을 보여 줍니다"),
+            ID_UNBLOCK => ("Clears the downloaded-from-the-internet mark from the selection; asks first", "선택한 파일·폴더의 '인터넷에서 받음' 표시를 지웁니다 (먼저 물어봄)"),
             ID_WM_PAIR => ("Compares the 2 selected items side by side in WinMerge", "선택한 2개를 WinMerge로 나란히 비교합니다"),
             ID_HASH => ("SHA-256 of up to 50 selected files, no folders; again stops it", "파일 50개까지 SHA-256 (폴더 제외, 다시 누르면 중지)"),
             ID_GROUP => ("Puts the selected items in a new folder to name; Ctrl+Z undoes it", "선택한 항목을 새 폴더에 넣고 이름을 정합니다 (Ctrl+Z로 되돌림)"),

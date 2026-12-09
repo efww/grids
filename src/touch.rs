@@ -186,7 +186,7 @@ pub(crate) fn may_undo(s: &Stamp, now: u64) -> bool {
 // Opened for its attributes only (no read or write of the data: a read-only file goes too), shared with any reader,
 // writer or deleter; the date modified written, then read back once the handle is closed (FAT32 and NAS drives
 // round it only as it is stored).
-fn write_date(path: &str, ft: u64) -> std::io::Result<u64> {
+pub(crate) fn write_date(path: &str, ft: u64) -> std::io::Result<u64> {
     const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
     {
         let f = std::fs::File::options().access_mode(FILE_WRITE_ATTRIBUTES).open(path)?;
@@ -196,7 +196,7 @@ fn write_date(path: &str, ft: u64) -> std::io::Result<u64> {
 }
 
 // The date it has now.
-fn read_date(path: &str) -> std::io::Result<u64> {
+pub(crate) fn read_date(path: &str) -> std::io::Result<u64> {
     std::fs::metadata(path).map(|m| m.last_write_time())
 }
 
