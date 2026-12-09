@@ -598,7 +598,7 @@ mod tests {
         let b = hits.iter().find(|h| h.name == "b.md").unwrap();
         assert_eq!((b.line, b.cut[1].as_str(), b.dir.as_str()), (Some(1), "Needle", root.join("sub").to_str().unwrap()));
         let c = hits.iter().find(|h| h.name == "c.txt").unwrap();
-        assert_eq!((c.cut[0].as_str(), c.cut[1].as_str()), ("바늘 ", "needle"));
+        assert_eq!((c.cut[0].as_str(), c.cut[1].as_str()), (decode_text(b"\xB9\xD9\xB4\xC3 ").as_str(), "needle")); // in the system's code page
         assert!(gr_status(GrState::Done, n, hits.len(), false).contains("skipped: 1 large"));
 
         // hidden items shown: the hidden file and folder join in

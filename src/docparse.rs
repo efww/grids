@@ -4,9 +4,14 @@ use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR
 
 // ---------- reading documents for the preview: text, CSV, ZIP, XML, mail (no Windows UI here) ----------
 
-/// Bytes as text: a BOM decides, else UTF-8 if it is (a character cut at the end is fine), else the Korean
-/// ANSI code page, which is what Windows tools write here.
+/// Bytes as text: a BOM decides, else UTF-8 if it is (a character cut at the end is fine), else the old
+/// code page Windows tools write here: Korean with the Korean UI, else the system's (`legacy_cp`).
 pub(crate) fn decode_text(b: &[u8]) -> String {
+    decode_text_cp(b, legacy_cp())
+}
+
+/// `decode_text` with the code page for text that is neither marked nor UTF-8.
+pub(crate) fn decode_text_cp(b: &[u8], cp: u32) -> String {
     if let Some(r) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(r).into_owned();
     }
@@ -18,9 +23,70 @@ pub(crate) fn decode_text(b: &[u8]) -> String {
     }
     match std::str::from_utf8(b) {
         Ok(s) => s.to_string(),
-        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned(),
-        Err(_) => ansi(b, 949),
+        // Cut at the end only counts as UTF-8 when it already has a multi-byte character; else (e.g. 1252
+        // "caf\xE9", whose last byte looks like a UTF-8 lead) it is old text.
+        Err(e) if e.error_len().is_none() && !b[..e.valid_up_to()].is_ascii() => {
+            String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned()
+        }
+        Err(_) => ansi(b, cp),
     }
+}
+
+/// The code page for old text: Korean (949) with the Korean UI, as before; else the system's, or, when that
+/// is UTF-8 (the "beta: UTF-8" setting) or unknown (0), the system locale's default; else Western (1252).
+pub(crate) fn pick_legacy_cp(ko_ui: bool, sys: u32, locale: u32) -> u32 {
+    let ok = |cp: u32| cp != 0 && cp != 65001;
+    if ko_ui {
+        949
+    } else if ok(sys) {
+        sys
+    } else if ok(locale) {
+        locale
+    } else {
+        1252
+    }
+}
+
+/// The system's (ANSI, OEM) code pages and its locale's default (ANSI, OEM), read once; 0 = unusable.
+#[cfg(windows)]
+fn sys_cps() -> [u32; 4] {
+    use windows::Win32::Globalization::*;
+    static CPS: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
+    *CPS.get_or_init(|| unsafe {
+        let locale = |what: u32| {
+            let mut v = [0u16; 2]; // LOCALE_RETURN_NUMBER: a DWORD in two u16s
+            match GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, what | LOCALE_RETURN_NUMBER, Some(&mut v)) {
+                0 => 0,
+                _ => v[0] as u32 | (v[1] as u32) << 16,
+            }
+        };
+        let valid = |cp: u32| if cp_ok(cp) { cp } else { 0 };
+        [valid(GetACP()), valid(GetOEMCP()), valid(locale(LOCALE_IDEFAULTANSICODEPAGE)), valid(locale(LOCALE_IDEFAULTCODEPAGE))]
+    })
+}
+
+#[cfg(not(windows))]
+fn sys_cps() -> [u32; 4] { [0; 4] }
+
+/// Windows can convert this code page.
+#[cfg(windows)]
+fn cp_ok(cp: u32) -> bool { cp != 0 && unsafe { windows::Win32::Globalization::IsValidCodePage(cp).as_bool() } }
+
+#[cfg(not(windows))]
+fn cp_ok(cp: u32) -> bool { cp != 0 }
+
+fn ko_ui() -> bool { crate::KO.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// Old text files (Notepad's "ANSI", Excel's CSV): the ANSI code page.
+pub(crate) fn legacy_cp() -> u32 {
+    let c = sys_cps();
+    pick_legacy_cp(ko_ui(), c[0], c[2])
+}
+
+/// ZIP names not marked UTF-8 (Windows' compressed folders, 7-Zip): the OEM code page.
+pub(crate) fn legacy_oem_cp() -> u32 {
+    let c = sys_cps();
+    pick_legacy_cp(ko_ui(), c[1], c[3])
 }
 
 pub(crate) fn utf16(b: &[u8], be: bool) -> String {
@@ -168,7 +234,7 @@ pub(crate) fn zip_entries<R: Read + Seek>(f: &mut R) -> Option<Vec<ZipEntry>> {
         let (mut csize, mut usize_, mut offset) = (le32(&cd, p + 20), le32(&cd, p + 24), le32(&cd, p + 42));
         let (n, x, c) = (le16(&cd, p + 28) as usize, le16(&cd, p + 30) as usize, le16(&cd, p + 32) as usize);
         let raw = cd.get(p + 46..p + 46 + n)?;
-        let name = if flags & 0x800 != 0 { String::from_utf8_lossy(raw).into_owned() } else { decode_text(raw) };
+        let name = if flags & 0x800 != 0 { String::from_utf8_lossy(raw).into_owned() } else { decode_text_cp(raw, legacy_oem_cp()) };
         // ZIP64 extra field: the 64-bit values, in order, of those that were 0xFFFFFFFF
         let extra = cd.get(p + 46 + n..p + 46 + n + x).unwrap_or(&[]);
         let mut q = 0;
@@ -847,15 +913,44 @@ fn qp(b: &[u8], header: bool) -> Vec<u8> {
 }
 
 fn charset_text(b: &[u8], charset: &str) -> String {
-    let cs = charset.trim().trim_matches('"').to_ascii_lowercase();
-    match cs.as_str() {
-        "euc-kr" | "ks_c_5601-1987" | "cp949" | "x-windows-949" | "ks_c_5601" => ansi(b, 949),
-        "iso-2022-jp" | "shift_jis" | "shift-jis" => ansi(b, 932),
-        "gb2312" | "gbk" | "gb18030" => ansi(b, 936),
-        "big5" => ansi(b, 950),
-        "iso-8859-1" | "latin1" | "windows-1252" | "us-ascii" | "ascii" => ansi(b, 1252),
-        _ => decode_text(b),
+    match charset_cp(charset).filter(|&cp| cp_ok(cp)) {
+        Some(cp) => ansi(b, cp),
+        None => decode_text(b), // UTF-8, none, or one Windows can't convert
     }
+}
+
+/// A mail's charset name as a Windows code page.
+pub(crate) fn charset_cp(charset: &str) -> Option<u32> {
+    let cs = charset.trim().trim_matches('"').to_ascii_lowercase();
+    let num = |p: &str| cs.strip_prefix(p).and_then(|r| r.parse::<u32>().ok());
+    if let Some(cp) = num("windows-").or_else(|| num("cp")).filter(|cp| (1250..=1258).contains(cp)) {
+        return Some(cp);
+    }
+    if let Some(n) = num("iso-8859-").or_else(|| num("iso8859-")) {
+        // only those Windows has: no 28600-28602 or 28604
+        return match n {
+            1 => Some(1252),
+            2..=9 => Some(28590 + n),
+            11 => Some(874),
+            13 => Some(28603),
+            15 => Some(28605),
+            _ => None,
+        };
+    }
+    Some(match cs.as_str() {
+        "euc-kr" | "ks_c_5601-1987" | "cp949" | "x-windows-949" | "ks_c_5601" => 949,
+        "iso-2022-jp" => 50220,
+        "shift_jis" | "shift-jis" | "cp932" | "ms932" | "windows-31j" | "sjis" | "x-sjis" => 932,
+        "euc-jp" => 20932,
+        "gb2312" | "gbk" => 936,
+        "gb18030" => 54936,
+        "big5" | "big5-hkscs" => 950,
+        "latin1" | "us-ascii" | "ascii" => 1252,
+        "tis-620" => 874,
+        "koi8-r" | "koi8r" => 20866,
+        "koi8-u" => 21866,
+        _ => return None,
+    })
 }
 
 /// "=?UTF-8?B?7JWI64WV?= there" -> "안녕 there".

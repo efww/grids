@@ -6320,7 +6320,46 @@ mod tests { tr("in", "안") }
         assert_eq!(decode_text(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
         assert_eq!(decode_text("한글".as_bytes()), "한글");
         assert_eq!(decode_text(&"한글".as_bytes()[..5]), "한"); // cut inside a character
-        assert_eq!(decode_text(&[0xC7, 0xD1, 0xB1, 0xDB]), "한글"); // cp949
+        assert_eq!(decode_text_cp(&[0xC7, 0xD1, 0xB1, 0xDB], 949), "한글"); // cp949
+        assert_eq!(decode_text_cp(b"caf\xE9", 1252), "café"); // an English Windows' CSV
+        assert_eq!(decode_text_cp("한글".as_bytes(), 1252), "한글"); // UTF-8 still wins
+        // old text's code page: Korean UI -> Korean; else the system's, then its locale's, then Western
+        for (ko, sys, locale, want) in [
+            (true, 1252, 1252, 949),
+            (false, 949, 949, 949),
+            (false, 1252, 1252, 1252),
+            (false, 932, 932, 932),
+            (false, 65001, 1251, 1251),
+            (false, 0, 936, 936),
+            (false, 65001, 0, 1252),
+            (false, 65001, 65001, 1252),
+            (true, 65001, 65001, 949),
+        ] {
+            assert_eq!(pick_legacy_cp(ko, sys, locale), want, "{ko} {sys} {locale}");
+        }
+        for (name, want) in [
+            ("EUC-KR", Some(949)),
+            ("\"ks_c_5601-1987\"", Some(949)),
+            ("ISO-2022-JP", Some(50220)),
+            ("Windows-31J", Some(932)),
+            ("euc-jp", Some(20932)),
+            ("gb18030", Some(54936)),
+            ("koi8-r", Some(20866)),
+            ("windows-1251", Some(1251)),
+            ("cp1250", Some(1250)),
+            ("iso-8859-1", Some(1252)),
+            ("iso-8859-2", Some(28592)),
+            ("iso-8859-15", Some(28605)),
+            ("iso-8859-10", None), // no such code page on Windows
+            ("windows-1259", None),
+            ("utf-8", None),
+            ("", None),
+        ] {
+            assert_eq!(charset_cp(name), want, "{name}");
+        }
+        // what Windows really converts: Japanese mail, Russian mail
+        assert_eq!(ansi(b"\x1b$B$3$s$K$A$O\x1b(B", 50220), "こんにちは");
+        assert_eq!(ansi(b"\xd0\xd2\xc9\xd7\xc5\xd4", 20866), "привет");
         assert!(looks_text(b"a\tb\r\n") && !looks_text(b"MZ\x90\x00\x03"));
         assert_eq!(ext_of(r"C:\a\b.TXT"), "txt");
         assert_eq!(ext_of(r"C:\a\Makefile"), "makefile");
@@ -6593,10 +6632,12 @@ mod tests { tr("in", "안") }
     #[test]
     fn zip_reading() {
         let big = "<w:p><w:r><w:t>안녕 &amp; hi</w:t></w:r></w:p>".repeat(50);
-        let z = zip_bytes(&[(b"a.txt", b"stored", false, 0x800), (b"word/document.xml", big.as_bytes(), true, 0x800), (&[0xC7, 0xD1, b'.', b't'], b"x", false, 0)]);
+        let z = zip_bytes(&[(b"a.txt", b"stored", false, 0x800), (b"word/document.xml", big.as_bytes(), true, 0x800), (&[0xC7, 0xD1, b'.', b't'], b"x", false, 0), ("한.u".as_bytes(), b"y", false, 0)]);
         let mut cur = std::io::Cursor::new(z);
         let es = zip_entries(&mut cur).unwrap();
-        assert_eq!(es.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a.txt", "word/document.xml", "한.t"]);
+        // unmarked names: the OEM code page, unless they are UTF-8 (macOS and Linux zip don't mark them)
+        let oem = decode_text_cp(&[0xC7, 0xD1, b'.', b't'], legacy_oem_cp());
+        assert_eq!(es.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a.txt", "word/document.xml", oem.as_str(), "한.u"]);
         assert_eq!(zip_read(&mut cur, &es[0], 100).unwrap(), b"stored");
         let doc = zip_read(&mut cur, zip_find(&es, "WORD/document.xml").unwrap(), 1 << 20).unwrap();
         assert_eq!(doc.len(), big.len());
