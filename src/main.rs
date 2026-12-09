@@ -1862,6 +1862,75 @@ mod tests {
         assert_eq!(find_prog(".exe", &dirs, &exts, |_| false), None);
     }
 
+    // Ctrl+Enter in the address bar: the typed arguments, then each selected path quoted so Windows reads it back
+    // whole (spaces, a trailing \, a folder); nothing selected, too many, too long or a % for a batch file: not run.
+    #[test]
+    fn run_sel_args() {
+        let v = |ps: &[&str]| ps.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let code = r"C:\Tools\code.cmd";
+        let vlc = r"C:\Program Files\VideoLAN\VLC\vlc.exe";
+        let table: [(&str, &str, Vec<String>, std::result::Result<&str, Fail>); 7] = [
+            (code, "", v(&[r"C:\a.rs"]), Ok(r#""C:\a.rs""#)),
+            (vlc, " --fullscreen ", v(&[r"D:\My Videos\a b.mp4", r"D:\x.mkv"]), Ok(r#"--fullscreen "D:\My Videos\a b.mp4" "D:\x.mkv""#)),
+            (r"C:\7z\7z.exe", r#"a "묶음 1.7z""#, v(&[r"C:\사진\", r"E:\"]), Ok(r#"a "묶음 1.7z" "C:\사진\\" "E:\\""#)),
+            (vlc, "", v(&[]), Err(Fail::RunSelNone)),
+            (code, "", v(&[r"C:\100%\a.txt"]), Err(Fail::RunSelPercent)),
+            (vlc, "", v(&[r"C:\100%\a.txt"]), Ok(r#""C:\100%\a.txt""#)),
+            ("chrome", "", v(&[r"C:\a.html"]), Ok(r#""C:\a.html""#)),
+        ];
+        for (prog, typed, paths, want) in table {
+            assert_eq!(sel_args(prog, typed, &paths).as_deref().map_err(|k| *k), want, "{prog} {typed} {paths:?}");
+        }
+        // every path comes back as one argument, as a program's command line parser reads it
+        let paths = v(&[r"C:\a b\", r"D:\x  y.txt", r"\\srv\share\c d"]);
+        let args = sel_args(vlc, "", &paths).unwrap();
+        let mut back = Vec::new();
+        let (mut cur, mut inq, mut bs) = (String::new(), false, 0);
+        for c in args.chars() {
+            match c {
+                '\\' => bs += 1,
+                '"' => {
+                    cur.push_str(&"\\".repeat(bs / 2));
+                    if bs % 2 == 1 { cur.push('"') } else { inq = !inq }
+                    bs = 0;
+                }
+                ' ' if !inq => {
+                    cur.push_str(&"\\".repeat(bs));
+                    bs = 0;
+                    if !cur.is_empty() {
+                        back.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => {
+                    cur.push_str(&"\\".repeat(bs));
+                    bs = 0;
+                    cur.push(c);
+                }
+            }
+        }
+        cur.push_str(&"\\".repeat(bs));
+        back.push(cur);
+        assert_eq!(back, paths);
+        // the count and the length: 500 short files go, 501 don't; a batch file's line stops near cmd's 8,191
+        let many = |n: usize, len: usize| (0..n).map(|k| format!(r"C:\{k:0len$}")).collect::<Vec<_>>();
+        assert!(sel_args(vlc, "", &many(RUN_SEL_MAX, 8)).is_ok());
+        assert_eq!(sel_args(vlc, "", &many(RUN_SEL_MAX + 1, 8)), Err(Fail::RunSelTooMany));
+        assert_eq!(sel_args(vlc, "", &many(200, 200)), Err(Fail::RunSelTooLong));
+        assert!(sel_args(vlc, "", &many(100, 200)).is_ok());
+        assert_eq!(sel_args(code, "", &many(100, 100)), Err(Fail::RunSelTooLong));
+        assert!(sel_args(code, "", &many(50, 100)).is_ok());
+        assert_eq!(sel_args(r"C:\x\RUN.BAT", "", &many(100, 100)), Err(Fail::RunSelTooLong));
+        // programs and scripts take arguments; a document's program would drop them
+        let exts = path_exts(".COM;.EXE;.BAT;.CMD;.VBS;.PS1");
+        for (file, takes) in [(vlc, true), (code, true), (r"C:\s\x.vbs", true), (r"C:\d\report.pdf", false), (r"C:\d.v2\readme", false), ("chrome", false), (r"C:\d\.exe", false)] {
+            assert_eq!(takes_args(file, &exts), takes, "{file}");
+        }
+        assert_eq!(run_sel_note("code", 3, 0, true), "code에 3개 넘김");
+        assert_eq!(run_sel_note("code", 3, 2, true), "code에 3개 넘김 · 가상 항목 2개 제외");
+        assert_eq!(run_sel_note("vlc", 1, 1, false), "Handed 1 item to vlc · 1 virtual item left out");
+        assert_eq!(run_sel_note("vlc", 2, 0, false), "Handed 2 items to vlc");
+    }
+
     // Ctrl+Shift+Enter's shells are told the folder in their own quoting: the folder comes back whole (spaces in a
     // row, a trailing \, & % ' ’ $ ;) and nothing in it gets out of the quotes to run as a command.
     #[test]
@@ -3932,7 +4001,7 @@ mod tests {
         let (go, addr) = (("| Enter / Esc |", "| Enter / Esc |"), ("| Ctrl+L, Alt+D, F4 |", "| Ctrl+L, Alt+D, F4 |"));
         let kinds = ("| Alt+↓ (in the filter) |", "| Alt+↓ (필터 칸에서) |");
         let fields = [
-            (ID_EDIT, vec![("Enter", go), ("Esc", go), ("Ctrl+Shift+Enter", addr), ("cmd", addr), ("wt", addr), ("powershell", addr)]),
+            (ID_EDIT, vec![("Enter", go), ("Esc", go), ("Ctrl+Shift+Enter", addr), ("Ctrl+Enter", addr), ("cmd", addr), ("wt", addr), ("powershell", addr)]),
             (ID_FILTER, vec![("Enter", go), ("Esc", go), ("Alt+↓", kinds)]),
         ];
         for (id, keys) in fields {
@@ -7268,9 +7337,11 @@ mod tests { tr("in", "안") }
         assert_ne!(l("Ctrl+Alt+Shift+T"), ReopenTab);
         assert_eq!(route_with("", "Ctrl+Enter", false, 9, None), Shell);
         assert_eq!((l("Ctrl+Enter"), l("Ctrl+Shift+Enter")), (OpenTabs(false), OpenTabs(true)));
-        // the address bar's Ctrl+Shift+Enter: as administrator; its other Enters as typed; the filter's stays its own
-        assert_eq!(route("addr", "Ctrl+Shift+Enter"), AddrGo(true));
-        assert_eq!((route("addr", "Enter"), route("addr", "Ctrl+Enter"), route("addr", "Shift+Enter")), (AddrGo(false), AddrGo(false), AddrGo(false)));
+        // the address bar's Ctrl+Shift+Enter: as administrator; Ctrl+Enter: the command on the selected files; its
+        // other Enters as typed; the filter's stays its own
+        assert_eq!((route("addr", "Ctrl+Shift+Enter"), route("addr", "Ctrl+Enter")), (AddrGo(true), AddrRunSel));
+        assert_eq!((route("addr", "Enter"), route("addr", "Shift+Enter")), (AddrGo(false), AddrGo(false)));
+        assert_eq!((route("filter", "Ctrl+Enter"), route_with("addr", "Ctrl+Enter", false, 9, None)), (FilterApply, AddrRunSel));
         assert_eq!(route("addr", "Ctrl+Alt+Shift+Enter"), AddrGo(false));
         // the address bar's Alt+Enter: a new tab (tabs on); AltGr (Ctrl+Alt), Alt+Shift and tabs off: as typed;
         // the list's Alt+Enter stays Explorer's Properties, the filter's Enter its own

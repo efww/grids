@@ -160,16 +160,23 @@ pub(crate) enum Fail {
     TabNoMatch,
     TabSlow,
     TabEmpty,
+    RunSelNone,
+    RunSelNoPath,
+    RunSelTooMany,
+    RunSelTooLong,
+    RunSelPercent,
+    RunSelNotProg,
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 38] = {
+pub(crate) const FAILS: [Fail; 44] = {
     use Fail::*;
     [
         AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, SortHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
-        SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty,
+        SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
+        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg,
     ]
 };
 
@@ -213,6 +220,12 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::TabNoMatch => ("No folder or file here starts with '{name}'", "여기에 '{name}'(으)로 시작하는 폴더·파일이 없음"),
         Fail::TabSlow => ("The folder isn't responding · couldn't complete the name", "폴더가 응답하지 않아 자동완성하지 못함"),
         Fail::TabEmpty => ("No folder or file here to fill in", "여기에 채울 폴더·파일이 없음"),
+        Fail::RunSelNone => ("Not run: select the files to hand to '{name}' first", "실행 안 함: '{name}'에 넘길 파일을 먼저 고르세요"),
+        Fail::RunSelNoPath => ("Not run: none of the selected items has a file path (inside a ZIP, This PC …)", "실행 안 함: 고른 항목에 파일 경로가 없음 (압축 파일 안·내 PC 등)"),
+        Fail::RunSelTooMany => ("Not run: too many files for one command (over 500)", "실행 안 함: 한 명령에 넘기기엔 파일이 너무 많음 (500개 초과)"),
+        Fail::RunSelTooLong => ("Not run: the selected paths are too long for one command line", "실행 안 함: 고른 경로가 한 명령줄에 넣기엔 너무 김"),
+        Fail::RunSelPercent => ("Not run: a selected path has % in it, which the batch file '{name}' would misread", "실행 안 함: 고른 경로에 %가 있어 배치 파일 '{name}'이(가) 잘못 읽을 수 있음"),
+        Fail::RunSelNotProg => ("Not run: '{name}' is not a program · Ctrl+Enter hands the files to a program or script", "실행 안 함: '{name}'은(는) 프로그램이 아님 · Ctrl+Enter는 고른 파일을 프로그램·스크립트에 넘김"),
         Fail::SessionKept => ("Couldn't save the session '{name}' · the saved file is unchanged", "세션 '{name}'을(를) 저장하지 못함 · 저장돼 있던 파일은 그대로입니다"),
     }
 }

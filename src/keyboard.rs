@@ -301,6 +301,14 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 go_edit(a, false, true);
             }
         }
+        // Ctrl+Enter: the typed command on the selected files; held, it runs once, and the Enter still down never
+        // reaches the list the focus goes back to (its Ctrl+Enter opens folders as tabs)
+        KeyRoute::AddrRunSel => {
+            if !repeat {
+                app(|x| x.held = Some(VK_RETURN.0));
+                go_edit_sel(a);
+            }
+        }
         // held, it steps through the matches as pressed again
         KeyRoute::AddrComplete(back) => return addr_complete(a, m.hwnd, back),
         KeyRoute::FilterApply => {
@@ -516,6 +524,7 @@ pub(crate) enum KeyRoute {
     Help,
     AddrGo(bool),
     AddrTab,
+    AddrRunSel,
     AddrComplete(bool),
     FilterApply,
     AddrCancel,
@@ -628,6 +637,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_F1 => Help,
         // Alt+Enter: a folder in a new tab, gone to (a browser's address bar), with tabs on (off: as typed)
         VK_RETURN if addr && alt && !ctrl && !shift && tabs => AddrTab,
+        // Ctrl+Enter: the typed command run on the files selected in the list (Total Commander's command line)
+        VK_RETURN if addr && ctrl && !shift && !alt => AddrRunSel,
         // Ctrl+Shift+Enter: as administrator (Win+R's); any other Enter as typed
         VK_RETURN if addr => AddrGo(ctrl && shift && !alt),
         VK_RETURN if filt => FilterApply,

@@ -1146,6 +1146,159 @@ pub(crate) unsafe fn go_edit(i: usize, elevated: bool, tab: bool) {
     }
 }
 
+/// The most files Ctrl+Enter hands one command.
+pub(crate) const RUN_SEL_MAX: usize = 500;
+
+// A program cmd.exe runs (.bat, .cmd): its command line is held to cmd's 8,191 characters, and a % in it is read
+// as a variable even inside quotes.
+fn is_batch(prog: &str) -> bool {
+    let low = prog.to_ascii_lowercase();
+    low.ends_with(".bat") || low.ends_with(".cmd")
+}
+
+/// Ctrl+Enter's arguments for `prog` (the file run): the ones typed, then each selected path quoted (quote_arg).
+/// Not run: nothing to hand, over RUN_SEL_MAX files, a command line past what it takes (32,000 characters with the
+/// program; a .bat or .cmd: 8,000, under cmd's 8,191) or a % a batch file would expand.
+pub(crate) fn sel_args(prog: &str, typed: &str, paths: &[String]) -> std::result::Result<String, Fail> {
+    if paths.is_empty() {
+        return Err(Fail::RunSelNone);
+    }
+    if paths.len() > RUN_SEL_MAX {
+        return Err(Fail::RunSelTooMany);
+    }
+    let batch = is_batch(prog);
+    if batch && paths.iter().any(|p| p.contains('%')) {
+        return Err(Fail::RunSelPercent);
+    }
+    let typed = typed.trim();
+    let args: Vec<String> = (!typed.is_empty()).then(|| typed.to_string()).into_iter().chain(paths.iter().map(|p| quote_arg(p))).collect();
+    let args = args.join(" ");
+    let len = quote_arg(prog).encode_utf16().count() + 1 + args.encode_utf16().count();
+    if len > if batch { 8000 } else { 32000 } { Err(Fail::RunSelTooLong) } else { Ok(args) }
+}
+
+/// A file Ctrl+Enter can hand arguments to: a program or script, by PATHEXT's extensions. A document's program
+/// (report.pdf) would drop them.
+pub(crate) fn takes_args(file: &str, exts: &[String]) -> bool {
+    let name = file.rsplit(['\\', '/']).next().unwrap_or(file);
+    name.rsplit_once('.').is_some_and(|(s, e)| !s.is_empty() && exts.iter().any(|x| x.get(1..).is_some_and(|x| x.eq_ignore_ascii_case(e))))
+}
+
+/// The status line once Ctrl+Enter ran: how many went to which program, and how many selected items had no path.
+pub(crate) fn run_sel_note(prog: &str, n: usize, skipped: usize, ko: bool) -> String {
+    let base = match (ko, n) {
+        (true, _) => format!("{prog}에 {n}개 넘김"),
+        (false, 1) => format!("Handed 1 item to {prog}"),
+        (false, _) => format!("Handed {n} items to {prog}"),
+    };
+    match (skipped, ko) {
+        (0, _) => base,
+        (s, true) => format!("{base} · 가상 항목 {s}개 제외"),
+        (1, false) => format!("{base} · 1 virtual item left out"),
+        (s, false) => format!("{base} · {s} virtual items left out"),
+    }
+}
+
+// Ctrl+Enter in the address bar (Total Commander's command line, Directory Opus' {f}): the typed program, script or
+// command runs in this pane's folder on the files selected in its list, their paths after the arguments typed
+// (`code`, `vlc`, `7z a backup.7z`). The folder on display or a typed folder: as Enter. A bare name found as a
+// program runs even with a same-named subfolder here. Never a recent / favourite folder by name, nor as administrator.
+pub(crate) unsafe fn go_edit_sel(i: usize) {
+    let Some(e) = pane_ctl(i, ID_EDIT) else { return };
+    let raw = text_of(e);
+    let disp = app(|a| a.panes[i].as_ref().map(|p| p.disp.clone())).unwrap_or_default();
+    if raw.trim() == disp.trim() {
+        return go_edit(i, false, false);
+    }
+    let Some((path, cmd)) = addr_parts(raw.trim()) else {
+        fail(Fail::AddrQuotes, "");
+        return;
+    };
+    let cur = app(|a| a.s.paths[i].clone());
+    let cur = (is_fs(&cur) && std::fs::metadata(&cur).is_ok_and(|m| m.is_dir())).then_some(cur);
+    let (dirs, exts) = prog_search();
+    let last = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or(p).to_string();
+    let target: Option<std::path::PathBuf> = path.and_then(|p| match &cur {
+        Some(c) if is_rel(p) => std::path::absolute(Path::new(c).join(p)).ok(),
+        _ => (!is_rel(p)).then(|| p.into()),
+    });
+    let meta = target.as_ref().and_then(|t| std::fs::metadata(t).ok());
+    // (the file run, the arguments typed, its name for the status line)
+    let (file, typed, shown) = if let Some((p, full, args)) = cmd.and_then(|(p, a)| find_prog(p, &dirs, &exts, prog_file).map(|f| (p, f, a))) {
+        (full, args, last(p))
+    } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+        return go_edit(i, false, false);
+    } else if let Some(t) = target.filter(|_| meta.is_some()) {
+        let f = t.to_string_lossy().into_owned();
+        let shown = last(&f);
+        (f, "", shown)
+    } else if let Some((p, args)) = cmd {
+        // as Enter: not a same-named file planted in this folder
+        let Some(full) = addr_program(p, cur.as_deref()) else {
+            fail(Fail::AddrNotFound, p);
+            return;
+        };
+        (full, args, last(p))
+    } else {
+        // a shell folder (shell:Downloads, ::{GUID}): as Enter
+        let p = path.unwrap_or(raw.trim());
+        let (mut pidl, mut sfgao) = (std::ptr::null_mut(), 0u32);
+        let ok = SHParseDisplayName(&HSTRING::from(p), None, &mut pidl, SFGAO_FOLDER.0, Some(&mut sfgao)).is_ok();
+        if ok {
+            CoTaskMemFree(Some(pidl as _));
+        }
+        if ok && sfgao & SFGAO_FOLDER.0 != 0 {
+            return go_edit(i, false, false);
+        }
+        fail(if ok { Fail::RunSelNotProg } else { Fail::AddrNotFound }, p);
+        return;
+    };
+    // an App Paths name ShellExecuteEx finds itself (chrome) is a program; else only PATHEXT's kinds take arguments
+    let unresolved = !file.contains(['\\', '/']);
+    if !(takes_args(&file, &exts) || unresolved && !shown.contains('.')) {
+        fail(Fail::RunSelNotProg, &shown);
+        return;
+    }
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let n = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0) as usize;
+    if n > RUN_SEL_MAX {
+        fail(Fail::RunSelTooMany, &shown);
+        return;
+    }
+    let path_of = |it: IShellItem| it.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p));
+    let paths: Vec<String> = match fv.GetSelection(false) {
+        Ok(arr) if n > 0 => (0..arr.GetCount().unwrap_or(0)).filter_map(|k| path_of(arr.GetItemAt(k).ok()?)).collect(),
+        _ => Vec::new(),
+    };
+    if n > 0 && paths.is_empty() {
+        fail(Fail::RunSelNoPath, &shown);
+        return;
+    }
+    let args = match sel_args(&file, typed, &paths) {
+        Ok(a) => a,
+        Err(k) => return fail(k, &shown),
+    };
+    let dir = cur.as_deref().map(HSTRING::from);
+    let (f, a) = (HSTRING::from(file.as_str()), HSTRING::from(args));
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpFile: PCWSTR(f.as_ptr()),
+        lpParameters: PCWSTR(a.as_ptr()),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    match ShellExecuteExW(&mut sei) {
+        Ok(()) => {
+            addr_reset(i, e);
+            set_note(run_sel_note(&shown, paths.len(), n.saturating_sub(paths.len()), KO.load(Ordering::Relaxed)));
+        }
+        Err(c) if gone(c.code()) => fail(Fail::AddrNotFound, &shown),
+        Err(_) => fail(Fail::AddrCantOpen, &shown),
+    }
+}
+
 // The selected folder (or, with none selected, the folder on display) of `src` opens in `dst`.
 pub(crate) unsafe fn open_in(src: usize, dst: usize) {
     let Some(fv) = view_of::<IFolderView2>(src) else { return };

@@ -1748,8 +1748,8 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
 // (Chrome's "Search or type URL", VS Code's quick open): the ways in that the edit itself doesn't show.
 pub(crate) fn field_help_text(id: i32, ko: bool) -> &'static str {
     match (id == ID_EDIT, ko) {
-        (true, false) => "Enter go  ·  Tab complete a name  ·  part of a folder name: recent or favourite  ·  cmd, wt, powershell: run here  ·  Ctrl+Shift+Enter as administrator  ·  Esc cancel",
-        (true, true) => "Enter 이동  ·  Tab 이름 자동완성  ·  폴더 이름 일부 = 최근·즐겨찾기  ·  cmd·wt·powershell = 이 폴더에서 실행  ·  Ctrl+Shift+Enter 관리자  ·  Esc 취소",
+        (true, false) => "Enter go  ·  Tab complete a name  ·  part of a folder name: recent or favourite  ·  cmd, wt, powershell: run here  ·  Ctrl+Enter run on the selected files  ·  Ctrl+Shift+Enter as administrator  ·  Esc cancel",
+        (true, true) => "Enter 이동  ·  Tab 이름 자동완성  ·  폴더 이름 일부 = 최근·즐겨찾기  ·  cmd·wt·powershell = 이 폴더에서 실행  ·  Ctrl+Enter 고른 파일로 실행  ·  Ctrl+Shift+Enter 관리자  ·  Esc 취소",
         (false, false) => "*.pdf;*.txt or part of a name  ·  Alt+↓ file types  ·  Enter apply now  ·  Esc clear",
         (false, true) => "*.pdf;*.txt 또는 이름 일부  ·  Alt+↓ 파일 종류  ·  Enter 바로 적용  ·  Esc 지우기",
     }
@@ -1758,8 +1758,8 @@ pub(crate) fn field_help_text(id: i32, ko: bool) -> &'static str {
 // The same for screen readers, read after the edit's name each time it takes the focus, so kept shorter.
 pub(crate) fn field_desc(id: i32, ko: bool) -> &'static str {
     match (id == ID_EDIT, ko) {
-        (true, false) => "A path, part of a recent or favourite folder's name, or cmd, wt, powershell to run here. Tab completes a name, Ctrl+Shift+Enter runs as administrator, Esc cancels",
-        (true, true) => "경로, 최근·즐겨찾기 폴더 이름 일부, 또는 이 폴더에서 실행할 cmd·wt·powershell. Tab 이름 자동완성, Ctrl+Shift+Enter 관리자로 실행, Esc 취소",
+        (true, false) => "A path, part of a recent or favourite folder's name, or cmd, wt, powershell to run here. Tab completes a name, Ctrl+Enter runs it on the selected files, Ctrl+Shift+Enter runs as administrator, Esc cancels",
+        (true, true) => "경로, 최근·즐겨찾기 폴더 이름 일부, 또는 이 폴더에서 실행할 cmd·wt·powershell. Tab 이름 자동완성, Ctrl+Enter 고른 파일로 실행, Ctrl+Shift+Enter 관리자로 실행, Esc 취소",
         (false, false) => "Names like *.pdf;*.txt or part of a name. Alt+↓ file types, Enter applies now, Esc clears",
         (false, true) => "*.pdf;*.txt 같은 이름이나 이름 일부. Alt+↓ 파일 종류, Enter 바로 적용, Esc 지우기",
     }
