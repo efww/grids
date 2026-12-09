@@ -52,6 +52,7 @@ pub(crate) struct EvPick {
     dir: String,
     name: String,
     until: Instant,
+    at: Instant, // when it was set: a double-click's second press landing after it isn't the user moving on
 }
 
 #[derive(Default)]
@@ -809,8 +810,48 @@ pub(crate) unsafe fn show_in_pane(i: usize, to: String, name: Option<String>) {
 // Selects `name` in pane i (TIMER_EV_SELECT) once the pane shows `dir` and its list has it, trying for `wait`.
 // One at a time: a later pick replaces it. Also a file given on the command line at start (main).
 pub(crate) unsafe fn pick_later(main: HWND, i: usize, dir: String, name: String, wait: Duration) {
-    ev(|e| e.pick = Some(EvPick { pane: i, dir, name, until: Instant::now() + wait }));
+    let at = Instant::now();
+    ev(|e| e.pick = Some(EvPick { pane: i, dir, name, until: at + wait, at }));
     SetTimer(Some(main), TIMER_EV_SELECT, 50, None);
+}
+
+// Whether input reaching the message loop while a pick_later waits ends that wait: the user has moved on (another
+// pane, another file, F2), and a late selection would take their focus and selection away. A fresh key that is
+// not Ctrl, Shift, Alt or Win alone, or a button pressed in a window's client area; not a key's repeat (a held
+// Enter that chose the result), a click on a title bar (it only brings the window up), the wheel, a double-click
+// message, nor a press within the double-click time of the pick (the second press of a double-click on a result
+// row, which closed its popup and so lands in the pane below). The input that sets a pick is dispatched after
+// this check, so it never ends its own pick. `age_ms`: since the pick was set.
+pub(crate) fn pick_cancels(msg: u32, vk: u16, lparam: isize, age_ms: u128, dbl_ms: u32) -> bool {
+    match msg {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => age_ms >= dbl_ms as u128,
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let modifier = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU]
+                .iter()
+                .any(|k| k.0 == vk);
+            lparam & (1 << 30) == 0 && !modifier
+        }
+        _ => false,
+    }
+}
+
+// pre_translate: a key or click that pick_cancels says ends a waiting pick_later drops it and its timer.
+pub(crate) unsafe fn pick_input(m: &MSG) {
+    let Some(age) = ev(|e| e.pick.as_ref().map(|p| p.at.elapsed())) else { return };
+    if pick_cancels(m.message, m.wParam.0 as u16, m.lParam.0, age.as_millis(), GetDoubleClickTime()) {
+        cancel_pick();
+    }
+}
+
+// Drops a waiting pick_later: the pane keeps what the user did meanwhile (like cancel_tree_sync).
+pub(crate) unsafe fn cancel_pick() {
+    if ev(|e| e.pick.take()).is_none() {
+        return;
+    }
+    let main = app(|a| a.main);
+    if !main.0.is_null() {
+        _ = KillTimer(Some(main), TIMER_EV_SELECT);
+    }
 }
 
 // TIMER_EV_SELECT: once the pane shows the folder and its list has the item, select it. Gives up after a while
@@ -1134,6 +1175,33 @@ pub(crate) extern "system" fn ev_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_ends_on_the_users_next_input() {
+        let (dbl, late, soon) = (500, 2000, 120);
+        let fresh = 0x001C_0001isize; // a key's first press (bit 30 off)
+        let repeat = fresh | (1 << 30);
+        // a click in a client area, past the double-click time: the user moved on
+        for b in [WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN] {
+            assert!(pick_cancels(b, 0, 0, late, dbl));
+            assert!(!pick_cancels(b, 0, 0, soon, dbl)); // a double-click's second press on the closed popup's row
+        }
+        assert!(pick_cancels(WM_LBUTTONDOWN, 0, 0, dbl as u128, dbl));
+        // a fresh key: a letter, F2, an arrow, Ctrl+2's 2, Alt+D's D
+        for k in [VK_A, VK_F2, VK_DOWN, VK_2, VK_RETURN] {
+            assert!(pick_cancels(WM_KEYDOWN, k.0, fresh, soon, dbl));
+            assert!(!pick_cancels(WM_KEYDOWN, k.0, repeat, late, dbl)); // a held key's repeat (the Enter that chose it)
+        }
+        assert!(pick_cancels(WM_SYSKEYDOWN, VK_D.0, fresh, late, dbl));
+        // Ctrl, Shift, Alt or Win alone: not yet a command
+        for k in [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RCONTROL, VK_LMENU] {
+            assert!(!pick_cancels(WM_KEYDOWN, k.0, fresh, late, dbl) && !pick_cancels(WM_SYSKEYDOWN, k.0, fresh, late, dbl));
+        }
+        // a title-bar click, the wheel, a double-click message, the mouse moving, a key let go
+        for m in [WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_KEYUP, WM_SYSKEYUP, WM_LBUTTONUP] {
+            assert!(!pick_cancels(m, VK_A.0, fresh, late, dbl));
+        }
+    }
 
     #[test]
     fn ev_dates_match_the_shared_conversion() {

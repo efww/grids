@@ -1019,6 +1019,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         }) {
             cancel_tree_sync(); // a waiting follow must not undo the pick
         }
+        pick_input(m); // nor a waiting "show in pane" the user's click (elsewhere, another file) moved on from
     }
     match m.message {
         WM_MOUSEMOVE => {
@@ -1049,6 +1050,9 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             // a held Alt+PgDn's repeats leave its folder list coming (a slow share would never get to answer)
             let repeat = m.lParam.0 & (1 << 30) != 0;
             let vk = m.wParam.0 as u16;
+            // a fresh key ends a waiting "show in pane" before held_key / key(): the Enter (Ctrl+Shift+V, ...) that
+            // sets one is dispatched after this, so it never drops its own
+            pick_input(m);
             let held = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
             let mods = [held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU), held(VK_LWIN) || held(VK_RWIN)];
             let in_main = m.hwnd == main || IsChild(main, m.hwnd).as_bool();
