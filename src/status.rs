@@ -468,9 +468,73 @@ fn tell_main(msg: u32) {
     }
 }
 
+// Windows' background processing mode for this thread (as indexers and virus scans use): its disk reads go at very
+// low priority and the pages it reads sit low in the memory cache; its CPU priority drops too. Err when the thread
+// already is (on) or isn't (off) in it, which callers ignore.
+pub(crate) fn bg_mode(on: bool) -> windows::core::Result<()> {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+    unsafe { SetThreadPriority(GetCurrentThread(), if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END }) }
+}
+
+// A folder count that ends within this stays at normal priority (a small folder's size isn't held back on a
+// busy disk); a longer one goes into background mode.
+pub(crate) const BG_AFTER: Duration = Duration::from_secs(1);
+
+// Background mode once `after` has passed, checked at tick(); back to normal when dropped, always. Locks shared
+// with the UI thread are taken outside it, or inside normal() (a low-priority thread holding one on a busy CPU
+// would stall the window).
+pub(crate) struct BgLater {
+    since: Instant,
+    after: Duration,
+    on: std::cell::Cell<bool>,
+}
+
+impl BgLater {
+    pub(crate) fn new(after: Duration) -> Self {
+        let bg = BgLater { since: Instant::now(), after, on: std::cell::Cell::new(false) };
+        bg.tick(); // no wait: background from the start
+        bg
+    }
+
+    // Called holding no lock the UI thread takes.
+    pub(crate) fn tick(&self) {
+        if !self.on.get() && self.since.elapsed() >= self.after {
+            _ = bg_mode(true);
+            self.on.set(true);
+        }
+    }
+
+    // f at normal priority (a lock the UI thread also takes), then back to background mode if it was in it.
+    pub(crate) fn normal<R>(&self, f: impl FnOnce() -> R) -> R {
+        if !self.on.get() {
+            return f();
+        }
+        _ = bg_mode(false);
+        let r = f();
+        _ = bg_mode(true);
+        r
+    }
+}
+
+impl Drop for BgLater {
+    fn drop(&mut self) {
+        _ = bg_mode(false);
+    }
+}
+
+// The file pages this thread reads go into the memory cache at low priority, so a long read-once job (checksums,
+// duplicates, content search) doesn't push other apps' cached data out. Speed is unchanged; failure is ignored.
+pub(crate) fn low_mem_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadInformation, ThreadMemoryPriority, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW};
+    let info = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_LOW };
+    _ = unsafe { SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &info as *const _ as _, size_of::<MEMORY_PRIORITY_INFORMATION>() as u32) };
+}
+
 // Lives until the process ends, or until SIZE_RELAY leaves it behind. The lock is never held across file
-// system calls. Stuck = no stop() look (one per path and entry, also while paused) for STUCK_MS, so a big
-// folder still being walked or a sum paused by a copy is never taken for stuck.
+// system calls. A walk past BG_AFTER goes on in background mode (BgLater): a count nobody asked for yields the
+// disk to the panels' listings; the progress lock is taken at normal priority.
+// Stuck = no stop() look (one per path and entry, also while paused) for STUCK_MS, so a big folder still being
+// walked or a sum paused by a copy is never taken for stuck.
 pub(crate) fn size_worker(me: usize) {
     let mut seen = 0;
     loop {
@@ -495,10 +559,16 @@ pub(crate) fn size_worker(me: usize) {
             }
             ok
         };
-        let mut progress = |b, p, d| _ = tell(b, false, p, d, 0);
         // only the end is posted; progress waits for the status tick
         // cancelled (None): what was noted stays; a finished count is right even if the selection moved on
-        let sum = sel_bytes(&target, &stop, &paused, &mut progress);
+        let sum = {
+            let bg = BgLater::new(BG_AFTER);
+            let mut progress = |b, p, d| {
+                bg.normal(|| _ = tell(b, false, p, d, 0));
+                bg.tick();
+            };
+            sel_bytes(&target, &stop, &paused, &mut progress)
+        }; // bg dropped: normal priority again before the relay, memo and last tell locks
         if !SIZE_RELAY.done(me, &vol) {
             wake_owner(&DIR_SIZE, &DIR_WAKE);
             return;
@@ -1723,6 +1793,67 @@ pub(crate) unsafe fn menu_select(wp: WPARAM, lp: LPARAM) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The status line's folder count walks in background mode once BgLater's wait has passed (here none), its
+    // progress lock is taken at normal priority, and the thread is back to normal after. Before the wait is over
+    // (here a long one) the walk stays at normal priority. Asking for the mode the thread is already in fails with
+    // a code that tells.
+    #[test]
+    fn size_walk_in_background_mode() {
+        use windows::Win32::Foundation::{ERROR_THREAD_MODE_ALREADY_BACKGROUND, ERROR_THREAD_MODE_NOT_BACKGROUND};
+        let is = |r: windows::core::Result<()>, e: WIN32_ERROR| r.err().map(|x| x.code()) == Some(e.to_hresult());
+        let dir = std::env::temp_dir().join(format!("grids-bgmode-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("a.bin"), [0u8; 10]).unwrap();
+        let target = [dir.to_string_lossy().into_owned()];
+
+        let mut told = 0;
+        {
+            let bg = BgLater::new(Duration::ZERO);
+            let stop = || {
+                // only a look: already in the mode leaves it as it is
+                assert!(is(bg_mode(true), ERROR_THREAD_MODE_ALREADY_BACKGROUND), "walk not in background mode");
+                false
+            };
+            let mut progress = |_, _, _| {
+                bg.normal(|| {
+                    assert!(is(bg_mode(false), ERROR_THREAD_MODE_NOT_BACKGROUND), "progress not at normal priority");
+                    told += 1;
+                });
+                bg.tick();
+            };
+            let sum = sel_bytes(&target, &stop, &|| false, &mut progress);
+            assert_eq!(sum.map(|(b, ..)| b), Some(10));
+        }
+        assert!(told > 0);
+        assert!(is(bg_mode(false), ERROR_THREAD_MODE_NOT_BACKGROUND), "still in background mode after");
+
+        {
+            let bg = BgLater::new(Duration::from_secs(3600));
+            let stop = || {
+                assert!(is(bg_mode(false), ERROR_THREAD_MODE_NOT_BACKGROUND), "background mode before the wait is over");
+                false
+            };
+            let mut progress = |_, _, _| bg.tick();
+            assert_eq!(sel_bytes(&target, &stop, &|| false, &mut progress).map(|(b, ..)| b), Some(10));
+        }
+        assert!(is(bg_mode(false), ERROR_THREAD_MODE_NOT_BACKGROUND), "background mode after a short count");
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Read-once jobs put their pages low in the memory cache.
+    #[test]
+    fn read_once_low_memory_priority() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadInformation, ThreadMemoryPriority, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW};
+        std::thread::spawn(|| {
+            low_mem_priority();
+            let mut info = MEMORY_PRIORITY_INFORMATION::default();
+            unsafe { GetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &mut info as *mut _ as _, size_of::<MEMORY_PRIORITY_INFORMATION>() as u32) }.unwrap();
+            assert_eq!(info.MemoryPriority, MEMORY_PRIORITY_LOW);
+        })
+        .join()
+        .unwrap();
+    }
 
     // Auto-refresh goes by a folder's own time only: a file (a .zip on the share), a folder inside one, or a path
     // that isn't there gives nothing.

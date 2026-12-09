@@ -258,6 +258,7 @@ fn submit(req: Req) -> bool {
     let tx = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Req>();
         _ = std::thread::Builder::new().name("grids-hash".into()).spawn(move || {
+            crate::status::low_mem_priority(); // files read once: other apps' cached data stays
             for (main, gen, paths) in rx {
                 if HASH_GEN.load(Ordering::Relaxed) == gen {
                     worker(main, gen, paths);

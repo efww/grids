@@ -279,6 +279,7 @@ unsafe fn gr_start() {
     let hidden = hidden();
     GR_LIVE.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("grids-grep".into()).spawn(move || {
+        crate::status::low_mem_priority(); // files read once: other apps' cached data stays
         // a document that trips the reader ends this search, never the window, and the popup still hears the end
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gr_walk(PathBuf::from(root), q, hidden, g))).is_err() {
             job(|j| j.end = j.end.or((j.gen == g).then_some(GrState::Done)));
