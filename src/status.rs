@@ -127,6 +127,7 @@ pub(crate) struct WorkerRelay {
 pub(crate) static DISK_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static SIZE_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static KIDS_RELAY: WorkerRelay = WorkerRelay::new();
+pub(crate) static NET_RELAY: WorkerRelay = WorkerRelay::new();
 
 fn relay_ms() -> u64 {
     static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -242,6 +243,97 @@ pub(crate) fn relay_tick() {
         (!j.dir.is_empty() && j.result.is_none()).then(|| vol_key(&j.dir))
     };
     KIDS_RELAY.ensure(kids, kids_worker);
+    // the first folder waiting on another share than the one being read: another folder of a hung share would
+    // never get a fresh worker past it, and the live shares after it would wait out the hang
+    let net = {
+        let j = net_job();
+        j.want.iter().map(|p| vol_key(p)).find(|v| j.asking.as_ref() != Some(v))
+    };
+    NET_RELAY.ensure(net, net_worker);
+}
+
+// ---------- network folder stamps (nav.rs net_tick) ----------
+// A share that sends no change notices: one worker reads each watched folder's last write time, one round trip per
+// folder, and posts WM_NET_STAMP with the round's number. One round at a time; a share a left-behind worker hangs
+// on is dropped from the round (not asked again while it hangs).
+pub(crate) const WM_NET_STAMP: u32 = WM_APP + 75; // a round's stamps wait in NET.got
+
+pub(crate) struct NetJob {
+    round: usize,                                      // the round asked last
+    want: Vec<String>,                                 // its folders not yet read
+    asking: Option<Vol>,                               // the share the owner reads now
+    pub(crate) got: Vec<(usize, String, Option<u64>)>, // round, folder, last write time (None: not a readable folder)
+}
+
+static NET: Mutex<NetJob> = Mutex::new(NetJob { round: 0, want: Vec::new(), asking: None, got: Vec::new() });
+static NET_WAKE: Condvar = Condvar::new();
+
+pub(crate) fn net_job() -> std::sync::MutexGuard<'static, NetJob> {
+    NET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// A new round of folders, unless the last one still waits to be read. The share being read now is left out (its
+// answer is on the way, or it hangs: past STUCK_MS the relay leaves it behind and blocked() drops it after).
+// false = nothing asked.
+pub(crate) fn ask_net(dirs: Vec<String>) -> bool {
+    let first = {
+        let mut j = net_job();
+        j.want.retain(|p| !NET_RELAY.blocked(&vol_key(p)));
+        if !j.want.is_empty() {
+            return false;
+        }
+        let busy = j.asking.clone();
+        let free = |v: &Vol| !NET_RELAY.blocked(v) && (busy.is_none() || busy.as_ref() != Some(v));
+        let dirs: Vec<String> = dirs.into_iter().filter(|p| free(&vol_key(p))).collect();
+        let Some(first) = dirs.first().map(|p| vol_key(p)) else { return false };
+        j.round += 1;
+        j.want = dirs;
+        first
+    };
+    NET_RELAY.ensure(Some(first), net_worker);
+    NET_WAKE.notify_one();
+    true
+}
+
+// A folder's last write time (FILETIME as one number); None when it is no folder (a .zip on the share, a folder in
+// one), can't be read, or has none.
+fn dir_stamp(path: &str) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY, WIN32_FILE_ATTRIBUTE_DATA};
+    let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
+    unsafe { GetFileAttributesExW(&HSTRING::from(path), GetFileExInfoStandard, &mut d as *mut _ as *mut core::ffi::c_void) }.ok()?;
+    let t = (d.ftLastWriteTime.dwHighDateTime as u64) << 32 | d.ftLastWriteTime.dwLowDateTime as u64;
+    (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && t != 0).then_some(t)
+}
+
+// A worker left behind (NET_RELAY) adds nothing to got and posts nothing.
+fn net_worker(me: usize) {
+    loop {
+        let (round, path) = {
+            let mut j = net_job();
+            loop {
+                j.want.retain(|p| !NET_RELAY.blocked(&vol_key(p)));
+                if !j.want.is_empty() {
+                    let p = j.want.remove(0);
+                    j.asking = Some(vol_key(&p));
+                    break (j.round, p);
+                }
+                j = NET_WAKE.wait(j).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let vol = vol_key(&path);
+        NET_RELAY.busy(me, vol.clone());
+        let stamp = dir_stamp(&path);
+        if !NET_RELAY.done(me, &vol) {
+            wake_owner(&NET, &NET_WAKE);
+            return;
+        }
+        {
+            let mut j = net_job();
+            j.asking = None;
+            j.got.push((round, path, stamp));
+        }
+        tell_main(WM_NET_STAMP);
+    }
 }
 
 // The selection's size is summed by one worker thread. gen changes on every new target or cancel;
@@ -1341,6 +1433,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_EXT => ("Names end in .txt, .jpg …; a Windows setting, so Explorer too", "이름 뒤에 .txt·.jpg 같은 확장명을 보입니다 (탐색기도 같이)"),
         ID_DBLUP => ("Double-click an empty part of a file list to go up a folder", "파일 목록 빈 곳을 더블클릭하면 위 폴더로 갑니다"),
         ID_SPOT => ("Back in a folder, the item you last had selected there is selected", "다시 들어간 폴더에서 마지막에 골랐던 항목을 골라 둡니다"),
+        ID_NET_REFRESH => ("Shares and NAS folders show other PCs' changes on their own", "공유·NAS 폴더에 다른 PC가 바꾼 내용이 저절로 보입니다"),
         ID_HOTKEY => ("Win+Alt+E brings Grids to the front from any app", "다른 앱을 쓰다가도 Win+Alt+E로 Grids를 앞으로 부릅니다"),
         ID_BRING_HERE => ("Called up, Grids comes to the virtual desktop you're on", "불러내면 Grids가 지금 쓰는 가상 데스크톱으로 옵니다"),
         ID_TO_MOUSE => ("Win+Alt+E moves Grids to the monitor the mouse is on", "Win+Alt+E로 부르면 마우스가 있는 모니터로 옮깁니다"),
@@ -1390,6 +1483,8 @@ pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str>
         (ID_DBLUP, false) => ("Double-click empty space: parent folder, off · View menu (Alt) to undo", "빈 곳 더블클릭: 위 폴더로, 끔 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_SPOT, true) => ("Revisited folders select the last item: on · View menu (Alt) to undo", "돌아온 폴더에서 마지막 항목 고르기 켬 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_SPOT, false) => ("Revisited folders select the last item: off · View menu (Alt) to undo", "돌아온 폴더에서 마지막 항목 고르기 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_NET_REFRESH, true) => ("Auto-refresh network folders: on · View menu (Alt) to undo", "네트워크 폴더 자동 새로 고침 켬 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_NET_REFRESH, false) => ("Auto-refresh network folders: off · View menu (Alt) to undo", "네트워크 폴더 자동 새로 고침 끔 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_HOTKEY, true) => ("Win+Alt+E brings Grids to the front · View menu (Alt) to undo", "Win+Alt+E로 Grids를 불러옴 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_HOTKEY, false) => ("Win+Alt+E no longer calls Grids · View menu (Alt) to undo", "Win+Alt+E로 Grids를 부르지 않음 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_BRING_HERE, true) => ("Called up, Grids comes to your desktop · View menu (Alt) to undo", "불러내면 Grids가 지금 데스크톱으로 옴 · 보기 메뉴(Alt)에서 되돌리기"),
@@ -1430,6 +1525,7 @@ pub(crate) unsafe fn toggle_state(id: usize) -> Option<bool> {
                     ID_TREE_QUICK => a.s.tree_quick,
                     ID_DBLUP => a.s.dblup,
                     ID_SPOT => a.s.spot,
+                    ID_NET_REFRESH => a.s.net_refresh,
                     ID_HOTKEY => a.hot_on,
                     ID_BRING_HERE => a.s.bring_here,
                     ID_TO_MOUSE => a.s.to_mouse,
@@ -1623,6 +1719,22 @@ pub(crate) unsafe fn menu_select(wp: WPARAM, lp: LPARAM) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Auto-refresh goes by a folder's own time only: a file (a .zip on the share), a folder inside one, or a path
+    // that isn't there gives nothing.
+    #[test]
+    fn dir_stamp_folders_only() {
+        let dir = std::env::temp_dir().join(format!("grids-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("a.zip");
+        std::fs::write(&zip, b"PK").unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert!(dir_stamp(&s(&dir)).is_some());
+        assert_eq!(dir_stamp(&s(&zip)), None);
+        assert_eq!(dir_stamp(&s(&zip.join("in"))), None);
+        assert_eq!(dir_stamp(&s(&dir.join("gone"))), None);
+        _ = std::fs::remove_dir_all(&dir);
+    }
 
     // The status bar names the drive as the path writes it ("c:", not "C:"); vol_key lower-cases it only to compare.
     #[test]

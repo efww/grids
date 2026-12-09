@@ -1711,9 +1711,152 @@ pub(crate) fn filter_due(since: Option<u32>, list_ms: Option<u32>, slow: bool, d
 
 // A share (\\server\…) or a mapped network drive; This PC and other shell places are not. GetDriveTypeW asks
 // Windows' own table, not the network.
-fn remote_path(path: &str) -> bool {
+pub(crate) fn remote_path(path: &str) -> bool {
     let unc = path.starts_with(r"\\") && !path.starts_with(r"\\?\") || path.starts_with(r"\\?\UNC\");
     unc || path.get(1..3) == Some(":\\") && unsafe { GetDriveTypeW(&HSTRING::from(&path[..3])) } == 4 // DRIVE_REMOTE
+}
+
+// ---------- network folders refreshed on their own ----------
+// A Samba / NAS share with change notices off, an NFS or WebDAV drive, a share past a VPN: what another PC adds,
+// deletes or renames there shows only after F5 (Total Commander's and XYplorer's auto-refresh of network drives).
+// While Grids is on screen (minimized or hidden in the notification area: not), every NET_EVERY each network folder
+// shown in a pane (not WSL's: wsl_share) is asked its last write time by one worker (status.rs ask_net; a folder shown twice once). A time
+// that changed with the list's item count still the same at the next look too (a share whose notices do come has
+// its list follow by then) reads the folder again as F5 does. Not while something is held (a dialog, a menu, a drag,
+// a rename, a mouse button down) or the pane still loads: decided again at the next look; at most once per NET_GAP
+// a pane (a filtered list's count never follows). Known limit: a change that leaves the folder's time alone (a
+// file's contents) isn't seen.
+pub(crate) const NET_EVERY: Duration = Duration::from_secs(5);
+pub(crate) const NET_GAP: Duration = Duration::from_secs(10);
+const NET_IDLE: u32 = 10 * 60 * 1000; // ms with no key or mouse input: looked at only every NET_IDLE_EVERY
+const NET_IDLE_EVERY: Duration = Duration::from_secs(60); // (a NAS disk may sleep, a VPN may drop when idle)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NetDue {
+    Skip,
+    Refresh,
+}
+
+/// One look at pane's network folder: `base` the last look, `seen` a change waiting for its second look, `now` this
+/// one. Returns what to do and the next `seen` (`now` becomes the base). A first look, the same time, or a list that
+/// followed a change (its count moved) skips; a changed time with the count the same waits for the next look, and
+/// refreshes only if the count still hasn't moved then.
+pub(crate) fn net_refresh_due(base: Option<NetSample>, seen: Option<NetSample>, now: NetSample) -> (NetDue, Option<NetSample>) {
+    let Some(base) = base else { return (NetDue::Skip, None) };
+    match seen {
+        Some(s) if s.items == now.items => (NetDue::Refresh, None),
+        Some(_) => (NetDue::Skip, None), // the list caught up meanwhile
+        None if now.stamp != base.stamp && now.items == base.items => (NetDue::Skip, Some(now)),
+        None => (NetDue::Skip, None),
+    }
+}
+
+/// A WSL distribution's share (\\wsl$\…, \\wsl.localhost\…): not watched, a look there can start a distribution
+/// that was shut down (`wsl --shutdown`) and keep its VM up.
+pub(crate) fn wsl_share(path: &str) -> bool {
+    let rest = path.get(..8).filter(|h| h.eq_ignore_ascii_case(r"\\?\UNC\")).map_or_else(|| path.strip_prefix(r"\\"), |_| path.get(8..));
+    let host = rest.map(|r| r.split('\\').next().unwrap_or(""));
+    host.is_some_and(|h| h.eq_ignore_ascii_case("wsl$") || h.eq_ignore_ascii_case("wsl.localhost"))
+}
+
+/// Not refreshed again within NET_GAP of the pane's last own refresh.
+pub(crate) fn net_gap_ok(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= NET_GAP)
+}
+
+/// How often to look, `idle_ms` after the last key or mouse input.
+pub(crate) fn net_every(idle_ms: u32) -> Duration {
+    if idle_ms >= NET_IDLE { NET_IDLE_EVERY } else { NET_EVERY }
+}
+
+// TIMER_STATUS: a round of stamps once due. Not while minimized or hidden; on screen behind another app, still.
+pub(crate) unsafe fn net_tick(h: HWND) {
+    if !app(|a| a.s.net_refresh) || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+        return;
+    }
+    let mut li = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    let idle = if GetLastInputInfo(&mut li).as_bool() { windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime) } else { 0 };
+    let every = net_every(idle);
+    if app(|a| a.net_at.is_some_and(|t| t.elapsed() < every)) {
+        return;
+    }
+    app(|a| a.net_at = Some(Instant::now()));
+    let shown: Vec<String> = app(|a| (0..a.panes.len()).filter(|&i| a.panes[i].as_ref().is_some_and(|p| !p.stale)).filter_map(|i| a.s.paths.get(i).cloned()).collect());
+    let mut dirs: Vec<String> = Vec::new();
+    for p in shown {
+        // GetDriveTypeW here on the UI thread (Windows' own table): the worker gets the paths only
+        if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&p)) && remote_path(&p) && !wsl_share(&p) {
+            dirs.push(p);
+        }
+    }
+    if !dirs.is_empty() {
+        ask_net(dirs);
+    }
+}
+
+// Held: a dialog, a menu, a capture, a drag or resize (hold_state), a mouse button down, or an edit box in a list or
+// the tree (a rename; the address bar and the filter don't count) has the keys.
+unsafe fn net_held(main: HWND) -> bool {
+    let (enabled, menu, busy) = hold_state(main);
+    let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+    let f = GetFocus();
+    let mut b = [0u16; 16];
+    let n = if f.is_invalid() { 0 } else { GetClassNameW(f, &mut b).max(0) as usize };
+    let rename = String::from_utf16_lossy(&b[..n]).eq_ignore_ascii_case("Edit") && !matches!(GetDlgCtrlID(f), ID_EDIT | ID_FILTER);
+    defer_args(enabled, menu, busy) || down(VK_LBUTTON) || down(VK_RBUTTON) || down(VK_MBUTTON) || rename
+}
+
+// WM_NET_STAMP: each answer counts for the panes still on that folder, not kept from another session, done loading.
+pub(crate) unsafe fn net_stamped(main: HWND) {
+    let got = std::mem::take(&mut net_job().got);
+    if got.is_empty() || !app(|a| a.s.net_refresh) {
+        return;
+    }
+    let held = net_held(main);
+    for (round, dir, stamp) in got {
+        let Some(stamp) = stamp else { continue }; // no folder (a .zip), or unreadable: nothing to go by
+        let on = |a: &App, i: usize| a.panes[i].as_ref().is_some_and(|p| !p.stale && p.loading.is_none()) && a.s.paths.get(i).is_some_and(|p| p.eq_ignore_ascii_case(&dir));
+        for i in app(|a| (0..a.panes.len()).filter(|&i| on(a, i)).collect::<Vec<_>>()) {
+            let Some(items) = view_of::<IFolderView2>(i).and_then(|fv| fv.ItemCount(SVGIO_ALLVIEW).ok()) else { continue };
+            let now = Instant::now();
+            let refresh = app(|a| {
+                if !on(a, i) {
+                    return false;
+                }
+                if a.net.len() < MAXP {
+                    a.net.resize(MAXP, NetWatch::default());
+                }
+                let w = &mut a.net[i];
+                if !w.path.eq_ignore_ascii_case(&dir) {
+                    *w = NetWatch { path: dir.clone(), ..NetWatch::default() };
+                }
+                if round < w.round {
+                    return false;
+                }
+                let sample = NetSample { stamp, items };
+                let (due, seen) = net_refresh_due(w.base, w.seen, sample);
+                if due == NetDue::Refresh && (held || !net_gap_ok(w.refreshed, now)) {
+                    return false; // kept as it was: decided again at the next look
+                }
+                (w.round, w.base, w.seen) = (round, Some(sample), seen);
+                if due == NetDue::Skip {
+                    return false;
+                }
+                w.refreshed = Some(now);
+                if let Some(p) = a.panes[i].as_mut() {
+                    p.pace.at = Some(now); // a re-read under way, as apply_filter's (the filter's wait)
+                }
+                true
+            });
+            // as F5, but the selection's size isn't summed again over the network (no resum_sizes)
+            if refresh {
+                if let Some(sv) = view_of::<IShellView>(i) {
+                    _ = sv.Refresh();
+                }
+                spin_refresh(i);
+            }
+        }
+    }
 }
 
 // EN_CHANGE in pane i's filter: the wait to arm. The list counted while no filter is on is the whole folder.
@@ -2142,6 +2285,9 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         let fs = is_fs(&parse);
         let old = std::mem::replace(&mut a.s.paths[i], parse.clone());
         moved = old != parse; // not F5 or the name filter reading the same folder again
+        if let Some(w) = a.net.get_mut(i).filter(|_| moved) {
+            *w = NetWatch::default(); // a new folder's watch starts over (net_stamped)
+        }
         up = spot_up(&old, &parse);
         // a pane kept from the last session (read before it is cleared below): a.s.paths already held the new
         // session's folder, so `moved` is false, yet the pane has just come to it from another
@@ -3386,5 +3532,79 @@ mod tests {
         // so favourites keep a case-only duplicate
         let list = v(&[r"C:\p", r"C:\P", r"C:\q"]);
         assert_eq!(follow_list(&list, &[r(r"C:\a", r"C:\b")], yes), (v(&[r"C:\p", r"C:\q"]), false));
+    }
+
+    #[test]
+    fn net_refresh_table() {
+        use NetDue::*;
+        let s = |stamp: u64, items: i32| NetSample { stamp, items };
+        let rows = [
+            // base, seen, now => due, next seen
+            (None, None, s(5, 10), Skip, None),                 // first look: nothing to go by
+            (Some(s(5, 10)), None, s(5, 10), Skip, None),       // same time
+            (Some(s(5, 10)), None, s(5, 12), Skip, None),       // count moved alone (a local change, the filter)
+            (Some(s(5, 10)), None, s(6, 11), Skip, None),       // changed, the list followed: notices come
+            (Some(s(5, 10)), None, s(6, 10), Skip, Some(s(6, 10))), // changed, list the same: wait one look
+            (Some(s(6, 10)), Some(s(6, 10)), s(6, 10), Refresh, None), // still the same a look later
+            (Some(s(6, 10)), Some(s(6, 10)), s(7, 10), Refresh, None), // changed again meanwhile: the same
+            (Some(s(6, 10)), Some(s(6, 10)), s(6, 9), Skip, None), // the list caught up late: no refresh
+        ];
+        for (base, seen, now, due, next) in rows {
+            assert_eq!(net_refresh_due(base, seen, now), (due, next), "{base:?} {seen:?} {now:?}");
+        }
+        // a list that followed once is still watched: a later change with no notice refreshes all the same
+        let (_, seen) = net_refresh_due(Some(s(5, 10)), None, s(6, 11));
+        let (_, seen) = net_refresh_due(Some(s(6, 11)), seen, s(7, 11));
+        assert_eq!(net_refresh_due(Some(s(7, 11)), seen, s(7, 11)).0, Refresh);
+    }
+
+    #[test]
+    fn net_refresh_paced() {
+        let t = Instant::now();
+        assert!(net_gap_ok(None, t));
+        assert!(!net_gap_ok(Some(t), t + NET_GAP - Duration::from_millis(1)));
+        assert!(net_gap_ok(Some(t), t + NET_GAP));
+        // a filtered list's count never follows: each change would refresh, NET_GAP is all that paces it. Looks
+        // every 3 s (answers can come faster than NET_EVERY), the folder written before each: refreshed at most once
+        // per NET_GAP, a refresh held back taken at a later look
+        let step = Duration::from_secs(3);
+        let mut w = NetWatch::default();
+        let mut done = Vec::new();
+        for k in 0..20u32 {
+            let now = t + step * k;
+            let (due, seen) = net_refresh_due(w.base, w.seen, NetSample { stamp: k as u64 + 1, items: 3 });
+            if due == NetDue::Refresh && !net_gap_ok(w.refreshed, now) {
+                continue; // kept: decided again at the next look
+            }
+            (w.base, w.seen) = (Some(NetSample { stamp: k as u64 + 1, items: 3 }), seen);
+            if due == NetDue::Refresh {
+                w.refreshed = Some(now);
+                done.push(k);
+            }
+        }
+        assert!(done.len() >= 4, "{done:?}");
+        assert!(done.windows(2).all(|p| step * (p[1] - p[0]) >= NET_GAP), "{done:?}");
+        assert!(done.windows(2).any(|p| p[1] - p[0] > 2), "the gap never held one back: {done:?}");
+        // looked at less often after a long time with no input
+        assert_eq!(net_every(0), NET_EVERY);
+        assert_eq!(net_every(9 * 60 * 1000), NET_EVERY);
+        assert!(net_every(10 * 60 * 1000) > NET_EVERY);
+    }
+
+    #[test]
+    fn net_watch_only_network_folders() {
+        for p in [r"C:\", r"C:\Users\Public", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"C:\x\a.zip\in", r"\\?\C:\Temp", ""] {
+            assert!(!remote_path(p), "{p}");
+        }
+        for p in [r"\\nas\share", r"\\nas\share\a.zip", r"\\?\UNC\nas\share\sub"] {
+            assert!(remote_path(p), "{p}");
+        }
+        // WSL's shares are left alone (a look may start a distribution that was shut down)
+        for p in [r"\\wsl$\Ubuntu", r"\\WSL.LOCALHOST\Ubuntu\home", r"\\?\UNC\wsl$\Debian\etc", r"\\wsl$"] {
+            assert!(wsl_share(p), "{p}");
+        }
+        for p in [r"\\nas\share", r"\\nas\wsl$", r"\\?\UNC\nas\share", r"\\wslbox\share", r"C:\wsl$", r"\\?\C:\Temp", ""] {
+            assert!(!wsl_share(p), "{p}");
+        }
     }
 }

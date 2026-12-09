@@ -55,6 +55,7 @@ pub(crate) const ID_TO_MOUSE: usize = 1115; // view menu: Win+Alt+E brings Grids
 pub(crate) const ID_CTRL_HINTS: usize = 1116; // view menu: Ctrl held alone shows each visible button's shortcut (keyboard.rs)
 pub(crate) const ID_NOTES: usize = 1117; // view menu: the status line's recent notes again (status.rs open_note_log)
 pub(crate) const ID_SPOT: usize = 1118; // view menu: a folder come back to selects the item last selected there (nav.rs)
+pub(crate) const ID_NET_REFRESH: usize = 1119; // view menu: network folders changed elsewhere are read again (nav.rs net_tick)
 pub(crate) const ID_DLGJUMP: usize = 1140;
 pub(crate) const ID_ASSOC: usize = 1144; // view menu: session files (.grids) open with Grids (shellx.rs)
 pub(crate) const ID_CTXMENU: usize = 1145; // view menu: "Open in Grids" in Explorer's right-click menu

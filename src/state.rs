@@ -47,6 +47,23 @@ pub(crate) struct SpotWait {
     pub(crate) until: Instant,
 }
 
+// A pane's watch on a network folder that may send no change notices (nav.rs net_stamped). Runtime only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct NetWatch {
+    pub(crate) path: String,              // the folder the stamps below are of; another one starts over
+    pub(crate) round: usize,              // the stamp round last taken: an older round's answer is dropped
+    pub(crate) base: Option<NetSample>,   // the last sample taken
+    pub(crate) seen: Option<NetSample>,   // a change seen with the list not following yet: checked at the next sample
+    pub(crate) refreshed: Option<Instant>, // the last refresh it made (NET_GAP)
+}
+
+// One look at a network folder: its last write time, and how many items its list had then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NetSample {
+    pub(crate) stamp: u64,
+    pub(crate) items: i32,
+}
+
 // A folder moved to in the active pane, read out (dir_speech) once its item count holds still (status.rs say_dir_tick).
 // Runtime only.
 #[derive(Clone, Debug, PartialEq)]
@@ -236,6 +253,8 @@ pub(crate) struct App {
     pub(crate) say_nav: Option<usize>,          // pane read out once its folder opens (a tab key that browses; runtime only)
     pub(crate) say_dir: Option<SayDir>,         // folder name and count to read out once the count settles (runtime only)
     pub(crate) spots: Vec<(String, String)>,    // per folder (lower case), the item last selected there; newest first (runtime only)
+    pub(crate) net: Vec<NetWatch>,              // per pane slot, its network folder's last stamps (nav.rs net_stamped; runtime only)
+    pub(crate) net_at: Option<Instant>,         // when network folders were last asked for their stamps (net_tick)
     pub(crate) prev_active: Option<usize>,      // the pane active before this one, for Ctrl+` (runtime only)
     pub(crate) lock: Option<Lock>,              // two panes navigating together (Ctrl+Shift+Y; runtime only)
     pub(crate) drop_hover: HWND,                         // pane whose top bar something openable is being dragged over
@@ -378,6 +397,8 @@ thread_local! {
         say_nav: None,
         say_dir: None,
         spots: Vec::new(),
+        net: Vec::new(),
+        net_at: None,
         prev_active: None,
         lock: None,
         drop_hover: HWND::default(),
