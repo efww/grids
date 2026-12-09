@@ -1360,11 +1360,29 @@ pub(crate) fn folder_label(p: &str) -> String {
     format!("{leaf}\t{parent}").replace('&', "&&")
 }
 
+// ⇄ menu's top row "Again: Copy / Move N selected items → folder" (Office's F4, vim's '.'): the selection to the
+// folder the menu last sent one to, this run only. Clear of 401–440, 450, 501–540, 550 and 601–616.
+pub(crate) const ID_AGAIN: usize = 560;
+pub(crate) const M_AGAIN_COPY: (&str, &str) = ("Again: Copy {n} selected items  (&.)\t→ {to}", "다시: 선택한 {n}개 복사(&.)\t→ {to}");
+pub(crate) const M_AGAIN_MOVE: (&str, &str) = ("Again: Move {n} selected items  (&.)\t→ {to}", "다시: 선택한 {n}개 이동(&.)\t→ {to}");
+
+// The "Again" row for `last` (move, folder) with the selection `srcs` (`keys` = src_keys) in folder `here`:
+// None = not shown (nothing sent yet, a shell place, or the folder this pane shows); Some(false) = grey (a move
+// where the items already sit, a folder into itself). Strings only: an unreachable share can't stall the menu.
+pub(crate) fn again_row(last: Option<&(bool, String)>, here: &str, srcs: &[String], keys: &[String]) -> Option<bool> {
+    let (mv, dst) = last?;
+    if srcs.is_empty() || !is_fs(dst) || same_dir(dst, here) {
+        return None;
+    }
+    Some(send_check(srcs, keys, dst, *mv).is_some())
+}
+
 // Starts the copy / move and says where in the status line. False = not sent (the caller beeps).
 pub(crate) unsafe fn send_elsewhere(srcs: Vec<String>, dst: &str, mv: bool) -> bool {
     let Some(rename) = send_check(&srcs, &src_keys(&srcs), dst, mv) else { return false };
     let n = srcs.len().to_string();
     let Some(waits) = queue_copy(srcs, dst.to_string(), rename, mv) else { return false };
+    app(|a| a.last_send = Some((mv, dst.to_string()))); // the ⇄ menu's "Again" row
     let text = if mv { tr("Moving {n} items to {to}", "{n}개 이동 시작 → {to}") } else { tr("Copying {n} items to {to}", "{n}개 복사 시작 → {to}") };
     // not "started" while it waits behind another copy to that disk
     let text = if waits > 0 { wait_text(waits) } else { text.replace("{n}", &n).replace("{to}", &short_name(dst)) };

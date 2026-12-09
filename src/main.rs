@@ -714,6 +714,9 @@ mod tests {
             assert_eq!(open_in_pick(p), OpenPick::Elsewhere);
         }
         menu.extend([ID_CHOOSE_COPY, ID_CHOOSE_MOVE]);
+        assert_eq!(open_in_pick(ID_AGAIN), OpenPick::Again);
+        assert_eq!(send_pick(ID_AGAIN), None);
+        menu.push(ID_AGAIN);
         distinct("⇄ menu", &menu);
         assert_eq!(open_in_pick(0), OpenPick::Nothing);
         // just past each range: never an open in, or a copy / move to, a pane
@@ -2236,6 +2239,18 @@ mod tests {
         assert_eq!(folder_label(r"D:\"), "D:\\\t");
         assert_eq!(mnemonic(M_CHOOSE.0), Some('O'));
         assert!(M_CHOOSE.1.contains("(&O)"));
+        // the ⇄ menu's "Again" row: hidden with nothing sent yet, to a shell place, or to the folder shown here;
+        // grey for a folder into itself or a move where the items already are. Strings only, no disk.
+        let again = |last: Option<(bool, &str)>, here: &str| again_row(last.map(|(m, d)| (m, d.to_string())).as_ref(), here, &sel, &keys);
+        assert_eq!(again(None, r"C:\x"), None);
+        assert_eq!(again(Some((false, r"E:\Rejects")), r"C:\x"), Some(true));
+        assert_eq!(again(Some((true, r"\\nas\share\Keep")), r"C:\x"), Some(true));
+        assert_eq!(again(Some((true, r"e:\rejects\")), r"E:\Rejects"), None); // that folder is the one shown
+        assert_eq!(again(Some((false, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")), r"C:\x"), None);
+        assert_eq!(again(Some((true, r"C:\x\Docs\sub")), r"D:\y"), Some(false)); // into itself
+        assert_eq!(again(Some((true, r"C:\x")), r"D:\y"), Some(false)); // a move where they already are
+        assert_eq!(again(Some((false, r"C:\x")), r"D:\y"), Some(true)); // a copy there makes "- Copy"s
+        assert_eq!(again_row(Some(&(false, r"E:\R".to_string())), r"C:\x", &[], &[]), None); // nothing selected
 
         // the whole selection or nothing
         let mut calls = 0;
@@ -4004,6 +4019,7 @@ mod tests {
             open.extend([(ID_SEND_COPY + n, M_COPY, true), (ID_SEND_MOVE + n, M_MOVE, true)]);
         }
         open.extend([(ID_CHOOSE_COPY, M_CHOOSE, true), (ID_CHOOSE_MOVE, M_CHOOSE, true)]);
+        open.extend([(ID_AGAIN, M_AGAIN_COPY, false), (ID_AGAIN, M_AGAIN_MOVE, false)]);
         let shell = [
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
@@ -4960,8 +4976,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 24] {
-        [&[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 25] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it

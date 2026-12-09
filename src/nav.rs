@@ -1487,6 +1487,7 @@ pub(crate) enum OpenPick {
     Shell,                      // shell_pick's: which program, checksum, date folders, new folder, WinMerge
     Elsewhere,                   // send_pick's: a favourite / recent folder or "Choose another folder…"
     Send { mv: bool, k: usize }, // copy / move the selection to pane k's folder
+    Again,                       // the selection to the folder the menu last sent one to (ID_AGAIN)
     Unknown,                     // nothing the menu puts up: a beep, never a copy / move
 }
 
@@ -1496,6 +1497,8 @@ pub(crate) fn open_in_pick(p: usize) -> OpenPick {
     let row = |base: usize| (base..base + MAXP).contains(&p).then(|| p - base);
     if p == 0 {
         OpenPick::Nothing
+    } else if p == ID_AGAIN {
+        OpenPick::Again
     } else if let Some(k) = row(ID_OPEN_TO) {
         OpenPick::Open(k)
     } else if let Some(k) = row(ID_SWAP_TO) {
@@ -1517,7 +1520,8 @@ pub(crate) fn open_in_pick(p: usize) -> OpenPick {
     }
 }
 
-pub(crate) unsafe fn open_in_menu(h: HWND, src: usize) {
+// `keys`: opened with Ctrl+M, so a live "Again" row comes up lit and Enter sends there (a click lights nothing).
+pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     // (pane, shown name, folder it held when the menu opened, colour label)
     let items = app(|a| {
         let live = a.panes.iter().enumerate().take(a.s.panes());
@@ -1542,7 +1546,17 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize) {
             let attr = arr.as_ref().and_then(|a| a.GetItemAt(k).ok()).and_then(|it| it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).ok());
             attr.is_some_and(|f| !real_folder(f.0))
         });
+    // the folder the menu last sent a selection to, as it stood now: (move, folder, can go there)
+    let again = match &picked {
+        Ok(srcs) => app(|a| a.last_send.clone()).and_then(|last| Some((last.0, again_row(Some(&last), &here, srcs, &src_keys(srcs))?, last.1))),
+        Err(_) => None,
+    };
     let Ok(menu) = CreatePopupMenu() else { return };
+    if let (Some((mv, live, dst)), Ok(srcs)) = (&again, &picked) {
+        let text = tr2(if *mv { M_AGAIN_MOVE } else { M_AGAIN_COPY }).replace("{n}", &srcs.len().to_string()).replace("{to}", &short_name(dst).replace('&', "&&"));
+        _ = AppendMenuW(menu, if *live { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_AGAIN, &HSTRING::from(text));
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
     _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("Open the selected folder (or this one) in:", "선택한 폴더(없으면 현재 폴더)를 열 패널:")));
     _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     for (k, disp, _, t) in &items {
@@ -1631,6 +1645,18 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize) {
     if let Some(b) = pane_ctl(src, ID_OPEN_IN) {
         _ = GetWindowRect(b, &mut rc);
     }
+    // Ctrl+M with a live "Again" row: it comes up lit, so Enter sends there (as open_note_log, only with the main
+    // window shown and in front: a menu that fails to open must not leave the ↓ to move the list's selection)
+    let main = app(|a| a.main);
+    if keys
+        && again.as_ref().is_some_and(|(_, live, _)| *live)
+        && IsWindowVisible(main).as_bool()
+        && !IsIconic(main).as_bool()
+        && IsWindowEnabled(main).as_bool()
+        && GetActiveWindow() == main
+    {
+        _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_DOWN.0 as usize), LPARAM(0)); // taken by the menu's loop
+    }
     // the lit item's help on the status line while it's up (Ctrl+M opens it here too)
     let pick = with_menu_help(HelpMenu::OpenIn, || TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0);
     // picked with Enter: its auto-repeats would open a file in the list that gets the focus next
@@ -1675,12 +1701,20 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize) {
                 fail(Fail::SendChanged, "");
                 return;
             };
-            let sent = send_mode(&srcs, &dst, mv).is_some_and(|rename| start_copy(srcs, dst, rename, mv));
-            if !sent {
+            let sent = send_mode(&srcs, &dst, mv).is_some_and(|rename| start_copy(srcs, dst.clone(), rename, mv));
+            if sent {
+                app(|a| a.last_send = Some((mv, dst))); // the next ⇄ menu's "Again" row
+            } else {
                 fail(Fail::SendCant, "");
             }
         }
         (OpenPick::Send { .. }, Err(_)) => {}
+        // the folder the row named (gone since, or not reachable: the copy says so, as any send)
+        (OpenPick::Again, Ok(srcs)) => match again {
+            Some((mv, true, dst)) if send_elsewhere(srcs, &dst, mv) => {}
+            _ => fail(Fail::SendCant, ""),
+        },
+        (OpenPick::Again, Err(_)) => {}
         (OpenPick::Unknown, _) => _ = MessageBeep(MB_ICONWARNING),
     }
 }

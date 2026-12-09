@@ -1734,6 +1734,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
         OpenPick::Lock(_) if head => ("Browse one pane and the other follows the same way (folders on disk)", "한 패널에서 폴더를 옮기면 다른 패널도 똑같이 따라갑니다 (디스크의 폴더)"),
         OpenPick::Lock(_) => ("Links this pane with that one; the checked one again unlinks", "이 패널과 그 패널을 묶습니다 (체크된 패널을 다시 고르면 풀기)"),
         OpenPick::Send { mv, .. } => send(mv),
+        OpenPick::Again => ("Sends the selection where the last one went (grey: can't go there)", "선택한 항목을 방금 보낸 폴더로 다시 보냅니다 (회색: 보낼 수 없는 곳)"),
         OpenPick::Elsewhere => match send_pick(id) {
             Some(SendPick::Choose(false)) if !head => ("Copies the selected items to a folder you pick", "선택한 항목을 직접 고른 폴더로 복사합니다"),
             Some(SendPick::Choose(true)) if !head => ("Moves the selected items to a folder you pick", "선택한 항목을 직접 고른 폴더로 옮깁니다"),
