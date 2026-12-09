@@ -6234,6 +6234,44 @@ mod tests { tr("in", "안") }
         assert!(!xlsx_rows(&wide("BI", r#" s="3"/>"#), &[], 2000, 60).1);
     }
 
+    // Cell and row references are optional: cells without one go right of the one before, rows below.
+    #[test]
+    fn xlsx_cells_without_references() {
+        let ss = xlsx_strings(r#"<x:sst xmlns:x="m"><x:si><x:t>이름</x:t></x:si><x:si/><x:si><x:r><x:t>A</x:t></x:r><x:r><x:t>B</x:t></x:r></x:si></x:sst>"#);
+        assert_eq!(ss, vec!["이름", "", "AB"]); // an empty string keeps its index
+        // as the OpenXML SDK writes a sheet when told no references: prefixed, none on rows or cells
+        let sdk = r#"<?xml version="1.0"?><x:worksheet xmlns:x="m"><x:sheetData><x:row><x:c t="s"><x:v>0</x:v></x:c><x:c><x:v>5</x:v></x:c><x:c t="s"><x:v>2</x:v></x:c></x:row><x:row><x:c t="inlineStr"><x:is><x:t>a</x:t></x:is></x:c><x:c t="b"><x:v>1</x:v></x:c></x:row></x:sheetData></x:worksheet>"#;
+        let r = xlsx_rows(sdk, &ss, 100, 100);
+        assert!(r.0 == vec![vec!["이름", "5", "AB"], vec!["a", "TRUE"]] && !r.1);
+        let plain = "<row><c><v>1</v></c><c><v>2</v></c></row><row/><row><c s=\"1\"/><c><v>3</v></c></row>";
+        assert!(xlsx_rows(plain, &[], 100, 100).0 == vec![vec!["1", "2"], vec![], vec!["", "3"]]);
+        // mixed: one without a reference follows the one before it, in that cell's row
+        let mixed = r#"<row r="2"><c r="B2"><v>1</v></c><c><v>2</v></c><c r="E2"><v>3</v></c><c><v>4</v></c></row><row><c><v>5</v></c><c r="C7"><v>6</v></c><c><v>7</v></c></row>"#;
+        let (m, _) = xlsx_rows(mixed, &[], 100, 100);
+        assert!(m.len() == 7 && m[1] == vec!["", "1", "2", "", "3", "4"] && m[2] == vec!["5"] && m[6] == vec!["", "", "6", "7"]);
+        // a row number that names no row: below the one before
+        let bad_rows = r#"<row r="3"><c><v>1</v></c></row><row r="0"><c><v>2</v></c></row><row r="99999999999999999999999"><c><v>3</v></c></row><row r="x"><c><v>4</v></c></row>"#;
+        assert!(xlsx_rows(bad_rows, &[], 100, 100).0[2..] == [vec!["1"], vec!["2"], vec!["3"], vec!["4"]]);
+        // limits: values past them without references say "more"; only formatted cells there do not
+        let three = "<row><c><v>1</v></c><c><v>2</v></c><c><v>3</v></c></row>";
+        let r = xlsx_rows(three, &[], 10, 2);
+        assert!(r.0 == vec![vec!["1", "2"]] && r.1);
+        let r = xlsx_rows(&three.repeat(3), &[], 2, 10);
+        assert!(r.0 == vec![vec!["1", "2", "3"]; 2] && r.1);
+        assert!(!xlsx_rows("<row><c><v>1</v></c><c s=\"1\"/><c s=\"2\"></c></row>", &[], 10, 1).1);
+        // other elements are not cells or rows; a broken cell ends at the next one
+        let around = r#"<cols><col min="1" max="2" width="9"/></cols><sheetData><row><c><v>1</v></c><c><v>2</v><c><v>3</v></row></sheetData><conditionalFormatting sqref="A1"><cfRule type="expression"><formula>A1&gt;0</formula></cfRule></conditionalFormatting><rowBreaks count="1"><brk id="1"/></rowBreaks><colBreaks count="1"><brk id="2"/></colBreaks><!-- <c><v>9</v></c> -->"#;
+        let r = xlsx_rows(around, &[], 100, 100);
+        assert!(r.0 == vec![vec!["1", "2", "3"]] && !r.1);
+        // a comment is skipped whole, even with a '>' before the cell inside it
+        let r = xlsx_rows(r#"<row><c><v>1</v></c><!-- a>b <c><v>9</v></c> --><c><v>2</v></c></row><!-- x>y <row><c><v>8</v></c></row> -->"#, &[], 100, 100);
+        assert!(r.0 == vec![vec!["1", "2"]] && !r.1);
+        // a column near the end of numbers: the cell after it is past the limit, not a panic or column 0
+        let far = format!(r#"<row r="1"><c r="{}1"><v>1</v></c><c><v>2</v></c></row>"#, "Z".repeat(13));
+        let r = xlsx_rows(&far, &[], 100, 100);
+        assert!(r.0.is_empty() && r.1);
+    }
+
     // The preview's header and notes say when only the front of a file is shown.
     #[test]
     fn preview_cut_words() {

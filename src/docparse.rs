@@ -411,30 +411,93 @@ fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     Some(&tag[at..at + end])
 }
 
-/// sharedStrings.xml: each <si>'s text, runs joined.
+/// The tags of some XML in order: where its '<' is, what lies between that and '>', where the text after it starts.
+/// A comment is one tag up to its "-->", whatever '>' or tags it holds.
+fn tags(xml: &str) -> impl Iterator<Item = (usize, &str, usize)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let i = at + xml[at..].find('<')?;
+        let j = if xml[i + 1..].starts_with("!--") {
+            i + 4 + xml[i + 4..].find("-->")? + 2
+        } else {
+            i + 1 + xml[i + 1..].find('>')?
+        };
+        at = j + 1;
+        Some((i, &xml[i + 1..j], j + 1))
+    })
+}
+
+/// A tag's name without its namespace prefix ("x:row" -> "row", as the OpenXML SDK writes them; "rowBreaks" stays
+/// itself), whether it closes ("</c>") and whether it is empty ("<c/>").
+fn tag_name(tag: &str) -> (&str, bool, bool) {
+    let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+    (name.rsplit(':').next().unwrap_or(name), tag.starts_with('/'), tag.trim_end().ends_with('/'))
+}
+
+/// Whether some XML holds a `name` element with something in it (prefix ignored).
+fn has_el(xml: &str, name: &str) -> bool {
+    tags(xml).any(|(_, tag, _)| matches!(tag_name(tag), (n, false, false) if n == name))
+}
+
+/// The text inside every `name` element of some XML (prefix ignored), joined: a string's runs.
+fn el_text(xml: &str, name: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut from = 0;
+    for (i, tag, after) in tags(xml) {
+        if depth > 0 {
+            out.push_str(&unescape(&xml[from..i]));
+        }
+        from = after;
+        let (n, close, empty) = tag_name(tag);
+        if n == name && !empty {
+            depth = if close { depth.saturating_sub(1) } else { depth + 1 };
+        }
+    }
+    out
+}
+
+/// sharedStrings.xml: each <si>'s text, runs joined; an empty <si/> keeps its place.
 pub(crate) fn xlsx_strings(xml: &str) -> Vec<String> {
-    xml.split("<si>").skip(1).map(|si| xml_text(si.split("</si>").next().unwrap_or(""), &["t"], &[], &[], &[], &[])).collect()
+    let mut out = Vec::new();
+    let mut open = None;
+    for (i, tag, after) in tags(xml) {
+        let (name, close, empty) = tag_name(tag);
+        if name != "si" {
+            continue;
+        }
+        if let Some(from) = open.take() {
+            out.push(el_text(&xml[from..i], "t"));
+        }
+        if !close {
+            if empty { out.push(String::new()) } else { open = Some(after) }
+        }
+    }
+    if let Some(from) = open {
+        out.push(el_text(&xml[from..], "t"));
+    }
+    out
 }
 
 /// A worksheet as rows of cell text, at most `max_r` x `max_c`; shared strings looked up, inline strings read.
 /// Also whether a cell with a value lies outside those limits (one only formatted is no loss).
+/// Cell and row references are optional (some tools leave them out): such a cell goes right of the one before it,
+/// such a row below the one before it, as Excel places them.
 pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], max_r: usize, max_c: usize) -> (Vec<Vec<String>>, bool) {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut more = false;
-    for c in sheet.split("<c ").skip(1) {
-        let Some(end) = c.find('>') else { continue };
-        let tag = format!(" {}", &c[..end]);
-        let Some((col, row)) = attr(&tag, "r").and_then(cell_ref) else { continue };
-        let body = c.split("</c>").next().unwrap_or("");
+    let mut put = |at: Option<(usize, usize)>, tag: &str, body: &str| {
+        // a reference that names no cell: no cell, not a wrong one
+        let Some((col, row)) = at else { return };
         if row >= max_r || col >= max_c {
-            more = more || (!c[..end].ends_with('/') && (body.contains("<v>") || body.contains("<is>")));
-            continue;
+            more = more || has_el(body, "v") || has_el(body, "is");
+            return;
         }
-        let v = body.split("<v>").nth(1).and_then(|v| v.split("</v>").next()).map(unescape);
-        let text = match attr(&tag, "t") {
+        let v = has_el(body, "v").then(|| el_text(body, "v"));
+        let text = match attr(tag, "t") {
             // a cell shows a line at most: one huge shared string used by every cell must not be copied whole each time
             Some("s") => v.and_then(|v| v.trim().parse::<usize>().ok()).and_then(|k| strings.get(k)).map(|t| t.chars().take(CELL_MAX).collect()).unwrap_or_default(),
-            Some("inlineStr") => xml_text(body, &["t"], &[], &[], &[], &[]),
+            Some("inlineStr") => el_text(body, "t"),
             Some("b") => match v.as_deref() {
                 Some("1") => "TRUE".into(),
                 _ => "FALSE".into(),
@@ -442,7 +505,7 @@ pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], max_r: usize, max_c: us
             _ => v.map(|v| tidy_number(&v)).unwrap_or_default(),
         };
         if text.is_empty() {
-            continue;
+            return;
         }
         while rows.len() <= row {
             rows.push(Vec::new());
@@ -452,6 +515,43 @@ pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], max_r: usize, max_c: us
             r.push(String::new());
         }
         r[col] = text;
+    };
+    let mut row: Option<usize> = None; // the row being read; none before the first
+    let mut col = 0usize; // where a cell without a reference goes
+    // the cell being read: its place, its tag, where its contents start. They end at its </c>, or at the next cell
+    // or row in a broken file, so no cell's contents are searched to the end of the sheet.
+    let mut open: Option<(Option<(usize, usize)>, &str, usize)> = None;
+    for (i, tag, after) in tags(sheet) {
+        let (name, close, empty) = tag_name(tag);
+        if name != "c" && name != "row" {
+            continue; // cols, col, rowBreaks, cfRule, a cell's own v, is, t, f...
+        }
+        if let Some((at, t, from)) = open.take() {
+            put(at, t, &sheet[from..i]);
+        }
+        if close {
+            continue;
+        }
+        if name == "row" {
+            let next = row.map_or(0, |r| r.saturating_add(1));
+            row = Some(attr(tag, "r").and_then(|r| r.trim().parse::<usize>().ok()).filter(|&r| r > 0).map_or(next, |r| r - 1));
+            col = 0;
+            continue;
+        }
+        let at = match attr(tag, "r") {
+            Some(r) => cell_ref(r),
+            None => Some((col, row.unwrap_or(0))),
+        };
+        if let Some((c, r)) = at {
+            row = Some(r);
+            col = c.saturating_add(1);
+        }
+        if !empty {
+            open = Some((at, tag, after)); // an empty <c/> is only formatted: it holds a place
+        }
+    }
+    if let Some((at, t, from)) = open {
+        put(at, t, &sheet[from..]);
     }
     (rows, more)
 }
