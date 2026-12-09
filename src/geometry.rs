@@ -469,7 +469,13 @@ pub(crate) enum Wide {
 }
 
 pub(crate) fn pane_geo(w: i32, h: i32, dpi: i32) -> PaneGeo {
-    pane_geo_at(w, h, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), Wide::No)
+    pane_geo_at(w, h, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), Wide::No, rounded())
+}
+
+/// The corner radius of the pane and folder tree plates on Windows 11 (rounded()): the address and filter pills'
+/// own, as Explorer's and Settings' cards.
+pub(crate) fn card_radius(dpi: i32) -> i32 {
+    4 * dpi / 96
 }
 
 // pane_geo with the text growth, the tab strip and the focused field given rather than read: the bar and its pills
@@ -477,7 +483,9 @@ pub(crate) fn pane_geo(w: i32, h: i32, dpi: i32) -> PaneGeo {
 // A narrow bar folds the way a browser toolbar or VS Code's command bar does, so nothing overlaps or thins to a thread:
 // the filter to its icon, then forward, ⇄, ★, back go (their keys still work), then the address. What stays keeps
 // its shape; what goes is zero wide in its place (menus still open from there). From s(272) on, nothing folds.
-pub(crate) fn pane_geo_at(w: i32, h: i32, dpi: i32, grow: i32, tabs: bool, wide: Wide) -> PaneGeo {
+// `round`: the plate's corners are rounded (rounded()), so the list keeps card_radius off the bottom edge and its
+// square corners stay inside the plate's curve, clear of its ring.
+pub(crate) fn pane_geo_at(w: i32, h: i32, dpi: i32, grow: i32, tabs: bool, wide: Wide, round: bool) -> PaneGeo {
     let s = |v: i32| v * dpi / 96;
     let (bar, bh, b, pad, gap) = (s(30) + grow, s(22) + grow, s(24), s(4), s(2));
     let strip = tab_strip_h_at(dpi, grow, tabs);
@@ -533,8 +541,8 @@ pub(crate) fn pane_geo_at(w: i32, h: i32, dpi: i32, grow: i32, tabs: bool, wide:
         filt,
         fav,
         tabs: RECT { left: s(2), top: bar, right: w - s(2), bottom: bar + strip },
-        // 2px in, so the active ring stays visible around the list
-        view: RECT { left: s(2), top: bar + strip, right: w - s(2), bottom: (h - s(2)).max(bar + strip) },
+        // 2px in, so the active ring stays visible around the list (rounded: the corner radius off the bottom)
+        view: RECT { left: s(2), top: bar + strip, right: w - s(2), bottom: (h - if round { card_radius(dpi) } else { s(2) }).max(bar + strip) },
     }
 }
 
@@ -619,12 +627,14 @@ pub(crate) fn filter_icon_rect(filt: RECT, s24: i32) -> Option<RECT> {
     (r.right > r.left).then_some(r)
 }
 
-// Colour label strip along the pane's top edge: inside the border, above the buttons and fields.
-pub(crate) fn tint_band(w: i32, dpi: i32, active: bool) -> RECT {
+// Colour label strip along the pane's top edge: inside the border, above the buttons and fields. On a rounded
+// plate (`round`) it keeps off the top corners, starting and ending where their curve does.
+pub(crate) fn tint_band(w: i32, dpi: i32, active: bool, round: bool) -> RECT {
     let s = |v: i32| v * dpi / 96;
     let inset = if active { s(2) } else { 1 };
+    let side = if round { card_radius(dpi).max(inset) } else { inset };
     let top = pane_geo(w, s(100), dpi).num.top;
-    RECT { left: inset, top: inset, right: w - inset, bottom: inset + s(3).min(top - inset) }
+    RECT { left: side, top: inset, right: w - side, bottom: inset + s(3).min(top - inset) }
 }
 
 // A pane's colour label in this theme: one of the selection colour presets (the light ones under high
@@ -791,7 +801,7 @@ mod tests {
             assert_eq!(tab_strip_h_at(dpi, 0, true), 26 * dpi / 96);
             assert_eq!(tab_strip_h_at(dpi, 8, false), 0); // tabs off: no strip, grown or not
         }
-        let pg = pane_geo_at(800, 400, 96, 0, true, Wide::No);
+        let pg = pane_geo_at(800, 400, 96, 0, true, Wide::No, false);
         assert_eq!(pg.addr.top, 4);
         assert_eq!(pg.addr.bottom, 26);
         assert_eq!(pg.num, r(4, 4, 22, 26));
@@ -799,8 +809,8 @@ mod tests {
         assert_eq!(pg.fav, r(772, 4, 796, 26));
         assert_eq!(pg.tabs, r(2, 30, 798, 56));
         assert_eq!(pg.view, r(2, 56, 798, 398));
-        assert_eq!(pane_geo_at(800, 400, 96, 0, false, Wide::No).view, r(2, 30, 798, 398));
-        let p0 = pane_geo_at(1000, 500, 144, 0, true, Wide::No);
+        assert_eq!(pane_geo_at(800, 400, 96, 0, false, Wide::No, false).view, r(2, 30, 798, 398));
+        let p0 = pane_geo_at(1000, 500, 144, 0, true, Wide::No, false);
         assert_eq!((p0.addr.top, p0.addr.bottom, p0.tabs.top, p0.tabs.bottom, p0.view.top), (6, 39, 45, 84, 84));
 
         // Text size 100 .. 225 % at common DPIs: everything still holds its text
@@ -813,13 +823,13 @@ mod tests {
                 let (top, btn_h, status_h) = bars_h(dpi, grow);
                 assert!(btn_h >= tm && 5 * dpi / 96 + btn_h <= top, "toolbar {ctx}");
                 assert!(status_h >= tm, "status {ctx}");
-                let pg = pane_geo_at(800, 400, dpi, grow, true, Wide::No);
+                let pg = pane_geo_at(800, 400, dpi, grow, true, Wide::No, false);
                 for p in [pg.addr, pg.filt] {
                     assert!(p.bottom - p.top >= tm + 2, "edit in pill {ctx}"); // layout_pane's edit is fh + 2 tall
                     assert!(p.top >= 0 && p.bottom <= pg.tabs.top, "pill in bar {ctx}");
                 }
                 // the fields keep their distance from the top, so the colour label band above them stays as it is
-                assert_eq!(pg.addr.top, pane_geo_at(800, 400, dpi, 0, true, Wide::No).addr.top, "{ctx}");
+                assert_eq!(pg.addr.top, pane_geo_at(800, 400, dpi, 0, true, Wide::No, false).addr.top, "{ctx}");
                 let (tabs, plus) = tab_rects(pg.tabs, &[40, 120, 300], dpi);
                 for t in tabs.iter().chain([&plus]) {
                     assert!(t.bottom - t.top >= tm && t.bottom <= pg.view.top, "tab {ctx}");
@@ -827,7 +837,7 @@ mod tests {
                 assert!(pg.view.bottom - pg.view.top > 0, "{ctx}");
                 // a squashed pane: the list never gets a negative height
                 for h in [0, 20, 60] {
-                    let v = pane_geo_at(300, h, dpi, grow, true, Wide::No).view;
+                    let v = pane_geo_at(300, h, dpi, grow, true, Wide::No, false).view;
                     assert!(v.bottom >= v.top, "list in a {h} px pane {ctx}");
                 }
             }
@@ -838,7 +848,7 @@ mod tests {
     #[test]
     fn narrow_bar_folds() {
         let r = |l, t, rr, b| RECT { left: l, top: t, right: rr, bottom: b };
-        let at = |w, dpi, wide| pane_geo_at(w, 300, dpi, 0, true, wide);
+        let at = |w, dpi, wide| pane_geo_at(w, 300, dpi, 0, true, wide, false);
         let p = at(800, 96, Wide::No);
         let row = |p: &PaneGeo| [p.num, p.btn[0], p.btn[1], p.btn[2], p.addr, p.btn[3], p.filt, p.fav];
         let (t, b) = (4, 26);
@@ -857,9 +867,9 @@ mod tests {
             for grow in [0, 6] {
                 let (mut seen, mut unfolded) = ([false; 8], false);
                 for w in 40..=900 {
-                    let no = pane_geo_at(w, 300, dpi, grow, true, Wide::No);
+                    let no = pane_geo_at(w, 300, dpi, grow, true, Wide::No, false);
                     for wide in [Wide::No, Wide::Addr, Wide::Filt] {
-                        let p = pane_geo_at(w, 300, dpi, grow, true, wide);
+                        let p = pane_geo_at(w, 300, dpi, grow, true, wide, false);
                         let ctx = format!("{w}@{dpi} grow {grow} {wide:?}");
                         // what shows is inside the plate, in order and apart; whole buttons, real pills
                         let shown: Vec<RECT> = row(&p).into_iter().filter(on).collect();
@@ -1191,5 +1201,35 @@ mod tests {
         }
         assert!(!drag_fits(Hit::Col(0), &[1.0], &[vec![1.0]])); // a held column boundary, then one column
         assert!(drag_fits(Hit::Side, &[], &[]));
+    }
+
+    // Windows 11's round plates (asked as an argument: no global switched in a test): the list keeps the corner
+    // radius off the bottom, its square corners inside the active ring's inner curve; only the foot moves, and the
+    // colour label keeps off the curved corners
+    #[test]
+    fn round_plate_keeps_list_inside_its_curve() {
+        for dpi in [96, 144, 192] {
+            let (s, k) = (|v: i32| v * dpi / 96, card_radius(dpi));
+            for (w, h, tabs) in [(800, 400, true), (300, 200, false), (500, 260, true)] {
+                let (sq, rd) = (pane_geo_at(w, h, dpi, 0, tabs, Wide::No, false), pane_geo_at(w, h, dpi, 0, tabs, Wide::No, true));
+                let ctx = format!("{w}x{h}@{dpi} tabs {tabs}");
+                assert_eq!(h - rd.view.bottom, k, "{ctx}");
+                assert_eq!(h - sq.view.bottom, s(2), "{ctx}");
+                assert_eq!(RECT { bottom: sq.view.bottom, ..rd.view }, sq.view, "{ctx}");
+                assert_eq!((rd.addr, rd.filt, rd.tabs, rd.num), (sq.addr, sq.filt, sq.tabs, sq.num), "{ctx}");
+                // the list's corner pixels: wholly within the 2 px active ring (inside its inner curve)
+                let t = s(2);
+                let inner = (t as f32, t as f32, (w - 2 * t) as f32, (h - 2 * t) as f32);
+                let v = rd.view;
+                for (x, y) in [(v.left, v.top), (v.right - 1, v.top), (v.left, v.bottom - 1), (v.right - 1, v.bottom - 1)] {
+                    assert_eq!(crate::draw::round_cover(x, y, inner, (k - t) as f32), 1.0, "({x}, {y}) {ctx}");
+                }
+            }
+            for active in [false, true] {
+                let (sq, rd) = (tint_band(400, dpi, active, false), tint_band(400, dpi, active, true));
+                assert_eq!((rd.left, rd.right), (k, 400 - k), "{dpi} {active}");
+                assert_eq!((rd.top, rd.bottom), (sq.top, sq.bottom), "{dpi} {active}");
+            }
+        }
     }
 }

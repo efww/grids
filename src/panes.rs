@@ -457,7 +457,7 @@ unsafe fn pane_geo_wide(h: HWND, dpi: i32, wide: Option<Wide>) -> PaneGeo {
             Wide::No
         }
     });
-    pane_geo_at(rc.right, rc.bottom, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), wide)
+    pane_geo_at(rc.right, rc.bottom, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), wide, rounded())
 }
 
 // Posted to a pane: its address edit, clicked while it showed typed text, took the focus; spread it now that the
@@ -548,7 +548,9 @@ pub(crate) unsafe fn relayout() {
         let s = |v: i32| v * a.dpi / 96;
         let btn_h = bars_h(a.dpi, text_grow_now()).1; // toolbar buttons grow with the Text size, as the toolbar does
         let sr = side_rect(&g);
-        let tree = RECT { left: sr.left + s(2), top: sr.top + s(4), right: sr.right - s(2), bottom: sr.bottom - s(2) };
+        // a rounded plate (Windows 11): the tree's square corners stay inside its curve, as a pane's list does
+        let foot = if rounded() { card_radius(a.dpi) } else { s(2) };
+        let tree = RECT { left: sr.left + s(2), top: sr.top + s(4), right: sr.right - s(2), bottom: sr.bottom - foot };
         let mut moves = if g.tree { vec![(a.tree_hwnd, tree)] } else { Vec::new() };
         let mut shown = vec![(a.tree_hwnd, g.tree)];
         let mut x = g.pad;
@@ -731,6 +733,23 @@ pub(crate) fn ring_hole(w: i32, h: i32, t: i32) -> Option<RECT> {
     (t > 0 && w > 2 * t && h > 2 * t).then_some(RECT { left: t, top: t, right: w - t, bottom: h - t })
 }
 
+// A ring window's shape: its w × h rect less `hole`. On Windows 11 (rounded()) the outside follows the pane plates'
+// curve (card_radius) and the hole what is left of it inside the ring (square once the ring is as thick). Round
+// regions leave out their right and bottom pixel and take diameters, hence the + 1 and the 2 ×.
+unsafe fn ring_rgn(w: i32, h: i32, hole: RECT, dpi: i32) -> HRGN {
+    let k = if rounded() { card_radius(dpi) } else { 0 };
+    let ki = (k - hole.left).max(0);
+    let rgn = if k > 0 { CreateRoundRectRgn(0, 0, w + 1, h + 1, 2 * k, 2 * k) } else { CreateRectRgn(0, 0, w, h) };
+    let inner = if ki > 0 {
+        CreateRoundRectRgn(hole.left, hole.top, hole.right + 1, hole.bottom + 1, 2 * ki, 2 * ki)
+    } else {
+        CreateRectRgn(hole.left, hole.top, hole.right, hole.bottom)
+    };
+    CombineRgn(Some(rgn), Some(rgn), Some(inner), RGN_DIFF);
+    _ = DeleteObject(inner.into());
+    rgn
+}
+
 // Called after set_active / focus_view (which may unzoom and lay out again), so the pane's rect is its final one.
 pub(crate) unsafe fn flash_pane(i: usize) {
     let (w, main, pane, dpi) = app(|a| (a.flash, a.main, a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.hwnd), a.dpi));
@@ -745,11 +764,7 @@ pub(crate) unsafe fn flash_pane(i: usize) {
     let (cw, ch) = (r.right - r.left, r.bottom - r.top);
     let Some(hole) = ring_hole(cw, ch, 4 * dpi / 96) else { return };
     // inside the pane's own rect: never over a neighbour or past the window's edge
-    let rgn = CreateRectRgn(0, 0, cw, ch);
-    let inner = CreateRectRgn(hole.left, hole.top, hole.right, hole.bottom);
-    CombineRgn(Some(rgn), Some(rgn), Some(inner), RGN_DIFF);
-    _ = DeleteObject(inner.into());
-    SetWindowRgn(w, Some(rgn), false); // the system owns the region from here
+    SetWindowRgn(w, Some(ring_rgn(cw, ch, hole, dpi)), false); // the system owns the region from here
     let animate = load_animate();
     // Placed and painted while still see-through (alpha 0 when hidden: flash_off, or never set at first), and only
     // then made opaque: there is no background brush, so shown first it would be a black ring, or the old colour
@@ -861,18 +876,14 @@ pub(crate) fn pane_fx_now(h: HWND) -> Option<RECT> {
     Some(pane_fx_rect(from, to, t0.elapsed().as_millis() as f64 / FX_MOVE_MS as f64))
 }
 
-// Ring window w shaped to a `t`-thick ring round r and painted; hidden when r is too small to ring.
-unsafe fn fx_place(w: HWND, r: RECT, t: i32) -> bool {
+// Ring window w shaped to a 3 px (at 96 DPI) ring round r and painted; hidden when r is too small to ring.
+unsafe fn fx_place(w: HWND, r: RECT, dpi: i32) -> bool {
     let (cw, ch) = (r.right - r.left, r.bottom - r.top);
-    let Some(hole) = ring_hole(cw, ch, t) else {
+    let Some(hole) = ring_hole(cw, ch, 3 * dpi / 96) else {
         _ = ShowWindow(w, SW_HIDE);
         return false;
     };
-    let rgn = CreateRectRgn(0, 0, cw, ch);
-    let inner = CreateRectRgn(hole.left, hole.top, hole.right, hole.bottom);
-    CombineRgn(Some(rgn), Some(rgn), Some(inner), RGN_DIFF);
-    _ = DeleteObject(inner.into());
-    SetWindowRgn(w, Some(rgn), false); // the system owns the region from here
+    SetWindowRgn(w, Some(ring_rgn(cw, ch, hole, dpi)), false); // the system owns the region from here
     _ = SetWindowPos(w, None, r.left, r.top, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     _ = InvalidateRect(Some(w), None, false); // in the selection colour of now (flash_proc paints it)
     _ = UpdateWindow(w);
@@ -900,7 +911,7 @@ pub(crate) unsafe fn pane_fx_start(rings: [Option<(HWND, RECT, RECT)>; 2]) {
     // no background brush, so a black or old-colour frame would show first otherwise
     for (w, r) in fx.into_iter().zip(rings) {
         if let Some((_, from, _)) = r {
-            if fx_place(w, from, 3 * dpi / 96) {
+            if fx_place(w, from, dpi) {
                 _ = SetLayeredWindowAttributes(w, COLORREF(0), FX_ALPHA, LWA_ALPHA);
             }
         }
@@ -940,7 +951,7 @@ pub(crate) unsafe fn pane_fx_tick() {
         let at = pane_fx_rect(from, to, ms as f64 / FX_MOVE_MS as f64);
         let mut now = RECT::default();
         // landed: only the fade from here
-        if (GetWindowRect(w, &mut now).is_ok() && now == at && IsWindowVisible(w).as_bool()) || fx_place(w, at, 3 * dpi / 96) {
+        if (GetWindowRect(w, &mut now).is_ok() && now == at && IsWindowVisible(w).as_bool()) || fx_place(w, at, dpi) {
             _ = SetLayeredWindowAttributes(w, COLORREF(0), alpha, LWA_ALPHA);
         }
     }
@@ -1398,6 +1409,7 @@ pub(crate) fn shown_dark(saved: bool) -> bool {
 // High contrast switching on or off, or another contrast theme, recolours too; turning it off brings the
 // saved theme back (and Windows light/dark, when followed).
 pub(crate) unsafe fn theme_sync() {
+    let was_round = rounded();
     let hc = refresh_hc();
     let sys_accent = refresh_sys_accent(); // Windows' accent colour, followed or not (picked from the menu later)
     let (follow, cur, main, accent_sys) = app(|a| (a.s.follow, a.s.dark, a.main, a.s.accent_sys));
@@ -1414,6 +1426,15 @@ pub(crate) unsafe fn theme_sync() {
         retheme(); // the accent with it
     } else if sys_accent && accent_sys && !HC_ON.load(Ordering::Relaxed) {
         repaint_accent();
+    }
+    // high contrast on or off squared or rounded the plates: the lists and the tree move to their new foot (as
+    // apply_font does: a pane whose size stayed gets no WM_SIZE)
+    if rounded() != was_round {
+        relayout();
+        for p in app(|a| a.panes.iter().flatten().map(|p| p.hwnd).collect::<Vec<_>>()) {
+            layout_pane(p);
+        }
+        redraw_all();
     }
 }
 

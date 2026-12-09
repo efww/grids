@@ -131,6 +131,12 @@ pub(crate) unsafe fn round_fill(dc: HDC, r: RECT, radius: i32, rgb: u32, under: 
 /// frame() with corners rounded by `radius` where round_fill rounds: only the ring is drawn, its corner pixels
 /// mixed with `outside` (what lies round it) and `inside` (what lies within it). Elsewhere frame() itself.
 pub(crate) unsafe fn round_ring(dc: HDC, r: RECT, width: i32, radius: i32, ring: u32, outside: u32, inside: u32) {
+    round_ring2(dc, r, width, radius, ring, outside, (inside, inside));
+}
+
+/// round_ring with one colour within its top corners and another within its bottom ones (a pane plate: its
+/// header above, its card below).
+pub(crate) unsafe fn round_ring2(dc: HDC, r: RECT, width: i32, radius: i32, ring: u32, outside: u32, (top, bottom): (u32, u32)) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     if w <= 0 || h <= 0 {
         return;
@@ -150,6 +156,7 @@ pub(crate) unsafe fn round_ring(dc: HDC, r: RECT, width: i32, radius: i32, ring:
         fill(dc, side, ring);
     }
     for (x, y, on, within) in px {
+        let inside = if y < k { top } else { bottom };
         _ = SetPixelV(dc, r.left + x, r.top + y, cref(mix([(outside, 1.0 - on - within), (ring, on), (inside, within)])));
     }
 }

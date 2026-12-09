@@ -15,9 +15,10 @@ pub(crate) unsafe fn paint_main(h: HWND) {
     buffered(h, |dc, rc| {
         fill(dc, rc, pal().bg);
         if g.tree {
-            let side = side_rect(&g);
-            fill(dc, side, pal().card);
-            frame(dc, side, 1, pal().line);
+            // a card with round corners on Windows 11 (rounded), as the panes; square elsewhere
+            let (side, k) = (side_rect(&g), card_radius(dpi));
+            round_fill(dc, side, k, pal().card, pal().bg);
+            round_ring(dc, side, 1, k, pal().line, pal().bg, pal().card);
         }
         if let Some((r, c)) = hot {
             fill(dc, r, c); // where to grab; dragging swaps it for the guide bar in the same colour
@@ -937,18 +938,43 @@ pub(crate) unsafe fn paint_pane(h: HWND) {
     buffered(h, |dc, rc| {
         let s = |v: i32| v * dpi / 96;
         let pg = pane_geo_of(h, dpi);
-        fill(dc, rc, pal().card);
-        // active: header bar in the selection colour, same colour as the border
-        fill(dc, RECT { bottom: pg.view.top, ..rc }, head);
-        if active {
-            frame(dc, rc, s(2), focus_c);
+        let round = rounded();
+        if round {
+            // Windows 11: a card with round corners on the ground, as Explorer's and Settings' (its corners the
+            // ground's colour first: the ring leaves what lies outside its curve as it is)
+            let k = card_radius(dpi);
+            fill(dc, rc, pal().bg);
+            round_fill(dc, rc, k, pal().card, pal().bg);
+            if head != pal().card {
+                // the header takes the top corners; squared where it meets the tabs or the list (drawn round to
+                // view.top + k, the bottom corners of that go under the card again)
+                let foot = pg.view.top + k;
+                if foot + k <= rc.bottom {
+                    round_fill(dc, RECT { bottom: foot, ..rc }, k, head, pal().bg);
+                    fill(dc, RECT { top: pg.view.top, bottom: foot, ..rc }, pal().card);
+                } else {
+                    round_fill(dc, RECT { bottom: pg.view.top, ..rc }, k, head, pal().bg); // a squashed pane
+                }
+            }
+            let (w, c) = if active { (s(2), focus_c) } else { (1, pal().line) };
+            round_ring2(dc, rc, w, k, c, pal().bg, (head, pal().card));
+            if !active {
+                fill(dc, RECT { left: pg.view.left, top: pg.view.top - 1, right: pg.view.right, bottom: pg.view.top }, pal().line);
+            }
         } else {
-            frame(dc, rc, 1, pal().line);
-            fill(dc, RECT { left: pg.view.left, top: pg.view.top - 1, right: pg.view.right, bottom: pg.view.top }, pal().line);
+            fill(dc, rc, pal().card);
+            // active: header bar in the selection colour, same colour as the border
+            fill(dc, RECT { bottom: pg.view.top, ..rc }, head);
+            if active {
+                frame(dc, rc, s(2), focus_c);
+            } else {
+                frame(dc, rc, 1, pal().line);
+                fill(dc, RECT { left: pg.view.left, top: pg.view.top - 1, right: pg.view.right, bottom: pg.view.top }, pal().line);
+            }
         }
         // colour label: a strip above the buttons, and the number on a chip of that colour
         if let Some(t) = tint {
-            fill(dc, tint_band(rc.right, dpi, active), t);
+            fill(dc, tint_band(rc.right, dpi, active, round), t);
         }
         if let Some(i) = i.filter(|_| pg.num.right > pg.num.left) {
             let ink = match tint {

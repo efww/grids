@@ -2231,7 +2231,7 @@ mod tests {
         for dpi in [96, 120, 144, 192] {
             for w in [120, 400] {
                 for active in [false, true] {
-                    let (b, top) = (tint_band(w, dpi, active), pane_geo(w, 300, dpi).num.top);
+                    let (b, top) = (tint_band(w, dpi, active, false), pane_geo(w, 300, dpi).num.top);
                     let border = if active { 2 * dpi / 96 } else { 1 };
                     assert!(b.top >= border && b.bottom <= top && b.bottom - b.top >= 2, "{dpi} {w} {active}");
                 }
