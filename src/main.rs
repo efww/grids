@@ -476,6 +476,7 @@ fn main() -> Result<()> {
         refresh_drives(); // laid out by the relayout below
         refresh_clouds(); // after them, before the bin
         refresh_wsl(); // WSL distributions: the registry only, nothing woken
+        refresh_net(); // network locations: their shortcuts only, no share looked at
         find_devices(); // phones / cameras: a worker looks, the buttons come with its answer
         cache_folder_icon(); // tabs of folders not opened yet this run
         cache_pc_icon(); // This PC in the Ctrl+G and recent folder menus
@@ -688,6 +689,7 @@ mod tests {
         main.extend((0..MAX_CLOUD).map(|k| ID_CLOUD as usize + k));
         main.extend((0..MAX_DEVICE).map(|k| ID_DEVICE as usize + k));
         main.extend((0..MAX_WSL).map(|k| ID_WSL as usize + k));
+        main.extend((0..MAX_NET).map(|k| ID_NET as usize + k));
         main.extend(VIEW_TOP.iter().chain(&VIEW_END).map(|v| v.0));
         main.push(ID_LANG);
         main.extend((0..LIGHT.accents.len()).map(|k| ID_ACCENT + k));
@@ -1204,6 +1206,45 @@ mod tests {
         assert_eq!(wsl_tags(["Ubuntu-20.04", "Ubuntu-22.04"]), ["1", "2"]);
         assert_eq!(wsl_tags(["Ubuntu", "ubuntu2"]), ["U", "2"]);
         assert_eq!(wsl_mark(r"\\wsl$\Ubuntu", []), None);
+    }
+
+    // Network location buttons: shares only (or a folder in one), not WSL's nor one a drive letter already stands for,
+    // one per path (any case, trailing '\' ignored), by name, at most 4; underlined only inside that very share.
+    #[test]
+    fn net_buttons() {
+        let reg = |name: &str, path: &str| NetReg { name: name.into(), path: path.into() };
+        let got = net_list(
+            vec![
+                reg("photos (nas)", r"\\nas\photos\"),
+                reg("Backup", r"\\SERVER\backup"),
+                reg("again", r"\\server\Backup\"),                // the same share, another case: once, the first by name
+                reg("", r"\\nas\music\2024"),                     // a folder in a share, no name: its own
+                reg("site", ""),                                  // FTP / web: no path
+                reg("local", r"C:\Users"),                        // not a share
+                reg("host", r"\\nas"),                            // a server alone
+                reg("ubuntu", r"\\wsl$\Ubuntu"),                  // WSL: its own button
+                reg("ubuntu2", r"\\WSL.LOCALHOST\Ubuntu\home"),   // the same
+                reg("dev", r"\\?\C:\x"),                          // a device path
+                reg("mapped", r"\\nas\Docs\work"),                // inside a share mapped to a letter
+            ],
+            &[r"\\NAS\docs\".to_string(), r"D:\not-a-share".to_string()],
+        );
+        let names: Vec<&str> = got.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["2024", "again", "photos (nas)"]);
+        assert_eq!(got[1].path, r"\\server\Backup");
+        assert_eq!(got[2].path, r"\\nas\photos");
+        let many: Vec<NetReg> = (0..9).rev().map(|k| reg(&format!("s{k}"), &format!(r"\\nas\s{k}"))).collect();
+        let got = net_list(many, &[]);
+        assert_eq!(got.len(), MAX_NET);
+        assert_eq!(got[0].name, "s0");
+        assert!(net_list(Vec::new(), &[]).is_empty());
+        // the underline: inside that share only, by whole names
+        let roots = [r"\\nas\share", r"\\nas\share\deep"];
+        assert_eq!(cloud_mark(r"\\NAS\Share\a", roots), Some(0));
+        assert_eq!(cloud_mark(r"\\nas\share\deep\x", roots), Some(1));
+        assert_eq!(cloud_mark(r"\\nas\share2", roots), None);
+        assert_eq!(cloud_mark(r"\\nas", roots), None);
+        assert!(net_tip("photos", r"\\nas\photos").starts_with(r"photos — \\nas\photos · open in the active pane"));
     }
 
     // Every drive check on one path, side by side, all built on drive_letter: what may follow "X:" is each one's

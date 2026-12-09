@@ -116,6 +116,20 @@ pub(crate) struct Wsl {
     pub(crate) h: HWND,
 }
 
+// A network location Explorer's "Add a network location" left under NetHood (window_ui.rs net_regs): its name, the
+// share path its shortcut saves. Only the shortcut is read: the share itself is never looked at for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct NetReg {
+    pub(crate) name: String,
+    pub(crate) path: String,
+}
+
+// A network location button on the top toolbar: what it was made for, the button.
+pub(crate) struct Net {
+    pub(crate) reg: NetReg,
+    pub(crate) h: HWND,
+}
+
 pub(crate) struct App {
     pub(crate) s: Session,
     pub(crate) main: HWND,
@@ -235,6 +249,7 @@ pub(crate) struct App {
     pub(crate) cloud_mark: HWND,             // the cloud (or device) button of the active pane's folder (underlined, not its drive)
     pub(crate) devices: Vec<Device>,         // phone / camera buttons between the drives and the clouds, by name (devices_found)
     pub(crate) wsls: Vec<Wsl>,               // WSL distribution buttons between the devices and the clouds, default first (refresh_wsl)
+    pub(crate) nets: Vec<Net>,               // network location buttons between the WSL ones and the clouds, by name (refresh_net)
     pub(crate) hot_on: bool,                 // Win+Alt+E actually registered (s.hotkey is only the wish)
     pub(crate) tray_on: bool,                // the notification area icon is really there (s.tray is only the wish)
     pub(crate) focus_keep: HWND,             // focus when Grids last went to the back; coming back puts it there again
@@ -372,6 +387,7 @@ thread_local! {
         cloud_mark: HWND::default(),
         devices: Vec::new(),
         wsls: Vec::new(),
+        nets: Vec::new(),
         hot_on: false,
         tray_on: false,
         focus_keep: HWND::default(),

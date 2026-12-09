@@ -205,6 +205,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 refresh_drives(); // one that came or went mid-resize
                 refresh_clouds();
                 refresh_wsl();
+                refresh_net();
                 devices_found(); // a phone found mid-resize
                 relayout();
                 redraw_all();
@@ -349,8 +350,9 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // mid-drag or mid-resize, end_drag / WM_EXITSIZEMOVE pick it up instead
             WM_DRIVES => {
                 bin_count(); // also when Grids comes to the front (WM_ACTIVATEAPP posts this)
-                // all looked at: a cloud folder or WSL distribution can come or go with the drive letters unchanged
-                if !app(|a| a.drag.is_some() || a.sizing) && refresh_drives() | refresh_clouds() | refresh_wsl() {
+                // all looked at: a cloud folder, WSL distribution or network location can come or go with the drive
+                // letters unchanged (the drives first: a share mapped to a letter keeps only that button)
+                if !app(|a| a.drag.is_some() || a.sizing) && refresh_drives() | refresh_clouds() | refresh_wsl() | refresh_net() {
                     relayout();
                     redraw_all();
                 }
@@ -499,6 +501,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 id if (ID_CLOUD as usize..ID_CLOUD as usize + MAX_CLOUD).contains(&id) => open_cloud(id - ID_CLOUD as usize),
                 id if (ID_DEVICE as usize..ID_DEVICE as usize + MAX_DEVICE).contains(&id) => open_device(id - ID_DEVICE as usize),
                 id if (ID_WSL as usize..ID_WSL as usize + MAX_WSL).contains(&id) => wake_wsl(id - ID_WSL as usize, None),
+                id if (ID_NET as usize..ID_NET as usize + MAX_NET).contains(&id) => wake_net(id - ID_NET as usize, None),
                 // on / off switches: each says on the status line what it is now and how to undo it (toggle_said)
                 ID_TREE => toggle_said(ID_TREE, false, || toggle_tree()),
                 ID_TREE_QUICK => toggle_said(ID_TREE_QUICK, false, || toggle_tree_quick()),
@@ -604,7 +607,8 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 // name and path copied now: the button may go (WM_DEVICES) while its menu is up
                 let device = app(|a| a.devices.iter().find(|d| d.h.0 as usize == wp.0).map(|d| (device_label(&d.reg.name), d.reg.parse.clone(), d.h)));
                 let wsl = app(|a| a.wsls.iter().position(|w| w.h.0 as usize == wp.0).map(|k| (k, a.wsls[k].h)));
-                let Some(b) = bin.or(drive.map(|d| d.1)).or(cloud.map(|c| c.1)).or(device.as_ref().map(|d| d.2)).or(wsl.map(|w| w.1)) else {
+                let net = app(|a| a.nets.iter().position(|n| n.h.0 as usize == wp.0).map(|k| (k, a.nets[k].h)));
+                let Some(b) = bin.or(drive.map(|d| d.1)).or(cloud.map(|c| c.1)).or(device.as_ref().map(|d| d.2)).or(wsl.map(|w| w.1)).or(net.map(|n| n.1)) else {
                     return DefWindowProcW(h, msg, wp, lp);
                 };
                 // where now: the button may be gone (WM_DRIVES) by the time the menu closes
@@ -616,12 +620,13 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                     (x, y) => POINT { x, y },
                 };
-                match (drive, cloud, device, wsl) {
-                    (Some((c, _)), _, _, _) => drive_menu(c, at),
-                    (None, Some((k, _)), _, _) => cloud_menu(k, at),
-                    (None, None, Some((name, parse, _)), _) => device_menu(name, parse, at),
-                    (None, None, None, Some((k, _))) => wake_wsl(k, Some(at)), // its menu once the distribution answers
-                    (None, None, None, None) => bin_menu(at),
+                match (drive, cloud, device, wsl, net) {
+                    (Some((c, _)), ..) => drive_menu(c, at),
+                    (None, Some((k, _)), ..) => cloud_menu(k, at),
+                    (None, None, Some((name, parse, _)), ..) => device_menu(name, parse, at),
+                    (None, None, None, Some((k, _)), _) => wake_wsl(k, Some(at)), // its menu once the distribution answers
+                    (None, None, None, None, Some((k, _))) => wake_net(k, Some(at)), // its menu once the share answers
+                    (None, None, None, None, None) => bin_menu(at),
                 }
             }
             WM_COPYDATA => {
@@ -2338,12 +2343,14 @@ pub(crate) unsafe fn refresh_wsl() -> bool {
     true
 }
 
-// A click (or right-click) waiting for its distribution to answer: where the user was, what to do then.
+// A click (or right-click) waiting for its distribution (or network share) to answer: where the user was, what to
+// do then.
 struct WslWake {
     gen: usize,
     pane: usize,
     from: String, // that pane's folder: moved on meanwhile, the click is stale
     name: String,
+    path: String, // the folder opened (or whose menu comes) once it answers
     note: String,
     menu: Option<POINT>, // the folder menu there instead of opening it
 }
@@ -2358,13 +2365,25 @@ thread_local! {
 // starts it when stopped, and WM_WSL_UP carries on here; the window never waits. Still starting after 300 ms, the
 // status line says so.
 pub(crate) unsafe fn wake_wsl(k: usize, menu: Option<POINT>) {
-    let Some((main, name, pane, from)) = app(|a| a.wsls.get(k).map(|w| (a.main, w.reg.name.clone(), a.s.active, a.s.paths[a.s.active].clone()))) else {
-        return;
-    };
-    let path = wsl_path(&name);
+    if let Some(name) = app(|a| a.wsls.get(k).map(|w| w.reg.name.clone())) {
+        let (path, note) = (wsl_path(&name), wsl_starting(&name));
+        wake_place(name, path, note, menu);
+    }
+}
+
+// The same for a network location: a NAS that sleeps or is off takes seconds (or fails) before it answers.
+pub(crate) unsafe fn wake_net(k: usize, menu: Option<POINT>) {
+    if let Some((name, path)) = app(|a| a.nets.get(k).map(|n| (n.reg.name.clone(), n.reg.path.clone()))) {
+        let note = net_connecting(&name);
+        wake_place(name, path, note, menu);
+    }
+}
+
+// A worker looks at `path` off the window's thread; WM_WSL_UP carries on in wsl_up, the note shows after 300 ms.
+unsafe fn wake_place(name: String, path: String, note: String, menu: Option<POINT>) {
+    let (main, pane, from) = app(|a| (a.main, a.s.active, a.s.paths[a.s.active].clone()));
     let gen = WSL_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let note = wsl_starting(&name);
-    WSL_WAKE.with(|w| *w.borrow_mut() = Some(WslWake { gen, pane, from, name, note, menu }));
+    WSL_WAKE.with(|w| *w.borrow_mut() = Some(WslWake { gen, pane, from, name, path: path.clone(), note, menu }));
     SetTimer(Some(main), TIMER_WSL, 300, None);
     let to = main.0 as usize;
     let looked = std::thread::Builder::new().spawn(move || {
@@ -2414,12 +2433,151 @@ pub(crate) unsafe fn wsl_up(gen: usize, ok: bool) {
     if !enabled || menu || busy || (w.menu.is_some() && GetForegroundWindow() != main) {
         return;
     }
-    let path = wsl_path(&w.name);
+    let path = &w.path;
     match w.menu {
-        // no Delete / Cut: a slip would bin the whole Linux file system's root
-        Some(at) => shell_menu(&path, at, &["delete", "cut"], || open_cloud_at(&w.name, &path)),
-        None => open_cloud_at(&w.name, &path),
+        // no Delete / Cut: a slip would bin the whole Linux file system's root, or the whole share
+        Some(at) => shell_menu(path, at, &["delete", "cut"], || open_cloud_at(&w.name, path)),
+        None => open_cloud_at(&w.name, path),
     }
+}
+
+// ---------- network location buttons (top toolbar) ----------
+// A NAS or server share added with Explorer's "Add a network location" (no drive letter) shows in This PC under
+// "Network locations"; Directory Opus' and XYplorer's drive bars list such places too. Here a square icon button
+// between the WSL distributions and the cloud folders. Only the shortcuts under NetHood are read (their saved target,
+// never Resolve), so a NAS that is off is no wait; the share itself is looked at only on a click, off the window's
+// thread (wake_net). A share that already has a drive letter keeps just its drive button.
+
+const NET_LOOK: usize = 32; // NetHood entries read at most
+
+// The buttons to show: shares (\\server\share, or a folder in one), not a WSL distribution's (it has its own button)
+// nor one inside a share mapped to a drive letter (`mapped`, its RemotePath), one per path (any case, no trailing
+// '\'), by name, at most MAX_NET.
+pub(crate) fn net_list(raw: Vec<NetReg>, mapped: &[String]) -> Vec<NetReg> {
+    let mapped: Vec<String> = mapped.iter().map(|m| m.trim().trim_end_matches('\\').to_string()).filter(|m| m.starts_with(r"\\")).collect();
+    let mut v: Vec<NetReg> = raw
+        .into_iter()
+        .filter_map(|mut n| {
+            let p = n.path.trim().trim_end_matches('\\').to_string();
+            let mut parts = p.strip_prefix(r"\\")?.split('\\');
+            let (host, share) = (parts.next()?, parts.next()?);
+            let bad = host.is_empty() || share.is_empty() || matches!(host, "?" | ".") || ["wsl$", "wsl.localhost"].iter().any(|w| host.eq_ignore_ascii_case(w));
+            if bad || cloud_mark(&p, mapped.iter().map(String::as_str)).is_some() {
+                return None;
+            }
+            n.name = n.name.trim().to_string();
+            if n.name.is_empty() {
+                n.name = p.rsplit('\\').next().unwrap_or(&p).to_string();
+            }
+            n.path = p;
+            Some(n)
+        })
+        .collect();
+    v.sort_by_cached_key(|n| (n.name.to_lowercase(), n.path.to_lowercase()));
+    let mut seen: Vec<String> = Vec::new();
+    v.retain(|n| {
+        let k = n.path.to_lowercase();
+        let new = !seen.contains(&k);
+        seen.push(k);
+        new
+    });
+    v.truncate(MAX_NET);
+    v
+}
+
+pub(crate) fn net_tip(name: &str, path: &str) -> String {
+    format!("{name} — {path} · {}", tr("open in the active pane · Right-click: folder menu", "지금 패널에서 열기 · 오른쪽 클릭: 폴더 메뉴"))
+}
+
+fn net_connecting(name: &str) -> String {
+    if KO.load(Ordering::Relaxed) {
+        format!("{name} 연결 중…")
+    } else {
+        format!("Connecting to {name}…")
+    }
+}
+
+thread_local! {
+    // NetHood as last read: each entry's (name, shortcut's modified time), and what was read from them
+    static NET_SEEN: RefCell<(Vec<(String, u64)>, Vec<NetReg>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+// A shortcut's saved target, never resolved (nothing is looked up on the network); None without a path (FTP, web).
+unsafe fn link_path(p: &std::path::Path) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(p.as_os_str()), STGM_READ).ok()?;
+    let (mut buf, mut fd) = ([0u16; 1024], WIN32_FIND_DATAW::default());
+    link.GetPath(&mut buf, &mut fd, 0).ok()?;
+    let s = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]);
+    (!s.trim().is_empty()).then_some(s)
+}
+
+// The network locations under NetHood: a folder holding target.lnk (what the wizard makes) by the folder's name, or
+// a shortcut put there by its own name. Shortcuts are read again only when an entry's name or time changed.
+unsafe fn net_regs() -> Vec<NetReg> {
+    // DONT_VERIFY, as Ctrl+G: the folder is not probed
+    let dir = SHGetKnownFolderPath(&FOLDERID_NetHood, KF_FLAG_DONT_VERIFY, None).ok().and_then(|p| {
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    });
+    let Some(rd) = dir.and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
+    let mut links: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    for e in rd.flatten().take(NET_LOOK) {
+        let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+        let (link, name) = if e.file_type().is_ok_and(|t| t.is_dir()) {
+            (path.join("target.lnk"), name)
+        } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            let stem = path.file_stem().map_or(name, |s| s.to_string_lossy().into_owned());
+            (path, stem)
+        } else {
+            continue; // desktop.ini and the like
+        };
+        let Some(t) = std::fs::metadata(&link).ok().and_then(|m| m.modified().ok()) else { continue };
+        links.push((name, link, t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)));
+    }
+    let stamps: Vec<(String, u64)> = links.iter().map(|(n, _, t)| (n.clone(), *t)).collect();
+    if let Some(same) = NET_SEEN.with(|s| (s.borrow().0 == stamps).then(|| s.borrow().1.clone())) {
+        return same;
+    }
+    let regs: Vec<NetReg> = links.iter().filter_map(|(name, link, _)| Some(NetReg { name: name.clone(), path: link_path(link)? })).collect();
+    NET_SEEN.with(|s| *s.borrow_mut() = (stamps, regs.clone()));
+    regs
+}
+
+// The shares the network drive letters stand for, from their HKCU\Network entries (registry only, no WNet call).
+unsafe fn mapped_shares() -> Vec<String> {
+    let letters: Vec<u8> = app(|a| a.drives.iter().filter(|d| d.1 == 4).map(|d| d.0).collect()); // DRIVE_REMOTE
+    letters.into_iter().filter_map(|c| cloud_text(&format!(r"Network\{}", c as char), Some("RemotePath"))).collect()
+}
+
+// Reads NetHood again and remakes the buttons when the list differs; true if it did (the caller lays them out).
+// No network locations: no buttons, the toolbar as it was.
+pub(crate) unsafe fn refresh_net() -> bool {
+    let list = net_list(net_regs(), &mapped_shares());
+    let Some((main, hover, gone)) = app(|a| {
+        let same = a.nets.len() == list.len() && a.nets.iter().zip(&list).all(|(n, r)| n.reg == *r);
+        (!same).then(|| (a.main, a.hover, std::mem::take(&mut a.nets)))
+    }) else {
+        return false;
+    };
+    for n in gone {
+        unmake_place_button(n.h, hover);
+    }
+    if !list.is_empty() {
+        cache_drive_icon(4); // the network drive's stock icon, as on a mapped drive's button
+    }
+    let mut made = Vec::new();
+    for (k, reg) in list.into_iter().enumerate() {
+        let name = HSTRING::from(reg.name.as_str()); // also the accessible name
+        let h = child(main, w!("BUTTON"), PCWSTR(name.as_ptr()), BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0), ID_NET + k as i32, HFONT::default());
+        add_tip(h, &net_tip(&reg.name, &reg.path));
+        made.push(Net { reg, h });
+    }
+    app(|a| a.nets = made);
+    mark_drive();
+    true
 }
 
 // ---------- phone / camera buttons (top toolbar) ----------
@@ -2618,6 +2776,7 @@ pub(crate) unsafe fn mark_drive() {
             .map(|k| a.clouds[k].h)
             .or_else(|| cloud_mark(p, a.devices.iter().map(|d| d.reg.parse.as_str())).map(|k| a.devices[k].h))
             .or_else(|| wsl_mark(p, a.wsls.iter().map(|w| w.reg.name.as_str())).map(|k| a.wsls[k].h))
+            .or_else(|| cloud_mark(p, a.nets.iter().map(|n| n.reg.path.as_str())).map(|k| a.nets[k].h))
             .unwrap_or_default();
         let m = if cm.0.is_null() { drive_of(p) } else { None };
         (a.drive_mark != m || a.cloud_mark != cm).then(|| {
@@ -2633,9 +2792,9 @@ pub(crate) unsafe fn mark_drive() {
     }
 }
 
-// The drive, device, WSL and cloud folder buttons: the ones an underline may move between.
+// The drive, device, WSL, network location and cloud folder buttons: the ones an underline may move between.
 pub(crate) fn place_buttons(a: &App) -> Vec<HWND> {
-    let wsl = a.wsls.iter().map(|w| w.h);
+    let wsl = a.wsls.iter().map(|w| w.h).chain(a.nets.iter().map(|n| n.h));
     a.drives.iter().map(|d| d.2).chain(a.devices.iter().map(|d| d.h)).chain(wsl).chain(a.clouds.iter().map(|c| c.h)).collect()
 }
 
@@ -2678,6 +2837,9 @@ pub(crate) unsafe fn set_language(ko: bool) {
         tip_text(h, &tip, TTM_UPDATETIPTEXTW);
     }
     for (tip, h) in app(|a| a.wsls.iter().map(|w| (wsl_tip(&w.reg.name), w.h)).collect::<Vec<_>>()) {
+        tip_text(h, &tip, TTM_UPDATETIPTEXTW);
+    }
+    for (tip, h) in app(|a| a.nets.iter().map(|n| (net_tip(&n.reg.name, &n.reg.path), n.h)).collect::<Vec<_>>()) {
         tip_text(h, &tip, TTM_UPDATETIPTEXTW);
     }
     // a device without a name of its own is called that in the new language, on screen readers too

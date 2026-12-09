@@ -29,6 +29,8 @@ pub(crate) const ID_DEVICE: i32 = 1550; // + 0..MAX_DEVICE: plugged-in phones / 
 pub(crate) const MAX_DEVICE: usize = 4;
 pub(crate) const ID_WSL: i32 = 1560; // + 0..MAX_WSL: WSL Linux distributions (Ubuntu …), between the devices and the clouds
 pub(crate) const MAX_WSL: usize = 4;
+pub(crate) const ID_NET: i32 = 1570; // + 0..MAX_NET: network locations (\\nas\photos …), between the WSL distributions and the clouds
+pub(crate) const MAX_NET: usize = 4;
 pub(crate) const TIMER_DEVICES: usize = 1550; // on main: a device came or went, looked for once the notices settle
 pub(crate) const TIMER_DEVICES_AGAIN: usize = 1551; // on main: and once more a little later (Android's File transfer)
 pub(crate) const TIMER_BIN: usize = 1530; // on main: the Recycle Bin is counted again after a short pause
@@ -367,6 +369,7 @@ pub(crate) fn glyph(id: i32) -> &'static str {
         ID_CLOUD => "\u{E753}", // a cloud, only when neither its own nor the folder icon is there
         ID_DEVICE => "\u{E8EA}", // a phone, only when the device's own icon isn't there
         ID_WSL => "\u{E756}",    // a command prompt, only when Explorer's Linux icon isn't there
+        ID_NET => "\u{E8CE}",    // a network drive, only when the shell's own icon isn't there
         ID_TB_THEME if DARK_ON.load(Ordering::Relaxed) => "\u{E706}", // sun: back to light
         ID_TB_THEME => "\u{E708}",                                     // moon: go dark
         _ => "\u{E890}",
