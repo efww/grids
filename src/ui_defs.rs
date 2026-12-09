@@ -56,6 +56,7 @@ pub(crate) const ID_CTRL_HINTS: usize = 1116; // view menu: Ctrl held alone show
 pub(crate) const ID_NOTES: usize = 1117; // view menu: the status line's recent notes again (status.rs open_note_log)
 pub(crate) const ID_SPOT: usize = 1118; // view menu: a folder come back to selects the item last selected there (nav.rs)
 pub(crate) const ID_NET_REFRESH: usize = 1119; // view menu: network folders changed elsewhere are read again (nav.rs net_tick)
+pub(crate) const ID_FULL: usize = 1121; // view menu: full screen, F11 (window_ui.rs toggle_full)
 pub(crate) const ID_DLGJUMP: usize = 1140;
 pub(crate) const ID_ASSOC: usize = 1144; // view menu: session files (.grids) open with Grids (shellx.rs)
 pub(crate) const ID_CTXMENU: usize = 1145; // view menu: "Open in Grids" in Explorer's right-click menu
@@ -418,6 +419,7 @@ Ctrl+O\tSaved sessions, the one you're in picked (arrow keys or Home/End to choo
 Ctrl+/\tKeyboard shortcuts (this list; Ctrl+F or Tab: find box, in English or Korean words)\n\
 Ctrl+Shift+I\tRecent notifications: the status line's last 15 notes of this run, newest first with how long ago (⚠ marks a failure); pick one to copy its words, or Clear history (or click the status line)\n\
 Ctrl+Shift+M\tMaximize / restore the active pane (or double-click its header)\n\
+F11\tFull screen: Grids fills its monitor with no title bar, border or taskbar; F11 again goes back to the size and place it had (maximized if it was)\n\
 Ctrl+Shift+E\tHide / show the folder tree (its width is kept)\n\
 Ctrl+Shift+O\tOpen the folders of Explorer windows and tabs in panes (panes already showing one stay put)\n\
 Ctrl+Shift+C\tCopy the full path of the selected items (or of the current folder)\n\
@@ -501,6 +503,7 @@ Ctrl+O\t저장한 세션 (지금 세션이 골라진 채 열림, 방향키·Home
 Ctrl+/\t단축키 목록 (이 창, Ctrl+F 또는 Tab: 찾기 칸, 영어·한국어 낱말 모두)\n\
 Ctrl+Shift+I\t최근 알림: 이번에 상태줄에 떴던 알림 최근 15개를 최근 순으로, 몇 분 전인지와 함께 (실패 알림은 ⚠), 고르면 그 문구를 복사, 기록 지우기도 가능 (상태줄 클릭도 같음)\n\
 Ctrl+Shift+M\t선택한 패널 크게 보기 / 복원 (머리줄 더블클릭도 가능)\n\
+F11\t전체 화면: 제목 표시줄·테두리·작업 표시줄 없이 Grids가 모니터를 꽉 채움, F11을 다시 누르면 원래 크기와 위치로 (최대화였으면 최대화로)\n\
 Ctrl+Shift+E\t폴더 트리 숨기기 / 보이기 (폭은 그대로 유지)\n\
 Ctrl+Shift+O\t탐색기 창·탭의 폴더를 패널로 가져오기 (이미 그 폴더를 연 패널은 그대로)\n\
 Ctrl+Shift+C\t선택한 항목(없으면 현재 폴더)의 전체 경로 복사\n\

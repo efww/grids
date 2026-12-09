@@ -66,6 +66,127 @@ pub(crate) unsafe fn note_arranged(h: HWND) {
     app(|a| a.arranged = arranged);
 }
 
+// ---------- F11: full screen (Windows Explorer's, a browser's; Raymond Chen's way) ----------
+// The title bar and frame come off and the window fills its monitor's whole rect, so the taskbar steps aside too.
+// The window from before (placement, style, maximized, snapped rect) is kept in a.full: ini_now saves that, WM_SIZE
+// leaves was_max and arranged alone, and F11 again puts it all back. Not saved: the next start is a normal window.
+
+// F11, the view menu item, and Alt+Space's Maximize / Restore while full screen. Minimized or hidden: nothing.
+pub(crate) unsafe fn toggle_full(h: HWND) {
+    if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+        return;
+    }
+    match app(|a| a.full) {
+        None => full_on(h),
+        Some(f) => full_off(h, f),
+    }
+}
+
+unsafe fn full_on(h: HWND) {
+    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    if GetWindowPlacement(h, &mut wp).is_err() {
+        return;
+    }
+    let max = IsZoomed(h).as_bool();
+    if !max {
+        note_arranged(h); // snapped to a half or quarter: that rect, put back on the way out
+    }
+    let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    let busy = app(|a| {
+        a.full = Some(FullSaved { wp, style: 0, was_max: max, arranged: if max { None } else { a.arranged } });
+        std::mem::replace(&mut a.full_busy, true)
+    });
+    if max {
+        // normal first, without the restore animation: kept maximized (WS_MAXIMIZE), it would not maximize again on
+        // the way out
+        let mut n = wp;
+        (n.showCmd, n.flags) = (SW_SHOWNORMAL.0 as u32, WINDOWPLACEMENT_FLAGS(0));
+        _ = SetWindowPlacement(h, &n);
+    }
+    let style = GetWindowLongW(h, GWL_STYLE);
+    app(|a| {
+        if let Some(f) = a.full.as_mut() {
+            f.style = style;
+        }
+    });
+    // no Maximize either (Win+↑, the taskbar's menu): WM_SYSCOMMAND puts the window back first
+    _ = SetWindowLongW(h, GWL_STYLE, style & !(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX).0 as i32);
+    app(|a| a.full_busy = busy);
+    full_fit(h, mon, true);
+}
+
+unsafe fn full_off(h: HWND, f: FullSaved) {
+    app(|a| (a.full, a.was_max, a.arranged) = (None, f.was_max, f.arranged));
+    _ = SetWindowLongW(h, GWL_STYLE, f.style);
+    // maximized again if it was (WM_SIZE says so), else at its restore rect
+    _ = SetWindowPlacement(h, &f.wp);
+    _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    // snapped: the rect it showed (rcNormalPosition is the size from before the snap)
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if let (false, Some(r)) = (f.was_max, f.arranged) {
+        if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            let (dx, dy) = (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+            _ = SetWindowPos(h, None, r.left + dx, r.top + dy, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            note_arranged(h);
+        }
+    }
+}
+
+// Full screen: the window over monitor `mon`'s whole rect. `frame`: the style just changed, so its frame is measured
+// again even when the rect is already right.
+pub(crate) unsafe fn full_fit(h: HWND, mon: HMONITOR, frame: bool) {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if mon.is_invalid() || !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return;
+    }
+    if !frame {
+        full_follow(mon);
+    }
+    let (m, mut r) = (mi.rcMonitor, RECT::default());
+    if !frame && GetWindowRect(h, &mut r).is_ok() && r == m {
+        return;
+    }
+    let busy = app(|a| std::mem::replace(&mut a.full_busy, true));
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | if frame { SWP_FRAMECHANGED } else { SET_WINDOW_POS_FLAGS(0) };
+    _ = SetWindowPos(h, None, m.left, m.top, m.right - m.left, m.bottom - m.top, flags);
+    app(|a| a.full_busy = busy);
+}
+
+// Full screen now on monitor `to` (Win+Shift+arrow, a scale change): the window from before taken there too, as
+// full_move does, so F11 does not jump back to the old monitor and grids.ini doesn't keep the old one's place.
+unsafe fn full_follow(to_m: HMONITOR) {
+    let Some(n) = app(|a| a.full.as_ref().map(|f| f.wp.rcNormalPosition)) else {
+        return;
+    };
+    let from_m = MonitorFromRect(&n, MONITOR_DEFAULTTONEAREST);
+    if from_m == to_m {
+        return;
+    }
+    if let (Some(from), Some(to)) = (mon_area(from_m), mon_area(to_m)) {
+        app(|a| {
+            if let Some(f) = a.full.as_mut() {
+                f.wp.rcNormalPosition = normal_to_monitor(f.wp.rcNormalPosition, from, to);
+                f.arranged = None; // a half or quarter snap of the old monitor
+            }
+        });
+    }
+}
+
+// Win+Alt+E to the mouse's monitor while full screen: that monitor filled, position first so WM_DPICHANGED (full_fit)
+// takes its scale there; the window from before goes along, so F11 there doesn't jump back to the old monitor.
+unsafe fn full_move(main: HWND, from: MonArea, to: MonArea) {
+    app(|a| {
+        if let Some(f) = a.full.as_mut() {
+            f.wp.rcNormalPosition = normal_to_monitor(f.wp.rcNormalPosition, from, to);
+            f.arranged = None; // a half or quarter snap of the old monitor
+        }
+    });
+    let busy = app(|a| std::mem::replace(&mut a.full_busy, true));
+    _ = SetWindowPos(main, None, to.mon.left, to.mon.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    app(|a| a.full_busy = busy);
+    full_fit(main, MonitorFromRect(&to.mon, MONITOR_DEFAULTTONEAREST), false);
+}
+
 // The invisible resize border a snapped window's rect has past the work area (about 7 px at 100%), at monitor `mon`'s
 // DPI, for fit_saved. 0 when that DPI is unknown.
 pub(crate) unsafe fn snap_slack(mon: HMONITOR) -> i32 {
@@ -104,13 +225,14 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         match msg {
             // While the user drags the window edge, lay the panes out once at the end (same cost reason as splitters).
             WM_SIZE => {
-                let sizing = app(|a| {
-                    if wp.0 as u32 != SIZE_MINIMIZED {
+                // F11's full screen: was_max and arranged keep the window from before it (toggle_full)
+                let (sizing, full) = app(|a| {
+                    if wp.0 as u32 != SIZE_MINIMIZED && a.full.is_none() {
                         a.was_max = wp.0 as u32 == SIZE_MAXIMIZED;
                     }
-                    a.sizing
+                    (a.sizing, a.full.is_some())
                 });
-                if wp.0 as u32 == SIZE_RESTORED {
+                if wp.0 as u32 == SIZE_RESTORED && !full {
                     note_arranged(h); // snapped and minimized right away: ini_now still saves the snapped rect
                 }
                 if !sizing {
@@ -163,8 +285,22 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             // minimizing may drop focus before WA_INACTIVE comes
             WM_SYSCOMMAND => {
-                if wp.0 as u32 & 0xfff0 == SC_MINIMIZE {
+                let cmd = wp.0 as u32 & 0xfff0;
+                if cmd == SC_MINIMIZE {
                     keep_focus(h);
+                }
+                // F11's full screen (Alt+Space, the taskbar's Shift+right-click): no moving or sizing it; maximize or
+                // restore first puts the window back as it was before F11 (minimized, a restore stays full screen)
+                if app(|a| a.full.is_some()) {
+                    match cmd {
+                        SC_MOVE | SC_SIZE => return LRESULT(0),
+                        SC_MAXIMIZE => toggle_said(ID_FULL, false, || toggle_full(h)),
+                        SC_RESTORE if !IsIconic(h).as_bool() => {
+                            toggle_said(ID_FULL, false, || toggle_full(h));
+                            return LRESULT(0);
+                        }
+                        _ => {}
+                    }
                 }
                 // Alt or F10 alone: no menu bar to enter, so no invisible system menu mode that eats the next key
                 // (pre_translate opens the view menu instead). Alt+Space (lp ' ') still opens the window menu.
@@ -199,7 +335,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_EXITSIZEMOVE => {
                 app(|a| a.sizing = false);
-                if !IsIconic(h).as_bool() && !IsZoomed(h).as_bool() {
+                if !IsIconic(h).as_bool() && !IsZoomed(h).as_bool() && app(|a| a.full.is_none()) {
                     note_arranged(h);
                 }
                 refresh_drives(); // one that came or went mid-resize
@@ -511,6 +647,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 id if (ID_NET as usize..ID_NET as usize + MAX_NET).contains(&id) => wake_net(id - ID_NET as usize, None),
                 // on / off switches: each says on the status line what it is now and how to undo it (toggle_said)
                 ID_TREE => toggle_said(ID_TREE, false, || toggle_tree()),
+                ID_FULL => toggle_said(ID_FULL, false, || toggle_full(h)),
                 ID_TREE_QUICK => toggle_said(ID_TREE_QUICK, false, || toggle_tree_quick()),
                 ID_HIDDEN => toggle_said(ID_HIDDEN, false, || toggle_hidden()),
                 ID_EXT => toggle_said(ID_EXT, false, || toggle_extensions()),
@@ -582,6 +719,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let check = |id: usize, on: bool| CheckMenuItem(menu, id as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0);
                 check(ID_TREE, tree);
                 check(ID_TREE_QUICK, app(|a| a.s.tree_quick));
+                check(ID_FULL, app(|a| a.full.is_some()));
                 check(ID_FOLLOW, follow);
                 check(ID_HIDDEN, hidden());
                 check(ID_EXT, extensions());
@@ -663,6 +801,18 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ctrl_hint_off(); // moved by a program (a second start's load, a monitor change): keycaps off
                 kbd_tip_hide(); // and a toolbar button's tooltip, left behind where the button was
                 pane_fx_off(); // and a gliding ring, in screen coordinates of where the window was
+                // full screen taken to a monitor of the same scale (Win+Shift+arrow): no WM_DPICHANGED comes, so fill
+                // that monitor here
+                if app(|a| a.full.is_some() && !a.full_busy) && !IsIconic(h).as_bool() {
+                    full_fit(h, MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), false);
+                }
+            }
+            // a monitor's resolution changed: full screen fills it as it is now
+            WM_DISPLAYCHANGE => {
+                if app(|a| a.full.is_some()) && !IsIconic(h).as_bool() {
+                    full_fit(h, MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), false);
+                }
+                return DefWindowProcW(h, msg, wp, lp);
             }
             WM_DPICHANGED => {
                 ctrl_hint_off();
@@ -677,7 +827,12 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 apply_font();
                 fit_load();
                 let r = &*(lp.0 as *const RECT);
-                _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                if app(|a| a.full.is_some()) {
+                    // full screen: the whole monitor Windows suggests, not its scaled size (half on, half off)
+                    full_fit(h, MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), false);
+                } else {
+                    _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
             }
             WM_CLOSE => {
                 save_session();
@@ -1038,7 +1193,16 @@ unsafe fn bring_front_to(main: HWND, to_mouse: bool) {
     // only be moved once shown, so asked again then
     come_here(main);
     let mons = if to_mouse { mouse_monitor(main) } else { None };
-    if IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool() {
+    if app(|a| a.full.is_some()) {
+        // full screen: back full screen (its restore rect is the monitor's), then to the mouse's monitor, filling it
+        if IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool() {
+            _ = ShowWindow(main, SW_RESTORE);
+            come_here(main);
+        }
+        if let Some((from, to)) = mons {
+            full_move(main, from, to);
+        }
+    } else if IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool() {
         // its restore rect taken there first, so it comes back on that monitor, not on the old one for a moment
         let max = app(|a| a.was_max);
         let target = mons.and_then(|(from, to)| place_restore(main, from, to));
@@ -3008,10 +3172,11 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 19] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 20] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
+    (ID_FULL, "F&ull screen\tF11", "전체 화면(&U)\tF11"),
     (ID_HIDDEN, "Show &hidden files\tCtrl+H", "숨김 파일 표시(&H)\tCtrl+H"),
     (ID_GATHER, "&Open folders from Explorer windows\tCtrl+Shift+O", "탐색기 창의 폴더 가져오기(&O)\tCtrl+Shift+O"),
     (ID_EXT, "Show file name e&xtensions", "파일 확장명 표시(&X)"),

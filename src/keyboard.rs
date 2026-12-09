@@ -137,7 +137,10 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
     if key_types(vk, ctrl, alt) && list() {
         LAST_TYPED.set(Some(Instant::now()));
     }
-    let in_main = || IsChild(app(|x| x.main), m.hwnd).as_bool();
+    let in_main = || {
+        let main = app(|x| x.main);
+        m.hwnd == main || IsChild(main, m.hwnd).as_bool()
+    };
     // the name box of an item being renamed in the active pane's list (an Edit inside its shell view)
     let renaming = || {
         let mut c = [0u16; 16];
@@ -348,6 +351,12 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 open_note_log(true);
             }
         }
+        // held, it toggles once (a repeat would flicker in and out)
+        KeyRoute::FullScreen => {
+            if !repeat {
+                toggle_said(ID_FULL, false, || toggle_full(app(|x| x.main)));
+            }
+        }
         KeyRoute::BoxKey => return false,
         // Held, it opens once: the Enter still down doesn't open an item in the list that comes.
         KeyRoute::OpenTabs(go) => {
@@ -513,6 +522,7 @@ pub(crate) enum KeyRoute {
     GoMenu,
     Refresh,
     NoteLog,
+    FullScreen,
     BoxKey,
     OpenTabs(bool),
     Mark,
@@ -626,6 +636,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_G if ctrl && !shift && !alt => GoMenu,
         // the view leaves F5 to its frame, as Explorer's does: reload the active pane from anywhere in the window
         VK_F5 if !ctrl && !alt && !shift => Refresh,
+        // F11: Grids fills its monitor (Explorer's, a browser's), from the list, the boxes, the tree, the toolbar or
+        // the window itself; never from a popup or dialog of its own
+        VK_F11 if !ctrl && !shift && !alt && (c.in_main)() => FullScreen,
         // Alt+Shift+- / Alt+Shift+=: split the active pane down / right, Ctrl+Shift+W: close it (Windows Terminal's);
         // from the boxes too, tabs on or off (Ctrl+W alone stays the tab's)
         k @ (VK_OEM_MINUS | VK_OEM_PLUS) if alt && shift && !ctrl => Split(k == VK_OEM_PLUS),

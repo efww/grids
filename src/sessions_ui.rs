@@ -3,19 +3,29 @@ use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId,
 
 // ---------- sessions ----------
 
+// grids.ini's win=: the restore rectangle (`normal`, rcNormalPosition), also while minimized; snapped to a half or
+// quarter, the rect it showed (as Chrome does). In F11's full screen, the window from before it (`full`), never the
+// full screen rect, so the next start opens as it was before F11.
+pub(crate) fn win_to_save(full: Option<&FullSaved>, was_max: bool, arranged: Option<RECT>, normal: RECT) -> [i32; 5] {
+    let (was_max, arranged, normal) = match full {
+        Some(f) => (f.was_max, f.arranged, f.wp.rcNormalPosition),
+        None => (was_max, arranged, normal),
+    };
+    let r = if was_max { normal } else { arranged.unwrap_or(normal) };
+    [r.left, r.top, r.right, r.bottom, was_max as i32]
+}
+
 // grids.ini text for the current state. Views must be saved first (save_view).
 unsafe fn ini_now() -> String {
     let main = app(|a| a.main);
-    if !IsIconic(main).as_bool() && !app(|a| a.was_max) {
+    if !IsIconic(main).as_bool() && !app(|a| a.was_max || a.full.is_some()) {
         note_arranged(main); // also after a move that sent no WM_SIZE (Win+Shift+arrow to a same-size screen)
     }
     let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     _ = GetWindowPlacement(main, &mut wp);
     let sig = monitor_sig();
     app(|a| {
-        // the restore rectangle, also while minimized; snapped to a half or quarter, the rect it showed (as Chrome does)
-        let r = if a.was_max { wp.rcNormalPosition } else { a.arranged.unwrap_or(wp.rcNormalPosition) };
-        let pos = [r.left, r.top, r.right, r.bottom, a.was_max as i32];
+        let pos = win_to_save(a.full.as_ref(), a.was_max, a.arranged, wp.rcNormalPosition);
         a.s.win = Some(pos);
         // only the setup connected now is noted; no monitor list (a failed call): win_at= stays as it is
         if let Some(sig) = sig {

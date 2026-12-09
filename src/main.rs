@@ -7120,6 +7120,37 @@ mod tests { tr("in", "안") }
         // it (the view's / AltGr's), nor is AltGr+Shift+I (a character)
         assert_eq!((l("Ctrl+Shift+I"), route("addr", "Ctrl+Shift+I"), route("filter", "Ctrl+Shift+I"), route("rename", "Ctrl+Shift+I")), (NoteLog, NoteLog, NoteLog, NoteLog));
         assert_eq!((l("Ctrl+I"), route("addr", "Ctrl+I"), l("Ctrl+Alt+I"), l("Ctrl+Alt+Shift+I")), (Shell, BoxKey, Typing, Typing));
+        // F11: full screen, from the list and both boxes; with Ctrl, Shift or Alt not ours; outside the main window
+        // (a popup or dialog of Grids') not either
+        assert_eq!((l("F11"), route("addr", "F11"), route("filter", "F11"), route("rename", "F11")), (FullScreen, FullScreen, FullScreen, FullScreen));
+        assert_eq!((l("Shift+F11"), l("Ctrl+F11"), l("Alt+F11"), route("addr", "Shift+F11")), (Shell, Shell, Shell, BoxKey));
+        let (no, yes) = (|| false, || true);
+        let away = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, list: &no, in_main: &no, renaming: &no };
+        assert_eq!(key_route(VK_F11, false, false, false, &away), Shell);
+        let main_only = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, list: &no, in_main: &yes, renaming: &no };
+        assert_eq!(key_route(VK_F11, false, false, false, &main_only), FullScreen);
+    }
+
+    // F11's full screen saves the window from before it (win_to_save): its restore rect and maximized flag, or the
+    // half / quarter snap it showed, never the full screen rect; without full screen, as before.
+    #[test]
+    fn full_screen_saves_the_window_before() {
+        let rc = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let wp = |r: RECT| WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, rcNormalPosition: r, ..Default::default() };
+        let screen = rc(0, 0, 1920, 1080);
+        // not full screen: was_max, the snap, rcNormalPosition as ever
+        assert_eq!(win_to_save(None, false, None, rc(10, 20, 810, 620)), [10, 20, 810, 620, 0]);
+        assert_eq!(win_to_save(None, false, Some(rc(0, 0, 960, 1040)), rc(10, 20, 810, 620)), [0, 0, 960, 1040, 0]);
+        assert_eq!(win_to_save(None, true, Some(rc(0, 0, 960, 1040)), rc(10, 20, 810, 620)), [10, 20, 810, 620, 1]);
+        // full screen from a normal window: its rect, not the monitor's (now its rcNormalPosition), not maximized
+        let f = FullSaved { wp: wp(rc(100, 50, 1300, 850)), style: 0, was_max: false, arranged: None };
+        assert_eq!(win_to_save(Some(&f), false, None, screen), [100, 50, 1300, 850, 0]);
+        // from maximized: still maximized over its old restore rect, whatever WM_SIZE left in was_max
+        let f = FullSaved { wp: wp(rc(100, 50, 1300, 850)), style: 0, was_max: true, arranged: None };
+        assert_eq!(win_to_save(Some(&f), false, None, screen), [100, 50, 1300, 850, 1]);
+        // from a snap to the left half: that half, not the size from before the snap
+        let f = FullSaved { wp: wp(rc(100, 50, 1300, 850)), style: 0, was_max: false, arranged: Some(rc(0, 0, 960, 1040)) };
+        assert_eq!(win_to_save(Some(&f), false, Some(screen), screen), [0, 0, 960, 1040, 0]);
     }
 
     // Ctrl+Shift+J: a link's saved target as a plain path, then the folder shown and the name selected there.

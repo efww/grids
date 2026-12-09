@@ -157,6 +157,16 @@ pub(crate) struct Net {
     pub(crate) h: HWND,
 }
 
+// F11's full screen: the window as it was before (window_ui.rs toggle_full), put back on the way out and saved
+// meanwhile in its place (ini_now), so grids.ini never holds the full screen rect.
+#[derive(Clone, Copy)]
+pub(crate) struct FullSaved {
+    pub(crate) wp: WINDOWPLACEMENT, // its placement; showCmd says maximized
+    pub(crate) style: i32,          // GWL_STYLE before the caption and frame came off
+    pub(crate) was_max: bool,
+    pub(crate) arranged: Option<RECT>, // snapped to a half or quarter: that rect (workspace coordinates)
+}
+
 pub(crate) struct App {
     pub(crate) s: Session,
     pub(crate) main: HWND,
@@ -176,6 +186,8 @@ pub(crate) struct App {
     pub(crate) sizing: bool, // inside the window's own move/size loop
     pub(crate) was_max: bool, // maximized when last not minimized (saved as such while minimized)
     pub(crate) arranged: Option<RECT>, // snapped to a half or quarter when last shown: that rect (workspace coordinates)
+    pub(crate) full: Option<FullSaved>, // F11's full screen is on: the window from before it
+    pub(crate) full_busy: bool,         // toggle_full / full_fit moving the window: its WM_MOVEs don't fit it again
     pub(crate) place_sig: String, // monitor setup (mon_sig) at the last save; set at start to the one Grids opened on
     pub(crate) place_hold: Option<[i32; 5]>, // where Windows left the window when that setup appeared (remember_place)
     pub(crate) place_settle: Option<Instant>, // until then the hold follows the window: Windows may move it in steps
@@ -326,6 +338,8 @@ thread_local! {
         sizing: false,
         was_max: false,
         arranged: None,
+        full: None,
+        full_busy: false,
         place_sig: String::new(),
         place_hold: None,
         place_settle: None,

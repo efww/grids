@@ -1428,6 +1428,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_TREE => ("The folder tree on the left; pick again to hide it", "왼쪽 폴더 트리를 켜고 끕니다"),
         ID_TREE_QUICK => ("Explorer's Quick access (pinned folders) at the top of the tree", "트리 맨 위에 탐색기 빠른 액세스(고정 폴더)를 둡니다"),
         ID_TABS => ("A tab strip on each pane, for several folders in one", "패널마다 탭 줄을 달아 폴더 여러 개를 엽니다"),
+        ID_FULL => ("Grids fills the monitor, no title bar or taskbar; F11 again to go back", "제목 표시줄·작업 표시줄 없이 모니터를 꽉 채웁니다 (F11로 복귀)"),
         ID_HIDDEN => ("Hidden files show; a Windows setting, so Explorer too", "숨김 파일을 보입니다 (Windows 설정이라 탐색기도 같이)"),
         ID_GATHER => ("The folders of open Explorer windows open in panes, from this one on", "열린 탐색기 창의 폴더를 지금 패널부터 차례로 엽니다"),
         ID_EXT => ("Names end in .txt, .jpg …; a Windows setting, so Explorer too", "이름 뒤에 .txt·.jpg 같은 확장명을 보입니다 (탐색기도 같이)"),
@@ -1471,6 +1472,8 @@ pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str>
     let (en, k) = match (id, on) {
         (ID_TREE, true) => ("Folder tree shown · Ctrl+Shift+E to hide it again", "폴더 트리 보임 · Ctrl+Shift+E로 다시 숨기기"),
         (ID_TREE, false) => ("Folder tree hidden · Ctrl+Shift+E to show it again", "폴더 트리 숨김 · Ctrl+Shift+E로 다시 보이기"),
+        (ID_FULL, true) => ("Full screen · F11 to return", "전체 화면 · F11로 돌아가기"),
+        (ID_FULL, false) => ("Full screen off · F11 to fill the screen again", "전체 화면 끔 · F11로 다시 꽉 채우기"),
         (ID_HIDDEN, true) => ("Hidden files shown (Explorer too) · Ctrl+H to hide them again", "숨김 파일 보임 (탐색기에도 적용) · Ctrl+H로 다시 숨기기"),
         (ID_HIDDEN, false) => ("Hidden files no longer shown (Explorer too) · Ctrl+H to show them again", "숨김 파일 안 보임 (탐색기에도 적용) · Ctrl+H로 다시 보이기"),
         (ID_EXT, true) => ("Extensions shown (Explorer too) · View menu (Alt) > Show file name extensions", "확장명 보임 (탐색기에도 적용) · 보기 메뉴(Alt) > 파일 확장명 표시"),
@@ -1522,6 +1525,7 @@ pub(crate) unsafe fn toggle_state(id: usize) -> Option<bool> {
             return app(|a| {
                 Some(match id {
                     ID_TREE => a.s.tree,
+                    ID_FULL => a.full.is_some(),
                     ID_TREE_QUICK => a.s.tree_quick,
                     ID_DBLUP => a.s.dblup,
                     ID_SPOT => a.s.spot,
