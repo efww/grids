@@ -158,6 +158,12 @@ pub(crate) fn tr(en: &'static str, ko: &'static str) -> &'static str {
     }
 }
 
+/// A new install starts in Korean when Windows' display language is Korean (any region): primary
+/// language id LANG_KOREAN (0x12) in the low 10 bits of GetUserDefaultUILanguage's LANGID.
+pub(crate) fn ui_lang_is_ko(langid: u16) -> bool {
+    langid & 0x3ff == 0x12
+}
+
 pub(crate) const ACCENT_EN: [&str; 6] = ["Sky", "Gray", "Lavender", "Sage", "Peach", "Rose"];
 
 // The colours Grids paints with now: Windows' own under high contrast, else the light or dark theme.

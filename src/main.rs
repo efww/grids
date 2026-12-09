@@ -254,8 +254,13 @@ fn main() -> Result<()> {
             }
         };
         let fresh = ini.is_none(); // a new install: the getting started tour once the window is up
-        // a new install (no settings yet) follows Windows' light/dark
-        let mut s = ini.map(|t| Session::parse(&t)).unwrap_or(Session { follow: true, ..Session::default() });
+        // a new install (no settings yet) follows Windows' light/dark and starts in Windows' display language
+        // (Korean if Korean, else English); an existing grids.ini keeps its own (no lang= line: English)
+        let mut s = ini.map(|t| Session::parse(&t)).unwrap_or_else(|| Session {
+            follow: true,
+            ko: ui_lang_is_ko(windows::Win32::Globalization::GetUserDefaultUILanguage()),
+            ..Session::default()
+        });
         if let Some(d) = theme_target(s.follow, system_dark(), s.dark) {
             s.dark = d;
         }
@@ -1569,6 +1574,18 @@ mod tests {
         assert_eq!(theme_target(true, Some(true), true), None); // already there
         assert_eq!(theme_target(true, Some(true), false), Some(true));
         assert_eq!(theme_target(true, Some(false), true), Some(false));
+    }
+
+    #[test]
+    fn first_run_language() {
+        assert!(ui_lang_is_ko(0x0412)); // Korean (Korea)
+        assert!(ui_lang_is_ko(0x0812)); // Korean, other sublanguage
+        assert!(!ui_lang_is_ko(0x0409)); // English (US)
+        assert!(!ui_lang_is_ko(0x0411)); // Japanese
+        assert!(!ui_lang_is_ko(0x0809)); // English (UK)
+        // an existing grids.ini without a lang= line stays English
+        assert!(!Session::parse("side=300\ndark=1\n").ko);
+        assert!(!Session::default().ko);
     }
 
     #[test]
