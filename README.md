@@ -184,6 +184,29 @@ build.cmd
 
 This builds `target\release\grids.exe` and copies it to `grids.exe` in the project folder. `icon.py` redraws the app icon (`app.ico`).
 
+`build.cmd` puts cargo and `C:\msys64\mingw64\bin` on PATH itself. To run the unit tests, they need to be on PATH too; in a Command Prompt (cmd) window:
+
+```
+set PATH=%USERPROFILE%\.cargo\bin;C:\msys64\mingw64\bin;%PATH%
+cargo test
+```
+
+The build calls `windres` to embed the icon and manifest. If it stops with "windres failed: set WINDRES to msys2's windres.exe", `windres` isn't on PATH or has another name: set the `WINDRES` environment variable to its full path (e.g. `set WINDRES=C:\msys64\mingw64\bin\windres.exe`). Some unit tests compare the README tables with the app, so check the repository out with LF line endings (`git clone -c core.autocrlf=false …`); with CRLF those tests fail.
+
+Cross-build on Linux (as the Nightly check does, with mingw-w64 from apt):
+
+```
+sudo apt-get install gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+rustup target add x86_64-pc-windows-gnu
+WINDRES=x86_64-w64-mingw32-windres cargo build --release --target x86_64-pc-windows-gnu
+```
+
+The exe is `target/x86_64-pc-windows-gnu/release/grids.exe`. On macOS the same `rustup` and `cargo` commands should work once a mingw-w64 toolchain is installed (not checked by the Nightly run). The unit tests call Windows APIs, so they only run on Windows: build the test exe with the command below, then copy it to Windows and run it. Cargo prints its path at the end (`target/x86_64-pc-windows-gnu/debug/deps/grids-<hash>.exe`).
+
+```
+WINDRES=x86_64-w64-mingw32-windres cargo test --no-run --target x86_64-pc-windows-gnu
+```
+
 ## Credits
 
 Inspired by [Q-Dir](https://www.softwareok.com/?seite=Freeware/Q-Dir). Grids is an independent project, not affiliated with Q-Dir or its author.

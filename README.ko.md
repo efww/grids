@@ -184,6 +184,29 @@ build.cmd
 
 `target\release\grids.exe`를 빌드해 프로젝트 폴더에 `grids.exe`로 복사합니다. 앱 아이콘(`app.ico`)은 `icon.py`로 다시 그립니다.
 
+`build.cmd`는 cargo와 `C:\msys64\mingw64\bin`을 스스로 PATH에 넣습니다. 단위 테스트를 돌릴 때도 이 둘이 PATH에 있어야 합니다. 명령 프롬프트(cmd) 창에서:
+
+```
+set PATH=%USERPROFILE%\.cargo\bin;C:\msys64\mingw64\bin;%PATH%
+cargo test
+```
+
+빌드는 아이콘과 매니페스트를 넣으려고 `windres`를 부릅니다. "windres failed: set WINDRES to msys2's windres.exe"로 멈추면 `windres`가 PATH에 없거나 이름이 다른 것이니, `WINDRES` 환경 변수에 전체 경로를 넣습니다(예: `set WINDRES=C:\msys64\mingw64\bin\windres.exe`). 일부 단위 테스트는 README 표를 앱과 비교하므로 리포지토리를 LF 줄바꿈으로 받아야 합니다(`git clone -c core.autocrlf=false …`). CRLF면 그 테스트가 실패합니다.
+
+Linux에서 크로스 빌드(나이틀리 검사와 같은 방식, apt의 mingw-w64 사용):
+
+```
+sudo apt-get install gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+rustup target add x86_64-pc-windows-gnu
+WINDRES=x86_64-w64-mingw32-windres cargo build --release --target x86_64-pc-windows-gnu
+```
+
+exe는 `target/x86_64-pc-windows-gnu/release/grids.exe`에 생깁니다. macOS에서도 mingw-w64 툴체인을 설치하면 같은 `rustup`·`cargo` 명령으로 될 것입니다(나이틀리 검사에서는 확인하지 않음). 단위 테스트는 Windows API를 쓰므로 Windows에서만 돌아갑니다. 아래 명령으로 테스트 exe를 만든 뒤 Windows로 옮겨 실행합니다. 경로는 cargo가 끝에 출력합니다(`target/x86_64-pc-windows-gnu/debug/deps/grids-<해시>.exe`).
+
+```
+WINDRES=x86_64-w64-mingw32-windres cargo test --no-run --target x86_64-pc-windows-gnu
+```
+
 ## 감사
 
 [Q-Dir](https://www.softwareok.com/?seite=Freeware/Q-Dir)에서 영감을 받았습니다. Grids는 Q-Dir 및 그 제작자와 관계없는 독립 프로젝트입니다.

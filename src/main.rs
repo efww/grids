@@ -3901,6 +3901,41 @@ mod tests {
         }
     }
 
+    // The Build sections of README.md / README.ko.md tell a contributor how to run the tests and cross-build:
+    // both name cargo test, the GNU target, build.cmd and every variable build.rs reads, with the same commands.
+    #[test]
+    fn readme_build_section() {
+        let section = |md: &str, heading: &str| -> String {
+            let md = md.replace("\r\n", "\n");
+            let sec = md.split_once(heading).unwrap_or_else(|| panic!("no {heading:?} heading")).1;
+            sec.split("\n## ").next().unwrap().to_string()
+        };
+        let en = section(include_str!("../README.md"), "\n## Build\n");
+        let ko = section(include_str!("../README.ko.md"), "\n## 빌드\n");
+        // the variables build.rs reads with env::var("…"), less the ones cargo sets itself
+        let build_rs = include_str!("../build.rs");
+        let vars: Vec<&str> = build_rs
+            .split("env::var(\"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap())
+            .filter(|v| *v != "OUT_DIR" && !v.starts_with("CARGO"))
+            .collect();
+        assert!(!vars.is_empty(), "no env::var(\"…\") left in build.rs besides cargo's own");
+        // build.cmd's PATH, as typed in a cmd window
+        let path = include_str!("../build.cmd").lines().find_map(|l| l.strip_prefix("@set PATH=")).expect("no @set PATH= in build.cmd");
+        let path = format!("set PATH={}", path.trim_end());
+        let blocks = |s: &str| -> Vec<String> { s.split("```").skip(1).step_by(2).map(|b| b.trim().to_string()).collect() };
+        for (file, sec) in [("README.md", &en), ("README.ko.md", &ko)] {
+            for w in ["cargo test", "x86_64-pc-windows-gnu", "build.cmd"].iter().chain(&vars) {
+                assert!(sec.contains(w), "{file}'s build section doesn't mention {w:?}");
+            }
+            assert!(blocks(sec).iter().any(|b| b.lines().any(|l| l == path)), "{file}'s build section lacks {path:?}");
+        }
+        let (be, bk) = (blocks(&en), blocks(&ko));
+        assert!(be.len() >= 3, "{} code blocks in README.md's build section", be.len());
+        assert_eq!(be, bk, "the build sections' code blocks differ between README.md and README.ko.md");
+    }
+
     // ---------- English / Korean UI text pairs ----------
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
