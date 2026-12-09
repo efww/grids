@@ -42,6 +42,7 @@ pub(crate) struct Session {
     pub(crate) ev_cols: Option<[f64; 3]>, // Everything search: column borders dragged, as parts of the row width
     pub(crate) ev_sort: u32,           // Everything search: its sort code (1 name ascending ... 14 newest first), app-wide
     pub(crate) updates: bool,          // look for a newer release now and then (off = no network at all), app-wide
+    pub(crate) update_skip: String,    // a version that closed right after starting here and was rolled back: not offered again ("" = none), app-wide
     pub(crate) key_tips: bool,         // a mouse action with a shortcut names it on the status line (View menu), app-wide
     pub(crate) key_tips_seen: [u8; TIP_N], // per action (TIP_KEYS): times its tip showed; TIP_LEARNED = its key was used
     pub(crate) ctrl_hints: bool,       // Ctrl held alone shows each visible button's shortcut as a keycap (View menu), app-wide
@@ -88,6 +89,7 @@ impl Default for Session {
             ev_sort: 1,
             ev_cols: None,
             updates: true,
+            update_skip: String::new(),
             key_tips: true,
             key_tips_seen: [0; TIP_N],
             ctrl_hints: true,
@@ -259,6 +261,7 @@ impl Session {
                 "ev_sort" => s.ev_sort = ev_sort_ok(v.trim().parse().unwrap_or(1)),
                 "ev_cols" => s.ev_cols = ev_cols_parse(v),
                 "update_check" => s.updates = v.trim() != "0",
+                "update_skip" => s.update_skip = v.trim().to_string(),
                 "key_tips" => s.key_tips = v.trim() != "0",
                 "key_tips_seen" => s.key_tips_seen = tips_seen_parse(v),
                 "ctrl_hints" => s.ctrl_hints = v.trim() != "0",
@@ -337,6 +340,9 @@ impl Session {
         o += &format!("tray={}\n", self.tray as u8);
         o += &format!("tabs={}\n", self.tabs_on as u8);
         o += &format!("ev_here={}\nev_sort={}\nupdate_check={}\n", self.ev_here as u8, self.ev_sort, self.updates as u8);
+        if !self.update_skip.is_empty() && one(&self.update_skip) {
+            o += &format!("update_skip={}\n", self.update_skip); // older Grids skip the key
+        }
         if let Some(c) = self.ev_cols {
             o += &format!("ev_cols={:.4},{:.4},{:.4}\n", c[0], c[1], c[2]);
         }
@@ -391,7 +397,8 @@ impl Session {
         // shortcut tips and Ctrl hints are app-wide: a session file carries the default switches and no counts
         let (key_tips, key_tips_seen, ctrl_hints) = (true, [0; TIP_N], true);
         // the tree width is not part of a session's layout (take_layout), so no DPI for it either
-        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), recent: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, ctrl_hints, ..self.clone() }.to_ini()
+        // nor the skipped update: this PC's, not the layout's
+        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), recent: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
     }
 
     /// Takes grid + folders from a named session; window position and sidebar width stay as they are.
@@ -1289,6 +1296,7 @@ mod tests {
             ev_cols: Some([0.25, 0.5, 0.75]),
             ev_sort: 13,
             updates: false,
+            update_skip: "0.7.11".into(),
             key_tips: false,
             key_tips_seen: [4, 0, 1, 2, 3, 4, 0, 1, 2],
             ctrl_hints: false,
@@ -1336,6 +1344,7 @@ mod tests {
             "ev_here=1",
             "ev_sort=13",
             "update_check=0",
+            "update_skip=0.7.11",
             "ev_cols=0.2500,0.5000,0.7500",
             "key_tips=0",
             "key_tips_seen=401234012",
@@ -1490,6 +1499,7 @@ mod tests {
         assert!(s.tree_quick); // before tree_quick=: Quick access shown atop the tree
         assert!(s.bring_here); // before follow_desktop=: called, Grids comes to the desktop in use
         assert!(s.to_mouse); // before follow_monitor=: Win+Alt+E brings Grids to the mouse's monitor
+        assert!(s.update_skip.is_empty()); // before update_skip=: every newer release is offered
     }
 
     #[test]
@@ -1646,12 +1656,13 @@ mod tests {
             ev_cols: Some([0.125, 0.25, 0.5]),
             ev_sort: 5,
             updates: true,
+            update_skip: "9.9.9".into(),
             key_tips: true,
             key_tips_seen: [1, 1, 1, 1, 0, 0, 0, 0, 0],
             ctrl_hints: true,
         };
         let snap = b.snapshot();
-        for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "key_tips=0", "ctrl_hints=0", "side_dpi="] {
+        for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
             assert!(!snap.lines().any(|l| l.starts_with(key)), "{key} in a session file");
         }
         let mut got = a.clone();

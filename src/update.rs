@@ -2,6 +2,7 @@ use crate::*;
 use std::io::Cursor;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+use windows::Win32::System::Threading::{OpenEventW, EVENT_MODIFY_STATE};
 use windows::Win32::UI::Controls::{TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW};
 
 // ---------- updates: a blue "Update" button at the right of the toolbar when GitHub has a newer release ----------
@@ -11,6 +12,10 @@ use windows::Win32::UI::Controls::{TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIA
 // button asks once, then downloads the zip and SHA256SUMS.txt, checks the zip's SHA-256, takes grids.exe out of it,
 // swaps it in beside the running exe (which becomes grids.old.exe, removed on the next start) and restarts.
 // Anything going wrong changes nothing and offers the release page instead.
+// The old process stays up to 30 s after starting the new exe: if that ends with an error before it has run 5 s
+// (a function missing on an older Windows, a panic on this PC's grids.ini), grids.old.exe goes back to grids.exe,
+// starts again and says so, and that release is not offered again (update_skip=, cleared by turning View > Check
+// for updates off and on). Like Android's A/B updates: an update is kept once the new version has started.
 //
 // Testing: GRIDS_UPDATE_FEED=<url> points the check at another "latest release" JSON (e.g. a local
 // `python -m http.server` serving a fake v9.9.9 release); the first check then comes after 3 s instead of 60, and
@@ -39,13 +44,54 @@ static FOUND: Mutex<Option<UpRelease>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false); // a download is running
 static FAIL: Mutex<Option<UpFail>> = Mutex::new(None);
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new()); // turned on: look now
-static RESTART: OnceLock<PathBuf> = OnceLock::new(); // set once the new exe is in place: started when Grids exits
+static RESTART: OnceLock<UpRestart> = OnceLock::new(); // set once the new exe is in place: started when Grids exits
+static SKIP: Mutex<String> = Mutex::new(String::new()); // s.update_skip, for the thread
+static WATCH: Mutex<Option<(String, Instant)>> = Mutex::new(None); // just updated: the old one's event, and this start
+static ROLLED: Mutex<Option<String>> = Mutex::new(None); // started again after this version failed to start
 static LAST: Mutex<Option<Instant>> = Mutex::new(None); // when the thread last asked GitHub
 
 const FIRST_S: u64 = 5; // first look after start
 const EVERY_S: u64 = 6 * 3600; // then this often
 const RETRY_S: u64 = 5 * 60; // after a failed look, doubled each time up to EVERY_S
 const STALE_S: u64 = 3600; // coming to the front this long after the last look asks again
+const WATCH_VAR: &str = "GRIDS_UPDATE_WATCH"; // the new exe: the event to set once it runs
+const ROLLED_VAR: &str = "GRIDS_UPDATE_ROLLED_BACK"; // the old exe started again: the version that didn't start
+const WATCH_EVENT: &str = r"Local\Grids-updated-";
+const READY_AFTER: Duration = Duration::from_secs(5); // the new exe has started fine once it has run this long
+const WATCH_FOR: Duration = Duration::from_secs(30); // the old one waits this long at most
+
+/// What the updater put in place, for the restart and a roll-back.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UpRestart {
+    pub(crate) exe: PathBuf,             // grids.exe, the new version now
+    pub(crate) old: PathBuf,             // where the running exe went (grids.old.exe, or grids.oldN.exe)
+    pub(crate) new_hash: Option<String>, // the new exe's SHA-256, as fetch recorded it
+    pub(crate) ver: String,              // the new version
+}
+
+/// swap_exe's result: where the running exe went, and the SHA-256 recorded for the exe now in its place.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Swapped {
+    pub(crate) old: PathBuf,
+    pub(crate) new_hash: Option<String>,
+}
+
+/// The old process watching the new one start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UpWatch {
+    Wait,
+    Fine,     // it said it runs, or it was closed normally
+    Leave,    // nothing to tell: still running, ended from outside, or Windows is signing out
+    RollBack, // it ended with an error before it got going
+}
+
+/// A roll-back's next step, from the files as they are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UpBack {
+    Go,    // grids.exe is the exe the update put there, or gone: the old one goes back over it / in its place
+    Wait,  // grids.exe can't be read yet (the ended process still holds it)
+    Never, // grids.exe is another file now, or the old exe isn't the updater's own: nothing is touched
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum UpFail {
@@ -150,13 +196,15 @@ pub(crate) fn url_ok(url: &str, test: bool) -> bool {
 /// The release in GitHub's latest-release JSON, when it is newer than `cur`, final, and carries both
 /// grids-v<ver>-x64.zip and SHA256SUMS.txt (asset names are the last part of their download URLs) at URLs url_ok
 /// takes; anything else is no update.
-pub(crate) fn pick_release(json: &str, cur: &str, test: bool) -> Option<UpRelease> {
+/// `skip`: a version that failed to start on this PC (rolled back); it and anything older is no update ("" or
+/// anything not a version: none).
+pub(crate) fn pick_release(json: &str, cur: &str, skip: &str, test: bool) -> Option<UpRelease> {
     let flag = |k: &str| json_at(json, k, 0).is_some_and(|(_, r)| r.starts_with("true"));
     if flag("prerelease") || flag("draft") {
         return None;
     }
     let tag = json_strs(json, "tag_name").into_iter().next()?;
-    if !newer(&tag, cur) {
+    if !newer(&tag, cur) || (parse_ver(skip).is_some() && !newer(&tag, skip)) {
         return None;
     }
     let ver = tag.trim_start_matches(['v', 'V']).to_string();
@@ -269,8 +317,9 @@ pub(crate) fn clear(p: &Path) -> bool {
 /// A crash or power cut exactly between the two renames leaves grids.old.exe + grids.new.exe (both recorded) and no
 /// grids.exe: no rename pair can close that window. The next start of either file puts grids.exe back (repair_exe);
 /// until then there is no grids.exe to double-click, only those two.
-pub(crate) fn swap_exe(exe: &Path) -> std::io::Result<()> {
+pub(crate) fn swap_exe(exe: &Path) -> std::io::Result<Swapped> {
     let new = exe.with_file_name(NEW_EXE);
+    let new_hash = read_record(&new);
     let drop_new = || _ = clear(&new); // only the one fetch wrote and recorded
     // the first name that is free or holds an own leftover; someone else's grids.oldN.exe is skipped, never deleted
     let Some(old) = OLD_EXES.iter().map(|n| exe.with_file_name(n)).find(|o| clear(o)) else {
@@ -293,7 +342,61 @@ pub(crate) fn swap_exe(exe: &Path) -> std::io::Result<()> {
             drop_new();
         }
     }
-    r
+    r.map(|_| Swapped { old, new_hash })
+}
+
+/// The old process, watching the new exe start. `ready`: it set the event (ran READY_AFTER); `exit`: its exit code
+/// once ended. Only an error exit before it got going rolls back; 0 is a normal close (the user closed it right
+/// away), 1 is how Task Manager or another Grids ending a hung window ends it, and while Windows signs out anything
+/// can end oddly. Still running, not ready, after WATCH_FOR: left alone (a hang is not a failed start).
+pub(crate) fn watch_verdict(ready: bool, exit: Option<i32>, elapsed: Duration, shutting_down: bool) -> UpWatch {
+    match exit {
+        _ if ready => UpWatch::Fine,
+        Some(0) => UpWatch::Fine,
+        Some(1) => UpWatch::Leave,
+        Some(_) if shutting_down => UpWatch::Leave,
+        Some(_) => UpWatch::RollBack,
+        None if elapsed >= WATCH_FOR => UpWatch::Leave,
+        None => UpWatch::Wait,
+    }
+}
+
+/// `exe_hash`: grids.exe's SHA-256 now (None: unreadable); `exe_gone`: there is no grids.exe at all (an antivirus
+/// took the new one away): the old one goes straight back, as repair_exe would; `new_hash`: what the update put
+/// there; `old_mine`: the old exe still matches its record.
+pub(crate) fn back_plan(exe_hash: Option<&str>, exe_gone: bool, new_hash: &str, old_mine: bool) -> UpBack {
+    match exe_hash {
+        _ if !old_mine => UpBack::Never,
+        _ if exe_gone => UpBack::Go,
+        None => UpBack::Wait,
+        Some(h) if h == new_hash => UpBack::Go,
+        Some(_) => UpBack::Never,
+    }
+}
+
+/// The old exe goes back to grids.exe in one rename over the new one (no moment without a grids.exe), tried `tries`
+/// times a quarter second apart while the ended process lets go of it. False: nothing was changed.
+pub(crate) fn roll_back(exe: &Path, old: &Path, new_hash: &str, tries: u32) -> bool {
+    let own = mine(old);
+    for i in 0..tries {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let now = std::fs::read(exe);
+        let gone = matches!(&now, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        let now = now.ok().and_then(|b| sha256_hex(&b));
+        match back_plan(now.as_deref(), gone, new_hash, own) {
+            UpBack::Never => return false,
+            UpBack::Wait => {}
+            UpBack::Go => {
+                if std::fs::rename(old, exe).is_ok() {
+                    forget(old);
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// An updater-named file found on disk: its SHA-256 (only worked out when there is a record) and the record.
@@ -451,7 +554,8 @@ fn test_feed() -> bool {
 fn check() -> std::result::Result<Option<UpRelease>, ()> {
     let feed = std::env::var("GRIDS_UPDATE_FEED").unwrap_or_else(|_| FEED.into());
     let json = http_get(&feed, 1 << 20, 15).ok_or(())?;
-    Ok(pick_release(&String::from_utf8_lossy(&json), env!("CARGO_PKG_VERSION"), test_feed()))
+    let skip = SKIP.lock().map(|s| s.clone()).unwrap_or_default();
+    Ok(pick_release(&String::from_utf8_lossy(&json), env!("CARGO_PKG_VERSION"), &skip, test_feed()))
 }
 
 fn wake() {
@@ -505,6 +609,22 @@ pub(crate) unsafe fn start_updates(main: HWND) {
     let dir = me.parent().map(Path::to_path_buf).unwrap_or_default();
     if let Some(from) = repair_exe(&dir, &me) {
         set_note(format!("{} ({})", tr("grids.exe was missing after an update: put back", "업데이트 뒤 없던 grids.exe를 되살림"), from.display()));
+    }
+    // started again after an update that didn't start: say so (longer than a plain note), and don't offer it again
+    if let Some(v) = ROLLED.lock().ok().and_then(|mut r| r.take()) {
+        let cur = env!("CARGO_PKG_VERSION");
+        let note = match KO.load(Ordering::Relaxed) {
+            true => format!("Grids v{v} 버전이 이 PC에서 켜지자마자 꺼져 이전 v{cur} 버전으로 되돌렸습니다. v{v} 버전은 다시 권하지 않습니다(보기 > 업데이트 확인을 껐다 켜면 다시 권함)"),
+            false => format!("Grids v{v} closed right after starting on this PC, so Grids went back to v{cur}. v{v} won't be offered again (turn View > Check for updates off and on to undo)"),
+        };
+        app(|a| {
+            a.s.update_skip = v;
+            a.note = Some((note, Instant::now() + Duration::from_secs(30)));
+        });
+        update_status();
+    }
+    if let Ok(mut s) = SKIP.lock() {
+        *s = app(|a| a.s.update_skip.clone());
     }
     let fast = test_feed();
     let main = main.0 as isize;
@@ -570,10 +690,16 @@ pub(crate) unsafe fn update_tip() {
 pub(crate) unsafe fn toggle_updates() {
     let on = app(|a| {
         a.s.updates ^= true;
+        if a.s.updates {
+            a.s.update_skip.clear(); // a release that once failed to start is offered again
+        }
         a.s.updates
     });
     UPDATES_ON.store(on, Ordering::Relaxed);
     if on {
+        if let Ok(mut s) = SKIP.lock() {
+            s.clear();
+        }
         wake();
     }
     relayout();
@@ -666,24 +792,127 @@ pub(crate) unsafe fn update_msg(main: HWND, what: usize) {
         }
         1 => {
             let Ok(exe) = std::env::current_exe() else { return update_failed(UpFail::NoWrite) };
-            if let Err(e) = swap_exe(&exe) {
-                return update_failed(if e.kind() == std::io::ErrorKind::AlreadyExists { UpFail::Taken } else { UpFail::Swap });
-            }
+            let sw = match swap_exe(&exe) {
+                Ok(sw) => sw,
+                Err(e) => return update_failed(if e.kind() == std::io::ErrorKind::AlreadyExists { UpFail::Taken } else { UpFail::Swap }),
+            };
+            let ver = FOUND.lock().ok().and_then(|f| f.as_ref().map(|r| r.ver.clone())).unwrap_or_default();
             // closing saves grids.ini and the views as always; the new exe starts once this one is gone
-            _ = RESTART.set(exe);
+            _ = RESTART.set(UpRestart { exe, old: sw.old, new_hash: sw.new_hash, ver });
             _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         _ => update_failed(FAIL.lock().ok().and_then(|f| *f).unwrap_or(UpFail::Download)),
     }
 }
 
+/// First thing in main(): the updater's variables are read and taken out of this process' environment, so a
+/// terminal or program Grids starts doesn't pass them on to a grids.exe started from there.
+pub(crate) fn take_update_env() {
+    let take = |k: &str| {
+        let v = std::env::var(k).ok();
+        if v.is_some() {
+            std::env::remove_var(k);
+        }
+        v
+    };
+    if let Some(name) = take(WATCH_VAR).filter(|n| n.starts_with(WATCH_EVENT)) {
+        if let Ok(mut w) = WATCH.lock() {
+            *w = Some((name, Instant::now()));
+        }
+    }
+    if let Some(v) = take(ROLLED_VAR).filter(|v| parse_ver(v).is_some()) {
+        if let Ok(mut r) = ROLLED.lock() {
+            *r = Some(v);
+        }
+    }
+}
+
+/// Every TIMER_STATUS tick (only the message loop gets there): once this start, just updated, has run READY_AFTER
+/// (timed, not counted in ticks: they slow down while minimized), the old process is told it went fine.
+pub(crate) fn update_ready_tick() {
+    let Ok(mut w) = WATCH.lock() else { return };
+    if w.as_ref().is_some_and(|(_, at)| at.elapsed() >= READY_AFTER) {
+        if let Some((name, _)) = w.take() {
+            unsafe {
+                if let Ok(e) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name.as_str())) {
+                    _ = SetEvent(e);
+                    _ = CloseHandle(e);
+                }
+            }
+        }
+    }
+}
+
+// The exe started as before, by the shell: no arguments, in its own folder; nothing watched.
+fn shell_start(exe: &Path) {
+    let dir = work_dir(exe).map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(exe.as_os_str()), PCWSTR::null(), &dir, SW_SHOWNORMAL) };
+}
+
+fn command(exe: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    if let Some(d) = work_dir(exe) {
+        c.current_dir(d);
+    }
+    c
+}
+
 /// End of main(): the window is gone (so the new Grids won't hand its start to this one); start it, no arguments,
 /// started in its own folder (the one Grids works in anyway, see work_dir; not whatever folder this one was
 /// started in, which may be a drive pulled out since): it opens the last state from grids.ini.
+/// Then watch it start for up to WATCH_FOR, COM calls and messages kept moving for copies still running (as
+/// CoWaitForMultipleHandles does for them below in main): an error exit before it has run READY_AFTER puts this exe
+/// back and starts it again (watch_verdict, roll_back).
 pub(crate) fn restart_updated() {
-    if let Some(exe) = RESTART.get() {
-        let dir = work_dir(exe).map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
-        unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(exe.as_os_str()), PCWSTR::null(), &dir, SW_SHOWNORMAL) };
+    use std::os::windows::io::AsRawHandle;
+    let Some(r) = RESTART.get() else { return };
+    let name = format!("{WATCH_EVENT}{}", std::process::id());
+    let event = unsafe { CreateEventW(None, true, false, &HSTRING::from(name.as_str())) }.ok();
+    let mut cmd = command(&r.exe);
+    if event.is_some() {
+        cmd.env(WATCH_VAR, &name);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            // not a failed start: the shell's way, unwatched, as before
+            if let Some(e) = event {
+                unsafe { _ = CloseHandle(e) };
+            }
+            return shell_start(&r.exe);
+        }
+    };
+    let Some(event) = event else { return };
+    let since = Instant::now();
+    let verdict = loop {
+        // the exit first, the event after it: one set just before the end is then always seen
+        let exit = match child.try_wait() {
+            Ok(Some(st)) => Some(st.code().unwrap_or(1)),
+            Ok(None) => None,
+            Err(_) => break UpWatch::Leave,
+        };
+        let ready = unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
+        let shutting = unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0;
+        match watch_verdict(ready, exit, since.elapsed(), shutting) {
+            UpWatch::Wait => {
+                let left = WATCH_FOR.saturating_sub(since.elapsed()).as_millis().max(1) as u32;
+                let hs = [HANDLE(child.as_raw_handle()), event];
+                let flags = (COWAIT_DISPATCH_CALLS | COWAIT_DISPATCH_WINDOW_MESSAGES).0 as u32;
+                if unsafe { CoWaitForMultipleHandles(flags, left, &hs) }.is_err() && since.elapsed() < WATCH_FOR {
+                    std::thread::sleep(Duration::from_millis(50)); // not a time-out: don't spin
+                }
+            }
+            v => break v,
+        }
+    };
+    unsafe { _ = CloseHandle(event) };
+    let Some(hash) = r.new_hash.as_deref().filter(|_| verdict == UpWatch::RollBack) else { return };
+    if roll_back(&r.exe, &r.old, hash, 20) {
+        // started again, told which version didn't start; never watched (no roll-back of a roll-back)
+        if command(&r.exe).env(ROLLED_VAR, &r.ver).env_remove(WATCH_VAR).spawn().is_err() {
+            std::env::set_var(ROLLED_VAR, &r.ver);
+            shell_start(&r.exe);
+        }
     }
 }
 
@@ -713,15 +942,20 @@ mod tests {
             format!(r#"{{"html_url": "x", "tag_name": "{tag}", "draft": false, "prerelease": {pre}, "assets": [{}]}}"#, assets.join(", "))
         };
         let ok = json("v0.7.0", "false", &["grids-v0.7.0-x64.zip", "SHA256SUMS.txt"]);
-        let r = pick_release(&ok, "0.6.5", false).unwrap();
+        let r = pick_release(&ok, "0.6.5", "", false).unwrap();
         assert_eq!(r.ver, "0.7.0");
         assert_eq!(r.zip, "https://github.com/efww/grids/releases/download/v0.7.0/grids-v0.7.0-x64.zip");
         assert_eq!(r.sums, "https://github.com/efww/grids/releases/download/v0.7.0/SHA256SUMS.txt");
-        assert_eq!(pick_release(&ok, "0.7.0", false), None); // not newer
-        assert_eq!(pick_release(&json("v0.7.0", "true", &["grids-v0.7.0-x64.zip", "SHA256SUMS.txt"]), "0.6.5", false), None);
-        assert_eq!(pick_release(&json("v0.7.0", "false", &["grids-v0.7.0-x64.zip"]), "0.6.5", false), None); // no sums
-        assert_eq!(pick_release(&json("v0.7.0", "false", &["grids-v0.6.9-x64.zip", "SHA256SUMS.txt"]), "0.6.5", false), None);
-        assert_eq!(pick_release("{\"message\": \"API rate limit exceeded\"}", "0.6.5", false), None);
+        assert_eq!(pick_release(&ok, "0.7.0", "", false), None); // not newer
+        // a version rolled back on this PC (update_skip): it and older are no update, a newer one is; junk skips nothing
+        assert_eq!(pick_release(&ok, "0.6.5", "0.7.0", false), None);
+        assert_eq!(pick_release(&ok, "0.6.5", "0.7.1", false), None);
+        assert!(pick_release(&ok, "0.6.5", "0.6.9", false).is_some());
+        assert!(pick_release(&ok, "0.6.5", "junk", false).is_some());
+        assert_eq!(pick_release(&json("v0.7.0", "true", &["grids-v0.7.0-x64.zip", "SHA256SUMS.txt"]), "0.6.5", "", false), None);
+        assert_eq!(pick_release(&json("v0.7.0", "false", &["grids-v0.7.0-x64.zip"]), "0.6.5", "", false), None); // no sums
+        assert_eq!(pick_release(&json("v0.7.0", "false", &["grids-v0.6.9-x64.zip", "SHA256SUMS.txt"]), "0.6.5", "", false), None);
+        assert_eq!(pick_release("{\"message\": \"API rate limit exceeded\"}", "0.6.5", "", false), None);
         assert_eq!(json_strs(r#"{"a": "x\"y\\z", "a" : "2"}"#, "a"), ["x\"y\\z", "2"]);
     }
 
@@ -921,6 +1155,72 @@ mod tests {
     }
 
     #[test]
+    fn update_roll_back() {
+        let s = Duration::from_secs;
+        // the old process's verdict: (ready, exit code, waited, Windows signing out)
+        for (ready, exit, waited, out, want) in [
+            (true, None, 5, false, UpWatch::Fine),                       // it said it runs
+            (true, Some(-1073741819), 7, false, UpWatch::Fine),         // ... and crashed only later: not a failed start
+            (false, Some(0), 2, false, UpWatch::Fine),                  // closed right away by the user
+            (false, Some(101), 1, false, UpWatch::RollBack),            // a panic
+            (false, Some(0xC000_0139_u32 as i32), 0, false, UpWatch::RollBack), // a function missing on this Windows
+            (false, Some(0xC000_0135_u32 as i32), 0, false, UpWatch::RollBack), // a DLL missing
+            (false, Some(0xC000_0005_u32 as i32), 3, false, UpWatch::RollBack), // access violation
+            (false, Some(1), 2, false, UpWatch::Leave),                 // Task Manager / another Grids ended it
+            (false, Some(101), 2, true, UpWatch::Leave),                // signing out
+            (false, None, 29, false, UpWatch::Wait),
+            (false, None, 30, false, UpWatch::Leave), // still running, never ready: a hang, not this
+        ] {
+            assert_eq!(watch_verdict(ready, exit, s(waited), out), want, "{ready} {exit:?} {waited} {out}");
+        }
+        // the files: (grids.exe's hash now, no grids.exe at all, old exe still the updater's own) -> what to do
+        for (now, gone, own, want) in [
+            (Some("aa"), false, true, UpBack::Go),
+            (None, false, true, UpBack::Wait),
+            (None, true, true, UpBack::Go), // taken away (antivirus): the old one goes back at once
+            (Some("bb"), false, true, UpBack::Never), // someone put another grids.exe there since
+            (Some("aa"), false, false, UpBack::Never),
+            (None, false, false, UpBack::Never),
+            (None, true, false, UpBack::Never),
+        ] {
+            assert_eq!(back_plan(now, gone, "aa", own), want, "{now:?} {gone} {own}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("grids-rollback-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(EXE);
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
+        let put = |n: &str, t: &str| std::fs::write(dir.join(n), t).unwrap();
+        put(EXE, "old");
+        put(NEW_EXE, "new");
+        record(&dir.join(NEW_EXE), &sha256_hex(b"new").unwrap()).unwrap();
+        let sw = swap_exe(&exe).unwrap();
+        assert_eq!(sw, Swapped { old: dir.join("grids.old.exe"), new_hash: sha256_hex(b"new") });
+        let hash = sw.new_hash.unwrap();
+        // grids.exe replaced by something else since: nothing moves
+        put(EXE, "theirs");
+        assert!(!roll_back(&exe, &sw.old, &hash, 1));
+        assert_eq!((read(EXE), read("grids.old.exe")), (Some("theirs".into()), Some("old".into())));
+        // the exe the update put there: the old one goes back over it in one rename, its record goes
+        put(EXE, "new");
+        assert!(roll_back(&exe, &sw.old, &hash, 1));
+        assert_eq!((read(EXE), read("grids.old.exe"), read("grids.old.exe.sha256")), (Some("old".into()), None, None));
+        // no grids.exe at all (taken away): the old one goes back in its place, without waiting
+        std::fs::rename(&exe, &sw.old).unwrap();
+        record(&sw.old, &sha256_hex(b"old").unwrap()).unwrap();
+        assert!(roll_back(&exe, &sw.old, &hash, 1));
+        assert_eq!((read(EXE), read("grids.old.exe"), read("grids.old.exe.sha256")), (Some("old".into()), None, None));
+        // the old exe no longer what its record says: never put back
+        put("grids.old.exe", "edited");
+        record(&dir.join("grids.old.exe"), &sha256_hex(b"old").unwrap()).unwrap();
+        put(EXE, "new");
+        assert!(!roll_back(&exe, &sw.old, &hash, 1));
+        assert_eq!((read(EXE), read("grids.old.exe")), (Some("new".into()), Some("edited".into())));
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn update_urls() {
         for u in [
             "https://github.com/efww/grids/releases/download/v1.0.0/SHA256SUMS.txt",
@@ -946,10 +1246,10 @@ mod tests {
         // a release whose assets live elsewhere is no update at all
         let rel = |zip: &str, sums: &str| format!(r#"{{"tag_name": "v9.9.9", "prerelease": false, "assets": [{{"browser_download_url": "{zip}/grids-v9.9.9-x64.zip"}}, {{"browser_download_url": "{sums}/SHA256SUMS.txt"}}]}}"#);
         let gh = "https://github.com/efww/grids/releases/download/v9.9.9";
-        assert!(pick_release(&rel(gh, gh), "0.6.5", false).is_some());
-        assert_eq!(pick_release(&rel("http://github.com/efww", gh), "0.6.5", false), None);
-        assert_eq!(pick_release(&rel(gh, "https://evil.example"), "0.6.5", false), None);
-        assert_eq!(pick_release(&rel("http://127.0.0.1:8765/good", "http://127.0.0.1:8765/good"), "0.6.5", false), None);
-        assert!(pick_release(&rel("http://127.0.0.1:8765/good", "http://127.0.0.1:8765/good"), "0.6.5", true).is_some());
+        assert!(pick_release(&rel(gh, gh), "0.6.5", "", false).is_some());
+        assert_eq!(pick_release(&rel("http://github.com/efww", gh), "0.6.5", "", false), None);
+        assert_eq!(pick_release(&rel(gh, "https://evil.example"), "0.6.5", "", false), None);
+        assert_eq!(pick_release(&rel("http://127.0.0.1:8765/good", "http://127.0.0.1:8765/good"), "0.6.5", "", false), None);
+        assert!(pick_release(&rel("http://127.0.0.1:8765/good", "http://127.0.0.1:8765/good"), "0.6.5", "", true).is_some());
     }
 }

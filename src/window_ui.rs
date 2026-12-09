@@ -368,6 +368,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     set_tick(h, p.ms);
                 }
                 awake_tick(); // before the status line, which says when sleep is held off
+                update_ready_tick(); // just updated and running 5 s: the old version watching stops waiting
                 if p.status {
                     ev_watch(); // Everything started or quit: its button comes or goes
                     ini_nag_tick(); // settings can't be kept: a waiting warning goes up on this update

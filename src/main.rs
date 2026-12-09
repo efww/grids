@@ -156,6 +156,7 @@ pub(crate) fn work_dir(exe: &Path) -> Option<PathBuf> {
 
 fn main() -> Result<()> {
     quiet_critical_errors();
+    take_update_env(); // before any thread: started by an update (or its roll-back)
     unsafe {
         let mut raw: Vec<String> = std::env::args().skip(1).collect();
         let startup = take_startup_flag(&mut raw); // the Run value at sign-in: minimized, no focus taken
