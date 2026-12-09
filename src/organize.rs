@@ -445,10 +445,16 @@ unsafe fn delete_dirs(dirs: &[(PathBuf, usize)]) -> Result<IFileOperation> {
 // The photo's date taken (EXIF), as a local date; None when it has none. COM must be on in the calling thread
 // (also batch rename's date rule, rename.rs read_taken).
 pub(crate) unsafe fn date_taken(path: &str) -> Option<[u16; 6]> {
+    date_taken_ft(path).map(local_date).filter(|d| d[0] != 0)
+}
+
+// The same date taken as the shell gives it (a UTC FILETIME, the moment Explorer's Date taken shows), before
+// any local conversion: what "Set the date modified ▸ Photos: to the date taken" writes (touch.rs).
+pub(crate) unsafe fn date_taken_ft(path: &str) -> Option<u64> {
     let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
     let ft = item.GetFileTime(&PKEY_Photo_DateTaken).ok()?;
     let ft = (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64;
-    (ft != 0).then(|| local_date(ft)).filter(|d| d[0] != 0)
+    (ft != 0).then_some(ft)
 }
 
 // One shell operation for every file, each into its own date folder: one progress window, one undo record.

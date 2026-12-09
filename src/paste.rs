@@ -851,6 +851,15 @@ pub(crate) fn save_unique(dir: &Path, name_of: impl Fn(u32) -> String, bytes: &[
 
 // The status line shows this on its next tick (set by the worker, taken by update_status).
 pub(crate) static SAVED: Mutex<Option<String>> = Mutex::new(None);
+// The SAVED note now waiting says something failed: the status line shows it in the warning chip (put_warn).
+pub(crate) static SAVED_WARN: AtomicBool = AtomicBool::new(false);
+
+// A worker's note for the status line, in the warning chip when `warn`; set under SAVED's lock so the two go together.
+pub(crate) fn save_note(text: String, warn: bool) {
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    SAVED_WARN.store(warn, Ordering::SeqCst);
+    *saved = Some(text);
+}
 
 // Encodes and saves on a worker thread; the panes, views, focus and selection are left alone
 // (the view lists the new file itself). False = the thread didn't start.

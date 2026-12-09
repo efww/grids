@@ -900,9 +900,17 @@ pub(crate) unsafe fn update_status() {
         let (head, size, mid, drive) = &a.status_base;
         let size = size.map(|p| size_text(ko, job, p, last, cloud)).unwrap_or_default();
         // a short confirmation (path copied, missing folder) leads for a few seconds in its own chip
-        if let Some(saved) = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            a.note = Some((saved, Instant::now() + Duration::from_secs(5)));
+        let saved = {
+            let mut s = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+            s.take().map(|t| (t, SAVED_WARN.swap(false, Ordering::SeqCst)))
+        };
+        if let Some((saved, warn)) = saved {
+            let until = Instant::now() + Duration::from_secs(5);
+            a.note = Some((saved, until));
             a.lost = 0;
+            if warn {
+                a.note_warn = Some(until); // a worker's failure (save_note): the warning chip, as put_warn
+            }
         }
         a.note = a.note.take().filter(|(_, t)| Instant::now() < *t);
         if a.note.is_none() {
@@ -1727,6 +1735,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_LINK => ("This pane goes to the folder of the shortcut's file and selects it", "바로 가기가 가리키는 파일의 폴더로 가서 그 파일을 선택합니다"),
             p if is_org_pick(p) => ("Moves the selected files, not folders, into year, month or day folders", "선택한 파일을 연·월·일 폴더로 옮깁니다 (파일만, 폴더 제외)"),
             p if is_photo_pick(p) => ("Smaller copies of the selected photos beside them; originals stay", "선택한 사진의 작은 사본을 옆에 만듭니다 (원본은 그대로)"),
+            p if is_touch_pick(p) => ("Date modified to the date taken or to now, or back; asks first", "수정한 날짜를 찍은 날짜나 지금으로 바꾸거나 되돌립니다 (먼저 물어봄)"),
             p if (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p) => ("Compares this folder with that pane's in WinMerge", "이 폴더와 그 패널 폴더를 WinMerge로 비교합니다"),
             _ => return None,
         },
