@@ -46,6 +46,7 @@ pub(crate) struct Session {
     pub(crate) key_tips: bool,         // a mouse action with a shortcut names it on the status line (View menu), app-wide
     pub(crate) key_tips_seen: [u8; TIP_N], // per action (TIP_KEYS): times its tip showed; TIP_LEARNED = its key was used
     pub(crate) ctrl_hints: bool,       // Ctrl held alone shows each visible button's shortcut as a keycap (View menu), app-wide
+    pub(crate) spot: bool,             // a folder come back to selects the item last selected there (View menu), app-wide
 }
 
 impl Default for Session {
@@ -93,6 +94,7 @@ impl Default for Session {
             key_tips: true,
             key_tips_seen: [0; TIP_N],
             ctrl_hints: true,
+            spot: true,
         }
     }
 }
@@ -265,6 +267,7 @@ impl Session {
                 "key_tips" => s.key_tips = v.trim() != "0",
                 "key_tips_seen" => s.key_tips_seen = tips_seen_parse(v),
                 "ctrl_hints" => s.ctrl_hints = v.trim() != "0",
+                "last_item" => s.spot = v.trim() != "0",
                 "lang" => s.ko = v.trim() == "ko",
                 "session" => s.file = v.trim().to_string(),
                 "fav" if !v.trim().is_empty() => s.favs.push(v.trim().to_string()),
@@ -351,6 +354,7 @@ impl Session {
             o += &format!("key_tips_seen={}\n", self.key_tips_seen.iter().map(|n| n.to_string()).collect::<String>());
         }
         o += &format!("ctrl_hints={}\n", self.ctrl_hints as u8);
+        o += &format!("last_item={}\n", self.spot as u8); // older Grids skip the key
         o += &format!("lang={}\n", if self.ko { "ko" } else { "en" });
         if !self.file.is_empty() && one(&self.file) {
             o += &format!("session={}\n", self.file);
@@ -1300,6 +1304,7 @@ mod tests {
             key_tips: false,
             key_tips_seen: [4, 0, 1, 2, 3, 4, 0, 1, 2],
             ctrl_hints: false,
+            spot: false,
         }
     }
 
@@ -1349,6 +1354,7 @@ mod tests {
             "key_tips=0",
             "key_tips_seen=401234012",
             "ctrl_hints=0",
+            "last_item=0",
             "lang=ko",
             r"session=C:\Grids\sessions\일.grids",
             "order=15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0",
@@ -1396,6 +1402,7 @@ mod tests {
             "update_check=1",
             "key_tips=1",
             "ctrl_hints=1",
+            "last_item=1",
             "lang=en",
         ];
         assert_eq!(Session::default().to_ini(), lines(&want));
@@ -1495,6 +1502,7 @@ mod tests {
         assert!(!s.accent_sys); // before accent_sys=: the saved colour, as always
         assert_eq!((s.key_tips, s.key_tips_seen), (true, [0; TIP_N]));
         assert!(s.ctrl_hints); // before ctrl_hints=: holding Ctrl shows the keycaps
+        assert!(s.spot); // before last_item=: a folder come back to selects its last item
         assert!(!s.tray); // before tray=: stays on the taskbar
         assert!(s.tree_quick); // before tree_quick=: Quick access shown atop the tree
         assert!(s.bring_here); // before follow_desktop=: called, Grids comes to the desktop in use
@@ -1598,6 +1606,8 @@ mod tests {
         assert!(Session::parse("key_tips=1\n").key_tips);
         assert!(!Session::parse("ctrl_hints=0\n").ctrl_hints);
         assert!(Session::parse("ctrl_hints=1\n").ctrl_hints);
+        assert!(!Session::parse("last_item=0\n").spot);
+        assert!(Session::parse("last_item=1\n").spot);
         let s = Session { key_tips_seen: [0, 0, 0, 0, 0, 0, 0, 2, 0], ..Session::default() };
         assert!(s.to_ini().contains("key_tips_seen=000000020\n"));
         assert_eq!(Session::parse(&s.to_ini()), s);
@@ -1660,6 +1670,7 @@ mod tests {
             key_tips: true,
             key_tips_seen: [1, 1, 1, 1, 0, 0, 0, 0, 0],
             ctrl_hints: true,
+            spot: true,
         };
         let snap = b.snapshot();
         for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {

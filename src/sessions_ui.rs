@@ -482,6 +482,11 @@ pub(crate) unsafe fn load_session_file(path: &Path) -> bool {
     let other = Session::parse(&text);
     let has: Vec<bool> = app(|a| a.panes.iter().map(Option::is_some).collect());
     let plan = session_reuse_plan(&has, other.panes(), other.active);
+    // the folders being left keep their last item, as OnNavigationPending would: a kept pane's comes only after
+    // take_layout has put the new folder in a.s.paths (and marked it stale), a pane that goes gets none
+    for i in 0..has.len() {
+        note_spot(i);
+    }
     for &i in &plan.gone {
         destroy_pane(i);
     }

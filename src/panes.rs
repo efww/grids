@@ -50,7 +50,7 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     let dt: IDropTarget = PaneDrop { slot: slot.clone(), hwnd: h, ok: Cell::new(false), helper, relay: Relay::default(), lit: Cell::new(false) }.into();
     _ = RegisterDragDrop(h, &dt);
     let pending = Some(app(|a| a.s.cols[i].clone())); // the session's, for the first folder
-    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, recover: None, follow: None, unplugged: None, icon: -1, ticket: 0, slot, spin: None, loading: None, load_framed: false, hist: None, root: false, going: None, moving: None, wait_first: false, pace: FilterPace::default(), lock_hold: None, stale: false, reopen: false })
+    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, recover: None, follow: None, unplugged: None, icon: -1, ticket: 0, slot, spin: None, loading: None, load_framed: false, hist: None, root: false, going: None, moving: None, wait_first: false, pace: FilterPace::default(), lock_hold: None, stale: false, reopen: false, spot: None })
 }
 
 // Screen readers otherwise just say "edit", with no word on which of up to 16 panes; redone when a pane changes slot
@@ -261,7 +261,7 @@ pub(crate) fn keep_pane(a: &mut App, i: usize) -> Option<(HWND, usize, IShellIte
     let p = a.panes.get_mut(i)?.as_mut()?;
     p.pending = Some(cols);
     (p.settle, p.recover, p.follow, p.unplugged, p.lock_hold) = (None, None, None, None, None);
-    (p.spin, p.going, p.moving, p.pace) = (None, None, None, FilterPace::default());
+    (p.spin, p.going, p.moving, p.pace, p.spot) = (None, None, None, FilterPace::default(), None);
     (p.stale, p.reopen) = (true, true);
     // waiting from the last switch: it is queued again (sync_panes), never twice
     if std::mem::take(&mut p.wait_first) {
@@ -290,7 +290,7 @@ pub(crate) unsafe fn reuse_pane(i: usize) {
         _ = SetWindowTextW(e, w!(""));
     }
     // its EN_CHANGE armed the filter's wait and counted the old folder into the pace: both undone
-    for t in [TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN] {
+    for t in [TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_SPOT] {
         _ = KillTimer(Some(h), t);
     }
     app(|a| a.panes[i].as_mut().map(|p| p.pace = FilterPace::default()));

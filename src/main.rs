@@ -592,6 +592,7 @@ fn main() -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            spot_input(&msg); // a key or click in a pane ends its wait to select the folder's last item
             if !pre_translate(&msg) {
                 // empty space is told after the press: nothing got selected
                 let press = press_before(&msg);
@@ -705,7 +706,7 @@ mod tests {
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
         distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL]);
-        distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD]);
+        distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
             WM_NARROW_AGAIN, WM_DROP_OPEN, WM_PEEK_DONE, WM_PANE_ICON, WM_DRIVES, WM_KIDS, WM_THEME_SYNC, WM_PEEK_LOST, WM_PEEK_HOSTED,
@@ -4159,6 +4160,7 @@ mod tests {
             (format!("GR_FILES_MAX={GR_FILES_MAX}, GR_HITS_MAX={GR_HITS_MAX}"), grep_en, format!("after {} files or {GR_HITS_MAX} results", commas(GR_FILES_MAX as u64)), grep_ko, format!("파일 {} 개나 결과 {GR_HITS_MAX}개", man(GR_FILES_MAX as u64))),
             (format!("EDIT_MAX={EDIT_MAX}"), "| Ctrl+E |", format!("Up to {EDIT_MAX} at a time"), "| Ctrl+E |", format!("한 번에 {EDIT_MAX}개까지")),
             (format!("TIP_MAX={TIP_MAX}"), "Shortcut tips:", format!("at most {TIP_MAX} times in all"), "단축키 팁:", format!("모두 합쳐 {TIP_MAX}번까지")),
+            (format!("SPOT_MAX={SPOT_MAX}"), "Coming back to a folder", format!("the last {SPOT_MAX} folders while it runs"), "아까 있던 폴더로", format!("최근 폴더 {SPOT_MAX}개를 기억")),
         ];
         let docs = [("README.md", include_str!("../README.md")), ("README.ko.md", include_str!("../README.ko.md"))];
         let mut wrong = Vec::new();

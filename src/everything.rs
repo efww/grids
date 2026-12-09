@@ -759,21 +759,34 @@ pub(crate) unsafe fn ev_pick_tick(main: HWND) {
     }
 }
 
+// A pick_later still waiting to select a file in pane i (it, not a folder's last item, says what is selected there).
+pub(crate) fn picking(i: usize) -> bool {
+    ev(|e| e.pick.as_ref().is_some_and(|p| p.pane == i))
+}
+
 unsafe fn select_name(i: usize, name: &str) -> bool {
-    let (Some(fv), Some(sv)) = (view_of::<IFolderView2>(i), view_of::<IShellView>(i)) else { return false };
-    let Ok(sf) = fv.GetFolder::<IShellFolder>() else { return false };
+    let ok = select_quiet(i, name) == Some(true);
+    if ok {
+        focus_view(i);
+    }
+    ok
+}
+
+// select_name without taking the focus: the keyboard may be in the tree, the address bar or another pane (nav.rs spot_tick).
+// Some(false): not selected yet (no view or list yet); None: the folder has no item by that name (gone), so waiting
+// on it only calls the shell again (a slow network folder's UI stalling every tick).
+pub(crate) unsafe fn select_quiet(i: usize, name: &str) -> Option<bool> {
+    let (Some(fv), Some(sv)) = (view_of::<IFolderView2>(i), view_of::<IShellView>(i)) else { return Some(false) };
+    let Ok(sf) = fv.GetFolder::<IShellFolder>() else { return Some(false) };
     let mut pidl = std::ptr::null_mut();
     if sf.ParseDisplayName(HWND::default(), None, &HSTRING::from(name), None, &mut pidl, std::ptr::null_mut()).is_err() {
-        return false;
+        return None;
     }
     let flags = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0;
     // the list may not hold it yet right after the folder opened: only a real selection counts
     let ok = sv.SelectItem(pidl, flags as u32).is_ok() && fv.GetSelectionState(pidl).is_ok_and(|s| s & SVSI_SELECT.0 as u32 != 0);
     CoTaskMemFree(Some(pidl as _));
-    if ok {
-        focus_view(i);
-    }
-    ok
+    Some(ok)
 }
 
 // The shell's icon for a name, by its type only (no disk access).

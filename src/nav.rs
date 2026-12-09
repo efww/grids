@@ -2137,11 +2137,15 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     let parse = name(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
     let disp = name(pidl, SIGDN_DESKTOPABSOLUTEEDITING);
     let mut pass_on = None;
-    let mut moved = false;
+    let (mut moved, mut up, mut kept) = (false, false, false);
     let res = app(|a| {
         let fs = is_fs(&parse);
         let old = std::mem::replace(&mut a.s.paths[i], parse.clone());
         moved = old != parse; // not F5 or the name filter reading the same folder again
+        up = spot_up(&old, &parse);
+        // a pane kept from the last session (read before it is cleared below): a.s.paths already held the new
+        // session's folder, so `moved` is false, yet the pane has just come to it from another
+        kept = a.panes[i].as_ref().is_some_and(|p| p.stale);
         if let Some(p) = a.panes[i].as_mut() {
             unplug_step(&mut p.unplugged, Nav::Complete, &parse);
         }
@@ -2206,6 +2210,8 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     if let Ok(b) = GetDlgItem(Some(h), ID_FAV) {
         _ = InvalidateRect(Some(b), None, false);
     }
+    // ← / → before nav_counted takes it: Explorer puts back their selection itself
+    let go = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).and_then(|p| p.moving)).unwrap_or(Go::New);
     nav_counted(i, pidl);
     if let Ok(fv) = eb.GetCurrentView::<IFolderView2>() {
         if view.0 != 0 {
@@ -2229,6 +2235,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     if DARK_ON.load(Ordering::Relaxed) {
         dark_list(h);
     }
+    arm_spot(i, h, &parse, spot_wanted(moved || kept, go, up, picking(i), false, false));
     if app(|a| a.s.active == i) {
         request_tree_sync(); // the list first; the tree follows the last of quick moves only
     }
@@ -2260,6 +2267,116 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
                 a.say_dir = Some(SayDir { pane: i, path: parse.clone(), n: None, steady: now, start: now, said: a.said });
             }
         });
+    }
+}
+
+// ---------- back in a folder: its last item ----------
+// Like Total Commander's and Double Commander's folder history putting the cursor back, Directory Opus keeping a
+// folder's focus, and a browser's scroll position on a page opened again: leaving a folder keeps the item selected
+// and focused there; coming back by any way but ← / → (Explorer's own) and ↑ (Explorer selects the folder left)
+// selects it again, once the list has it. Runtime only, nothing saved; View menu switch.
+
+pub(crate) const SPOT_MAX: usize = 500; // folders kept
+const SPOT_WAIT: Duration = Duration::from_secs(2);
+
+fn spot_key(dir: &str) -> String {
+    dir.trim_end_matches('\\').to_lowercase()
+}
+
+// The item kept for `dir` replaced by `name` (None: forgotten), newest first, one per folder, SPOT_MAX at most.
+pub(crate) fn remember_spot(mem: &mut Vec<(String, String)>, dir: &str, name: Option<&str>) {
+    let key = spot_key(dir);
+    mem.retain(|(d, _)| *d != key);
+    if let Some(n) = name.filter(|n| !n.is_empty()) {
+        mem.insert(0, (key, n.to_string()));
+        mem.truncate(SPOT_MAX);
+    }
+}
+
+pub(crate) fn spot_of<'a>(mem: &'a [(String, String)], dir: &str) -> Option<&'a str> {
+    let key = spot_key(dir);
+    mem.iter().find(|(d, _)| *d == key).map(|(_, n)| n.as_str())
+}
+
+// `to` is the folder right above `from`: a move up, whose selection (the folder left) Explorer makes itself. An
+// ancestor further up (the address bar, a favourite, the tree) is an ordinary return and gets its last item back.
+pub(crate) fn spot_up(from: &str, to: &str) -> bool {
+    let (from, to) = (spot_key(from), spot_key(to));
+    !to.is_empty()
+        && from.len() > to.len() + 1
+        && from.starts_with(&to)
+        && from.as_bytes()[to.len()] == b'\\'
+        && !from[to.len() + 1..].contains('\\')
+}
+
+// Whether to select a folder's last item (now, or still): a move to another folder that is not ← / → or ↑, no
+// pick_later waiting to select a file in that pane, nothing selected yet, and the pane not moved again since.
+pub(crate) fn spot_wanted(moved: bool, go: Go, up: bool, picking: bool, has_sel: bool, moved_on: bool) -> bool {
+    moved && go == Go::New && !up && !picking && !has_sel && !moved_on
+}
+
+// OnNavigationPending: the folder being left keeps its focused item if that one is selected, else forgets it (a list
+// Explorer gave a first-item focus alone would otherwise select that item on every return, and "nothing selected,
+// so the folder" commands would take it). Not for shell places, nor a pane whose a.s.paths isn't what it shows yet.
+pub(crate) unsafe fn note_spot(i: usize) {
+    let Some(dir) = app(|a| {
+        let p = a.panes.get(i)?.as_ref()?;
+        (!p.stale && !p.wait_first).then(|| a.s.paths[i].clone()).filter(|d| is_fs(d))
+    }) else {
+        return;
+    };
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let k = fv.GetFocusedItem().unwrap_or(-1);
+    let name = (k >= 0 && is_selected(&fv, k) == Some(true))
+        .then(|| fv.GetItem::<IShellItem>(k).ok()?.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok().map(|p| pwstr(p)))
+        .flatten();
+    app(|a| remember_spot(&mut a.spots, &dir, name.as_deref()));
+}
+
+// on_nav: pane i (window h) waits to select the item kept for `dir` (spot_tick), if wanted and switched on.
+unsafe fn arm_spot(i: usize, h: HWND, dir: &str, wanted: bool) {
+    let name = app(|a| (a.s.spot && wanted).then(|| spot_of(&a.spots, dir).map(str::to_string)).flatten());
+    let spot = name.map(|name| SpotWait { name, gen: pane_gen(i), until: Instant::now() + SPOT_WAIT });
+    let armed = spot.is_some();
+    app(|a| a.panes.get_mut(i).and_then(|p| p.as_mut()).map(|p| p.spot = spot));
+    if armed {
+        SetTimer(Some(h), TIMER_SPOT, 50, None);
+    }
+}
+
+// TIMER_SPOT: selects the kept item once the list has it, without taking the focus. Stops on success, after
+// SPOT_WAIT (hidden by the filter or hidden files, or gone), once anything is selected (by Explorer or the user), a
+// pick_later is waiting in the pane, the pane moved again, or a key or click reached it (spot_input).
+pub(crate) unsafe fn spot_tick(h: HWND) {
+    let want = pane_of(h).and_then(|i| Some((i, app(|a| a.panes[i].as_ref()?.spot.clone().filter(|_| a.s.spot))?)));
+    let done = match want {
+        None => true,
+        Some((i, s)) => {
+            let sel = view_of::<IFolderView2>(i).and_then(|fv| fv.ItemCount(SVGIO_SELECTION).ok()).unwrap_or(0) > 0;
+            // a name the folder doesn't parse (deleted, renamed) ends the wait at once, as a success does
+            Instant::now() > s.until || !spot_wanted(true, Go::New, false, picking(i), sel, pane_gen(i) != s.gen) || select_quiet(i, &s.name) != Some(false)
+        }
+    };
+    if done {
+        if let Some(i) = pane_of(h) {
+            app(|a| a.panes[i].as_mut().map(|p| p.spot = None));
+        }
+        _ = KillTimer(Some(h), TIMER_SPOT);
+    }
+}
+
+// The message loop: a key, click or wheel in a pane ends its wait (no selection jumping in under a double-click's
+// second press, no scrolling back to the item mid-scroll). Its timer then finds nothing to wait for and stops.
+pub(crate) unsafe fn spot_input(m: &MSG) {
+    let input = matches!(
+        m.message,
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+    );
+    if !input || !app(|a| a.panes.iter().flatten().any(|p| p.spot.is_some())) {
+        return;
+    }
+    if let Some(i) = pane_of(m.hwnd) {
+        app(|a| a.panes[i].as_mut().map(|p| p.spot = None));
     }
 }
 
@@ -2640,6 +2757,7 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         app(|a| a.panes.get_mut(i).and_then(|p| p.as_mut()).map(|p| p.moving = Some(p.going.take().unwrap_or(Go::New))));
         unsafe {
             rec_event(i, Nav::Pending, pidl);
+            note_spot(i); // not in save_view, which skips a pane whose columns are still settling
             save_view(i);
             load_start(i)
         };
@@ -3177,6 +3295,71 @@ pub(crate) unsafe fn name(pidl: *const ITEMIDLIST, kind: SIGDN) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spot_memory() {
+        let mut m = Vec::new();
+        remember_spot(&mut m, r"C:\Work", Some("a.txt"));
+        remember_spot(&mut m, r"D:\Photos\", Some("IMG_01.jpg"));
+        // any case, a trailing '\'
+        for (dir, want) in [(r"c:\work", Some("a.txt")), (r"C:\Work\", Some("a.txt")), (r"D:\PHOTOS", Some("IMG_01.jpg")), (r"C:\Other", None), (r"C:\", None)] {
+            assert_eq!(spot_of(&m, dir), want, "{dir}");
+        }
+        // one per folder, the newest first; None or an empty name forgets it
+        remember_spot(&mut m, r"C:\WORK", Some("b.txt"));
+        assert_eq!((m.len(), m[0].1.as_str(), spot_of(&m, r"C:\Work")), (2, "b.txt", Some("b.txt")));
+        remember_spot(&mut m, r"C:\Work", None);
+        assert_eq!((m.len(), spot_of(&m, r"C:\Work")), (1, None));
+        remember_spot(&mut m, r"D:\Photos", Some(""));
+        assert!(m.is_empty());
+        // a drive's root is a folder like any other
+        remember_spot(&mut m, r"C:\", Some("Users"));
+        assert_eq!(spot_of(&m, "c:"), Some("Users"));
+        // SPOT_MAX at most: the oldest goes
+        for k in 0..SPOT_MAX + 5 {
+            remember_spot(&mut m, &format!(r"E:\d{k}"), Some("x"));
+        }
+        assert_eq!(m.len(), SPOT_MAX);
+        assert_eq!((spot_of(&m, r"C:\"), spot_of(&m, r"E:\d4"), spot_of(&m, r"E:\d5")), (None, None, Some("x")));
+        assert_eq!(m[0].0, format!(r"e:\d{}", SPOT_MAX + 4));
+    }
+
+    #[test]
+    fn spot_up_is_a_folder_above() {
+        for (from, to, want) in [
+            (r"C:\a\b", r"C:\a", true),
+            (r"C:\a\b", r"c:\A\", true),
+            (r"C:\a\b\c", r"C:\a", false), // an ancestor further up: its last item comes back
+            (r"C:\a", r"C:\", true),
+            (r"\\nas\share\x", r"\\nas\share", true),
+            (r"C:\ab", r"C:\a", false), // a look-alike name, not its parent
+            (r"C:\a", r"C:\a\b", false), // down
+            (r"C:\a", r"C:\a", false),
+            (r"C:\a", r"D:\", false),
+            (r"C:\a", "", false),
+        ] {
+            assert_eq!(spot_up(from, to), want, "{from} -> {to}");
+        }
+    }
+
+    #[test]
+    fn spot_wanted_table() {
+        use Go::*;
+        // (moved, go, up, picking, has_sel, moved_on) -> select the kept item
+        let rows = [
+            ((true, New, false, false, false, false), true),
+            ((false, New, false, false, false, false), false), // F5 / the name filter: the same folder
+            ((true, Back, false, false, false, false), false), // Explorer puts ← / → back itself
+            ((true, Fwd, false, false, false, false), false),
+            ((true, New, true, false, false, false), false),   // ↑: Explorer selects the folder left
+            ((true, New, false, true, false, false), false),   // a search result, /select, … picks its file
+            ((true, New, false, false, true, false), false),   // something is selected already
+            ((true, New, false, false, false, true), false),   // the pane moved again
+        ];
+        for ((m, g, u, p, s, o), want) in rows {
+            assert_eq!(spot_wanted(m, g, u, p, s, o), want, "{m} {g:?} {u} {p} {s} {o}");
+        }
+    }
 
     #[test]
     fn follow_list_moves_renamed_folders() {

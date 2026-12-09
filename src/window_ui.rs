@@ -513,6 +513,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_HIDDEN => toggle_said(ID_HIDDEN, false, || toggle_hidden()),
                 ID_EXT => toggle_said(ID_EXT, false, || toggle_extensions()),
                 ID_DBLUP => toggle_said(ID_DBLUP, false, || app(|a| a.s.dblup ^= true)),
+                ID_SPOT => toggle_said(ID_SPOT, false, || app(|a| a.s.spot ^= true)),
                 ID_KEY_TIPS => toggle_said(ID_KEY_TIPS, false, || app(|a| a.s.key_tips ^= true)),
                 ID_CTRL_HINTS => toggle_said(ID_CTRL_HINTS, false, || app(|a| a.s.ctrl_hints ^= true)),
                 ID_TABS => toggle_said(ID_TABS, false, || toggle_tabs()),
@@ -577,6 +578,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_HIDDEN, hidden());
                 check(ID_EXT, extensions());
                 check(ID_DBLUP, dblup);
+                check(ID_SPOT, app(|a| a.s.spot));
                 check(ID_TABS, TABS_ON.load(Ordering::Relaxed));
                 check(ID_HOTKEY, hot);
                 check(ID_BRING_HERE, app(|a| a.s.bring_here));
@@ -764,6 +766,7 @@ pub(crate) extern "system" fn pane_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         };
         match msg {
             WM_TIMER if wp.0 == TIMER_SETTLE => settle_cols(h),
+            WM_TIMER if wp.0 == TIMER_SPOT => spot_tick(h),
             WM_TIMER if wp.0 == TIMER_SPIN => spin_tick(h),
             WM_TIMER if wp.0 == TIMER_LOAD => load_tick(h),
             WM_SIZE => layout_pane(h),
@@ -2996,7 +2999,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 17] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 18] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -3004,6 +3007,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 17] = [
     (ID_GATHER, "&Open folders from Explorer windows\tCtrl+Shift+O", "탐색기 창의 폴더 가져오기(&O)\tCtrl+Shift+O"),
     (ID_EXT, "Show file name e&xtensions", "파일 확장명 표시(&X)"),
     (ID_DBLUP, "Double-click &empty space: parent folder", "빈 곳 더블클릭: 위 폴더로(&E)"),
+    (ID_SPOT, "Re&visited folders: select the last item", "돌아온 폴더에서 마지막 항목 고르기(&V)"),
     (ID_HOTKEY, "Bring Grids to &front from anywhere\tWin+Alt+E", "어디서나 Grids 불러오기(&F)\tWin+Alt+E"),
     (ID_BRING_HERE, "&Bring Grids to the desktop I'm using", "Grids를 지금 쓰는 데스크톱으로 불러오기(&B)"),
     (ID_TO_MOUSE, "Win+Alt+E brings Grids to the &monitor with the mouse", "Win+Alt+E로 부르면 마우스가 있는 모니터로(&M)"),

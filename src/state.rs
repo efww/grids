@@ -35,6 +35,16 @@ pub(crate) struct Pane {
     // a.s.paths holds the new one, until on_nav (or a failed open, WM_PANE_REDO). `reopen`: sync_panes opens it next.
     pub(crate) stale: bool,
     pub(crate) reopen: bool,
+    // back in a folder seen before: the item last selected there, to select again once the list has it (TIMER_SPOT)
+    pub(crate) spot: Option<SpotWait>,
+}
+
+// A pane's wait to select, in a folder it came back to, the item last selected there (nav.rs spot_tick). Runtime only.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpotWait {
+    pub(crate) name: String, // the item's parsing name in that folder
+    pub(crate) gen: usize,   // pane_gen when armed: any later move of the pane ends the wait
+    pub(crate) until: Instant,
 }
 
 // A folder moved to in the active pane, read out (dir_speech) once its item count holds still (status.rs say_dir_tick).
@@ -225,6 +235,7 @@ pub(crate) struct App {
     pub(crate) note_hwnd: HWND,                 // the note's live region (zero size, nothing drawn); null = no announcements
     pub(crate) say_nav: Option<usize>,          // pane read out once its folder opens (a tab key that browses; runtime only)
     pub(crate) say_dir: Option<SayDir>,         // folder name and count to read out once the count settles (runtime only)
+    pub(crate) spots: Vec<(String, String)>,    // per folder (lower case), the item last selected there; newest first (runtime only)
     pub(crate) prev_active: Option<usize>,      // the pane active before this one, for Ctrl+` (runtime only)
     pub(crate) lock: Option<Lock>,              // two panes navigating together (Ctrl+Shift+Y; runtime only)
     pub(crate) drop_hover: HWND,                         // pane whose top bar something openable is being dragged over
@@ -366,6 +377,7 @@ thread_local! {
         note_hwnd: HWND::default(),
         say_nav: None,
         say_dir: None,
+        spots: Vec::new(),
         prev_active: None,
         lock: None,
         drop_hover: HWND::default(),
