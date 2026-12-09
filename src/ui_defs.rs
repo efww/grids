@@ -58,6 +58,7 @@ pub(crate) const ID_SPOT: usize = 1118; // view menu: a folder come back to sele
 pub(crate) const ID_NET_REFRESH: usize = 1119; // view menu: network folders changed elsewhere are read again (nav.rs net_tick)
 pub(crate) const ID_STARTMENU: usize = 1128; // view menu: Grids in Start search and the Run box (autostart.rs)
 pub(crate) const ID_QUEUE: usize = 1167; // view menu: copies to one disk go one at a time (paste.rs; 1164–1166 are ID_TOUCH's)
+pub(crate) const ID_COMPACT: usize = 1168; // view menu: thinner gaps between panes and tab strips (geometry.rs geo, tab_strip_h_at)
 pub(crate) const ID_FULL: usize = 1121; // view menu: full screen, F11 (window_ui.rs toggle_full)
 pub(crate) const ID_DLGJUMP: usize = 1140;
 pub(crate) const ID_ASSOC: usize = 1144; // view menu: session files (.grids) open with Grids (shellx.rs)
@@ -153,6 +154,7 @@ pub(crate) const DARK: Palette = Palette {
 pub(crate) static DARK_ON: AtomicBool = AtomicBool::new(false);
 pub(crate) static KO: AtomicBool = AtomicBool::new(false);
 pub(crate) static TABS_ON: AtomicBool = AtomicBool::new(true); // copy of Session::tabs_on for pane_geo
+pub(crate) static DENSE_ON: AtomicBool = AtomicBool::new(false); // copy of Session::compact for pane_geo (the tab strip)
 // px the UI font is taller than Windows' default at this DPI (Settings > Accessibility > Text size): the toolbar,
 // pane bar, tab strip and status line grow by it so bigger text still fits. 0 at the default size. Set by apply_font.
 pub(crate) static TEXT_GROW: AtomicI32 = AtomicI32::new(0);

@@ -429,6 +429,7 @@ fn main() -> Result<()> {
         });
         KO.store(s.ko, Ordering::Relaxed);
         TABS_ON.store(s.tabs_on, Ordering::Relaxed);
+        DENSE_ON.store(s.compact, Ordering::Relaxed); // with the gaps geo() reads from s, before any pane is laid out
         QUEUE_ON.store(s.queue_copies, Ordering::Relaxed);
         refresh_hc(); // a contrast theme already on: its colours from the first paint
         let view_menu = make_menus()?;

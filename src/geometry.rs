@@ -175,7 +175,7 @@ pub(crate) fn geo(a: &App) -> Geo {
     unsafe { _ = GetClientRect(a.main, &mut rc) };
     let s = |v: i32| v * a.dpi / 96;
     let (top, _, status_h) = bars_h(a.dpi, text_grow_now());
-    let (pad, gap) = (s(8), s(8));
+    let (pad, gap) = pad_gap(a.dpi, a.s.compact);
     let bot = (rc.bottom - status_h).max(top);
     let side = a.s.side.clamp(s(120), (rc.right - 2 * pad - gap - s(240)).max(s(120)));
     let gx = if a.s.tree { pad + side + gap } else { pad };
@@ -469,7 +469,7 @@ pub(crate) enum Wide {
 }
 
 pub(crate) fn pane_geo(w: i32, h: i32, dpi: i32) -> PaneGeo {
-    pane_geo_at(w, h, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), Wide::No, rounded())
+    pane_geo_at(w, h, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), DENSE_ON.load(Ordering::Relaxed), Wide::No, rounded())
 }
 
 /// The corner radius of the pane and folder tree plates on Windows 11 (rounded()): the address and filter pills'
@@ -485,10 +485,12 @@ pub(crate) fn card_radius(dpi: i32) -> i32 {
 // its shape; what goes is zero wide in its place (menus still open from there). From s(272) on, nothing folds.
 // `round`: the plate's corners are rounded (rounded()), so the list keeps card_radius off the bottom edge and its
 // square corners stay inside the plate's curve, clear of its ring.
-pub(crate) fn pane_geo_at(w: i32, h: i32, dpi: i32, grow: i32, tabs: bool, wide: Wide, round: bool) -> PaneGeo {
+// `dense`: Compact spacing (View menu) — only the tab strip is thinner; the bar keeps its height.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pane_geo_at(w: i32, h: i32, dpi: i32, grow: i32, tabs: bool, dense: bool, wide: Wide, round: bool) -> PaneGeo {
     let s = |v: i32| v * dpi / 96;
     let (bar, bh, b, pad, gap) = (s(30) + grow, s(22) + grow, s(24), s(4), s(2));
-    let strip = tab_strip_h_at(dpi, grow, tabs);
+    let strip = tab_strip_h_at(dpi, grow, tabs, dense);
     let y = (bar - bh) / 2;
     let r = |x: i32, wd: i32| RECT { left: x, top: y, right: x + wd.max(0), bottom: y + bh };
     let fw0 = s(150).min((w - 2 * pad - 5 * b) / 3).max(0);
@@ -546,9 +548,17 @@ pub(crate) fn pane_geo_at(w: i32, h: i32, dpi: i32, grow: i32, tabs: bool, wide:
     }
 }
 
-// The tab strip's height: grown with the Text size as the bar is, none while tabs are off.
-pub(crate) fn tab_strip_h_at(dpi: i32, grow: i32, tabs: bool) -> i32 {
-    if tabs { 26 * dpi / 96 + grow } else { 0 }
+// The tab strip's height: grown with the Text size as the bar is, none while tabs are off. `dense` (Compact
+// spacing): s(22) rather than s(26), still room for the s(3) top inset, the s(16) icon and the hot × square.
+pub(crate) fn tab_strip_h_at(dpi: i32, grow: i32, tabs: bool, dense: bool) -> i32 {
+    if tabs { (if dense { 22 } else { 26 }) * dpi / 96 + grow } else { 0 }
+}
+
+// The outer margin and the gap between panes (geo): s(8) each, s(4) with Compact spacing — still a splitter wide
+// enough to grab (hit() takes the whole gap), and the hover mark (gap_line) shows it.
+pub(crate) fn pad_gap(dpi: i32, dense: bool) -> (i32, i32) {
+    let v = (if dense { 4 } else { 8 }) * dpi / 96;
+    (v, v)
 }
 
 // The narrowest tab that keeps its folder icon and s(24) of name (up to the × with several tabs): tab_icon_rect's
@@ -798,10 +808,15 @@ mod tests {
         assert_eq!(bars_h(96, 0), (34, 24, 24));
         assert_eq!(bars_h(144, 0), (51, 36, 36));
         for dpi in [96, 120, 144, 192] {
-            assert_eq!(tab_strip_h_at(dpi, 0, true), 26 * dpi / 96);
-            assert_eq!(tab_strip_h_at(dpi, 8, false), 0); // tabs off: no strip, grown or not
+            assert_eq!(tab_strip_h_at(dpi, 0, true, false), 26 * dpi / 96);
+            assert_eq!(tab_strip_h_at(dpi, 8, false, false), 0); // tabs off: no strip, grown or not
+            // Compact spacing: s(22), grown the same; off stays none
+            assert_eq!(tab_strip_h_at(dpi, 0, true, true), 22 * dpi / 96);
+            assert_eq!(tab_strip_h_at(dpi, 8, true, true), 22 * dpi / 96 + 8);
+            assert_eq!(tab_strip_h_at(dpi, 8, false, true), 0);
+            assert_eq!((pad_gap(dpi, false), pad_gap(dpi, true)), ((8 * dpi / 96, 8 * dpi / 96), (4 * dpi / 96, 4 * dpi / 96)));
         }
-        let pg = pane_geo_at(800, 400, 96, 0, true, Wide::No, false);
+        let pg = pane_geo_at(800, 400, 96, 0, true, false, Wide::No, false);
         assert_eq!(pg.addr.top, 4);
         assert_eq!(pg.addr.bottom, 26);
         assert_eq!(pg.num, r(4, 4, 22, 26));
@@ -809,8 +824,8 @@ mod tests {
         assert_eq!(pg.fav, r(772, 4, 796, 26));
         assert_eq!(pg.tabs, r(2, 30, 798, 56));
         assert_eq!(pg.view, r(2, 56, 798, 398));
-        assert_eq!(pane_geo_at(800, 400, 96, 0, false, Wide::No, false).view, r(2, 30, 798, 398));
-        let p0 = pane_geo_at(1000, 500, 144, 0, true, Wide::No, false);
+        assert_eq!(pane_geo_at(800, 400, 96, 0, false, false, Wide::No, false).view, r(2, 30, 798, 398));
+        let p0 = pane_geo_at(1000, 500, 144, 0, true, false, Wide::No, false);
         assert_eq!((p0.addr.top, p0.addr.bottom, p0.tabs.top, p0.tabs.bottom, p0.view.top), (6, 39, 45, 84, 84));
 
         // Text size 100 .. 225 % at common DPIs: everything still holds its text
@@ -823,21 +838,32 @@ mod tests {
                 let (top, btn_h, status_h) = bars_h(dpi, grow);
                 assert!(btn_h >= tm && 5 * dpi / 96 + btn_h <= top, "toolbar {ctx}");
                 assert!(status_h >= tm, "status {ctx}");
-                let pg = pane_geo_at(800, 400, dpi, grow, true, Wide::No, false);
+                let pg = pane_geo_at(800, 400, dpi, grow, true, false, Wide::No, false);
                 for p in [pg.addr, pg.filt] {
                     assert!(p.bottom - p.top >= tm + 2, "edit in pill {ctx}"); // layout_pane's edit is fh + 2 tall
                     assert!(p.top >= 0 && p.bottom <= pg.tabs.top, "pill in bar {ctx}");
                 }
                 // the fields keep their distance from the top, so the colour label band above them stays as it is
-                assert_eq!(pg.addr.top, pane_geo_at(800, 400, dpi, 0, true, Wide::No, false).addr.top, "{ctx}");
+                assert_eq!(pg.addr.top, pane_geo_at(800, 400, dpi, 0, true, false, Wide::No, false).addr.top, "{ctx}");
                 let (tabs, plus) = tab_rects(pg.tabs, &[40, 120, 300], dpi);
                 for t in tabs.iter().chain([&plus]) {
                     assert!(t.bottom - t.top >= tm && t.bottom <= pg.view.top, "tab {ctx}");
                 }
                 assert!(pg.view.bottom - pg.view.top > 0, "{ctx}");
+                // Compact spacing: the bar and its fields as they were, a thinner strip whose tabs still hold the
+                // text and the s(16) icon, the list s(4) taller
+                let d = pane_geo_at(800, 400, dpi, grow, true, true, Wide::No, false);
+                assert_eq!((d.addr, d.filt, d.num, d.btn, d.fav, d.tabs.top), (pg.addr, pg.filt, pg.num, pg.btn, pg.fav, pg.tabs.top), "{ctx}");
+                assert_eq!(d.tabs.bottom - d.tabs.top, 22 * dpi / 96 + grow, "{ctx}");
+                assert_eq!((d.view.top, d.view.bottom), (d.tabs.bottom, pg.view.bottom), "{ctx}");
+                assert_eq!(pg.view.top - d.view.top, 4 * dpi / 96, "{ctx}");
+                let (tabs, plus) = tab_rects(d.tabs, &[40, 120, 300], dpi);
+                for t in tabs.iter().chain([&plus]) {
+                    assert!(t.bottom - t.top >= tm && t.bottom - t.top >= 16 * dpi / 96 && t.bottom <= d.view.top, "compact tab {ctx}");
+                }
                 // a squashed pane: the list never gets a negative height
                 for h in [0, 20, 60] {
-                    let v = pane_geo_at(300, h, dpi, grow, true, Wide::No, false).view;
+                    let v = pane_geo_at(300, h, dpi, grow, true, false, Wide::No, false).view;
                     assert!(v.bottom >= v.top, "list in a {h} px pane {ctx}");
                 }
             }
@@ -848,7 +874,7 @@ mod tests {
     #[test]
     fn narrow_bar_folds() {
         let r = |l, t, rr, b| RECT { left: l, top: t, right: rr, bottom: b };
-        let at = |w, dpi, wide| pane_geo_at(w, 300, dpi, 0, true, wide, false);
+        let at = |w, dpi, wide| pane_geo_at(w, 300, dpi, 0, true, false, wide, false);
         let p = at(800, 96, Wide::No);
         let row = |p: &PaneGeo| [p.num, p.btn[0], p.btn[1], p.btn[2], p.addr, p.btn[3], p.filt, p.fav];
         let (t, b) = (4, 26);
@@ -867,10 +893,12 @@ mod tests {
             for grow in [0, 6] {
                 let (mut seen, mut unfolded) = ([false; 8], false);
                 for w in 40..=900 {
-                    let no = pane_geo_at(w, 300, dpi, grow, true, Wide::No, false);
+                    let no = pane_geo_at(w, 300, dpi, grow, true, false, Wide::No, false);
                     for wide in [Wide::No, Wide::Addr, Wide::Filt] {
-                        let p = pane_geo_at(w, 300, dpi, grow, true, wide, false);
+                        let p = pane_geo_at(w, 300, dpi, grow, true, false, wide, false);
                         let ctx = format!("{w}@{dpi} grow {grow} {wide:?}");
+                        // Compact spacing folds the bar the same way: only the strip below it is thinner
+                        assert_eq!(row(&pane_geo_at(w, 300, dpi, grow, true, true, wide, false)), row(&p), "compact {ctx}");
                         // what shows is inside the plate, in order and apart; whole buttons, real pills
                         let shown: Vec<RECT> = row(&p).into_iter().filter(on).collect();
                         assert!(shown.windows(2).all(|x| x[0].right <= x[1].left), "{ctx}");
@@ -1210,9 +1238,9 @@ mod tests {
     fn round_plate_keeps_list_inside_its_curve() {
         for dpi in [96, 144, 192] {
             let (s, k) = (|v: i32| v * dpi / 96, card_radius(dpi));
-            for (w, h, tabs) in [(800, 400, true), (300, 200, false), (500, 260, true)] {
-                let (sq, rd) = (pane_geo_at(w, h, dpi, 0, tabs, Wide::No, false), pane_geo_at(w, h, dpi, 0, tabs, Wide::No, true));
-                let ctx = format!("{w}x{h}@{dpi} tabs {tabs}");
+            for (w, h, tabs, dense) in [(800, 400, true, false), (300, 200, false, false), (500, 260, true, false), (500, 260, true, true), (300, 200, false, true)] {
+                let (sq, rd) = (pane_geo_at(w, h, dpi, 0, tabs, dense, Wide::No, false), pane_geo_at(w, h, dpi, 0, tabs, dense, Wide::No, true));
+                let ctx = format!("{w}x{h}@{dpi} tabs {tabs} compact {dense}");
                 assert_eq!(h - rd.view.bottom, k, "{ctx}");
                 assert_eq!(h - sq.view.bottom, s(2), "{ctx}");
                 assert_eq!(RECT { bottom: sq.view.bottom, ..rd.view }, sq.view, "{ctx}");

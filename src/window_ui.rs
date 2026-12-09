@@ -670,6 +670,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_KEY_TIPS => toggle_said(ID_KEY_TIPS, false, || app(|a| a.s.key_tips ^= true)),
                 ID_CTRL_HINTS => toggle_said(ID_CTRL_HINTS, false, || app(|a| a.s.ctrl_hints ^= true)),
                 ID_TABS => toggle_said(ID_TABS, false, || toggle_tabs()),
+                ID_COMPACT => toggle_said(ID_COMPACT, false, || toggle_compact()),
                 // the note says the setting, not the theme: WM_THEME_SYNC comes after (and high contrast keeps it)
                 ID_FOLLOW => toggle_said(ID_FOLLOW, false, || {
                     if app(|a| {
@@ -744,6 +745,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_NET_REFRESH, app(|a| a.s.net_refresh));
                 check(ID_QUEUE, app(|a| a.s.queue_copies));
                 check(ID_TABS, TABS_ON.load(Ordering::Relaxed));
+                check(ID_COMPACT, app(|a| a.s.compact));
                 check(ID_HOTKEY, hot);
                 check(ID_BRING_HERE, app(|a| a.s.bring_here));
                 check(ID_TO_MOUSE, app(|a| a.s.to_mouse));
@@ -3190,10 +3192,11 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 22] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 23] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
+    (ID_COMPACT, "Compact spac&ing", "촘촘한 간격(&I)"),
     (ID_FULL, "F&ull screen\tF11", "전체 화면(&U)\tF11"),
     (ID_HIDDEN, "Show &hidden files\tCtrl+H", "숨김 파일 표시(&H)\tCtrl+H"),
     (ID_GATHER, "&Open folders from Explorer windows\tCtrl+Shift+O", "탐색기 창의 폴더 가져오기(&O)\tCtrl+Shift+O"),

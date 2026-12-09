@@ -457,7 +457,7 @@ unsafe fn pane_geo_wide(h: HWND, dpi: i32, wide: Option<Wide>) -> PaneGeo {
             Wide::No
         }
     });
-    pane_geo_at(rc.right, rc.bottom, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), wide, rounded())
+    pane_geo_at(rc.right, rc.bottom, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), DENSE_ON.load(Ordering::Relaxed), wide, rounded())
 }
 
 // Posted to a pane: its address edit, clicked while it showed typed text, took the focus; spread it now that the
@@ -2093,6 +2093,25 @@ pub(crate) unsafe fn toggle_tree() {
     if had_focus {
         focus_view(i);
     }
+}
+
+// View menu > Compact spacing (as Windows 11 Explorer's compact view or an IDE's compact mode): the margin and the
+// gaps between panes s(4) instead of s(8) (geo), the tab strips s(22) instead of s(26) (pane_geo). The bars stay.
+pub(crate) unsafe fn toggle_compact() {
+    if app(|a| a.drag.is_some()) {
+        return;
+    }
+    let on = app(|a| {
+        a.s.compact ^= true;
+        a.s.compact
+    });
+    DENSE_ON.store(on, Ordering::Relaxed);
+    relayout();
+    // a pane whose size came out the same still lays out its thinner / thicker strip
+    for h in app(|a| a.panes.iter().flatten().map(|p| p.hwnd).collect::<Vec<_>>()) {
+        layout_pane(h);
+    }
+    redraw_all();
 }
 
 /// Splitter release stores the clamped sidebar width; while the tree is hidden the kept width stays.
