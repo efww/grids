@@ -1694,7 +1694,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         // the selection the menu counted, checked again against the folder the pane shows now
         (ID_GROUP, picked, _) => group_into_folder(src, picked),
         (ID_STAMP, picked, _) => start_stamp_copy(src, picked),
-        (p, picked, _) if is_org_pick(p) => organize(src, p - ID_ORG, picked),
+        (p, picked, _) if is_org_pick(p) => organize(src, org_level(p), picked),
         (p, picked, _) if is_photo_pick(p) => shrink_photos(src, p - ID_PHOTO, picked),
         (p, picked, _) if is_touch_pick(p) => touch_pick(src, p - ID_TOUCH, picked),
         // no selection needed: the folder the pane shows now, checked again there

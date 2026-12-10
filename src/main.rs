@@ -709,7 +709,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_LOCK_TO + k), OpenPick::Lock(k));
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -4204,6 +4204,7 @@ mod tests {
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
         open.extend((0..3).flat_map(|k| [(ID_ORG + k, M_ORG, true), (ID_PHOTO + k, M_PHOTO, true), (ID_TOUCH + k, M_TOUCH, true)]));
+        open.push((ID_ORG_KIND, M_ORG, true));
         for (id, label, sub) in open {
             check(format!("⇄ {id}"), label, &|ko| open_in_help(id, false, ko));
             if sub {

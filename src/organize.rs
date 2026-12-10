@@ -4,17 +4,30 @@ use std::os::windows::fs::MetadataExt;
 use windows::Win32::Storage::EnhancedStorage::PKEY_Photo_DateTaken;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-// ---------- ⇄ menu: the selected files into year / month / day folders ----------
+// ---------- ⇄ menu: the selected files into year / month / day folders, or kind folders ----------
 // Photos go by the date they were taken, everything else (and photos without one) by the date modified.
+// By kind, the extension picks one of FILE_KINDS' folders (Pictures, Documents …); no date is read.
 // One undoable shell move; a name clash gets Windows' own conflict box. Only folders made here are ever
 // removed again, and only when empty (remove_dir).
 
 // ⇄ menu commands: ID_ORG + 0 year, + 1 month, + 2 day
 pub(crate) const ID_ORG: usize = 1134;
 pub(crate) const ORG_LEVELS: usize = 3;
+// ⇄ menu command: by kind (1171 is ID_UNDELETE, 1170 a timer)
+pub(crate) const ID_ORG_KIND: usize = 1172;
+// organize's level for it, after the three date levels
+pub(crate) const ORG_KIND: usize = ORG_LEVELS;
 
 pub(crate) fn is_org_pick(p: usize) -> bool {
-    (ID_ORG..ID_ORG + ORG_LEVELS).contains(&p)
+    (ID_ORG..ID_ORG + ORG_LEVELS).contains(&p) || p == ID_ORG_KIND
+}
+
+// The menu number to organize's level: 0 year, 1 month, 2 day, ORG_KIND by kind.
+pub(crate) fn org_level(p: usize) -> usize {
+    match p {
+        ID_ORG_KIND => ORG_KIND,
+        p => p - ID_ORG,
+    }
 }
 
 // a run is under way: another ⇄ click meanwhile only beeps
@@ -38,6 +51,38 @@ pub(crate) fn bucket_name(d: [u16; 6], level: usize) -> Option<String> {
         1 => format!("{y:04}-{m:02}"),
         _ => format!("{y:04}-{m:02}-{day:02}"),
     })
+}
+
+// The kind folder a file goes to by its extension, in the UI's language ("Pictures" / "사진"), from
+// FILE_KINDS; camera raw files (photo_ext) count as pictures too. None: no listed kind, the file stays.
+pub(crate) fn kind_bucket(path: &str, ko: bool) -> Option<String> {
+    let name = path.rsplit('\\').next().unwrap_or(path);
+    let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty())?;
+    let listed = |spec: &str| spec.split(';').any(|p| p.strip_prefix("*.").is_some_and(|x| x.eq_ignore_ascii_case(ext)));
+    let kind = match photo_ext(name) {
+        true => &FILE_KINDS[0],
+        false => FILE_KINDS.iter().find(|k| listed(k.2))?,
+    };
+    Some(if ko { kind.1 } else { kind.0 }.to_string())
+}
+
+// The same kind folder's name in the other language: a "Pictures" made under the English UI is used by the
+// Korean one rather than a second "사진" beside it.
+pub(crate) fn kind_other_name(name: &str) -> Option<&'static str> {
+    FILE_KINDS.iter().find_map(|k| match name {
+        n if n == k.0 => Some(k.1),
+        n if n == k.1 => Some(k.0),
+        _ => None,
+    })
+}
+
+// The folder a kind's files go to: its UI-language name, unless only the other language's folder is there
+// already. is_dir asks the disk; organize_work calls this once per kind (six at most), not once per file.
+pub(crate) fn kind_folder(name: &str, is_dir: impl Fn(&str) -> bool) -> String {
+    match kind_other_name(name) {
+        Some(other) if !is_dir(name) && is_dir(other) => other.to_string(),
+        _ => name.to_string(),
+    }
 }
 
 // The date taken when there is one, else the date modified.
@@ -79,7 +124,8 @@ pub(crate) fn group_plan(items: &[(String, Option<String>)]) -> (Vec<(String, Ve
 }
 
 // "Move 37 files into 3 folders (2026-09, 2026-10, 2026-11)?", the folder list cut after 4.
-pub(crate) fn ask_text(ko: bool, files: usize, folders: &[String], undated: usize) -> String {
+// by_kind: the folders are kind folders, and `undated` counts the files of no listed kind.
+pub(crate) fn ask_text(ko: bool, files: usize, folders: &[String], undated: usize, by_kind: bool) -> String {
     let mut list = folders.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
     if folders.len() > 4 {
         list.push_str(", …");
@@ -93,6 +139,19 @@ pub(crate) fn ask_text(ko: bool, files: usize, folders: &[String], undated: usiz
             format!("Move {k} {f} into {n} {d} ({list})?")
         }
     };
+    if by_kind {
+        text.push_str(match ko {
+            true => "\n\n확장명으로 종류를 나눕니다.",
+            false => "\n\nFiles are sorted by extension.",
+        });
+        if undated > 0 {
+            text.push_str(&match ko {
+                true => format!("\n어느 종류에도 들지 않는 파일 {undated}개는 그대로 둡니다."),
+                false => format!("\n{undated} file(s) of no listed kind stay where they are."),
+            });
+        }
+        return text;
+    }
     text.push_str(match ko {
         true => "\n\n사진은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.",
         false => "\n\nPhotos go by the date taken, other files by the date modified.",
@@ -111,7 +170,8 @@ pub(crate) fn org_ok(picked: &std::result::Result<Vec<String>, Pick>, no_dirs: b
     no_dirs && is_fs(here) && picked.as_ref().ok().and_then(|p| common_parent(p)).is_some_and(|d| is_fs(&d))
 }
 
-// "Sort the selected files into date folders ▸ By year (2026) / By month (2026-11) / By day (2026-11-26)"
+// "Sort the selected files into date or kind folders ▸ By year (2026) / By month (2026-11) / By day (2026-11-26)
+// / By kind (Pictures, Documents, …)"
 pub(crate) unsafe fn org_menu(menu: HMENU, ok: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let t = GetLocalTime();
@@ -125,12 +185,17 @@ pub(crate) unsafe fn org_menu(menu: HMENU, ok: bool) {
         let example = bucket_name(today, k).unwrap_or_default();
         _ = AppendMenuW(sub, MF_STRING, ID_ORG + k, &HSTRING::from(format!("{name}  ({example})")));
     }
+    // below the date items (and their grey hint), with its own example
+    _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+    let kind = tr("By &kind  (Pictures, Documents, …)", "종류별(&K)  (사진, 문서, …)");
+    _ = AppendMenuW(sub, MF_STRING, ID_ORG_KIND, &HSTRING::from(kind));
     let busy = ORGANIZING.load(Ordering::SeqCst);
     let flags = if ok && !busy { MF_POPUP } else { MF_POPUP | MF_GRAYED };
     _ = AppendMenuW(menu, flags, sub.0 as usize, &HSTRING::from(tr2(M_ORG)));
 }
 
 // Picked from the ⇄ menu: the selection it counted, checked again; the dates are read on a worker thread.
+// level: org_level's (0 year, 1 month, 2 day, ORG_KIND by kind).
 pub(crate) unsafe fn organize(src: usize, level: usize, picked: std::result::Result<Vec<String>, Pick>) {
     let here = app(|a| a.s.paths[src].clone());
     let parent = picked.as_ref().ok().and_then(|p| common_parent(p)).filter(|d| is_fs(d) && is_fs(&here));
@@ -143,7 +208,11 @@ pub(crate) unsafe fn organize(src: usize, level: usize, picked: std::result::Res
         return;
     }
     let done = OrganizingDone; // released when the worker ends, or right away if it can't start
-    set_note(tr("Reading dates…", "날짜 읽는 중…").to_string());
+    set_note(match level {
+        ORG_KIND => tr("Sorting by kind…", "종류 나누는 중…"),
+        _ => tr("Reading dates…", "날짜 읽는 중…"),
+    }
+    .to_string());
     let ko = KO.load(Ordering::Relaxed);
     let busy = Busy::new();
     let job = std::thread::Builder::new().spawn(move || {
@@ -161,10 +230,13 @@ pub(crate) unsafe fn organize(src: usize, level: usize, picked: std::result::Res
     }
 }
 
-// Worker thread: dates, one question, the folders, then the move.
+// Worker thread: dates (or kinds), one question, the folders, then the move.
 unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
+    let by_kind = level == ORG_KIND;
     let warn = |text: String| _ = MessageBoxW(None, &HSTRING::from(text), w!("Grids"), MB_ICONWARNING | MB_SETFOREGROUND);
     let mut items = Vec::with_capacity(srcs.len());
+    // kind name → its folder, asked of the disk once per kind (a slow NAS, thousands of files)
+    let mut folders = BTreeMap::<String, String>::new();
     for s in srcs {
         let Ok(m) = std::fs::metadata(s) else {
             items.push((s.clone(), None)); // gone or unreadable: left alone
@@ -174,6 +246,14 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
             _ = MessageBeep(MB_ICONWARNING); // became a folder since the menu: nothing is moved
             return;
         }
+        if by_kind {
+            // the name only: nothing is read from the file, so online-only cloud files stay online
+            let kind = kind_bucket(s, ko).map(|k| {
+                folders.entry(k).or_insert_with_key(|k| kind_folder(k, |n| Path::new(parent).join(n).is_dir())).clone()
+            });
+            items.push((s.clone(), kind));
+            continue;
+        }
         // online-only cloud files: the date taken would download the whole file
         let taken = (photo_ext(s) && !cloud_only(m.file_attributes())).then(|| date_taken(s)).flatten();
         let date = pick_date(taken, local_date(m.last_write_time()));
@@ -181,12 +261,19 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     }
     let (groups, undated) = group_plan(&items);
     if groups.is_empty() {
-        warn(tr("None of the selected files has a readable date.", "선택한 파일 가운데 날짜를 읽을 수 있는 것이 없습니다.").to_string());
+        warn(match by_kind {
+            true => tr(
+                "None of the selected files is of a kind to sort (pictures, videos, music, documents, archives, programs).",
+                "선택한 파일 가운데 정리할 종류(사진·동영상·음악·문서·압축·프로그램)에 드는 것이 없습니다.",
+            ),
+            false => tr("None of the selected files has a readable date.", "선택한 파일 가운데 날짜를 읽을 수 있는 것이 없습니다."),
+        }
+        .to_string());
         return;
     }
     let names: Vec<String> = groups.iter().map(|(n, _)| n.clone()).collect();
     let files: usize = groups.iter().map(|(_, f)| f.len()).sum();
-    let ask = HSTRING::from(ask_text(ko, files, &names, undated.len()));
+    let ask = HSTRING::from(ask_text(ko, files, &names, undated.len(), by_kind));
     let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
     if MessageBoxW(None, &ask, w!("Grids"), flags) != IDYES {
         return;
@@ -231,9 +318,11 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     // remove_dir only takes an empty folder: whatever did get moved stays put
     remove_made(&made);
     if !aborted {
-        let note = match ko {
-            true => format!("파일 {files}개를 날짜별 폴더 {}개로 옮김", names.len()),
-            false => format!("Moved {files} files into {} date folders", names.len()),
+        let note = match (ko, by_kind) {
+            (true, false) => format!("파일 {files}개를 날짜별 폴더 {}개로 옮김", names.len()),
+            (false, false) => format!("Moved {files} files into {} date folders", names.len()),
+            (true, true) => format!("파일 {files}개를 종류별 폴더 {}개로 옮김", names.len()),
+            (false, true) => format!("Moved {files} files into {} kind folders", names.len()),
         };
         *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
     }
@@ -510,6 +599,12 @@ mod tests {
         assert!(is_fs(&common_parent(&[r"E:\a.jpg".into()]).unwrap()));
         assert!(photo_ext(r"C:\p\IMG_1.JPG") && photo_ext("x.heic") && photo_ext("raw.CR3") && !photo_ext("a.txt") && !photo_ext(r"C:\a.jpg\noext"));
         assert!(is_shell_pick(ID_ORG) && is_shell_pick(ID_ORG + 2) && !is_org_pick(ID_ORG + 3) && !is_org_pick(ID_EMPTY));
+        assert!(is_shell_pick(ID_ORG_KIND) && is_org_pick(ID_ORG_KIND) && !is_org_pick(ID_ORG_KIND + 1) && !is_org_pick(ID_UNDELETE));
+        assert_eq!((0..ORG_LEVELS).map(|k| org_level(ID_ORG + k)).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(org_level(ID_ORG_KIND), ORG_KIND);
+        // its own number: no timer, no other ⇄ command
+        assert!(![TIMER_PANE_FX, TIMER_SHELL, ID_UNDELETE, ID_UNBLOCK, ID_EMPTY, 1138].contains(&ID_ORG_KIND));
+        assert!(!is_photo_pick(ID_ORG_KIND) && !is_touch_pick(ID_ORG_KIND));
         assert!(is_shell_pick(ID_EMPTY) && !is_shell_pick(ID_EMPTY + 1));
     }
 
@@ -577,12 +672,67 @@ mod tests {
     fn date_folder_question() {
         let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let three = f(&["2026-09", "2026-10", "2026-11"]);
-        assert!(ask_text(false, 37, &three, 0).starts_with("Move 37 files into 3 folders (2026-09, 2026-10, 2026-11)?"));
-        assert!(ask_text(true, 37, &three, 0).starts_with("파일 37개를 폴더 3개(2026-09, 2026-10, 2026-11)로 옮길까요?"));
-        assert!(ask_text(false, 1, &f(&["2026"]), 0).starts_with("Move 1 file into 1 folder (2026)?"));
+        assert!(ask_text(false, 37, &three, 0, false).starts_with("Move 37 files into 3 folders (2026-09, 2026-10, 2026-11)?"));
+        assert!(ask_text(true, 37, &three, 0, false).starts_with("파일 37개를 폴더 3개(2026-09, 2026-10, 2026-11)로 옮길까요?"));
+        assert!(ask_text(false, 1, &f(&["2026"]), 0, false).starts_with("Move 1 file into 1 folder (2026)?"));
         let six = f(&["2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06"]);
-        assert!(ask_text(false, 6, &six, 0).starts_with("Move 6 files into 6 folders (2026-01, 2026-02, 2026-03, 2026-04, …)?"));
-        assert!(ask_text(true, 6, &six, 2).contains("날짜를 읽을 수 없는 파일 2개는 그대로 둡니다."));
-        assert!(!ask_text(false, 6, &six, 0).contains("readable"));
+        assert!(ask_text(false, 6, &six, 0, false).starts_with("Move 6 files into 6 folders (2026-01, 2026-02, 2026-03, 2026-04, …)?"));
+        assert!(ask_text(true, 6, &six, 2, false).contains("날짜를 읽을 수 없는 파일 2개는 그대로 둡니다."));
+        assert!(!ask_text(false, 6, &six, 0, false).contains("readable"));
+        // the date wording, whole, as it was before the kind sort came
+        let date = "Move 37 files into 3 folders (2026-09, 2026-10, 2026-11)?\n\nPhotos go by the date taken, other files by the date modified.\n2 file(s) without a readable date stay where they are.";
+        assert_eq!(ask_text(false, 37, &three, 2, false), date);
+        assert_eq!(ask_text(true, 37, &three, 0, false), "파일 37개를 폴더 3개(2026-09, 2026-10, 2026-11)로 옮길까요?\n\n사진은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.");
+        // by kind: no word of dates
+        let kinds = f(&["사진", "문서"]);
+        let ko = "파일 5개를 폴더 2개(사진, 문서)로 옮길까요?\n\n확장명으로 종류를 나눕니다.\n어느 종류에도 들지 않는 파일 2개는 그대로 둡니다.";
+        assert_eq!(ask_text(true, 5, &kinds, 2, true), ko);
+        assert_eq!(ask_text(false, 5, &f(&["Documents", "Pictures"]), 0, true), "Move 5 files into 2 folders (Documents, Pictures)?\n\nFiles are sorted by extension.");
+        assert!(ask_text(false, 5, &kinds, 1, true).ends_with("\n1 file(s) of no listed kind stay where they are."));
+    }
+
+    #[test]
+    fn kind_folders() {
+        let k = |p: &str, ko: bool| kind_bucket(p, ko);
+        assert_eq!(k(r"C:\d\IMG.JPG", false).as_deref(), Some("Pictures"));
+        assert_eq!(k(r"C:\d\IMG.JPG", true).as_deref(), Some("사진"));
+        assert_eq!(k(r"C:\d\raw.CR3", true).as_deref(), Some("사진")); // camera raw: not in FILE_KINDS, still a picture
+        assert_eq!(k("clip.MKV", false).as_deref(), Some("Videos"));
+        assert_eq!(k("song.flac", true).as_deref(), Some("음악"));
+        assert_eq!(k("a.exe.txt", false).as_deref(), Some("Documents"));
+        assert_eq!(k("보고서.hwpx", true).as_deref(), Some("문서"));
+        assert_eq!(k("src.tar.gz", false).as_deref(), Some("Archives"));
+        assert_eq!(k("setup.msi", true).as_deref(), Some("프로그램"));
+        assert_eq!(k(r"C:\d.jpg\noext", false), None); // a dot in the folder's name only
+        assert_eq!(k("README", false), None);
+        assert_eq!(k("trailing.", false), None);
+        assert_eq!(k("data.xyz", true), None);
+        // each kind's two names lead to each other
+        for (en, ko, _) in FILE_KINDS {
+            assert_eq!((kind_other_name(en), kind_other_name(ko)), (Some(ko), Some(en)));
+        }
+        assert_eq!(kind_other_name("2026-11"), None);
+        // kind_folder: the other language's folder only when it alone is there
+        let has = |dirs: &'static [&'static str]| move |n: &str| dirs.contains(&n);
+        assert_eq!(kind_folder("사진", has(&[])), "사진");
+        assert_eq!(kind_folder("사진", has(&["Pictures"])), "Pictures");
+        assert_eq!(kind_folder("사진", has(&["사진", "Pictures"])), "사진");
+        assert_eq!(kind_folder("Documents", has(&["문서"])), "문서");
+        assert_eq!(kind_folder("Documents", has(&["Pictures", "사진"])), "Documents");
+        // asked of the disk at most twice per call, whatever the file count
+        let asked = std::cell::Cell::new(0);
+        _ = kind_folder("음악", |_| {
+            asked.set(asked.get() + 1);
+            false
+        });
+        assert_eq!(asked.get(), 2);
+        // with group_plan: sorted by folder name, the unlisted ones left where they are
+        let paths = [r"C:\p\b.pdf", r"C:\p\a.jpg", r"C:\p\x.xyz", r"C:\p\c.docx", r"C:\p\s.zip"];
+        let items: Vec<(String, Option<String>)> = paths.iter().map(|p| (p.to_string(), kind_bucket(p, false))).collect();
+        let (groups, rest) = group_plan(&items);
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let want = [("Archives".to_string(), s(&[r"C:\p\s.zip"])), ("Documents".into(), s(&[r"C:\p\b.pdf", r"C:\p\c.docx"])), ("Pictures".into(), s(&[r"C:\p\a.jpg"]))];
+        assert_eq!(groups, want);
+        assert_eq!(rest, [r"C:\p\x.xyz"]);
     }
 }
