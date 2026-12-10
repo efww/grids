@@ -2870,6 +2870,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
             }
         }
         let (v, own) = (a.s.views[i], a.s.cols[i].clone());
+        let vol = vol_key(&a.s.paths[i]); // the icon lookup's drive or share (None = a shell place)
         a.panes[i].as_mut().map(|p| {
             p.disp = disp.clone();
             p.stale = false; // a pane kept from the last session shows the new one's folder now
@@ -2877,7 +2878,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
             (p.icon, p.ticket) = (-1, next_ticket(&ICON_TICKET));
             // waiting columns (session, open in) first, else the pane's own; none in shell places
             let cols = p.pending.take().unwrap_or(own);
-            (p.hwnd, p.eb.clone(), v, Some(cols).filter(|c| fs && !c.is_empty()), p.ticket)
+            (p.hwnd, p.eb.clone(), v, Some(cols).filter(|c| fs && !c.is_empty()), (p.ticket, vol))
         })
     });
     // posted, not browsed from here: the partner's own navigation stays out of this one's callback
@@ -2890,7 +2891,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         // onto or off a removable drive: its removal watch opens or closes (eject_watch_sync), out of this callback
         _ = PostMessageW(Some(app(|a| a.main)), WM_EJECT_SYNC, WPARAM(0), LPARAM(0));
     }
-    let Some((h, eb, view, cols, ticket)) = res else {
+    let Some((h, eb, view, cols, (ticket, vol))) = res else {
         return;
     };
     if let Ok(e) = GetDlgItem(Some(h), ID_EDIT) {
@@ -2898,7 +2899,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         sync_addr(h);
         show_path_end(e, &disp);
     }
-    request_icon(h, ticket, pidl);
+    request_icon(h, ticket, pidl, vol);
     if tabs_on() {
         repaint_tabs(i); // the current tab's name is this folder's
     }
@@ -3362,14 +3363,36 @@ pub(crate) fn take_icon(cur: u32, msg: u32, idx: i32) -> Option<i32> {
     (cur != 0 && cur == msg).then_some(idx)
 }
 
-// Lookups not started yet: (pane HWND, ticket, PIDL copy), at most one per pane, so at most MAXP.
-// The PIDL belongs to the queue from push until the worker takes it; one replaced or removed comes back to be freed.
-pub(crate) type IconReq = (isize, u32, usize);
+// Lookups not started yet: (pane HWND, ticket, PIDL copy, its drive or share), at most one per pane, so at most MAXP.
+// The PIDL belongs to the queue from push until a worker takes it; one replaced or removed comes back to be freed.
+pub(crate) type IconReq = (isize, u32, usize, Vol);
 pub(crate) static ICON_Q: Mutex<Vec<IconReq>> = Mutex::new(Vec::new());
-pub(crate) static ICON_WORKER: OnceLock<Option<isize>> = OnceLock::new(); // its wake event; None = couldn't start
+static ICON_EV: OnceLock<Option<isize>> = OnceLock::new(); // the workers' wake event (auto-reset); None = couldn't make it
 
 pub(crate) fn icon_q() -> std::sync::MutexGuard<'static, Vec<IconReq>> {
     ICON_Q.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn icon_ev() -> Option<isize> {
+    *ICON_EV.get_or_init(|| unsafe { CreateEventW(None, false, false, PCWSTR::null()).ok().map(|e| e.0 as isize) })
+}
+
+// The waiting lookup to take next: the oldest not on a drive or share a left-behind worker hangs on (those wait for
+// it to come back; the rest go on).
+pub(crate) fn next_icon(q: &[IconReq], blocked: impl Fn(&Vol) -> bool) -> Option<usize> {
+    q.iter().position(|r| !blocked(&r.3))
+}
+
+// The volume a fresh worker would be for (ICON_RELAY.ensure): the oldest lookup neither held up by a left-behind
+// worker nor on the volume the worker is in a call on now (another folder of a hung share would never get one past
+// it, and the live drives after it would wait out the hang).
+pub(crate) fn icon_want(q: &[IconReq], blocked: impl Fn(&Vol) -> bool, busy: impl Fn(&Vol) -> bool) -> Option<Vol> {
+    q.iter().map(|r| &r.3).find(|v| !blocked(v) && !busy(v)).cloned()
+}
+
+// Read with the queue's lock, handed over after it (the relay takes its own lock).
+pub(crate) fn icon_waiting() -> Option<Vol> {
+    icon_want(&icon_q(), |v| ICON_RELAY.blocked(v), |v| ICON_RELAY.busy_for(v).is_some())
 }
 
 pub(crate) fn enqueue(q: &mut Vec<IconReq>, req: IconReq) -> Option<usize> {
@@ -3383,36 +3406,31 @@ pub(crate) fn unqueue(q: &mut Vec<IconReq>, h: isize) -> Option<usize> {
     Some(q.remove(k).2)
 }
 
-pub(crate) unsafe fn request_icon(h: HWND, ticket: u32, pidl: *const ITEMIDLIST) {
+pub(crate) unsafe fn request_icon(h: HWND, ticket: u32, pidl: *const ITEMIDLIST, vol: Vol) {
     let c = ILClone(pidl);
     if c.is_null() {
         return;
     }
-    let ev = *ICON_WORKER.get_or_init(|| {
-        let ev = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
-        let raw = ev.0 as isize;
-        match std::thread::Builder::new().spawn(move || icon_worker(raw)) {
-            Ok(_) => Some(raw),
-            Err(_) => {
-                _ = CloseHandle(ev);
-                None
-            }
-        }
-    });
-    let Some(ev) = ev else {
+    let Some(ev) = icon_ev() else {
         ILFree(Some(c));
         return;
     };
-    let old = enqueue(&mut icon_q(), (h.0 as isize, ticket, c as usize));
+    let old = enqueue(&mut icon_q(), (h.0 as isize, ticket, c as usize, vol));
     if let Some(old) = old {
         ILFree(Some(old as *const ITEMIDLIST));
     }
+    // the first worker, or a fresh one past a lookup stuck on a dead share (else relay_tick's next one); a thread
+    // that won't start leaves the request queued for the next tick
+    ICON_RELAY.ensure(icon_waiting(), icon_worker);
     _ = SetEvent(HANDLE(ev as _));
 }
 
-// Lives until the process ends (never joined: a dead share mustn't hold up closing). One lookup at a time, oldest
-// first; it sleeps only on an empty queue, and pumps messages so COM calls into this apartment keep moving.
-pub(crate) fn icon_worker(ev: isize) {
+// Never joined (a dead share mustn't hold up closing). One lookup at a time, oldest first, skipping ones a
+// left-behind worker holds up (ICON_RELAY); it sleeps when nothing can be taken, and pumps messages so COM calls
+// into this apartment keep moving. Left behind, it still posts its one result (the ticket drops it if the pane has
+// moved on), wakes the owner (what it held up can go now) and ends.
+pub(crate) fn icon_worker(me: usize) {
+    let Some(ev) = icon_ev() else { return };
     unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let mut m = MSG::default();
@@ -3423,12 +3441,13 @@ pub(crate) fn icon_worker(ev: isize) {
             }
             let next = {
                 let mut q = icon_q();
-                (!q.is_empty()).then(|| q.remove(0))
+                next_icon(&q, |v| ICON_RELAY.blocked(v)).map(|k| q.remove(k))
             };
-            let Some((h, ticket, pidl)) = next else {
+            let Some((h, ticket, pidl, vol)) = next else {
                 MsgWaitForMultipleObjectsEx(Some(&[HANDLE(ev as _)]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 continue;
             };
+            ICON_RELAY.busy(me, vol.clone());
             let pidl = pidl as *const ITEMIDLIST;
             let mut sfi = SHFILEINFOW::default();
             let flags = SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON; // an index only: no HICON to free
@@ -3436,6 +3455,13 @@ pub(crate) fn icon_worker(ev: isize) {
             ILFree(Some(pidl));
             let idx = if found { sfi.iIcon.max(-1) } else { -1 };
             _ = PostMessageW(Some(HWND(h as _)), WM_PANE_ICON, WPARAM(ticket as usize), LPARAM(idx as isize)); // fails if the pane is gone
+            if !ICON_RELAY.done(me, &vol) {
+                _ = SetEvent(HANDLE(ev as _));
+                break;
+            }
+        }
+        if com {
+            CoUninitialize();
         }
     }
 }

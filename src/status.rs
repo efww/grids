@@ -101,7 +101,7 @@ pub(crate) fn size_text(ko: bool, job: Option<(u64, bool, bool, bool)>, collect_
 }
 
 // ---------- worker relay ----------
-// The free space, selection size, '›' and F3 preview workers are one thread each, and a dead share can hang one call for
+// The free space, selection size, '›', network stamp, F3 preview and folder icon workers are one thread each, and a dead share can hang one call for
 // minutes. A worker in one call over STUCK_MS on another drive or share than the request waiting is left behind
 // (it ends once that call returns and posts nothing) and a fresh thread takes the requests; at most RELAY_CAP
 // are left behind per kind. A request for a volume a left-behind worker hangs on waits for it to come back (a
@@ -129,6 +129,7 @@ pub(crate) static SIZE_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static KIDS_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static NET_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static PEEK_RELAY: WorkerRelay = WorkerRelay::new();
+pub(crate) static ICON_RELAY: WorkerRelay = WorkerRelay::new(); // address bar and tab folder icons (nav.rs icon_worker)
 
 pub(crate) fn relay_ms() -> u64 {
     static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -257,6 +258,8 @@ pub(crate) fn relay_tick() {
         j.want.iter().map(|p| vol_key(p)).find(|v| j.asking.as_ref() != Some(v))
     };
     NET_RELAY.ensure(net, net_worker);
+    // folder icons: the same, the first lookup waiting on another volume than the one being looked up
+    ICON_RELAY.ensure(icon_waiting(), icon_worker);
     // F3: the item shown is still being made
     let peek = {
         let j = peek_job();

@@ -5496,13 +5496,35 @@ mod tests { tr("in", "안") }
         // one waiting lookup per pane: a newer one replaces it, its PIDL comes back exactly once
         let mut q = Vec::new();
         let mut freed = Vec::new();
+        let c = || vol_key(r"C:\Users");
         for (h, t, pidl) in [(1, 1, 101), (2, 2, 102), (1, 3, 103), (1, 4, 104), (2, 5, 105), (3, 6, 106)] {
-            freed.extend(enqueue(&mut q, (h, t, pidl)));
+            freed.extend(enqueue(&mut q, (h, t, pidl, c())));
         }
-        assert_eq!(q, [(1, 4, 104), (2, 5, 105), (3, 6, 106)]);
+        assert_eq!(q, [(1, 4, 104, c()), (2, 5, 105, c()), (3, 6, 106, c())]);
         assert_eq!(freed, [101, 103, 102]);
+        // the next lookup skips a volume a left-behind worker hangs on, keeping the order of the rest
+        let nas = vol_key(r"\\NAS\share\docs");
+        let shell: Vol = None;
+        let mut w: Vec<IconReq> = vec![(1, 1, 11, nas.clone()), (2, 2, 12, c()), (3, 3, 13, shell.clone()), (4, 4, 14, vol_key(r"d:\x"))];
+        assert_eq!(next_icon(&w, |_| false), Some(0));
+        assert_eq!(next_icon(&w, |v| *v == nas), Some(1));
+        assert_eq!(next_icon(&w, |v| *v == nas || *v == c()), Some(2));
+        assert_eq!(next_icon(&w, |_| true), None); // all held up: the worker sleeps, not spins
+        assert_eq!(next_icon(&[], |_| false), None);
+        // a fresh worker is for the first lookup neither held up nor on the volume being looked up now: a second
+        // folder of the hung share never stands in front of the live drives after it
+        assert_eq!(icon_want(&w, |_| false, |v| *v == nas), Some(c()));
+        assert_eq!(icon_want(&w, |v| *v == c(), |v| *v == nas), Some(None)); // a shell place counts too
+        assert_eq!(icon_want(&w, |_| false, |_| false), Some(nas.clone()));
+        assert_eq!(icon_want(&w, |v| *v == nas, |_| true), None);
+        assert_eq!(icon_want(&[], |_| false, |_| false), None);
+        // a skipped lookup stays queued (its PIDL with it) and a newer one for that pane still replaces it
+        let k = next_icon(&w, |v| *v == nas).unwrap();
+        assert_eq!(w.remove(k).2, 12);
+        assert_eq!(enqueue(&mut w, (1, 5, 15, c())), Some(11));
+        assert_eq!(w.iter().map(|r| r.2).collect::<Vec<_>>(), [13, 14, 15]);
         for k in 0..100 {
-            freed.extend(enqueue(&mut q, (k % MAXP as isize, 10 + k as u32, 1000 + k as usize)));
+            freed.extend(enqueue(&mut q, (k % MAXP as isize, 10 + k as u32, 1000 + k as usize, c())));
         }
         assert!(q.len() <= MAXP);
         // a closed pane's waiting lookup is taken out; nothing for a pane without one
