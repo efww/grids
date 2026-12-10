@@ -389,6 +389,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             }
         }
         KeyRoute::Mark => mark_and_next(a),
+        KeyRoute::NextSel(dir) => step_selected(a, dir),
         KeyRoute::Sort(kind) => {
             if !repeat {
                 sort_by(a, kind);
@@ -549,6 +550,7 @@ pub(crate) enum KeyRoute {
     BoxKey,
     OpenTabs(bool),
     Mark,
+    NextSel(i32),
     Sort(usize),
     CopyPaths,
     Edit,
@@ -682,6 +684,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // Insert: flip the focused item's selection and step down, as in Total Commander; held, it auto-repeats
         // (Ctrl+Insert / Shift+Insert stay Explorer's copy / paste)
         VK_INSERT if !ctrl && !shift && !alt && list() => Mark,
+        // F8 / Shift+F8: the focus on to the next / previous selected item, the selection kept (VS Code's next / previous
+        // problem); held, it auto-repeats. Ctrl+F8 / Alt+F8 stay the view's.
+        VK_F8 if !ctrl && !alt && list() => NextSel(if shift { -1 } else { 1 }),
         // sort the list by name / date modified / size; again: the other way round (F4 stays the address bar's)
         k @ (VK_F3 | VK_F5 | VK_F6) if ctrl && !shift && !alt && list() => Sort(match k {
             VK_F3 => 0,

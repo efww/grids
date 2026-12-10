@@ -967,6 +967,82 @@ pub(crate) unsafe fn mark_and_next(i: usize) {
     }
 }
 
+// ---------- F8 / Shift+F8: the focus on to the next / previous selected item (VS Code's next problem, a browser
+// find's next match), the selection left as it is ----------
+
+// Which of the selected items F8 (dir 1) / Shift+F8 (-1) goes to, and whether it went round the end. `sel_pos`: their
+// places in the list's order, ascending; `cur`: the focused item's place there (None: no focus, or not in that order).
+// Places, not item indexes: a grouped view shows its items in another order than their indexes.
+pub(crate) fn selected_step(sel_pos: &[usize], cur: Option<usize>, dir: i32) -> Option<(usize, bool)> {
+    let last = sel_pos.len().checked_sub(1)?;
+    let Some(cur) = cur else { return Some((if dir < 0 { last } else { 0 }, false)) };
+    let (j, wrapped) = if dir < 0 {
+        sel_pos.iter().rposition(|&p| p < cur).map_or((last, true), |j| (j, false))
+    } else {
+        sel_pos.iter().position(|&p| p > cur).map_or((0, true), |j| (j, false))
+    };
+    // the only selected item, focused already: it stays there, nothing went round
+    Some((j, wrapped && sel_pos[j] != cur))
+}
+
+// The status line after F8 / Shift+F8: the `k`th (from 1) of `n` selected items, `name`; `wrapped`: round the end
+// to the first (F8) or the last (Shift+F8).
+pub(crate) fn sel_step_note(ko: bool, k: usize, n: usize, name: &str, wrapped: bool, back: bool) -> String {
+    let tail = match (wrapped, back, ko) {
+        (false, ..) => "",
+        (true, false, false) => " · back to the first",
+        (true, false, true) => " · 처음으로",
+        (true, true, false) => " · round to the last",
+        (true, true, true) => " · 마지막으로",
+    };
+    if ko { format!("선택 {k}/{n} · {name}{tail}") } else { format!("Selected {k}/{n} · {name}{tail}") }
+}
+
+// F8 / Shift+F8 in pane i: the focus goes to the next / previous selected item in the order the list shows them,
+// round the end to the other one, and it is scrolled into view; no item's selection changes.
+pub(crate) unsafe fn step_selected(i: usize, dir: i32) {
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let none = || warn(tr("No item selected · select some first (Num+, Shift+F2, Insert …)", "선택한 항목 없음 · 먼저 골라 두세요 (Num+, Shift+F2, Insert …)").into());
+    let want = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0) as usize;
+    if want == 0 {
+        return none();
+    }
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+    if n as u32 > SEND_MAX {
+        return warn(tr("Too many items to step through the selection (over 10,000)", "항목이 너무 많아 선택 항목 사이를 건너갈 수 없음 (1만 개 초과)").into());
+    }
+    // the list's own order (groups, sort); each item once at most, never more than n steps
+    let visible_after = |k: i32| {
+        let mut next = -1;
+        let hr = (Interface::vtable(&fv).GetVisibleItem)(Interface::as_raw(&fv), k, false.into(), &mut next);
+        (hr == S_OK && (0..n).contains(&next)).then_some(next)
+    };
+    let mut seen = vec![false; n as usize];
+    let mut order = Vec::with_capacity(n as usize);
+    let mut at = -1;
+    while let Some(k) = visible_after(at).filter(|&k| !seen[k as usize]) {
+        seen[k as usize] = true;
+        order.push(k);
+        at = k;
+    }
+    let pick = |order: &[i32]| -> Vec<usize> { order.iter().enumerate().filter(|&(_, &k)| is_selected(&fv, k) == Some(true)).map(|(p, _)| p).collect() };
+    let mut sel_pos = pick(&order);
+    // a collapsed group or a walk cut short: the index order, so the count agrees with the status line's
+    if sel_pos.len() != want {
+        order = (0..n).collect();
+        sel_pos = pick(&order);
+    }
+    let cur = fv.GetFocusedItem().ok().and_then(|c| order.iter().position(|&k| k == c));
+    let Some((j, wrapped)) = selected_step(&sel_pos, cur, dir) else { return none() };
+    let k = order[sel_pos[j]];
+    // SVSI_SELECT kept: SelectItem without it deselects (SVSI_DESELECT is 0); no DESELECTOTHERS, so the rest stay
+    if fv.SelectItem(k, (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32).is_err() {
+        return;
+    }
+    let name = fv.GetItem::<IShellItem>(k).and_then(|it| it.GetDisplayName(SIGDN_NORMALDISPLAY)).map(|p| pwstr(p)).unwrap_or_default();
+    set_note(sel_step_note(KO.load(Ordering::Relaxed), j + 1, sel_pos.len(), &name, wrapped, dir < 0));
+}
+
 // ---------- Shift+F2: the files that differ from another pane's, selected on both sides ----------
 // Total Commander's Mark > Compare Directories (Shift+F2), Directory Opus' and FreeCommander's Compare: files only
 // on one side, or newer there, are selected in both panes, so Ctrl+M, C copies them over next.
@@ -1280,6 +1356,30 @@ mod tests {
         for c in [Bigger(0), Smaller(u64::MAX), Older(0), Newer(u64::MAX)] {
             assert!(!cond_ok(c, None, None, NOW) && !cond_ok(c, None, Some(0), NOW), "{c:?}");
         }
+    }
+
+    // F8 / Shift+F8: the next / previous selected place from the focus's, round the ends.
+    #[test]
+    fn selection_steps() {
+        let sel_step = selected_step;
+        let sel = [2, 5, 9];
+        assert_eq!(sel_step(&[], Some(3), 1), None);
+        // no focus (or not in the walked order): F8 the first, Shift+F8 the last
+        assert_eq!((sel_step(&sel, None, 1), sel_step(&sel, None, -1)), (Some((0, false)), Some((2, false))));
+        // the focus outside the selection: the nearest one that way
+        assert_eq!((sel_step(&sel, Some(3), 1), sel_step(&sel, Some(3), -1)), (Some((1, false)), Some((0, false))));
+        assert_eq!((sel_step(&sel, Some(0), 1), sel_step(&sel, Some(12), -1)), (Some((0, false)), Some((2, false))));
+        // on a selected one: the next / previous
+        assert_eq!((sel_step(&sel, Some(5), 1), sel_step(&sel, Some(5), -1)), (Some((2, false)), Some((0, false))));
+        // past the ends: round to the other end
+        assert_eq!((sel_step(&sel, Some(9), 1), sel_step(&sel, Some(2), -1)), (Some((0, true)), Some((2, true))));
+        assert_eq!((sel_step(&sel, Some(10), 1), sel_step(&sel, Some(1), -1)), (Some((0, true)), Some((2, true))));
+        // one selected item: there from anywhere; already on it, it stays and nothing went round
+        assert_eq!((sel_step(&[4], Some(4), 1), sel_step(&[4], Some(4), -1)), (Some((0, false)), Some((0, false))));
+        assert_eq!((sel_step(&[4], Some(7), 1), sel_step(&[4], Some(1), 1)), (Some((0, true)), Some((0, false))));
+        assert_eq!(sel_step_note(false, 3, 12, "a.txt", false, false), "Selected 3/12 · a.txt");
+        assert_eq!(sel_step_note(true, 1, 12, "a.txt", true, false), "선택 1/12 · a.txt · 처음으로");
+        assert_eq!(sel_step_note(false, 12, 12, "a.txt", true, true), "Selected 12/12 · a.txt · round to the last");
     }
 
     #[test]

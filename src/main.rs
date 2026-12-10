@@ -4406,6 +4406,7 @@ mod tests {
             (format!("SEND_MAX={send}"), cmp_en, format!("Up to {} items per pane", commas(send)), cmp_ko, format!("패널마다 {}개까지", commas(send))),
             (format!("dupes::HEAD={}", dupes::HEAD), dup_en, format!("their first {} KiB", exact(dupes::HEAD, 1024, "dupes::HEAD")), dup_ko, format!("앞 {}KiB", dupes::HEAD / 1024)),
             (format!("SEND_MAX={send}"), dup_en, format!("Up to {} items. Like", commas(send)), dup_ko, format!("{}개까지. Directory", commas(send))),
+            (format!("SEND_MAX={send}"), "| F8 / Shift+F8 |", format!("more than {} items", commas(send)), "| F8 / Shift+F8 |", format!("{} 개를 넘는", man(send))),
             (format!("HASH_MAX={HASH_MAX}"), "- **Checksum check**", format!("(up to {HASH_MAX})"), "- **체크섬 확인**", format!("(최대 {HASH_MAX}개)")),
             (format!("TRAY_FAVS={TRAY_FAVS}"), "- **Minimize to the notification area**", format!("one of up to {TRAY_FAVS} favourite folders"), "- **최소화하면 알림 영역으로**", format!("즐겨찾기 폴더 {TRAY_FAVS}개까지")),
             (format!("GR_FILE_MAX={GR_FILE_MAX}"), grep_en, format!("files over {} MB", exact(GR_FILE_MAX, 1 << 20, "GR_FILE_MAX")), grep_ko, format!("{}MB 넘는 파일", GR_FILE_MAX >> 20)),
@@ -4506,6 +4507,8 @@ mod tests {
                 "- **파일 내용에서 찾기**", "끝 · 17개 파일 · 건너뜀: 큰 파일 3, 온라인 전용 2", grep::gr_status(grep::GrState::Done, [900, 3, 2], 17, true), START),
             ("sibling_note", "| Alt+PgDn / Alt+PgUp |", "Folder 4/12", paint::sibling_note(false, 3, 12, false, r"C:\Users\me\Photos"),
                 "| Alt+PgDn / Alt+PgUp |", "폴더 4/12", paint::sibling_note(true, 3, 12, false, r"C:\Users\me\Photos"), START),
+            ("sel_step_note", "| F8 / Shift+F8 |", "Selected 3/12 · name", select_pattern::sel_step_note(false, 3, 12, "name", false, false),
+                "| F8 / Shift+F8 |", "선택 3/12 · 이름", select_pattern::sel_step_note(true, 3, 12, "이름", false, false), START),
             ("tab_note", addr, "Tab 3/12", nav::tab_note(2, 12, "Documents", false), addr, "Tab 3/12", nav::tab_note(2, 12, "문서", true), START),
             ("run_sel_note", addr, "Handed 3 items to code", nav::run_sel_note("code", 3, 0, false), addr, "code에 3개 넘김", nav::run_sel_note("code", 3, 0, true), START),
             ("toggle_note", "| F11 |", "Full screen · F11 to return", full(false), "| F11 |", "전체 화면 · F11로 돌아가기", full(true), START),
@@ -7715,6 +7718,8 @@ mod tests { tr("in", "안") }
         assert_eq!(route("addr", "Ctrl+Alt+L"), Typing); // AltGr+L
         assert_eq!((l("Ctrl+Alt+←"), l("Alt+Shift+←"), l("Ctrl+Alt+Shift+↓")), (Nudge(-1, 0), MovePane(-1, 0), Swap(0, 1)));
         assert_eq!((l("Ctrl+Insert"), l("Ctrl+Num+")), (Shell, Shell));
+        // F8 / Shift+F8: the list's step through the selection; the boxes keep theirs, Ctrl+F8 stays the view's
+        assert_eq!((l("F8"), l("Shift+F8"), route("addr", "F8"), l("Ctrl+F8")), (NextSel(1), NextSel(-1), BoxKey, Shell));
         // Num/: the list's; the boxes type a '/', Ctrl+Num/ stays the view's
         assert_eq!((l("Num/"), l("Shift+Num/"), route("addr", "Num/"), l("Ctrl+Num/")), (RestoreSel, RestoreSel, BoxKey, Shell));
         assert_eq!(route_with("", "Space", true, 9, Some(Duration::from_millis(300))), Shell);
