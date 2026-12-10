@@ -308,23 +308,66 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
             }
         }
     }
+    // the files still there right before the move (one may have gone while the question was up): only
+    // these are counted, so a file that vanished meanwhile never shows up as moved
+    let present: Vec<Vec<bool>> = groups.iter().map(|(_, fs)| fs.iter().map(|f| std::fs::symlink_metadata(f).is_ok()).collect()).collect();
     let op = move_groups(parent, &groups);
-    let aborted = op.as_ref().map_or(true, |op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
+    let mut failed = false;
     if let Err(e) = &op {
         if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
+            failed = true;
             warn(format!("{}{}", tr("Moving failed: ", "이동하지 못했습니다: "), e.message()));
         }
     }
     // remove_dir only takes an empty folder: whatever did get moved stays put
     remove_made(&made);
-    if !aborted {
-        let note = match (ko, by_kind) {
-            (true, false) => format!("파일 {files}개를 날짜별 폴더 {}개로 옮김", names.len()),
-            (false, false) => format!("Moved {files} files into {} date folders", names.len()),
-            (true, true) => format!("파일 {files}개를 종류별 폴더 {}개로 옮김", names.len()),
-            (false, true) => format!("Moved {files} files into {} kind folders", names.len()),
+    // what really moved, not what was planned: "Skip" in Windows' conflict box and a cancel in its progress
+    // window both leave files in place, and neither can be told apart from the operation's own answer.
+    // A drive or share that dropped off mid-move makes every file look gone: when the folder itself can't
+    // be read any more nothing is counted and no word is given (the failure box already spoke)
+    if std::fs::read_dir(parent).is_err() {
+        return;
+    }
+    let gone_from = |f: &str| matches!(std::fs::symlink_metadata(f), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let (mut moved, mut planned, mut into) = (0, 0, 0);
+    for ((_, fs), was) in groups.iter().zip(&present) {
+        let gone = fs.iter().zip(was).filter(|(f, w)| **w && gone_from(f)).count();
+        planned += was.iter().filter(|w| **w).count();
+        moved += gone;
+        into += usize::from(gone > 0);
+    }
+    // nothing moved after the failure box: no second word of it in the status bar
+    if moved > 0 || !failed {
+        save_note(org_done_text(ko, moved, planned, into, by_kind), moved == 0);
+    }
+}
+
+// The status bar's word once the move is over, from what really moved: "Moved 37 files into 3 date folders",
+// "Moved 25 of 37 files into 3 date folders · 12 left where they were", "No files moved".
+// folders: the folders that got at least one file.
+pub(crate) fn org_done_text(ko: bool, moved: usize, planned: usize, folders: usize, by_kind: bool) -> String {
+    if moved == 0 {
+        return if ko { "옮긴 파일 없음" } else { "No files moved" }.to_string();
+    }
+    let left = planned.saturating_sub(moved);
+    let n = folders;
+    let what = match (ko, by_kind) {
+        (true, false) => "날짜별",
+        (true, true) => "종류별",
+        (false, false) => "date",
+        (false, true) => "kind",
+    };
+    if ko {
+        return match left {
+            0 => format!("파일 {moved}개를 {what} 폴더 {n}개로 옮김"),
+            _ => format!("파일 {planned}개 중 {moved}개를 {what} 폴더 {n}개로 옮김 · {left}개는 제자리에 남음"),
         };
-        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+    }
+    let d = if n == 1 { "folder" } else { "folders" };
+    match left {
+        0 => format!("Moved {moved} {} into {n} {what} {d}", if moved == 1 { "file" } else { "files" }),
+        1 => format!("Moved {moved} of {planned} files into {n} {what} {d} · 1 left where it was"),
+        _ => format!("Moved {moved} of {planned} files into {n} {what} {d} · {left} left where they were"),
     }
 }
 
@@ -690,6 +733,35 @@ mod tests {
         assert_eq!(ask_text(true, 5, &kinds, 2, true), ko);
         assert_eq!(ask_text(false, 5, &f(&["Documents", "Pictures"]), 0, true), "Move 5 files into 2 folders (Documents, Pictures)?\n\nFiles are sorted by extension.");
         assert!(ask_text(false, 5, &kinds, 1, true).ends_with("\n1 file(s) of no listed kind stay where they are."));
+    }
+
+    #[test]
+    fn date_folder_done() {
+        // all moved: the plural wording exactly as before
+        assert_eq!(org_done_text(false, 37, 37, 3, false), "Moved 37 files into 3 date folders");
+        assert_eq!(org_done_text(true, 37, 37, 3, false), "파일 37개를 날짜별 폴더 3개로 옮김");
+        assert_eq!(org_done_text(false, 5, 5, 2, true), "Moved 5 files into 2 kind folders");
+        assert_eq!(org_done_text(true, 5, 5, 2, true), "파일 5개를 종류별 폴더 2개로 옮김");
+        // one file, one folder: singular in English
+        assert_eq!(org_done_text(false, 1, 1, 1, false), "Moved 1 file into 1 date folder");
+        assert_eq!(org_done_text(false, 3, 3, 1, true), "Moved 3 files into 1 kind folder");
+        // some skipped in the conflict box (or a cancel halfway)
+        assert_eq!(org_done_text(false, 25, 37, 3, false), "Moved 25 of 37 files into 3 date folders · 12 left where they were");
+        assert_eq!(org_done_text(true, 25, 37, 3, false), "파일 37개 중 25개를 날짜별 폴더 3개로 옮김 · 12개는 제자리에 남음");
+        assert_eq!(org_done_text(false, 1, 2, 1, false), "Moved 1 of 2 files into 1 date folder · 1 left where it was");
+        assert_eq!(org_done_text(true, 4, 6, 2, true), "파일 6개 중 4개를 종류별 폴더 2개로 옮김 · 2개는 제자리에 남음");
+        // none moved
+        assert_eq!(org_done_text(false, 0, 37, 0, false), "No files moved");
+        assert_eq!(org_done_text(true, 0, 37, 0, true), "옮긴 파일 없음");
+        // the two languages carry the same numbers (moved, planned, folders, left)
+        let nums = |s: &str| {
+            let mut v: Vec<usize> = s.split(|c: char| !c.is_ascii_digit()).filter_map(|t| t.parse().ok()).collect();
+            v.sort_unstable();
+            v
+        };
+        for (m, p, f, k) in [(37, 37, 3, false), (25, 37, 3, false), (1, 2, 1, true), (1, 1, 1, false), (0, 9, 0, true), (6, 40, 2, true)] {
+            assert_eq!(nums(&org_done_text(false, m, p, f, k)), nums(&org_done_text(true, m, p, f, k)), "{m} {p} {f}");
+        }
     }
 
     #[test]
