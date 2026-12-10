@@ -4382,6 +4382,79 @@ mod tests {
         }
     }
 
+    // The numbers a README line gives, as written: runs of two or more characters ("16", "0001", "0.5"; a lone
+    // digit is often a word on the other side: "one pane" / "1개"), "10,000" without its commas, a Korean "N만" as
+    // N × 10,000, and a sentence's closing '.' left off. Shortcut words (F11, Ctrl+1 … 9) are taken out first.
+    fn readme_numbers(line: &str) -> std::collections::BTreeSet<String> {
+        let mut s = line.replace("방향키", "arrows").replace('휠', "wheel");
+        let mut keys = key_words(&s);
+        keys.sort_by_key(|k| std::cmp::Reverse(k.len())); // F12 before F1, which would cut it short
+        for k in keys {
+            s = s.replace(&k, " ");
+        }
+        let b = s.as_bytes();
+        let digit = |j: usize| b.get(j).is_some_and(u8::is_ascii_digit);
+        let (mut out, mut i) = (std::collections::BTreeSet::new(), 0);
+        while i < b.len() {
+            if !digit(i) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while digit(i) {
+                i += 1;
+            }
+            while b.get(i) == Some(&b',') && (i + 1..i + 4).all(digit) && !digit(i + 4) {
+                i += 4;
+            }
+            if b.get(i) == Some(&b'.') && digit(i + 1) {
+                i += 1;
+                while digit(i) {
+                    i += 1;
+                }
+            }
+            let mut n = s[start..i].replace(',', "");
+            if s[i..].starts_with('만') {
+                n = format!("{}", n.parse::<f64>().unwrap() * 10000.0);
+            }
+            if n.len() >= 2 {
+                out.insert(n);
+            }
+        }
+        out
+    }
+
+    // README.md and README.ko.md pair up line for line, and each pair gives the same numbers (counts, times,
+    // sizes, examples), so a number changed, added or left out on one side only fails here. A Korean '만' can
+    // also mean "only" ("패널 12만 남기고"): if that or another spelling trips this, write the README line with
+    // digits rather than adding an exception.
+    #[test]
+    fn readme_numbers_match() {
+        for (s, want) in [
+            ("최대 1만개까지", &["10000"][..]),
+            ("up to 10,000, then 12.", &["10000", "12"]),
+            ("(\"120.0 GB free of 512.0 GB\")", &["120.0", "512.0"]),
+            ("Ctrl+1 … 9, F11로, F12 or F1", &[]),
+            ("0001, 09:05 and 1 pane", &["0001", "05", "09"]),
+            ("0.5초쯤, 5만", &["0.5", "50000"]),
+        ] {
+            assert_eq!(readme_numbers(s).into_iter().collect::<Vec<_>>(), want, "{s:?}");
+        }
+        let en: Vec<&str> = include_str!("../README.md").lines().collect();
+        let ko: Vec<&str> = include_str!("../README.ko.md").lines().collect();
+        assert_eq!(en.len(), ko.len(), "README.md has {} lines, README.ko.md {}: keep them paired line for line", en.len(), ko.len());
+        let (mut with_numbers, mut bad) = (0, Vec::new());
+        for (i, (e, k)) in en.iter().zip(&ko).enumerate() {
+            let (a, b) = (readme_numbers(e), readme_numbers(k));
+            with_numbers += usize::from(!a.is_empty());
+            if a != b {
+                bad.push(format!("line {}: README.md only {:?}, README.ko.md only {:?}", i + 1, a.difference(&b).collect::<Vec<_>>(), b.difference(&a).collect::<Vec<_>>()));
+            }
+        }
+        assert!(with_numbers >= 50, "only {with_numbers} README lines with numbers: is readme_numbers finding them?");
+        assert!(bad.is_empty(), "README lines whose numbers differ:\n{}", bad.join("\n"));
+    }
+
     // The limits the READMEs promise (how many, how big, how long) are the constants' values: each row builds the
     // phrase from the constant as each README writes it (10,000 vs 1만, 16 MB vs 16MB) and looks for it on the line
     // starting with that feature's name, so changing a constant without both READMEs fails here.
