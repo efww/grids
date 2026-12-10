@@ -101,7 +101,7 @@ pub(crate) fn size_text(ko: bool, job: Option<(u64, bool, bool, bool)>, collect_
 }
 
 // ---------- worker relay ----------
-// The free space, selection size, '›', network stamp, F3 preview and folder icon workers are one thread each, and a dead share can hang one call for
+// The free space, selection size, '›', network stamp, F3 preview, folder icon and folder usage workers are one thread each, and a dead share can hang one call for
 // minutes. A worker in one call over STUCK_MS on another drive or share than the request waiting is left behind
 // (it ends once that call returns and posts nothing) and a fresh thread takes the requests; at most RELAY_CAP
 // are left behind per kind. A request for a volume a left-behind worker hangs on waits for it to come back (a
@@ -130,6 +130,7 @@ pub(crate) static KIDS_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static NET_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static PEEK_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static ICON_RELAY: WorkerRelay = WorkerRelay::new(); // address bar and tab folder icons (nav.rs icon_worker)
+pub(crate) static USAGE_RELAY: WorkerRelay = WorkerRelay::new(); // folder usage, Ctrl+Shift+U (usage.rs usage_worker)
 
 pub(crate) fn relay_ms() -> u64 {
     static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -274,6 +275,11 @@ pub(crate) fn relay_tick() {
             unsafe { _ = InvalidateRect(Some(HWND(h as _)), None, false) };
         }
     }
+    // folder usage: the folder still being read or summed; its window has no timer either
+    let usage = usage_waiting();
+    USAGE_RELAY.ensure(usage.clone(), usage_worker);
+    let hung = usage.is_some_and(|v| usage_hung(USAGE_RELAY.blocked(&v), USAGE_RELAY.busy_for(&v)));
+    unsafe { usage_hung_tick(hung) };
 }
 
 // ---------- network folder stamps (nav.rs net_tick) ----------

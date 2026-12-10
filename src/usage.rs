@@ -106,15 +106,31 @@ pub(crate) fn usage_list_speech(dir: &str, head: &str, pick: Option<&str>, whole
     }
 }
 
+/// What the empty list shows while its folder is read: `hung` = its drive or share has stopped answering.
+pub(crate) fn usage_reading(hung: bool, ko: bool) -> &'static str {
+    match (hung, ko) {
+        (false, false) => "Reading…",
+        (false, true) => "읽는 중…",
+        (true, false) => "This place isn't answering — waiting…",
+        (true, true) => "이 위치가 응답하지 않음 — 기다리는 중…",
+    }
+}
+
 /// What the head says out loud: the total line, or what the empty list shows instead (as drawn).
-pub(crate) fn usage_say_head(head: &str, empty: bool, done: bool, failed: bool, ko: bool) -> String {
+pub(crate) fn usage_say_head(head: &str, empty: bool, done: bool, failed: bool, hung: bool, ko: bool) -> String {
     let lang = |e: &str, k: &str| if ko { k.to_string() } else { e.to_string() };
     match (failed, empty, done) {
         (true, ..) => lang("Can't read this folder", "이 폴더를 읽을 수 없음"),
         (_, true, true) => lang("Empty folder", "빈 폴더"),
-        (_, true, false) => lang("Reading…", "읽는 중…"),
+        (_, true, false) => usage_reading(hung, ko).to_string(),
         _ => head.to_string(),
     }
+}
+
+/// The folder's place is hung: a worker left behind hangs there, or the one reading it has shown no life for
+/// over STUCK_MS (a big folder still being walked beats on every entry, so it never counts).
+pub(crate) fn usage_hung(blocked: bool, busy_ms: Option<u64>) -> bool {
+    blocked || busy_ms.is_some_and(|t| t > STUCK_MS)
 }
 
 /// A folder's own items: files with their size, folders to be summed, links and junctions as 0 bytes (not
@@ -157,6 +173,7 @@ static JOB: Mutex<UsageJob> = Mutex::new(UsageJob { gen: 0, dir: String::new(), 
 static WAKE: Condvar = Condvar::new();
 static GEN: AtomicUsize = AtomicUsize::new(0); // JOB.gen, read without the lock
 static POSTED: AtomicBool = AtomicBool::new(false); // a WM_USAGE is on its way: no need for another
+static HUNG: AtomicBool = AtomicBool::new(false); // the folder's place isn't answering, as last seen by relay_tick
 
 fn job() -> std::sync::MutexGuard<'static, UsageJob> {
     JOB.lock().unwrap_or_else(|e| e.into_inner())
@@ -164,27 +181,47 @@ fn job() -> std::sync::MutexGuard<'static, UsageJob> {
 
 // A new folder for the worker (None: stop, and forget the sizes). Returns its gen.
 fn usage_start(dir: Option<&str>, main: HWND) -> usize {
-    let mut j = job();
-    j.gen += 1;
-    (j.dir, j.main, j.done, j.failed) = (dir.unwrap_or_default().to_string(), main.0 as usize, false, false);
-    j.rows.clear();
-    GEN.store(j.gen, Ordering::Relaxed);
-    if dir.is_none() {
-        j.known.clear();
-    } else {
-        static WORKER: Once = Once::new();
-        WORKER.call_once(|| _ = std::thread::Builder::new().spawn(usage_worker));
+    let gen = {
+        let mut j = job();
+        j.gen += 1;
+        (j.dir, j.main, j.done, j.failed) = (dir.unwrap_or_default().to_string(), main.0 as usize, false, false);
+        j.rows.clear();
+        GEN.store(j.gen, Ordering::Relaxed);
+        if dir.is_none() {
+            j.known.clear();
+        }
+        j.gen
+    };
+    // the job's lock is let go first: a fresh worker's first look is at the job
+    if let Some(d) = dir {
+        USAGE_RELAY.ensure(Some(vol_key(d)), usage_worker);
         WAKE.notify_one();
     }
-    j.gen
+    gen
 }
 
-// Changes the job if it is still `gen`'s, then tells the main window: once until it has looked, and while counting
-// (not `now`) at most every USAGE_EVERY, so thousands of small folders don't flood it (input and painting go first).
-fn publish(gen: usize, now: bool, f: impl FnOnce(&mut UsageJob)) {
+// The volume of the folder still being read or summed (relay_tick: a fresh worker past one stuck elsewhere).
+pub(crate) fn usage_waiting() -> Option<Vol> {
+    let j = job();
+    (!j.dir.is_empty() && !j.done).then(|| vol_key(&j.dir))
+}
+
+// relay_tick: the window is told once its folder's place stops (or starts again) answering.
+pub(crate) unsafe fn usage_hung_tick(hung: bool) {
+    if HUNG.swap(hung, Ordering::Relaxed) == hung { return }
+    let h = usage_hwnd();
+    if h.0.is_null() { return }
+    usage_tell(false, ui(|u| u.whole)); // quietly, the name as it stood (a row the keys picked stays alone)
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+// Changes the job if it is still `gen`'s and `me` still takes the requests (a worker left behind posts nothing),
+// then tells the main window: once until it has looked, and while counting (not `now`) at most every USAGE_EVERY,
+// so thousands of small folders don't flood it (input and painting go first).
+fn publish(me: usize, gen: usize, now: bool, f: impl FnOnce(&mut UsageJob)) {
     let main = {
         let mut j = job();
-        if j.gen != gen { return }
+        if j.gen != gen || !USAGE_RELAY.alive(me) { return }
         f(&mut j);
         if !(now || j.told.is_none_or(|t| t.elapsed() >= USAGE_EVERY)) || POSTED.swap(true, Ordering::Relaxed) { return }
         j.told = Some(Instant::now());
@@ -195,21 +232,29 @@ fn publish(gen: usize, now: bool, f: impl FnOnce(&mut UsageJob)) {
     }
 }
 
-// Lives until the process ends. The lock is never held across file system calls.
-fn usage_worker() {
+// Lives until the process ends, or until USAGE_RELAY leaves it behind on a dead share (then it posts nothing and
+// ends once its call returns). The lock is never held across file system calls. Stuck = no stop() look (one per
+// entry, also while a copy pauses the walk) for STUCK_MS.
+pub(crate) fn usage_worker(me: usize) {
     let mut seen = 0;
     loop {
         let (gen, dir) = {
             let mut j = job();
-            while j.dir.is_empty() || j.gen == seen {
+            while j.dir.is_empty() || j.gen == seen || USAGE_RELAY.blocked(&vol_key(&j.dir)) {
                 j = WAKE.wait(j).unwrap_or_else(|e| e.into_inner());
             }
             (j.gen, j.dir.clone())
         };
         seen = gen;
-        let stop = || GEN.load(Ordering::Relaxed) != gen;
+        let vol = vol_key(&dir);
+        USAGE_RELAY.busy(me, vol.clone());
+        let stop = || !USAGE_RELAY.alive(me) || GEN.load(Ordering::Relaxed) != gen;
         let Some(mut rows) = usage_entries(Path::new(&dir), &stop) else {
-            publish(gen, true, |j| (j.done, j.failed) = (true, true));
+            if !USAGE_RELAY.done(me, &vol) {
+                wake_owner(&JOB, &WAKE);
+                return;
+            }
+            publish(me, gen, true, |j| (j.done, j.failed) = (true, true));
             continue;
         };
         let key = |name: &str| usage_child(&dir, name).to_lowercase();
@@ -219,20 +264,25 @@ fn usage_worker() {
                 (r.bytes, r.done, r.partial) = (b, true, p);
             }
         }
-        publish(gen, true, |j| j.rows = rows.clone());
+        publish(me, gen, true, |j| j.rows = rows.clone());
         // a copy only pauses the walk (dir_bytes), as for the status line's folder size
         let paused = || COPYING.load(Ordering::Relaxed) > 0;
         let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
         let mut update = |k: usize, b, done, p| {
             // shared with the status line, outside the job's lock; right even if another folder was opened meanwhile
             if done { size_memo().put(&usage_child(&dir, &names[k]), b, p) }
-            publish(gen, false, |j| {
+            publish(me, gen, false, |j| {
                 if let Some(r) = j.rows.get_mut(k) { (r.bytes, r.done, r.partial) = (b, done, p) }
                 if done { j.known.insert(key(&names[k]), (b, p)); }
             })
         };
-        if usage_fill(Path::new(&dir), &mut rows, &stop, &paused, &mut update) {
-            publish(gen, true, |j| j.done = true);
+        let filled = usage_fill(Path::new(&dir), &mut rows, &stop, &paused, &mut update);
+        if !USAGE_RELAY.done(me, &vol) {
+            wake_owner(&JOB, &WAKE);
+            return;
+        }
+        if filled {
+            publish(me, gen, true, |j| j.done = true);
         }
     }
 }
@@ -327,6 +377,7 @@ pub(crate) unsafe fn open_usage(i: usize) {
 unsafe fn usage_go(dir: String, want: Option<String>) {
     let (h, main) = (ui(|u| u.h), app(|a| a.main));
     let gen = usage_start(Some(&dir), main);
+    HUNG.store(false, Ordering::Relaxed); // the last folder's place: relay_tick looks at this one's next
     ui(|u| *u = UsageUi { gen, dir, want, h: u.h, prev: u.prev, pane: u.pane, rows: u.rows, w: u.w, ..Default::default() });
     usage_tell(false, true); // quietly "Folder usage, <folder> · Reading…": the last folder's name doesn't linger
     _ = InvalidateRect(Some(h), None, false);
@@ -339,7 +390,7 @@ unsafe fn usage_tell(say: bool, whole: bool) {
     let (h, speech, new) = ui(|u| {
         let n = u.list.len();
         let pick = u.sel.and_then(|k| u.list.get(k).map(|r| usage_row_speech(r, u.total, k, n, ko)));
-        let head = usage_say_head(&u.head, u.list.is_empty(), u.done, u.failed, ko);
+        let head = usage_say_head(&u.head, u.list.is_empty(), u.done, u.failed, HUNG.load(Ordering::Relaxed), ko);
         let speech = usage_list_speech(usage_dir_name(&u.dir), &head, pick.as_deref(), whole, ko);
         let new = u.said.as_ref() != Some(&speech);
         if new {
@@ -500,7 +551,7 @@ unsafe fn paint_usage(h: HWND) {
         text(dc, RECT { left: g.head.right - sum_w + s(8), right: g.head.right - s(8), ..g.head }, &head, small, p.sub, DT_RIGHT);
         fill(dc, RECT { top: g.head.bottom + s(1), bottom: g.head.bottom + s(2), ..g.head }, p.line);
         if rows.is_empty() {
-            let msg = if failed { tr("Can't read this folder", "이 폴더를 읽을 수 없음") } else if done { tr("Empty folder", "빈 폴더") } else { tr("Reading…", "읽는 중…") };
+            let msg = if failed { tr("Can't read this folder", "이 폴더를 읽을 수 없음") } else if done { tr("Empty folder", "빈 폴더") } else { usage_reading(HUNG.load(Ordering::Relaxed), KO.load(Ordering::Relaxed)) };
             text(dc, RECT { top: g.head.bottom + s(4), bottom: g.head.bottom + s(84), ..g.head }, msg, font, p.sub, DT_CENTER);
         }
         for (j, (r, row)) in rows.iter().zip(&g.rows).enumerate() {
@@ -639,10 +690,39 @@ mod tests {
         assert_eq!(usage_list_speech("Windows", head, Some("x, 1/18"), false, false), "x, 1/18");
         assert_eq!(usage_list_speech("C:", "읽는 중…", None, false, true), "용량 분석, C: · 읽는 중…");
         // an empty list says what the window shows instead of "0 B"
-        assert_eq!(usage_say_head("0 B · all counted", true, true, false, false), "Empty folder");
-        assert_eq!(usage_say_head("", true, false, false, true), "읽는 중…");
-        assert_eq!(usage_say_head("이 폴더를 읽을 수 없음", true, true, true, true), "이 폴더를 읽을 수 없음");
-        assert_eq!(usage_say_head(head, false, false, false, false), head);
+        assert_eq!(usage_say_head("0 B · all counted", true, true, false, false, false), "Empty folder");
+        assert_eq!(usage_say_head("", true, false, false, false, true), "읽는 중…");
+        assert_eq!(usage_say_head("이 폴더를 읽을 수 없음", true, true, true, false, true), "이 폴더를 읽을 수 없음");
+        assert_eq!(usage_say_head(head, false, false, false, false, false), head);
+        // its place has stopped answering: said instead of "Reading…", only while nothing is listed yet
+        assert_eq!(usage_say_head("", true, false, false, true, false), "This place isn't answering — waiting…");
+        assert_eq!(usage_say_head("", true, false, false, true, true), "이 위치가 응답하지 않음 — 기다리는 중…");
+        assert_eq!(usage_say_head(head, false, false, false, true, false), head);
+        assert_eq!(usage_say_head("", true, true, true, true, false), "Can't read this folder");
+    }
+
+    // A dead share hangs the worker in one call: a folder on another drive asked for later gets a fresh worker
+    // (at once or at relay_tick's next look, once STUCK_MS has passed), the hung share's own requests don't, and
+    // the window says it waits. A relay of its own: the app's USAGE_RELAY isn't touched.
+    #[test]
+    fn usage_relay_past_a_dead_share() {
+        static R: WorkerRelay = WorkerRelay::new();
+        fn nop(_: usize) {}
+        let (nas, c) = (vol_key(r"\\nas\share\photos"), vol_key(r"C:\Users"));
+        assert_ne!(nas, c);
+        assert!(R.ensure_at(0, Some(nas.clone()), nop)); // the window opens on the share: worker 1
+        R.busy(1, nas.clone()); // ... whose read_dir hangs there
+        assert!(!R.ensure_at(relay_ms() + STUCK_MS + 1, Some(nas.clone()), nop), "the share again while worker 1 owns it: no fresh worker");
+        assert!(!R.ensure_at(relay_ms(), Some(c.clone()), nop), "C: asked at once: not stuck long enough yet");
+        assert!(!usage_hung(R.blocked(&nas), R.busy_for(&nas)), "a moment's wait is no hang");
+        assert!(usage_hung(false, Some(STUCK_MS + 1)) && !usage_hung(false, Some(STUCK_MS)) && !usage_hung(false, None));
+        assert!(R.ensure_at(relay_ms() + STUCK_MS + 1, Some(c.clone()), nop), "relay_tick: worker 2 takes C:");
+        assert!(R.alive(2) && !R.alive(1), "worker 1 is left behind: it posts nothing");
+        assert!(R.blocked(&nas) && usage_hung(R.blocked(&nas), R.busy_for(&nas)), "the share again: 'not answering'");
+        assert!(!R.blocked(&c) && !usage_hung(R.blocked(&c), R.busy_for(&c)));
+        R.busy(2, c.clone()); // worker 2 reads C: (long past STUCK_MS below): only the stuck rule keeps the share out
+        assert!(!R.ensure_at(relay_ms() + 99_000, Some(nas.clone()), nop), "no fresh thread for the hung share");
+        assert!(!R.done(1, &nas) && !R.blocked(&nas), "the share answers: worker 1 ends, the share is free again");
     }
 
     #[test]
