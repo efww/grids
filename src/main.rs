@@ -2239,6 +2239,75 @@ mod tests {
         assert_eq!(COPY_RUNS.load(Ordering::Relaxed), before);
     }
 
+    // A copy to a FAT32 drive (fat_check): FAT32 alone is capped, at 4 GiB − 1; what the drive holds already and
+    // shell places aren't looked through; picked files over the cap are left out, those in folders only named;
+    // the English and Korean texts carry the same numbers.
+    #[test]
+    fn fat32_too_big() {
+        assert_eq!(FAT32_MAX, 4 * 1024 * 1024 * 1024 - 1);
+        assert_eq!(fs_file_cap("FAT32"), Some(FAT32_MAX));
+        assert_eq!(fs_file_cap("fat32"), Some(FAT32_MAX));
+        for fs in ["exFAT", "NTFS", "ReFS", "FAT", "CDFS", "UDF", ""] {
+            assert_eq!(fs_file_cap(fs), None, "{fs}");
+        }
+        assert!(!over_cap(FAT32_MAX, FAT32_MAX)); // 4 GiB − 1 fits
+        assert!(over_cap(FAT32_MAX + 1, FAT32_MAX)); // 4 GiB doesn't
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // looked through: not the FAT32 drive's own items (a move there is a rename), not shell places
+        let srcs = v(&[r"E:\a", r"e:\b", r"C:\x", r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"\\nas\s\f"]);
+        let look = |dst: &str, root: &str| fat_look(&srcs, dst, root).into_iter().cloned().collect::<Vec<_>>();
+        assert_eq!(look(r"E:\USB", r"E:\"), v(&[r"C:\x", r"\\nas\s\f"]));
+        // a FAT32 volume in a folder of C: is not C: itself
+        assert_eq!(look(r"C:\mnt\usb\x", r"C:\mnt\usb\"), v(&[r"E:\a", r"e:\b", r"C:\x", r"\\nas\s\f"]));
+        let big = |p: &str, size: u64, top: bool| TooBig { path: p.to_string(), size, top };
+        let srcs = v(&[r"C:\v\movie.mkv", r"C:\v\notes.txt", r"C:\v\Season"]);
+        let found = [big(r"C:\v\movie.mkv", 6_657_199_308, true), big(r"C:\v\Season\ep1.mkv", 5 << 30, false)];
+        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        for mv in [false, true] {
+            // nothing over: as before, even when only partly checked
+            assert_eq!(fat_plan(false, mv, &srcs, &[], true, "E:", "FAT32"), FatPlan::Go);
+            let ask = |ko: bool, big: &[TooBig], partial: bool| match fat_plan(ko, mv, &srcs, big, partial, "E:", "FAT32") {
+                FatPlan::Ask(text, rest) => (text, rest),
+                p => panic!("{p:?}"),
+            };
+            let (en, rest) = ask(false, &found, true);
+            let (ko, rest_ko) = ask(true, &found, true);
+            assert_eq!(rest, v(&[r"C:\v\notes.txt", r"C:\v\Season"])); // the picked one left out, the folder kept
+            assert_eq!(rest, rest_ko);
+            for t in [&en, &ko] {
+                assert!(t.contains("E: (FAT32)") && t.contains("movie.mkv (6.2 GB)") && t.contains("exFAT") && t.contains("NTFS"), "{t}");
+            }
+            assert!(en.contains(if mv { "Move the rest without this file?" } else { "Copy the rest without this file?" }), "{en}");
+            assert!(ko.contains(if mv { "이 파일을 빼고 나머지를 이동할까요?" } else { "이 파일을 빼고 나머지를 복사할까요?" }), "{ko}");
+            assert!(en.contains("and 1 more") && en.contains("Files inside folders (1)") && en.contains("only part"), "{en}");
+            assert!(ko.contains("외 1개") && ko.contains("폴더 안 파일 1개") && ko.contains("일부만"), "{ko}");
+            assert_eq!(digits(&en), digits(&ko), "{en}\n{ko}");
+            // only files inside folders: nothing to leave out, asked whether to go on anyway
+            let (en, rest) = ask(false, &found[1..], false);
+            let (ko, _) = ask(true, &found[1..], false);
+            assert_eq!(rest, srcs);
+            assert!(en.contains(if mv { "Move anyway?" } else { "Copy anyway?" }) && !en.contains("only part"), "{en}");
+            assert!(ko.contains(if mv { "그래도 이동할까요?" } else { "그래도 복사할까요?" }), "{ko}");
+            assert_eq!(digits(&en), digits(&ko), "{en}\n{ko}");
+            // two picked files over the cap
+            let two = [found[0].clone(), big(r"C:\v\notes.txt", 1 << 33, true)];
+            let ((en, rest), (ko, _)) = (ask(false, &two, false), ask(true, &two, false));
+            assert_eq!(rest, v(&[r"C:\v\Season"]));
+            assert!(en.contains("without these 2 files?") && ko.contains("이 파일 2개를 빼고"), "{en}\n{ko}");
+            assert_eq!(digits(&en), digits(&ko), "{en}\n{ko}");
+            // every item picked is such a file: nothing starts, the status line says why
+            let one = v(&[r"C:\v\movie.mkv"]);
+            let none = |ko: bool| match fat_plan(ko, mv, &one, &found[..1], false, "E:", "FAT32") {
+                FatPlan::NoneLeft(t) => t,
+                p => panic!("{p:?}"),
+            };
+            let (en, ko) = (none(false), none(true));
+            assert!(en.starts_with(if mv { "Nothing moved: E: (FAT32)" } else { "Nothing copied: E: (FAT32)" }), "{en}");
+            assert!(ko.starts_with(if mv { "이동하지 않음: E: (FAT32)" } else { "복사하지 않음: E: (FAT32)" }), "{ko}");
+            assert_eq!(digits(&en), digits(&ko), "{en}\n{ko}");
+        }
+    }
+
     // Copies to one disk wait their turn (queue_copies): the key is the drive or share written to, a move within
     // one volume (a rename) never waits, and only one asked for earlier with the same key holds a copy up.
     #[test]
@@ -4491,6 +4560,9 @@ mod tests {
         let (dup_en, dup_ko) = ("- **Find duplicate files**", "- **중복 파일 찾기**");
         let (grep_en, grep_ko) = ("- **Find text in files**", "- **파일 내용에서 찾기**");
         let (undel_en, undel_ko) = ("- **Restore items deleted from this folder**", "- **이 폴더에서 지운 항목 되살리기**");
+        let (fat_en, fat_ko) = ("- **Files too big for a FAT32 drive", "- **FAT32 드라이브에 안 들어가는 파일");
+        // 4 GiB − 1: the README's "4 GB or more" is the first size that doesn't fit
+        let fat_gb = exact(FAT32_MAX + 1, 1 << 30, "FAT32_MAX + 1");
         let send = SEND_MAX as u64;
         let heavy_mb = exact(HEAVY_MAX, 1 << 20, "HEAVY_MAX");
         // the wait itself, then filter_due may put the apply off once more by up to the same again
@@ -4540,6 +4612,8 @@ mod tests {
             (format!("NOTE_LEAVE={NOTE_LEAVE:?}"), "- **Status line**", format!("going {} s after the mouse leaves", NOTE_LEAVE.as_secs()), "- **상태줄**", format!("마우스를 치우면 {}초 뒤", NOTE_LEAVE.as_secs())),
             (format!("TIP_POP_MAX={TIP_POP_MAX}"), "- **Status line**", format!("(up to about {} s)", TIP_POP_MAX / 1000), "- **상태줄**", format!("(최대 약 {}초)", TIP_POP_MAX / 1000)),
             (format!("UNDELETE_SHOWN={UNDELETE_SHOWN}"), undel_en, format!("the newest {UNDELETE_SHOWN} first"), undel_ko, format!("최근 지운 순으로 {UNDELETE_SHOWN}개까지")),
+            (format!("FAT32_MAX={FAT32_MAX}"), fat_en, format!("can't hold files of {fat_gb} GB or more"), fat_ko, format!("{fat_gb}GB 이상 파일을 넣을 수 없습니다")),
+            (format!("FAT_SCAN_MAX={FAT_SCAN_MAX}, FAT_SCAN_SECS={FAT_SCAN_SECS}"), fat_en, format!("up to {} items or {FAT_SCAN_SECS} seconds", commas(FAT_SCAN_MAX as u64)), fat_ko, format!("항목 {} 개나 {FAT_SCAN_SECS}초까지", man(FAT_SCAN_MAX as u64))),
             (format!("UNDELETE_SCAN={UNDELETE_SCAN}"), undel_en, format!("Up to the first {} items of the bin", commas(UNDELETE_SCAN as u64)), undel_ko, format!("휴지통 앞 {}개까지", commas(UNDELETE_SCAN as u64))),
         ];
         let docs = [("README.md", include_str!("../README.md")), ("README.ko.md", include_str!("../README.ko.md"))];

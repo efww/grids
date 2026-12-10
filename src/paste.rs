@@ -1037,6 +1037,9 @@ pub(crate) unsafe fn queue_copy(srcs: Vec<String>, dst: String, rename: bool, mv
     });
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
+        // before CopyRun and the wait: an unanswered question holds no sleep off; "No" or nothing left lets the
+        // turn go at once (dropped with the closure)
+        let Some(srcs) = fat_check(srcs, &dst, mv) else { return };
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let (res, start) = {
             let _run = CopyRun::new(); // no idle sleep meanwhile (waiting too); let go before a failure waits on its message box
@@ -1081,6 +1084,199 @@ pub(crate) unsafe fn run_copy(srcs: &[String], dst: &str, rename: bool, mv: bool
     let (op, n, missing) = run_op_skip(srcs, dst, rename, mv)?;
     let aborted = op.is_some_and(|op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
     Ok((aborted, n, missing))
+}
+
+// ---------- files a FAT32 drive can't hold, caught before the copy (TeraCopy, Total Commander) ----------
+
+// The biggest file FAT32 holds: its size field is 32 bits, so 4 GiB − 1 bytes.
+pub(crate) const FAT32_MAX: u64 = (1 << 32) - 1;
+// The look through the folders stops after this many items or this long: then only partly checked.
+pub(crate) const FAT_SCAN_MAX: usize = 50_000;
+pub(crate) const FAT_SCAN_SECS: u64 = 3;
+
+// The biggest file a volume with this file system takes, when Grids checks it: FAT32 only, by its whole name
+// (exFAT, NTFS, ReFS hold far bigger files).
+pub(crate) fn fs_file_cap(fs: &str) -> Option<u64> {
+    fs.trim().eq_ignore_ascii_case("FAT32").then_some(FAT32_MAX)
+}
+
+// A file of `size` bytes doesn't fit under `cap`.
+pub(crate) fn over_cap(size: u64, cap: u64) -> bool {
+    size > cap
+}
+
+// A file over the cap: `top` = picked itself (can be left out), else inside a picked folder.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TooBig {
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) top: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum FatPlan {
+    Go,                       // nothing over the cap found: as before
+    Ask(String, Vec<String>), // the question, and the sources left once the picked files over the cap are out
+    NoneLeft(String),         // every item picked is such a file: nothing starts, the status line says why
+}
+
+// What to do with `srcs` going to `drive` (file system `fs`) when `big` were found over the cap; `partial` =
+// the look was cut short. Pure: the texts for both languages are built here.
+pub(crate) fn fat_plan(ko: bool, mv: bool, srcs: &[String], big: &[TooBig], partial: bool, drive: &str, fs: &str) -> FatPlan {
+    let Some(first) = big.first() else { return FatPlan::Go };
+    let gb = (FAT32_MAX + 1) >> 30;
+    let name = format!("{} ({})", mid_cut(&short_name(&first.path), 40), human(first.size));
+    let more = big.len() - 1;
+    let rest: Vec<String> = srcs.iter().filter(|s| !big.iter().any(|b| b.top && b.path == **s)).cloned().collect();
+    if rest.is_empty() {
+        let tail = match (ko, more) {
+            (true, 0) => String::new(),
+            (true, _) => format!(" 외 {more}개"),
+            (false, 0) => String::new(),
+            (false, _) => format!(", and {more} more"),
+        };
+        return FatPlan::NoneLeft(match (ko, mv) {
+            (true, false) => format!("복사하지 않음: {drive} ({fs})에는 {gb}GB 이상 파일을 넣을 수 없습니다 ({name}{tail}) · exFAT나 NTFS로 포맷하면 넣을 수 있습니다"),
+            (true, true) => format!("이동하지 않음: {drive} ({fs})에는 {gb}GB 이상 파일을 넣을 수 없습니다 ({name}{tail}) · exFAT나 NTFS로 포맷하면 넣을 수 있습니다"),
+            (false, false) => format!("Nothing copied: {drive} ({fs}) can't hold files of {gb} GB or more ({name}{tail}) · formatting it as exFAT or NTFS lets them fit"),
+            (false, true) => format!("Nothing moved: {drive} ({fs}) can't hold files of {gb} GB or more ({name}{tail}) · formatting it as exFAT or NTFS lets them fit"),
+        });
+    }
+    let tops = big.iter().filter(|b| b.top).count();
+    let inner = big.len() - tops;
+    let mut s = if ko {
+        let tail = if more > 0 { format!(" 외 {more}개") } else { String::new() };
+        format!("{drive} ({fs})에는 {gb}GB 이상 파일을 넣을 수 없습니다: {name}{tail}.\n\n")
+    } else {
+        let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
+        format!("{drive} ({fs}) can't hold files of {gb} GB or more: {name}{tail}.\n\n")
+    };
+    let these = match (ko, tops) {
+        (true, 1) => "이 파일을".to_string(),
+        (true, _) => format!("이 파일 {tops}개를"),
+        (false, 1) => "this file".to_string(),
+        (false, _) => format!("these {tops} files"),
+    };
+    s += &match (ko, mv, tops > 0) {
+        (true, false, true) => format!("{these} 빼고 나머지를 복사할까요?"),
+        (true, true, true) => format!("{these} 빼고 나머지를 이동할까요?"),
+        (true, false, false) => "그래도 복사할까요?".to_string(),
+        (true, true, false) => "그래도 이동할까요?".to_string(),
+        (false, false, true) => format!("Copy the rest without {these}?"),
+        (false, true, true) => format!("Move the rest without {these}?"),
+        (false, false, false) => "Copy anyway?".to_string(),
+        (false, true, false) => "Move anyway?".to_string(),
+    };
+    if inner > 0 {
+        s += &if ko {
+            format!("\n폴더 안 파일 {inner}개는 뺄 수 없으니 복사 중 Windows가 물으면 '건너뛰기'를 누르세요.")
+        } else {
+            format!("\nFiles inside folders ({inner}) can't be left out: choose Skip when Windows asks about them.")
+        };
+    }
+    if partial {
+        s += if ko { "\n(폴더가 커서 일부만 확인했습니다.)" } else { "\n(The folders are big: only part of them was checked.)" };
+    }
+    s += if ko {
+        "\n\n드라이브를 exFAT나 NTFS로 포맷하면 넣을 수 있습니다(포맷하면 드라이브 안의 내용은 지워집니다)."
+    } else {
+        "\n\nFormatting the drive as exFAT or NTFS lets them fit (formatting erases what is on it)."
+    };
+    FatPlan::Ask(s, rest)
+}
+
+// The sources worth looking through for a copy to `dst` on the volume `root`: drives and shares only (not shell
+// places), and not what is on that same drive-letter volume already (under the cap there; a move is a rename).
+pub(crate) fn fat_look<'a>(srcs: &'a [String], dst: &str, root: &str) -> Vec<&'a String> {
+    let here = (root.trim_end_matches('\\').len() == 2).then(|| vol_key(dst)).flatten();
+    srcs.iter().filter(|s| is_fs(s) && (here.is_none() || vol_key(s) != here)).collect()
+}
+
+// The volume `dst` is on, when Grids checks it: (its root, its file system name, the cap). None = not checked:
+// a share or mapped network drive, a shell place, a file system with no cap here, or Windows couldn't say.
+unsafe fn fat_volume(dst: &str) -> Option<(String, String, u64)> {
+    use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    if dst.get(1..3) != Some(":\\") || GetDriveTypeW(&HSTRING::from(&dst[..3])) == 4 {
+        return None; // DRIVE_REMOTE
+    }
+    let mut root = [0u16; 512];
+    GetVolumePathNameW(&HSTRING::from(dst), &mut root).ok()?;
+    let root = String::from_utf16_lossy(&root[..root.iter().position(|&c| c == 0)?]);
+    let mut fs = [0u16; 64];
+    GetVolumeInformationW(&HSTRING::from(root.as_str()), None, None, None, None, Some(&mut fs)).ok()?;
+    let fs = String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0)?]);
+    let cap = fs_file_cap(&fs)?;
+    Some((root, fs, cap))
+}
+
+// Files over `cap` under `srcs`: links and junctions not followed, online-only files not downloaded (the size
+// comes from the folder listing). A source or folder that can't be read is passed over (the copy says so itself).
+// Cut short (true) after FAT_SCAN_MAX items or FAT_SCAN_SECS, each item checked.
+fn fat_scan(srcs: &[&String], cap: u64) -> (Vec<TooBig>, bool) {
+    let deadline = Instant::now() + Duration::from_secs(FAT_SCAN_SECS);
+    let (mut big, mut dirs, mut seen) = (Vec::new(), Vec::new(), 0usize);
+    let over = |seen: usize| seen > FAT_SCAN_MAX || Instant::now() > deadline;
+    for s in srcs {
+        seen += 1;
+        if over(seen) {
+            return (big, true);
+        }
+        let Ok(m) = std::fs::symlink_metadata(s.as_str()) else { continue };
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
+            dirs.push(PathBuf::from(s.as_str()));
+        } else if over_cap(m.len(), cap) {
+            big.push(TooBig { path: s.to_string(), size: m.len(), top: true });
+        }
+    }
+    while let Some(d) = dirs.pop() {
+        let Ok(list) = std::fs::read_dir(&d) else { continue };
+        for e in list.flatten() {
+            seen += 1;
+            if over(seen) {
+                return (big, true);
+            }
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_symlink() {
+                continue;
+            }
+            if t.is_dir() {
+                dirs.push(e.path());
+            } else if let Ok(m) = e.metadata() {
+                if over_cap(m.len(), cap) {
+                    big.push(TooBig { path: e.path().to_string_lossy().into_owned(), size: m.len(), top: false });
+                }
+            }
+        }
+    }
+    (big, false)
+}
+
+// On the copy's worker, before it waits its turn: to a FAT32 drive, files it can't hold are named first.
+// Some(sources to copy): as given, or without the picked files over the cap; None = nothing to do (answered
+// No, or every item picked is such a file: said in the status line's warning chip). Anything unsure goes as before.
+unsafe fn fat_check(srcs: Vec<String>, dst: &str, mv: bool) -> Option<Vec<String>> {
+    let Some((root, fs, cap)) = fat_volume(dst) else { return Some(srcs) };
+    let look = fat_look(&srcs, dst, &root);
+    if look.is_empty() {
+        return Some(srcs);
+    }
+    let (big, partial) = fat_scan(&look, cap);
+    let drive = root.trim_end_matches('\\');
+    match fat_plan(KO.load(Ordering::Relaxed), mv, &srcs, &big, partial, drive, &fs) {
+        FatPlan::Go => Some(srcs),
+        FatPlan::NoneLeft(text) => {
+            _ = MessageBeep(MB_ICONWARNING);
+            save_note(text, true);
+            None
+        }
+        FatPlan::Ask(text, rest) => {
+            let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND;
+            (MessageBoxW(None, &HSTRING::from(text), w!("Grids"), flags) == IDYES).then_some(rest)
+        }
+    }
 }
 
 // ---------- a finished copy / move says so (TeraCopy, a browser's "download complete") ----------
