@@ -45,6 +45,7 @@ pub(crate) struct Session {
     pub(crate) update_skip: String,    // a version that closed right after starting here and was rolled back: not offered again ("" = none), app-wide
     pub(crate) key_tips: bool,         // a mouse action with a shortcut names it on the status line (View menu), app-wide
     pub(crate) key_tips_seen: [u8; TIP_N], // per action (TIP_KEYS): times its tip showed; TIP_LEARNED = its key was used
+    pub(crate) start_tips: [u8; START_N], // per start tip (START_TIPS): 0 not yet, START_SHOWN shown, START_USED its key was used; app-wide
     pub(crate) ctrl_hints: bool,       // Ctrl held alone shows each visible button's shortcut as a keycap (View menu), app-wide
     pub(crate) spot: bool,             // a folder come back to selects the item last selected there (View menu), app-wide
     pub(crate) net_refresh: bool,      // a network folder changed elsewhere is read again on its own (View menu), app-wide
@@ -97,6 +98,7 @@ impl Default for Session {
             update_skip: String::new(),
             key_tips: true,
             key_tips_seen: [0; TIP_N],
+            start_tips: [0; START_N],
             ctrl_hints: true,
             spot: true,
             net_refresh: true,
@@ -129,14 +131,80 @@ pub(crate) fn key_tip(action: usize, seen: u8, on: bool, ko: bool) -> Option<Str
     (on && seen < TIP_MAX).then(|| if ko { format!("팁: {key} 로도 할 수 있어요") } else { format!("Tip: {key} does this too") })
 }
 
-/// key_tips_seen=01240000, digit by digit so a list that grows later keeps what was learned:
-/// missing digits are 0, extra ones are dropped, anything but 0..=4 is 0.
-pub(crate) fn tips_seen_parse(v: &str) -> [u8; TIP_N] {
-    let mut out = [0; TIP_N];
+/// key_tips_seen=01240000 / start_tips=0120, digit by digit so a list that grows later keeps what was learned:
+/// missing digits are 0, extra ones are dropped, anything but 0..=max is 0.
+pub(crate) fn tips_seen_parse<const N: usize>(v: &str, max: u8) -> [u8; N] {
+    let mut out = [0; N];
     for (o, c) in out.iter_mut().zip(v.trim().chars()) {
-        *o = c.to_digit(10).filter(|&d| d <= TIP_LEARNED as u32).unwrap_or(0) as u8;
+        *o = c.to_digit(10).filter(|&d| d <= max as u32).unwrap_or(0) as u8;
     }
     out
+}
+
+// The digits as grids.ini keeps them; None (no line at all) while every one is still 0.
+fn tips_seen_text(seen: &[u8]) -> Option<String> {
+    seen.iter().any(|&n| n != 0).then(|| seen.iter().map(|n| n.to_string()).collect())
+}
+
+// ---------- start tips (IntelliJ's / VS Code's Tip of the Day, as one status line note): a key-only feature, once a start ----------
+
+/// What a start tip needs to be any use right now (else it waits for a start where it is).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TipNeeds {
+    Any,
+    TwoPanes, // another pane to go to / compare with
+    Tabs,     // tab strips on (View menu)
+    Slash,    // the keyboard layout types '/' on VK_OEM_2 (quick find's key)
+}
+
+pub(crate) const START_N: usize = 12;
+pub(crate) const START_SHOWN: u8 = 1; // its note went up once: never again
+pub(crate) const START_USED: u8 = 2; // the key itself was used: no need to tell
+/// (key, when it is any use, English, Korean): a key with no button of its own. Each key is in the
+/// shortcut list (start_tips_are_listed) and its KeyRoute marks it used (keyboard.rs start_tip_of).
+pub(crate) const START_TIPS: [(&str, TipNeeds, &str, &str); START_N] = [
+    ("Alt+F7", TipNeeds::Any, "finds text inside the files of this folder and its subfolders", "이 폴더와 하위 폴더의 파일 내용에서 글자 찾기"),
+    ("/", TipNeeds::Slash, "in the file list goes to an item as you type any part of its name", "파일 목록에서 이름 일부를 치면 그 항목으로 바로 감"),
+    ("Ctrl+P", TipNeeds::TwoPanes, "goes to an open folder by typing part of its name", "열어 둔 폴더를 이름 일부로 찾아 그 패널로 감"),
+    ("Ctrl+G", TipNeeds::Any, "goes to Downloads, Desktop, Recent files and other Windows folders", "다운로드·바탕 화면·최근 파일 같은 Windows 폴더로 바로 감"),
+    ("Alt+PgDn", TipNeeds::Any, "goes to the next folder in the same parent folder", "같은 상위 폴더 안의 다음 폴더로 감"),
+    ("Ctrl+Shift+V", TipNeeds::Any, "goes to the path on the clipboard", "클립보드에 복사한 경로로 바로 감"),
+    ("Shift+F2", TipNeeds::TwoPanes, "selects the files that differ from another pane's folder", "다른 패널 폴더와 비교해 다른 파일을 선택"),
+    ("Ctrl+`", TipNeeds::TwoPanes, "goes back to the pane you used before", "바로 전에 쓰던 패널로 돌아감"),
+    ("Ctrl+Shift+T", TipNeeds::Tabs, "reopens the last closed tab", "마지막으로 닫은 탭을 다시 엶"),
+    ("Ctrl+E", TipNeeds::Any, "opens the selected files in an editor instead of running them", "선택한 파일을 실행하지 않고 편집기로 엶"),
+    ("Shift+F5", TipNeeds::Any, "makes copies of the selected items with the date added", "선택한 항목 옆에 날짜를 붙인 사본을 만듦"),
+    ("Ctrl+Shift+I", TipNeeds::Any, "lists the status line's recent notes", "상태줄에 떴던 최근 알림을 다시 봄"),
+];
+
+/// What can be used at this start: the pane count, tabs on, '/' typed by the key quick find listens to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TipNow {
+    pub(crate) panes: usize,
+    pub(crate) tabs: bool,
+    pub(crate) slash: bool,
+}
+
+/// The start tip due: tips on (View > Show shortcut tips), the first one in START_TIPS neither shown nor used whose
+/// key does something here and now. None: tips off, or nothing left for this start.
+pub(crate) fn next_start_tip(seen: &[u8; START_N], on: bool, now: TipNow) -> Option<usize> {
+    let fits = |n: TipNeeds| match n {
+        TipNeeds::Any => true,
+        TipNeeds::TwoPanes => now.panes >= 2,
+        TipNeeds::Tabs => now.tabs,
+        TipNeeds::Slash => now.slash,
+    };
+    on.then(|| (0..START_N).find(|&i| seen[i] == 0 && fits(START_TIPS[i].1))).flatten()
+}
+
+/// The start tip's note: the key first, one sentence, then where every key is listed.
+pub(crate) fn start_tip_text(i: usize, ko: bool) -> String {
+    let (key, _, en, kr) = START_TIPS[i];
+    if ko {
+        format!("팁: {key} — {kr} (모든 단축키: Ctrl+/)")
+    } else {
+        format!("Tip: {key} {en} (all shortcuts: Ctrl+/)")
+    }
 }
 
 // ---------- first start: each pane a different everyday folder (as Q-Dir, Directory Opus, Total Commander do) ----------
@@ -300,7 +368,8 @@ impl Session {
                 "update_check" => s.updates = v.trim() != "0",
                 "update_skip" => s.update_skip = v.trim().to_string(),
                 "key_tips" => s.key_tips = v.trim() != "0",
-                "key_tips_seen" => s.key_tips_seen = tips_seen_parse(v),
+                "key_tips_seen" => s.key_tips_seen = tips_seen_parse(v, TIP_LEARNED),
+                "start_tips" => s.start_tips = tips_seen_parse(v, START_USED),
                 "ctrl_hints" => s.ctrl_hints = v.trim() != "0",
                 "last_item" => s.spot = v.trim() != "0",
                 "net_refresh" => s.net_refresh = v.trim() != "0",
@@ -389,8 +458,11 @@ impl Session {
             o += &format!("ev_cols={:.4},{:.4},{:.4}\n", c[0], c[1], c[2]);
         }
         o += &format!("key_tips={}\n", self.key_tips as u8);
-        if self.key_tips_seen.iter().any(|&n| n != 0) {
-            o += &format!("key_tips_seen={}\n", self.key_tips_seen.iter().map(|n| n.to_string()).collect::<String>());
+        if let Some(t) = tips_seen_text(&self.key_tips_seen) {
+            o += &format!("key_tips_seen={t}\n");
+        }
+        if let Some(t) = tips_seen_text(&self.start_tips) {
+            o += &format!("start_tips={t}\n"); // older Grids skip the key
         }
         o += &format!("ctrl_hints={}\n", self.ctrl_hints as u8);
         o += &format!("last_item={}\n", self.spot as u8); // older Grids skip the key
@@ -444,10 +516,10 @@ impl Session {
     /// What goes into a named session file: no window position, no pointer to itself, no favourites or recent folders.
     pub(crate) fn snapshot(&self) -> String {
         // shortcut tips and Ctrl hints are app-wide: a session file carries the default switches and no counts
-        let (key_tips, key_tips_seen, ctrl_hints) = (true, [0; TIP_N], true);
+        let (key_tips, key_tips_seen, start_tips, ctrl_hints) = (true, [0; TIP_N], [0; START_N], true);
         // the tree width is not part of a session's layout (take_layout), so no DPI for it either
         // nor the skipped update: this PC's, not the layout's
-        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), recent: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
+        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), recent: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
     }
 
     /// Takes grid + folders from a named session; window position and sidebar width stay as they are.
@@ -1450,6 +1522,7 @@ mod tests {
             update_skip: "0.7.11".into(),
             key_tips: false,
             key_tips_seen: [4, 0, 1, 2, 3, 4, 0, 1, 2],
+            start_tips: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
             ctrl_hints: false,
             spot: false,
             net_refresh: false,
@@ -1504,6 +1577,7 @@ mod tests {
             "ev_cols=0.2500,0.5000,0.7500",
             "key_tips=0",
             "key_tips_seen=401234012",
+            "start_tips=210000000001",
             "ctrl_hints=0",
             "last_item=0",
             "net_refresh=0",
@@ -1800,6 +1874,60 @@ mod tests {
     }
 
     #[test]
+    fn start_tips_read_and_pick() {
+        let read = |v: &str| Session::parse(&format!("start_tips={v}\n")).start_tips;
+        assert_eq!(read("210000000001"), [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(read("12"), [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // an older, shorter list: the rest still to come
+        assert_eq!(read("1111111111112222"), [1; START_N]); // a newer, longer one: the rest dropped
+        assert_eq!(read("3x9-2 1"), [0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0]); // only 0..=2 count, place by place
+        assert_eq!(read(""), [0; START_N]);
+        assert!(!Session::default().to_ini().contains("start_tips=")); // nothing shown yet: no line
+        let s = Session { start_tips: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0], ..Session::default() };
+        assert!(s.to_ini().contains("start_tips=001000000020\n"));
+        assert_eq!(Session::parse(&s.to_ini()), s);
+        assert_eq!(Session::parse(&s.snapshot()).start_tips, [0; START_N]); // app-wide: not in a session file
+
+        let all = TipNow { panes: 4, tabs: true, slash: true };
+        let mut seen = [0; START_N];
+        assert_eq!(next_start_tip(&seen, true, all), Some(0));
+        assert_eq!(next_start_tip(&seen, false, all), None); // View > Show shortcut tips off
+        seen[0] = START_SHOWN;
+        seen[1] = START_USED;
+        assert_eq!(next_start_tip(&seen, true, all), Some(2));
+        // one pane, tabs off, no '/' key: the tips that need them wait for a start where they work
+        let bare = TipNow { panes: 1, tabs: false, slash: false };
+        let at = |k: &str| START_TIPS.iter().position(|t| t.0 == k).unwrap();
+        assert_eq!(next_start_tip(&[0; START_N], true, bare), Some(at("Alt+F7")));
+        let mut seen = [0; START_N];
+        seen[at("Alt+F7")] = START_SHOWN;
+        assert_eq!(next_start_tip(&seen, true, bare), Some(at("Ctrl+G"))); // '/' and Ctrl+P skipped, not used up
+        for (i, t) in START_TIPS.iter().enumerate() {
+            let mut only = [START_SHOWN; START_N];
+            only[i] = 0;
+            assert_eq!(next_start_tip(&only, true, bare), (t.1 == TipNeeds::Any).then_some(i), "{}", t.0);
+            assert_eq!(next_start_tip(&only, true, all), Some(i), "{}", t.0);
+        }
+        assert_eq!(next_start_tip(&[START_SHOWN; START_N], true, all), None); // all told: done
+        assert_eq!(next_start_tip(&[START_USED; START_N], true, all), None);
+    }
+
+    #[test]
+    fn start_tip_texts() {
+        assert_eq!(start_tip_text(0, false), "Tip: Alt+F7 finds text inside the files of this folder and its subfolders (all shortcuts: Ctrl+/)");
+        assert_eq!(start_tip_text(0, true), "팁: Alt+F7 — 이 폴더와 하위 폴더의 파일 내용에서 글자 찾기 (모든 단축키: Ctrl+/)");
+        let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
+        for (i, (key, _, en, ko)) in START_TIPS.iter().enumerate() {
+            assert!(!key.is_empty() && !en.is_empty() && !ko.is_empty(), "{i}");
+            assert!(en.is_ascii() && hangul(ko), "{key}: {en} / {ko}");
+            assert!(!en.contains(['.', '&', '\t']) && !ko.contains(['.', '&', '\t']), "{key}");
+            assert!(START_TIPS[..i].iter().all(|t| t.0 != *key), "{key} twice");
+            for text in [start_tip_text(i, false), start_tip_text(i, true)] {
+                assert!(text.contains(key) && text.chars().count() <= 110, "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn take_layout_boundary() {
         let b = every();
         let a = Session {
@@ -1844,6 +1972,7 @@ mod tests {
             update_skip: "9.9.9".into(),
             key_tips: true,
             key_tips_seen: [1, 1, 1, 1, 0, 0, 0, 0, 0],
+            start_tips: [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             ctrl_hints: true,
             spot: true,
             net_refresh: true,
@@ -1852,7 +1981,7 @@ mod tests {
             ext_tab: true,
         };
         let snap = b.snapshot();
-        for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
+        for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
             assert!(!snap.lines().any(|l| l.starts_with(key)), "{key} in a session file");
         }
         let mut got = a.clone();

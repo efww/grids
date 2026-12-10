@@ -606,6 +606,9 @@ fn main() -> Result<()> {
         refresh_save_button();
         // not there, locked, or there but not a Grids session (startup_args left grids.ini's state for it)
         let unread = unread.map(|path| session_unopened_note(KO.load(Ordering::Relaxed), &path));
+        // one start tip (start_tip_tick) once the window is in front; not on a new install (the tour has the stage),
+        // a safe start or one whose session file didn't open (their notes matter more, a minimized one's comes later)
+        app(|a| a.start_tip_due = !fresh && !safe && unread.is_none());
         if safe {
             // one note for both, so the safe start's doesn't hide that the session file didn't open;
             // a sign-in start still minimized: once it is first shown
@@ -4617,6 +4620,8 @@ mod tests {
             (format!("GR_FILES_MAX={GR_FILES_MAX}, GR_HITS_MAX={GR_HITS_MAX}"), grep_en, format!("after {} files or {GR_HITS_MAX} results", commas(GR_FILES_MAX as u64)), grep_ko, format!("파일 {} 개나 결과 {GR_HITS_MAX}개", man(GR_FILES_MAX as u64))),
             (format!("EDIT_MAX={EDIT_MAX}"), "| Ctrl+E |", format!("Up to {EDIT_MAX} at a time"), "| Ctrl+E |", format!("한 번에 {EDIT_MAX}개까지")),
             (format!("TIP_MAX={TIP_MAX}"), "Shortcut tips:", format!("at most {TIP_MAX} times in all"), "단축키 팁:", format!("모두 합쳐 {TIP_MAX}번까지")),
+            (format!("START_N={START_N}"), "Start tips:", format!("one of {START_N} keys that have no button ({})", START_TIPS.map(|t| t.0).join(", ")),
+                "시작 팁:", format!("단축키 {START_N}개({})", START_TIPS.map(|t| t.0).join(", "))),
             (format!("SPOT_MAX={SPOT_MAX}"), "Coming back to a folder", format!("the last {SPOT_MAX} folders while it runs"), "아까 있던 폴더로", format!("최근 폴더 {SPOT_MAX}개를 기억")),
             (format!("NET_EVERY={NET_EVERY:?}"), "- **Network folders refresh", format!("every {} seconds each network folder", NET_EVERY.as_secs()), "- **네트워크 폴더 자동", format!("{}초마다 패널에 띄운", NET_EVERY.as_secs())),
             (format!("NET_GAP={NET_GAP:?}"), "- **Network folders refresh", format!("at most once per {} seconds a pane", NET_GAP.as_secs()), "- **네트워크 폴더 자동", format!("한 패널은 {}초에 한 번까지", NET_GAP.as_secs())),
@@ -4722,6 +4727,8 @@ mod tests {
             ("run_sel_note", addr, "Handed 3 items to code", nav::run_sel_note("code", 3, 0, false), addr, "code에 3개 넘김", nav::run_sel_note("code", 3, 0, true), START),
             ("toggle_note", "| F11 |", "Full screen · F11 to return", full(false), "| F11 |", "전체 화면 · F11로 돌아가기", full(true), START),
             ("key_tip", "Shortcut tips:", "Tip: Alt+↑ does this too", tip(false), "단축키 팁:", "팁: Alt+↑ 로도 할 수 있어요", tip(true), START),
+            ("start_tip_text", "Start tips:", "Tip: Alt+F7 finds text inside the files of this folder and its subfolders (all shortcuts: Ctrl+/)", start_tip_text(0, false),
+                "시작 팁:", "팁: Alt+F7 — 이 폴더와 하위 폴더의 파일 내용에서 글자 찾기 (모든 단축키: Ctrl+/)", start_tip_text(0, true), START),
             ("undel_done_text", undel_en, "Restored 3 items · report.docx…", undelete::undel_done_text(3, "report.docx", false),
                 undel_ko, "3개 되살림 · 보고서.docx…", undelete::undel_done_text(3, "보고서.docx", true), START),
             ("undel_nothing_text", undel_en, "Nothing deleted from this folder is in the Recycle Bin", undelete::undel_nothing_text(undelete::Nothing::None, false),
@@ -7959,6 +7966,23 @@ mod tests { tr("in", "안") }
             }
         }
         assert!(seen >= 60, "only {seen} keys checked");
+    }
+
+    // Each start tip names a key the shortcut list has (in English and Korean), the file list routes it, and that
+    // route is the one that marks the tip used; no other route marks a tip.
+    #[test]
+    fn start_tips_are_listed() {
+        let (en, ko): (Vec<String>, Vec<String>) = (app_key_rows(KEYS_EN).into_iter().flatten().collect(), app_key_rows(KEYS_KO).into_iter().flatten().collect());
+        for (i, (key, ..)) in START_TIPS.iter().enumerate() {
+            let cap = format!(":{key}");
+            assert!(en.contains(&cap) && ko.contains(&cap), "start tip {key} is not in KEYS_EN / KEYS_KO");
+            let r = route("", key);
+            assert_eq!(start_tip_of(r), Some(i), "{key} goes to {r:?}");
+        }
+        for r in [KeyRoute::Typing, KeyRoute::Shell, KeyRoute::BoxKey, KeyRoute::Up, KeyRoute::FocusFilter, KeyRoute::NewTab] {
+            assert_eq!(start_tip_of(r), None, "{r:?}");
+        }
+        assert_eq!(start_tip_of(KeyRoute::Sibling(-1)), start_tip_of(KeyRoute::Sibling(1))); // Alt+PgUp counts too
     }
 
     // Ctrl+`'s previous pane follows a layout change to its new slot, and is dropped when its cell goes.

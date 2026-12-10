@@ -189,6 +189,8 @@ Getting started tour: the first time Grids starts on a new install (no grids.ini
 
 Shortcut tips: when you do something with the mouse that also has a key — a pane's ← / → / ↑ button, Load, ★ or the Everything magnifier on the toolbar, double-clicking a pane header, a tab's + or the current tab's × — the status line says so for a few seconds (e.g. "Tip: Alt+↑ does this too"). Each tip shows once per run and at most 3 times in all, never over another status note, and stops for good once you use that key. View > Show shortcut tips on the status line turns them off.
 
+Start tips: from the second start on, Grids names one of 12 keys that have no button (Alt+F7, /, Ctrl+P, Ctrl+G, Alt+PgDn, Ctrl+Shift+V, Shift+F2, Ctrl+`, Ctrl+Shift+T, Ctrl+E, Shift+F5, Ctrl+Shift+I) on the status line for 8 seconds once its window is in front (e.g. "Tip: Alt+F7 finds text inside the files of this folder and its subfolders (all shortcuts: Ctrl+/)"). One per start, each only once, never over another note or the getting started tour; a key you have already used is not told, one that does nothing yet (Ctrl+P with a single pane, Ctrl+Shift+T with tabs off) waits for a start where it works. The same View > Show shortcut tips on the status line turns them off.
+
 ## Known issues
 
 **Don't run Grids as administrator.** A user reported that PowerToys Mouse Crosshairs (and similar tools) stopped following the cursor and froze where they clicked over Grids. It happens only when Grids runs as administrator: Windows doesn't let a program without administrator rights receive mouse input over a window that has them (UIPI), so a normal PowerToys gets no mouse movement over an elevated Grids. Give both the same rights, either way:

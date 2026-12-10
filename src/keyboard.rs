@@ -156,7 +156,9 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
     let slash = vk == VK_OEM_2 && MapVirtualKeyW(VK_OEM_2.0 as u32, MAPVK_VK_TO_CHAR) == '/' as u32;
     let ctx = KeyCtx { addr, filt, tabs: tabs_on(), panes: app(|x| x.s.panes()), typed_ago, slash, list: &list, in_main: &in_main, renaming: &renaming };
     // key_route picks where the key goes; the arms here do it (and say whether it was used)
-    match key_route(vk, ctrl, shift, alt, &ctx) {
+    let route = key_route(vk, ctrl, shift, alt, &ctx);
+    start_tip_used(route); // a key with a start tip: that tip is not needed any more
+    match route {
         KeyRoute::Typing => return !(addr || filt) && shell(),
         KeyRoute::Peek => {
             if !repeat {
@@ -590,6 +592,27 @@ pub(crate) enum KeyRoute {
     PasteGo,
     LinkTarget,
     Shell,
+}
+
+// The start tip (START_TIPS) a route's key is named in, if any: using that key marks the tip as not needed.
+pub(crate) fn start_tip_of(r: KeyRoute) -> Option<usize> {
+    use KeyRoute::*;
+    let key = match r {
+        Grep => "Alt+F7",
+        QuickFind => "/",
+        Switch => "Ctrl+P",
+        GoMenu => "Ctrl+G",
+        Sibling(_) => "Alt+PgDn",
+        PasteGo => "Ctrl+Shift+V",
+        Diff => "Shift+F2",
+        LastPane => "Ctrl+`",
+        ReopenTab => "Ctrl+Shift+T",
+        Edit => "Ctrl+E",
+        Stamp => "Shift+F5",
+        NoteLog => "Ctrl+Shift+I",
+        _ => return None,
+    };
+    START_TIPS.iter().position(|t| t.0 == key)
 }
 
 // What key_route looks at besides the key: the focus in the address bar / filter, tabs on, the pane count, the last

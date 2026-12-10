@@ -221,6 +221,11 @@ pub(crate) struct IniNag {
 }
 
 impl IniNag {
+    // nothing waiting to be shown (a start tip goes after these warnings)
+    pub(crate) fn idle(&self) -> bool {
+        self.wait == 0
+    }
+
     pub(crate) fn queue(&mut self, w: IniWarn) {
         if self.shown & w.bit() == 0 {
             self.wait |= w.bit();

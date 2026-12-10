@@ -1105,6 +1105,39 @@ pub(crate) fn key_used(action: usize) {
     app(|a| a.s.key_tips_seen[action] = TIP_LEARNED);
 }
 
+// Start tips (Tip of the Day): every status tick until one went up or there is none for this start. A key with no
+// button shows for 8 seconds once Grids is in front (a minimized start: once first shown), every pane is open
+// (a pane's own start note, e.g. a gone folder, would cover it; as start_mark_tick), the getting started tour is closed, no "settings won't be kept" warning waits and no other note is up or waiting. Until then nothing
+// is used up. Read out like any note, kept in the recent notes. Outside app(): update_status follows.
+pub(crate) unsafe fn start_tip_tick() {
+    if !app(|a| a.start_tip_due) || !app_in_front() || !tour_hwnd().0.is_null() || SAVED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    let ko = KO.load(Ordering::Relaxed);
+    let slash = MapVirtualKeyW(VK_OEM_2.0 as u32, MAPVK_VK_TO_CHAR) == '/' as u32; // quick find's key types '/' (keyboard.rs)
+    let tabs = tabs_on();
+    let now = Instant::now();
+    app(|a| {
+        if !a.load_q.is_empty() || !a.ini_nag.idle() || note_showing(a, now) {
+            return;
+        }
+        a.start_tip_due = false;
+        let here = TipNow { panes: a.s.panes(), tabs, slash };
+        if let Some(i) = next_start_tip(&a.s.start_tips, a.s.key_tips, here) {
+            a.s.start_tips[i] = START_SHOWN;
+            a.note = Some((start_tip_text(i, ko), now + Duration::from_secs(8)));
+            a.lost = 0;
+        }
+    });
+}
+
+// A key that has a start tip was used: that tip is never needed.
+pub(crate) fn start_tip_used(route: KeyRoute) {
+    if let Some(i) = start_tip_of(route) {
+        app(|a| a.s.start_tips[i] = START_USED);
+    }
+}
+
 // ---------- how long a note stays: Windows' notification time and the mouse on the status line ----------
 // Settings > Accessibility > Visual effects > "Dismiss notifications after this amount of time" (SPI_GETMESSAGEDURATION,
 // seconds: 5 by default, up to 5 min), as Windows' own notifications and Office follow it (WCAG 2.2.1 "Timing
@@ -1659,7 +1692,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         id if (ID_ACCENT..ID_ACCENT + LIGHT.accents.len()).contains(&id) => ("This colour for selections and the active pane's outline", "선택과 지금 패널 테두리를 이 색으로"),
         ID_LANG => ("Menus and messages in Korean; pick again for English", "메뉴와 알림을 한국어로 (다시 누르면 영어)"),
         ID_TOUR => ("A short walk through Grids' main parts", "Grids의 주요 부분을 짧게 둘러봅니다"),
-        ID_KEY_TIPS => ("When the mouse does what a key also does, the key shows here", "마우스로 한 일에 단축키가 있으면 여기 알려 줍니다"),
+        ID_KEY_TIPS => ("Keys for what the mouse did, and one hidden key at start, show here", "마우스로 한 일의 단축키와 켤 때 숨은 단축키 하나를 여기 알려 줍니다"),
         ID_CTRL_HINTS => ("Holding Ctrl about a second shows each button's shortcut", "Ctrl을 1초쯤 누르고 있으면 버튼마다 단축키를 보입니다"),
         ID_KEYS => ("Every keyboard shortcut in one window", "모든 단축키를 한 창에 보여 줍니다"),
         ID_NOTES => ("The status line's last notes again, newest first; pick one to copy it", "지나간 상태줄 알림을 최근 순으로 다시 봅니다 (고르면 복사)"),

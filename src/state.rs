@@ -276,6 +276,7 @@ pub(crate) struct App {
     pub(crate) open_front: bool,                // held back under a dialog: bring it forward once more at the next tick
     pub(crate) lost: usize,                     // missing folders the shown note counts (gone_note)
     pub(crate) tips_now: u16,                   // shortcut tips (bit = TIP_* action) already shown since Grids started (runtime only)
+    pub(crate) start_tip_due: bool,             // this start may still show a start tip (start_tip_tick; runtime only)
     pub(crate) said: Option<Instant>,           // the note (by its end time) last handed to screen readers
     pub(crate) note_log: RecentNotes,           // notes shown this run, oldest first (log_note; runtime only, never saved)
     pub(crate) logged: Option<Instant>,         // the note (by its end time) last put in note_log
@@ -429,6 +430,7 @@ thread_local! {
         open_queue: Vec::new(),
         open_front: false,
         tips_now: 0,
+        start_tip_due: false,
         lost: 0,
         said: None,
         note_log: RecentNotes::new(),

@@ -529,6 +529,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if p.status {
                     ev_watch(); // Everything started or quit: its button comes or goes
                     ini_nag_tick(); // settings can't be kept: a waiting warning goes up on this update
+                    start_tip_tick(); // after it: a start's one tip, once nothing else is on the line
                     update_status();
                 }
                 if p.views {
