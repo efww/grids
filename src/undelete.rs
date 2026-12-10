@@ -1,0 +1,473 @@
+use crate::*;
+
+// ---------- ⇄ menu: put back what was deleted from this folder ----------
+// Getting a file deleted by mistake back means opening the whole Recycle Bin and reading its Original Location
+// column across every drive and date; Ctrl+Z only undoes the last delete made in Explorer. This lists only the
+// items deleted from the pane's folder, newest first, and puts the one picked (or all of them) back where it was,
+// by the bin's own "Restore" (Windows shows its name clash and progress windows). Like Finder's "Put Back",
+// Directory Opus' / XYplorer's original location in the bin, a browser's "Recently closed tabs".
+
+pub(crate) const ID_UNDELETE: usize = 1171; // ⇄ menu (1170 is TIMER_PANE_FX, 1169 ID_UNBLOCK)
+pub(crate) const WM_UNDELETE: u32 = WM_APP + 78; // to main from the worker: wParam = request id; the list stays in UNDEL
+pub(crate) const UNDELETE_SCAN: usize = 5000; // Recycle Bin items looked at, at most
+pub(crate) const UNDELETE_SHOWN: usize = 20; // rows in the list, newest first
+const ID_UNDEL_ALL: usize = 1000; // the list's own numbers (TPM_RETURNCMD): rows 1..=UNDELETE_SHOWN, then this
+const CMIC_MASK_NOASYNC: u32 = 0x100; // shobjidl.h: InvokeCommand returns once the command is done
+
+// System.Recycle.DeletedFrom (the folder it was in) and System.Recycle.DateDeleted
+const PKEY_DELETED_FROM: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9B174B33_40FF_11D2_A27E_00C04FC30871), pid: 2 };
+const PKEY_DATE_DELETED: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9B174B33_40FF_11D2_A27E_00C04FC30871), pid: 3 };
+
+// One Recycle Bin item deleted from the folder asked about.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Gone {
+    pub(crate) name: String,  // as the bin shows it (no extension when Windows hides them)
+    pub(crate) when: u64,     // deleted at, a UTC FILETIME; 0 unknown
+    pub(crate) path: String,  // its $R… file in the bin; "" when it has none
+    pub(crate) folder: bool,  // a folder (not a ZIP)
+    pub(crate) pidl: Vec<u8>, // its absolute ID list: only bytes cross threads, never a COM object
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct BinScan {
+    pub(crate) items: Vec<Gone>, // all those from the folder, newest first
+    pub(crate) seen: usize,      // bin items looked at
+    pub(crate) placed: usize,    // of those, with an original location read
+    pub(crate) partial: bool,    // stopped at UNDELETE_SCAN
+}
+
+// The newest request only: id moves on every ask; a scan is kept only for the current id.
+struct UndelJob {
+    id: usize,
+    src: usize,
+    dir: String,
+    got: Option<(usize, Option<BinScan>)>, // None inside: the bin couldn't be read
+}
+
+static UNDEL: Mutex<UndelJob> = Mutex::new(UndelJob { id: 0, src: 0, dir: String::new(), got: None });
+
+fn undel_job() -> std::sync::MutexGuard<'static, UndelJob> {
+    UNDEL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Deleted from `dir`: case and a trailing '\' aside (a drive's root is "C:\" both ways). No location: never.
+pub(crate) fn deleted_here(from: &str, dir: &str) -> bool {
+    !from.is_empty() && same_dir(from, dir)
+}
+
+// Newest first; unknown dates last, then by name.
+pub(crate) fn undel_sort(v: &mut [Gone]) {
+    v.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+}
+
+// Why nothing is listed. Closed: the bin itself couldn't be opened or listed; Unreadable: items there but no
+// original location read from any (another Windows' keys); Partial: stopped at the cap with none from here among
+// those seen.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Nothing {
+    Closed,
+    Unreadable,
+    Partial,
+    None,
+}
+
+pub(crate) fn undel_nothing(seen: usize, placed: usize, partial: bool) -> Nothing {
+    if seen > 0 && placed == 0 {
+        Nothing::Unreadable
+    } else if partial {
+        Nothing::Partial
+    } else {
+        Nothing::None
+    }
+}
+
+pub(crate) fn undel_nothing_text(k: Nothing, ko: bool) -> String {
+    let cap = group_digits(UNDELETE_SCAN as u64);
+    match (k, ko) {
+        (Nothing::None, false) => "Nothing deleted from this folder is in the Recycle Bin".into(),
+        (Nothing::None, true) => "이 폴더에서 지운 항목이 휴지통에 없음".into(),
+        (Nothing::Partial, false) => format!("None from this folder in the Recycle Bin's first {cap} items (only part looked at)"),
+        (Nothing::Partial, true) => format!("휴지통 앞 {cap}개 중에는 이 폴더에서 지운 항목이 없음 (일부만 살핌)"),
+        (Nothing::Unreadable, false) => "Can't read the Recycle Bin: its items' original locations are unknown".into(),
+        (Nothing::Unreadable, true) => "휴지통을 읽을 수 없음: 항목의 원래 위치를 알 수 없음".into(),
+        (Nothing::Closed, false) => "Can't open the Recycle Bin to look through it".into(),
+        (Nothing::Closed, true) => "휴지통을 열어 살필 수 없음".into(),
+    }
+}
+
+// minutes between two FILETIMEs (a later `when` than `now`, a clock moved back: just now)
+fn minutes(now: u64, when: u64) -> u64 {
+    now.saturating_sub(when) / 600_000_000
+}
+
+// "report.docx · 5 min ago": one row of the list; a '&' in the name stays a letter.
+pub(crate) fn undel_row(name: &str, when: u64, now: u64, ko: bool) -> String {
+    let name = name.replace('&', "&&");
+    if when == 0 || now == 0 {
+        return name;
+    }
+    format!("{name} · {}", ago_text(minutes(now, when), ko))
+}
+
+pub(crate) fn undel_title(partial: bool, ko: bool) -> String {
+    let mut t = tr_ko(ko, "Deleted from this folder, newest first:", "이 폴더에서 지운 항목 (최근 순):").to_string();
+    if partial {
+        t.push_str(tr_ko(ko, "  (only part of the Recycle Bin looked at)", "  (휴지통 일부만 살핌)"));
+    }
+    t
+}
+
+pub(crate) fn undel_more(n: usize, ko: bool) -> String {
+    if ko { format!("… 외 {n}개") } else { format!("… and {n} more") }
+}
+
+// Last, under a line: Ctrl+M, -, Enter never puts everything back at once.
+pub(crate) fn undel_all_label(n: usize, ko: bool) -> String {
+    if ko { format!("모두 되살리기(&A) ({n}개)") } else { format!("Restore &all ({n})") }
+}
+
+// Asked first when "all" means more than the rows shown.
+pub(crate) fn undel_ask_text(n: usize, ko: bool) -> String {
+    if ko {
+        format!("이 폴더에서 지운 항목 {n}개를 모두 휴지통에서 원래 자리로 되살릴까요?")
+    } else {
+        format!("Put all {n} items deleted from this folder back from the Recycle Bin?")
+    }
+}
+
+// What really came back (its bin file gone), not what was asked for.
+pub(crate) fn undel_done_text(n: usize, first: &str, ko: bool) -> String {
+    let more = if n > 1 { "…" } else { "" };
+    match (ko, n) {
+        (true, _) => format!("{n}개 되살림 · {first}{more}"),
+        (false, 1) => format!("Restored 1 item · {first}"),
+        (false, _) => format!("Restored {n} items · {first}{more}"),
+    }
+}
+
+// The pane moved on (or Grids isn't in front) while the bin was read: said, not popped up.
+pub(crate) fn undel_later_text(n: usize, dir: &str, ko: bool) -> String {
+    let name = base_name(dir.trim_end_matches('\\'));
+    match (ko, n) {
+        (true, _) => format!("{name}에서 지운 항목 {n}개가 휴지통에 있음 · Ctrl+M, - 로 되살리기"),
+        (false, 1) => format!("1 item deleted from {name} is in the Recycle Bin · Ctrl+M, - restores"),
+        (false, _) => format!("{n} items deleted from {name} are in the Recycle Bin · Ctrl+M, - restores"),
+    }
+}
+
+fn tr_ko(ko: bool, en: &'static str, k: &'static str) -> &'static str {
+    if ko { k } else { en }
+}
+
+// The name to select once it is back: with file extensions hidden the bin shows "report" for report.docx, and
+// the view would never find that name. The $R file in the bin keeps the extension; added when the name lacks it.
+pub(crate) fn pick_name(shown: &str, bin_path: &str, folder: bool) -> String {
+    let ext = Path::new(bin_path).extension().map(|x| x.to_string_lossy().into_owned()).filter(|x| !x.is_empty());
+    match ext {
+        Some(x) if !folder && !shown.to_lowercase().ends_with(&format!(".{}", x.to_lowercase())) => format!("{shown}.{x}"),
+        _ => shown.to_string(),
+    }
+}
+
+fn now_ft() -> u64 {
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    unix.map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
+}
+
+// "Restore items deleted from here…": live for a folder on disk (or a share) only.
+pub(crate) unsafe fn undelete_menu(menu: HMENU, here: &str) {
+    let flags = if is_fs(here) { MF_STRING } else { MF_STRING | MF_GRAYED };
+    _ = AppendMenuW(menu, flags, ID_UNDELETE, &HSTRING::from(tr2(M_UNDELETE)));
+}
+
+// Picked from the ⇄ menu: the folder the pane shows now; the bin is read on a worker thread.
+pub(crate) unsafe fn undelete_pick(src: usize) {
+    let (dir, main) = app(|a| (a.s.paths[src].clone(), a.main.0 as isize));
+    if !is_fs(&dir) {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    let id = {
+        let mut j = undel_job();
+        j.id += 1;
+        (j.src, j.dir, j.got) = (src, dir.clone(), None);
+        j.id
+    };
+    set_note(tr("Looking through the Recycle Bin…", "휴지통 살피는 중…").into());
+    // left detached (not keep_job): it only reads, so closing Grids needn't wait for a big bin to be looked through
+    let job = std::thread::Builder::new().spawn(move || {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let got = bin_scan(&dir, UNDELETE_SCAN);
+        if com {
+            CoUninitialize();
+        }
+        let mut j = undel_job();
+        if j.id == id {
+            j.got = Some((id, got));
+            drop(j);
+            _ = PostMessageW(Some(HWND(main as _)), WM_UNDELETE, WPARAM(id), LPARAM(0));
+        }
+    });
+    if job.is_err() {
+        _ = MessageBeep(MB_ICONWARNING);
+    }
+}
+
+// Worker thread: the bin's items, up to `cap`, those deleted from `dir` kept. None: the bin can't be read.
+unsafe fn bin_scan(dir: &str, cap: usize) -> Option<BinScan> {
+    let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None).ok()?;
+    let all: IEnumShellItems = bin.BindToHandler(None, &BHID_EnumItems).ok()?;
+    let mut s = BinScan::default();
+    loop {
+        let (mut one, mut n) = ([None], 0u32);
+        if all.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+            break;
+        }
+        let Some(it) = one[0].take() else { break };
+        if s.seen == cap {
+            s.partial = true;
+            break;
+        }
+        s.seen += 1;
+        let Ok(it2) = it.cast::<IShellItem2>() else { continue };
+        let from = it2.GetString(&PKEY_DELETED_FROM).map(|p| pwstr(p)).unwrap_or_default();
+        if from.is_empty() {
+            continue;
+        }
+        s.placed += 1;
+        if !deleted_here(&from, dir) {
+            continue;
+        }
+        let Some(pidl) = pidl_bytes(&it) else { continue };
+        let ft = it2.GetFileTime(&PKEY_DATE_DELETED).ok();
+        let attr = it.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM).map_or(0, |a| a.0);
+        s.items.push(Gone {
+            name: it.GetDisplayName(SIGDN_NORMALDISPLAY).map(|p| pwstr(p)).unwrap_or_default(),
+            when: ft.map_or(0, |t| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64),
+            path: it.GetDisplayName(SIGDN_FILESYSPATH).map(|p| pwstr(p)).unwrap_or_default(),
+            folder: attr & SFGAO_FOLDER.0 != 0 && attr & SFGAO_STREAM.0 == 0,
+            pidl,
+        });
+    }
+    undel_sort(&mut s.items);
+    Some(s)
+}
+
+unsafe fn pidl_bytes(it: &IShellItem) -> Option<Vec<u8>> {
+    let p = SHGetIDListFromObject(it).ok()?;
+    let n = ILGetSize(Some(p)) as usize;
+    let v = (n >= 2).then(|| std::slice::from_raw_parts(p as *const u8, n).to_vec());
+    CoTaskMemFree(Some(p as _));
+    v
+}
+
+// WM_UNDELETE: the scan is in. The list pops up only if it answers the latest request, the pane still shows that
+// folder, nothing is being resized and Grids is in front with no dialog or other menu up (inside another menu's
+// loop TrackPopupMenu returns 0 at once and the list would be lost); otherwise the status line says so.
+pub(crate) unsafe fn undelete_msg(id: usize) {
+    let (src, dir, got) = {
+        let mut j = undel_job();
+        match j.got.take() {
+            Some((k, got)) if k == id && j.id == id => (j.src, j.dir.clone(), got),
+            _ => return,
+        }
+    };
+    let ko = KO.load(Ordering::Relaxed);
+    let Some(scan) = got else { return warn(undel_nothing_text(Nothing::Closed, ko)) };
+    if scan.items.is_empty() {
+        return warn(undel_nothing_text(undel_nothing(scan.seen, scan.placed, scan.partial), ko));
+    }
+    let main = app(|a| a.main);
+    let pane = app(|a| a.panes[src].as_ref().map(|p| p.hwnd).filter(|_| same_dir(&a.s.paths[src], &dir) && !a.sizing));
+    let (enabled, menu, _) = hold_state(main);
+    match pane {
+        Some(h) if GetForegroundWindow() == main && enabled && !menu => undelete_list(h, src, &dir, scan),
+        _ => set_note(undel_later_text(scan.items.len(), &dir, ko)),
+    }
+}
+
+// The list under the pane's ⇄ button: the newest UNDELETE_SHOWN, then "Restore all (N)" under a line.
+unsafe fn undelete_list(h: HWND, src: usize, dir: &str, scan: BinScan) {
+    let (ko, now) = (KO.load(Ordering::Relaxed), now_ft());
+    let (total, shown) = (scan.items.len(), scan.items.len().min(UNDELETE_SHOWN));
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let mut icons = MenuIcons::new(app(|a| a.dpi)); // dropped after DestroyMenu
+    _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(undel_title(scan.partial, ko)));
+    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    for (k, g) in scan.items[..shown].iter().enumerate() {
+        _ = AppendMenuW(menu, MF_STRING, k + 1, &HSTRING::from(undel_row(&g.name, g.when, now, ko)));
+        icons.put(menu, k + 1, type_icon(&pick_name(&g.name, &g.path, g.folder), g.folder)); // by its type: no disk access
+    }
+    if total > shown {
+        _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(undel_more(total - shown, ko)));
+    }
+    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    _ = AppendMenuW(menu, MF_STRING, ID_UNDEL_ALL, &HSTRING::from(undel_all_label(total, ko)));
+    let mut at = POINT::default();
+    let mut rc = RECT::default();
+    match pane_ctl(src, ID_OPEN_IN) {
+        Some(b) if GetWindowRect(b, &mut rc).is_ok() && rc.right > rc.left => at = POINT { x: rc.left, y: rc.bottom },
+        _ => _ = GetCursorPos(&mut at),
+    }
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, h, None).0 as usize;
+    // picked with Enter: its auto-repeats would open a file in the list
+    if GetKeyState(VK_RETURN.0 as i32) < 0 {
+        app(|a| a.held = Some(VK_RETURN.0));
+    }
+    _ = DestroyMenu(menu);
+    drop(icons);
+    let items = match pick {
+        ID_UNDEL_ALL => {
+            let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
+            if total > shown && MessageBoxW(Some(app(|a| a.main)), &HSTRING::from(undel_ask_text(total, ko)), w!("Grids"), flags) != IDYES {
+                return;
+            }
+            scan.items
+        }
+        k if (1..=shown).contains(&k) => scan.items.into_iter().skip(k - 1).take(1).collect(),
+        _ => return,
+    };
+    undelete_run(src, dir, items);
+}
+
+// The bin's own Restore on these items; then what really came back is told, and a lone item is selected.
+unsafe fn undelete_run(src: usize, dir: &str, items: Vec<Gone>) {
+    let (main, ko) = (app(|a| a.main), KO.load(Ordering::Relaxed));
+    if !invoke_undelete(main, &items) {
+        return warn(tr("Can't restore: no longer in the Recycle Bin, or not yours to restore", "되살리지 못함: 휴지통에서 이미 없어졌거나 되살릴 수 없는 항목").into());
+    }
+    // its $R file gone from the bin: back (a clash skipped or the window cancelled leaves it there). The bin may
+    // restore on a shell thread even when asked not to (CMIC_MASK_NOASYNC): with none gone yet they are counted
+    // again for a moment, and once some are, once more after they settle.
+    let gone = || items.iter().filter(|g| !g.path.is_empty() && std::fs::symlink_metadata(&g.path).is_err()).collect::<Vec<&Gone>>();
+    let mut back = gone();
+    if back.is_empty() {
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            back = gone();
+            if !back.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                back = gone();
+                break;
+            }
+        }
+    }
+    let Some(first) = back.first() else { return };
+    set_note(undel_done_text(back.len(), &first.name, ko));
+    if items.len() == 1 && app(|a| same_dir(&a.s.paths[src], dir)) {
+        show_in_pane(src, dir.to_string(), Some(pick_name(&first.name, &first.path, first.folder)));
+    }
+}
+
+// "undelete" by name, or failing that the menu item whose verb it is; run to the end before returning
+// (CMIC_MASK_NOASYNC), so what is back can be counted. False: the bin has no Restore for them.
+unsafe fn invoke_undelete(owner: HWND, items: &[Gone]) -> bool {
+    let ids: Vec<*const ITEMIDLIST> = items.iter().map(|g| g.pidl.as_ptr() as *const ITEMIDLIST).collect();
+    if ids.is_empty() {
+        return false;
+    }
+    let Ok(arr) = SHCreateShellItemArrayFromIDLists(&ids) else { return false };
+    let Ok(cm) = arr.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else { return false };
+    let Ok(menu) = CreatePopupMenu() else { return false };
+    let run = |verb: PCSTR| {
+        let ci = CMINVOKECOMMANDINFO {
+            cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+            fMask: CMIC_MASK_NOASYNC,
+            hwnd: owner,
+            lpVerb: verb,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        cm.InvokeCommand(&ci).is_ok()
+    };
+    let ok = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL).is_ok()
+        && (run(s!("undelete")) || {
+            let n = GetMenuItemCount(Some(menu)).max(0);
+            let id = (0..n).map(|pos| GetMenuItemID(menu, pos)).find(|&id| id >= 1 && id != u32::MAX && cm_verb(&cm, id as usize - 1).is_some_and(|v| v.eq_ignore_ascii_case("undelete")));
+            id.is_some_and(|id| run(PCSTR((id as usize - 1) as *const u8)))
+        });
+    _ = DestroyMenu(menu);
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gone(name: &str, when: u64) -> Gone {
+        Gone { name: name.into(), when, ..Default::default() }
+    }
+
+    #[test]
+    fn undelete_from_this_folder_only() {
+        assert!(deleted_here(r"C:\Users\me\Docs", r"c:\users\me\docs\"));
+        assert!(deleted_here(r"C:\", r"C:\"));
+        assert!(deleted_here(r"\\nas\share\Work", r"\\NAS\share\work"));
+        assert!(!deleted_here(r"C:\Users\me\Docs\Old", r"C:\Users\me\Docs"));
+        assert!(!deleted_here(r"C:\Users\me\Docs", r"C:\Users\me\Doc"));
+        assert!(!deleted_here(r"D:\Docs", r"C:\Docs"));
+        assert!(!deleted_here("", r"C:\"));
+    }
+
+    #[test]
+    fn undelete_undel_sort_and_cut() {
+        let mut v = vec![gone("b.txt", 5), gone("old", 0), gone("C.txt", 9), gone("a.txt", 5)];
+        undel_sort(&mut v);
+        let names: Vec<&str> = v.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["C.txt", "a.txt", "b.txt", "old"]);
+        // the list shows the newest UNDELETE_SHOWN, "Restore all" counts every one
+        let many: Vec<Gone> = (0..30).map(|k| gone(&format!("f{k}"), k)).collect();
+        let shown = many.len().min(UNDELETE_SHOWN);
+        assert_eq!((shown, many.len() - shown), (20, 10));
+        assert_eq!(undel_more(10, false), "… and 10 more");
+        assert_eq!(undel_more(10, true), "… 외 10개");
+        assert_eq!(undel_all_label(30, false), "Restore &all (30)");
+        assert_eq!(undel_all_label(30, true), "모두 되살리기(&A) (30개)");
+    }
+
+    #[test]
+    fn undelete_rows_say_when() {
+        let now = 200 * 600_000_000;
+        assert_eq!(undel_row("R&D.txt", now - 5 * 600_000_000, now, false), "R&&D.txt · 5 min ago");
+        assert_eq!(undel_row("보고서", now - 5 * 600_000_000, now, true), "보고서 · 5분 전");
+        assert_eq!(undel_row("a.txt", now - 120 * 600_000_000, now, true), "a.txt · 2시간 전");
+        assert_eq!(undel_row("a.txt", now + 600_000_000, now, false), "a.txt · just now"); // the clock moved back
+        assert_eq!(undel_row("a.txt", 0, now, false), "a.txt");
+    }
+
+    #[test]
+    fn undelete_pick_name_gets_the_extension_back() {
+        let bin = r"C:\$Recycle.Bin\S-1-5-21-1\$RAB12CD.docx";
+        assert_eq!(pick_name("report", bin, false), "report.docx");
+        assert_eq!(pick_name("report.DOCX", bin, false), "report.DOCX");
+        assert_eq!(pick_name("archive.tar", r"C:\$Recycle.Bin\S-1\$R1.gz", false), "archive.tar.gz");
+        assert_eq!(pick_name("my.stuff", r"C:\$Recycle.Bin\S-1\$R2.stuff", true), "my.stuff");
+        assert_eq!(pick_name("Makefile", r"C:\$Recycle.Bin\S-1\$R3", false), "Makefile");
+        assert_eq!(pick_name("notes", "", false), "notes");
+    }
+
+    #[test]
+    fn undelete_says_why_nothing() {
+        assert_eq!(undel_nothing(0, 0, false), Nothing::None); // an empty bin
+        assert_eq!(undel_nothing(12, 12, false), Nothing::None);
+        assert_eq!(undel_nothing(12, 0, false), Nothing::Unreadable); // items, but no location read from any
+        assert_eq!(undel_nothing(UNDELETE_SCAN, 40, true), Nothing::Partial);
+        assert_eq!(undel_nothing_text(Nothing::None, true), "이 폴더에서 지운 항목이 휴지통에 없음");
+        assert!(undel_nothing_text(Nothing::Partial, false).contains("first 5,000 items"));
+        assert!(undel_nothing_text(Nothing::Partial, true).contains("앞 5,000개"));
+        assert!(undel_nothing_text(Nothing::Unreadable, true).starts_with("휴지통을 읽을 수 없음"));
+        assert!(!undel_nothing_text(Nothing::Closed, true).contains("원래 위치")); // the bin itself, not its items
+        assert!(!undel_nothing_text(Nothing::Closed, false).contains("original location"));
+    }
+
+    #[test]
+    fn undelete_done_counts_what_came_back() {
+        assert_eq!(undel_done_text(3, "a.txt", true), "3개 되살림 · a.txt…");
+        assert_eq!(undel_done_text(1, "a.txt", true), "1개 되살림 · a.txt");
+        assert_eq!(undel_done_text(1, "a.txt", false), "Restored 1 item · a.txt");
+        assert_eq!(undel_done_text(2, "a.txt", false), "Restored 2 items · a.txt…");
+        assert_eq!(undel_later_text(3, r"C:\Work\Docs\", false), "3 items deleted from Docs are in the Recycle Bin · Ctrl+M, - restores");
+        assert!(undel_ask_text(25, true).contains("25개"));
+        assert!(undel_title(true, false).ends_with("(only part of the Recycle Bin looked at)"));
+    }
+}

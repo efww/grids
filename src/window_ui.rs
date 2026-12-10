@@ -487,6 +487,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_EDITED => edited_msg(lp),
             WM_COPY_DONE => copy_done_msg(h),
             WM_USAGE => usage_msg(),
+            WM_UNDELETE => undelete_msg(wp.0),
             WM_SIZE_DONE => update_status(), // the selection's size is in: shown now, not at the next tick
             WM_DISK_DONE => disk_done(),
             WM_NET_STAMP => net_stamped(h),
@@ -2129,7 +2130,7 @@ pub(crate) unsafe fn eject_end() {
 // The shell's own menu of the item with parsing name `parse` at a screen point; Open / Explore run `open` instead
 // (the item in the active pane).
 // The shell's canonical verb ("open", "delete" …) of a QueryContextMenu id (offset already taken off).
-unsafe fn cm_verb(cm: &IContextMenu, id: usize) -> Option<String> {
+pub(crate) unsafe fn cm_verb(cm: &IContextMenu, id: usize) -> Option<String> {
     let mut verb = [0u16; 64];
     cm.GetCommandString(id, GCS_VERBW, None, PSTR(verb.as_mut_ptr() as *mut u8), verb.len() as u32).ok()?;
     let n = verb.iter().position(|&w| w == 0).unwrap_or(verb.len());

@@ -93,6 +93,7 @@ mod dupes;
 mod touch;
 mod unblock;
 mod quickfind;
+mod undelete;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -141,6 +142,7 @@ use dupes::*;
 use touch::*;
 use unblock::*;
 use quickfind::*;
+use undelete::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -707,7 +709,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_LOCK_TO + k), OpenPick::Lock(k));
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -760,7 +762,7 @@ mod tests {
             WM_NARROW_AGAIN, WM_DROP_OPEN, WM_PEEK_DONE, WM_PANE_ICON, WM_DRIVES, WM_KIDS, WM_THEME_SYNC, WM_PEEK_LOST, WM_PEEK_HOSTED,
             WM_HASH, WM_SHELL_CHANGE, WM_GROUPED, WM_TOUR, WM_TRAY, WM_COPY_DONE, WM_USAGE, WM_FONT_SYNC, WM_BIN_COUNT, WM_BIN_CHANGE,
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
-            WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC,
+            WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
@@ -4086,7 +4088,7 @@ mod tests {
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_CLIPSEL, M_CLIPSEL),
-            (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK),
+            (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE),
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
         open.extend((0..3).flat_map(|k| [(ID_ORG + k, M_ORG, true), (ID_PHOTO + k, M_PHOTO, true), (ID_TOUCH + k, M_TOUCH, true)]));
@@ -4371,6 +4373,7 @@ mod tests {
         let (cmp_en, cmp_ko) = ("- **Compare two panes**", "- **두 패널 비교**");
         let (dup_en, dup_ko) = ("- **Find duplicate files**", "- **중복 파일 찾기**");
         let (grep_en, grep_ko) = ("- **Find text in files**", "- **파일 내용에서 찾기**");
+        let (undel_en, undel_ko) = ("- **Restore items deleted from this folder**", "- **이 폴더에서 지운 항목 되살리기**");
         let send = SEND_MAX as u64;
         let heavy_mb = exact(HEAVY_MAX, 1 << 20, "HEAVY_MAX");
         // the wait itself, then filter_due may put the apply off once more by up to the same again
@@ -4419,6 +4422,8 @@ mod tests {
             (format!("MSG_DEFAULT={MSG_DEFAULT:?}"), "- **Status line**", format!("longer than the usual {} s,", MSG_DEFAULT.as_secs()), "- **상태줄**", format!("기본 {}초보다 길게", MSG_DEFAULT.as_secs())),
             (format!("NOTE_LEAVE={NOTE_LEAVE:?}"), "- **Status line**", format!("going {} s after the mouse leaves", NOTE_LEAVE.as_secs()), "- **상태줄**", format!("마우스를 치우면 {}초 뒤", NOTE_LEAVE.as_secs())),
             (format!("TIP_POP_MAX={TIP_POP_MAX}"), "- **Status line**", format!("(up to about {} s)", TIP_POP_MAX / 1000), "- **상태줄**", format!("(최대 약 {}초)", TIP_POP_MAX / 1000)),
+            (format!("UNDELETE_SHOWN={UNDELETE_SHOWN}"), undel_en, format!("the newest {UNDELETE_SHOWN} first"), undel_ko, format!("최근 지운 순으로 {UNDELETE_SHOWN}개까지")),
+            (format!("UNDELETE_SCAN={UNDELETE_SCAN}"), undel_en, format!("Up to the first {} items of the bin", commas(UNDELETE_SCAN as u64)), undel_ko, format!("휴지통 앞 {}개까지", commas(UNDELETE_SCAN as u64))),
         ];
         let docs = [("README.md", include_str!("../README.md")), ("README.ko.md", include_str!("../README.ko.md"))];
         let mut wrong = Vec::new();
@@ -4466,6 +4471,7 @@ mod tests {
         let (drive_en, drive_ko) = ("- **Drive buttons**", "- **드라이브 버튼**");
         let (done_en, done_ko) = ("- **Done notice**", "- **복사 끝 알림**");
         let addr = "| Ctrl+L, Alt+D, F4 |";
+        let (undel_en, undel_ko) = ("- **Restore items deleted from this folder**", "- **이 폴더에서 지운 항목 되살리기**");
         // (what, line start in README.md, its quote, the code's English, line start in README.ko.md, its quote, the code's Korean, START / IN)
         let rows: Vec<(&str, &str, &str, String, &str, &str, String, bool)> = vec![
             ("empty_text", tool_en, "Nothing here matches the name filter “*pdf*” · Press Ctrl+F, then Esc to clear it", empty_text("*pdf*", false),
@@ -4513,6 +4519,10 @@ mod tests {
             ("run_sel_note", addr, "Handed 3 items to code", nav::run_sel_note("code", 3, 0, false), addr, "code에 3개 넘김", nav::run_sel_note("code", 3, 0, true), START),
             ("toggle_note", "| F11 |", "Full screen · F11 to return", full(false), "| F11 |", "전체 화면 · F11로 돌아가기", full(true), START),
             ("key_tip", "Shortcut tips:", "Tip: Alt+↑ does this too", tip(false), "단축키 팁:", "팁: Alt+↑ 로도 할 수 있어요", tip(true), START),
+            ("undel_done_text", undel_en, "Restored 3 items · report.docx…", undelete::undel_done_text(3, "report.docx", false),
+                undel_ko, "3개 되살림 · 보고서.docx…", undelete::undel_done_text(3, "보고서.docx", true), START),
+            ("undel_nothing_text", undel_en, "Nothing deleted from this folder is in the Recycle Bin", undelete::undel_nothing_text(undelete::Nothing::None, false),
+                undel_ko, "이 폴더에서 지운 항목이 휴지통에 없음", undelete::undel_nothing_text(undelete::Nothing::None, true), START),
         ];
         let docs = [("README.md", include_str!("../README.md")), ("README.ko.md", include_str!("../README.ko.md"))];
         let mut wrong = Vec::new();
@@ -4615,7 +4625,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 49] = [
+    const SOURCES: [(&str, &str); 50] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -4658,6 +4668,7 @@ mod tests {
         ("tabs.rs", include_str!("tabs.rs")),
         ("touch.rs", include_str!("touch.rs")),
         ("unblock.rs", include_str!("unblock.rs")),
+        ("undelete.rs", include_str!("undelete.rs")),
         ("tour.rs", include_str!("tour.rs")),
         ("tray.rs", include_str!("tray.rs")),
         ("tree.rs", include_str!("tree.rs")),
@@ -5145,8 +5156,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 25] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 26] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it
