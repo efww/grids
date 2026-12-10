@@ -2931,6 +2931,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         // (and selects the names it covers) instead of grabbing that row's file.
         _ = fv.SetCurrentFolderFlags(FWF_FULLROWSELECT.0 as u32, 0);
     }
+    hook_view(h); // the selection colour on the list, in either theme
     if DARK_ON.load(Ordering::Relaxed) {
         dark_list(h);
     }

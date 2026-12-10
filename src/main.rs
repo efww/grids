@@ -37,6 +37,7 @@ use windows::Win32::UI::Controls::{
     HDF_CENTER, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT, HDI_TEXT, HDM_GETITEMW, HDN_BEGINTRACKW, HDN_ITEMCHANGINGW, HDN_TRACKW, HDI_WIDTH, NMHEADERW, LVCF_MINWIDTH, LVCOLUMNW, LVM_GETCOLUMNW, LVM_SETCOLUMNW,
     LVM_GETCOLUMNWIDTH, LVM_SETCOLUMNWIDTH, EM_GETMARGINS, NMCUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW, NM_CUSTOMDRAW,
     TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_SETDELAYTIME, TTM_UPDATETIPTEXTW, TTDT_AUTOPOP, TTTOOLINFOW, WM_MOUSELEAVE, IImageList, ILD_NORMAL,
+    LVCDI_ITEM, CDIS_DROPHILITED, NMCUSTOMDRAW_DRAW_STATE_FLAGS, LVIS_SELECTED, LVIS_DROPHILITED, LVIS_FOCUSED, LVM_GETITEMSTATE, LVM_GETEDITCONTROL, LVM_GETITEMRECT, LVIR_SELECTBOUNDS, LVM_GETTEXTBKCOLOR,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -3607,6 +3608,23 @@ mod tests {
                 assert!(contrast(q, p.card) >= 1.2, "{theme} {name}: card {:.2}", contrast(q, p.card));
                 assert_ne!(q, c, "{theme} {name}");
             }
+        }
+    }
+
+    // The file list's selected names in the active pane: the text reads at 4.5:1, the row stands off the plate
+    // and keeps the colour's hue; a deep accent is paled until the text reads.
+    #[test]
+    fn sel_tint_reads() {
+        for (theme, p, dark) in [("light", &LIGHT, false), ("dark", &DARK, true)] {
+            for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
+                let t = sel_tint(c, p.card, p.text, dark);
+                assert!(contrast(p.text, t) >= 4.5, "{theme} {name}: text {:.2}", contrast(p.text, t));
+                if name != "white" || dark {
+                    assert!(contrast(t, p.card) >= 1.15, "{theme} {name}: card {:.2}", contrast(t, p.card));
+                }
+            }
+            let sky = sel_tint(p.accents[0].1, p.card, p.text, dark);
+            assert!((sky & 0xFF) > (sky >> 16 & 0xFF), "{theme}: sky stays blue {sky:06X}");
         }
     }
 

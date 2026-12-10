@@ -1091,12 +1091,13 @@ pub(crate) unsafe fn repaint_accent() {
 
 // Paints the selection colour everywhere it shows, without saving it.
 pub(crate) unsafe fn paint_accent(c: u32) {
+    set_sel_accent(c);
     let (bars, panes) = app(|a| (a.bars, a.panes.iter().flatten().map(|p| p.hwnd).collect::<Vec<_>>()));
     let old = SetClassLongPtrW(bars[0], GCLP_HBRBACKGROUND, CreateSolidBrush(cref(c)).0 as isize);
     if old != 0 {
         _ = DeleteObject(HGDIOBJ(old as _));
     }
-    for p in panes {
+    for &p in &panes {
         repaint_header(p); // all of them: inactive panes show the accent in their filter badge
     }
     for h in app(|a| place_buttons(a)) {
@@ -1104,6 +1105,13 @@ pub(crate) unsafe fn paint_accent(c: u32) {
     }
     status_dirty(); // the note chip and the drive bar
     redraw_tree_pill(); // the bar on the tree's selected row
+    // the selected files of the list that has the keyboard (the others keep Windows' grey)
+    let f = GetFocus();
+    let mut c = [0u16; 32];
+    let n = GetClassNameW(f, &mut c) as usize;
+    if String::from_utf16_lossy(&c[..n]) == "SysListView32" && panes.iter().any(|&p| IsChild(p, f).as_bool()) {
+        _ = InvalidateRect(Some(f), None, true);
+    }
 }
 
 // The hosted Explorer list ignores the app-wide dark mode, so its (new, per folder) list view is dyed here.
@@ -1208,26 +1216,141 @@ pub(crate) unsafe fn draw_header_item(cd: &NMCUSTOMDRAW) {
     }
 }
 
+// A pane's Explorer view(s) (new with each folder): hooked in either theme for the selection colour on the list.
+pub(crate) unsafe fn hook_view(pane: HWND) {
+    for v in children_of(pane, "SHELLDLL_DefView") {
+        _ = SetWindowSubclass(v, Some(dark_view_proc), 1, 0);
+    }
+}
+
+// A pane's child windows of one class (the view's list, the view itself).
+pub(crate) unsafe fn children_of(pane: HWND, class: &str) -> Vec<HWND> {
+    extern "system" fn collect(h: HWND, out: LPARAM) -> BOOL {
+        let mut c = [0u16; 32];
+        let n = unsafe { GetClassNameW(h, &mut c) } as usize;
+        let (want, found) = unsafe { &mut *(out.0 as *mut (&str, Vec<HWND>)) };
+        if String::from_utf16_lossy(&c[..n]) == *want {
+            found.push(h);
+        }
+        true.into()
+    }
+    let mut out: (&str, Vec<HWND>) = (class, Vec::new());
+    _ = EnumChildWindows(Some(pane), Some(collect), LPARAM(&mut out as *mut _ as isize));
+    out.1
+}
+
+// The view paints its list (custom draw), so its drawing is adjusted on the way back. In dark mode the
+// name column is recoloured. In both themes the selected names of the list that has the keyboard take the
+// selection colour (sel_tint) instead of Windows' blue; a list without the keyboard (another pane, Grids
+// behind) keeps Windows' own grey selection, as does high contrast. Only the classic list (SysListView32)
+// sends these; Windows 11's newer one keeps its own colours.
 pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     let r = DefSubclassProc(h, msg, wp, lp);
-    if msg == WM_NOTIFY && DARK_ON.load(Ordering::Relaxed) && (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW {
-        let cd = &mut *(lp.0 as *mut NMLVCUSTOMDRAW);
-        let stage = cd.nmcd.dwDrawStage.0;
-        // a group title comes as its own (pre)paint stage; what isn't drawn here keeps the default drawing
-        if cd.dwItemType == LVCDI_GROUP && (stage == CDDS_PREPAINT.0 || stage == CDDS_ITEMPREPAINT.0) && draw_group_header(cd) {
-            return LRESULT(CDRF_SKIPDEFAULT as isize);
-        }
-        if stage == CDDS_PREPAINT.0 {
-            return LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize);
-        }
-        if stage & CDDS_ITEMPREPAINT.0 == CDDS_ITEMPREPAINT.0 {
+    if msg != WM_NOTIFY || (*(lp.0 as *const NMHDR)).code != NM_CUSTOMDRAW {
+        return r;
+    }
+    let dark = DARK_ON.load(Ordering::Relaxed);
+    let cd = &mut *(lp.0 as *mut NMLVCUSTOMDRAW);
+    let stage = cd.nmcd.dwDrawStage.0;
+    // a group title comes as its own (pre)paint stage; what isn't drawn here keeps the default drawing
+    if dark && cd.dwItemType == LVCDI_GROUP && (stage == CDDS_PREPAINT.0 || stage == CDDS_ITEMPREPAINT.0) && draw_group_header(cd) {
+        return LRESULT(CDRF_SKIPDEFAULT as isize);
+    }
+    if stage == CDDS_PREPAINT.0 {
+        let lv = cd.nmcd.hdr.hwndFrom;
+        let tinting = cd.dwItemType != LVCDI_GROUP && !HC_ON.load(Ordering::Relaxed) && GetFocus() == lv;
+        return if dark || tinting { LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize) } else { r };
+    }
+    if stage & CDDS_ITEMPREPAINT.0 == CDDS_ITEMPREPAINT.0 {
+        let sub = stage & CDDS_SUBITEM.0 != 0;
+        if dark {
             (cd.clrText, cd.clrTextBk) = (cref(pal().text), cref(pal().card));
-            if stage & CDDS_SUBITEM.0 == 0 {
-                return LRESULT(r.0 | CDRF_NOTIFYSUBITEMDRAW as isize);
+        }
+        let sel = list_sel(cd);
+        if let Some((accent, focused)) = sel {
+            let tint = sel_tint(accent, pal().card, pal().text, dark);
+            if !sub {
+                paint_sel(cd, tint);
             }
+            // the theme would draw its own (hot) selection over it; the name's own colour stays
+            cd.nmcd.uItemState = NMCUSTOMDRAW_DRAW_STATE_FLAGS(cd.nmcd.uItemState.0 & !(CDIS_SELECTED.0 | CDIS_HOT.0));
+            if !sub || cd.iSubItem == 0 {
+                // no background of the list's own under the name: a filled cell would be square and run the
+                // name column's whole width over the round fill above
+                cd.clrTextBk = CLR_NONE;
+            } else if !dark {
+                // the size and date cells keep the list's own background (dark mode set the plate above)
+                cd.clrTextBk = COLORREF(SendMessageW(cd.nmcd.hdr.hwndFrom, LVM_GETTEXTBKCOLOR, None, None).0 as u32);
+            }
+            if !sub && focused {
+                // the item with the keyboard gets its accent outline once the list has drawn it
+                return LRESULT(r.0 | (CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize);
+            }
+        }
+        // a colour set for the item would carry on into its size and date cells without these
+        if !sub && (dark || sel.is_some()) {
+            return LRESULT(r.0 | CDRF_NOTIFYSUBITEMDRAW as isize);
+        }
+    }
+    if stage == CDDS_ITEMPOSTPAINT.0 {
+        if let Some((accent, true)) = list_sel(cd) {
+            sel_outline(cd, accent, sel_tint(accent, pal().card, pal().text, dark));
         }
     }
     r
+}
+
+// A list item's background left to what is drawn under it (custom draw's CLR_NONE).
+const CLR_NONE: COLORREF = COLORREF(0xFFFF_FFFF);
+
+// The selection colour and whether the item has the keyboard's focus, if it is a selected file in the list
+// that has the keyboard. Not for a drop target's highlight, a name being edited, or high contrast. The colour
+// is read without a second borrow of App (the list paints while Grids may hold it): the one last painted
+// (paint_accent) when it is held.
+unsafe fn list_sel(cd: &NMLVCUSTOMDRAW) -> Option<(u32, bool)> {
+    let lv = cd.nmcd.hdr.hwndFrom;
+    if HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM || GetFocus() != lv || cd.nmcd.uItemState.0 & CDIS_DROPHILITED.0 != 0 {
+        return None;
+    }
+    let mask = LVIS_SELECTED.0 | LVIS_DROPHILITED.0 | LVIS_FOCUSED.0;
+    let st = SendMessageW(lv, LVM_GETITEMSTATE, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(mask as isize))).0 as u32;
+    if st & LVIS_SELECTED.0 == 0 || st & LVIS_DROPHILITED.0 != 0 {
+        return None;
+    }
+    if st & LVIS_FOCUSED.0 != 0 && SendMessageW(lv, LVM_GETEDITCONTROL, None, None).0 != 0 {
+        return None;
+    }
+    let accent = match APP.with(|a| a.try_borrow().ok().map(|a| a.s.accent_now())) {
+        Some(c) => {
+            set_sel_accent(c);
+            c
+        }
+        None => sel_accent()?,
+    };
+    Some((accent, st & LVIS_FOCUSED.0 != 0))
+}
+
+// The focused selected item's 1px accent outline round its icon and name, over the list's drawing.
+unsafe fn sel_outline(cd: &NMLVCUSTOMDRAW, accent: u32, tint: u32) {
+    let lv = cd.nmcd.hdr.hwndFrom;
+    let mut rc = RECT { left: LVIR_SELECTBOUNDS as i32, ..Default::default() };
+    if SendMessageW(lv, LVM_GETITEMRECT, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(&mut rc as *mut _ as isize))).0 == 0 {
+        return;
+    }
+    let dpi = GetDpiForWindow(lv) as i32;
+    round_ring(cd.nmcd.hdc, rc, (dpi / 96).max(1), 4 * dpi / 96, accent, pal().card, tint);
+}
+
+// The selected item's icon and name (no full-row select, so not the size/date cells), before the list draws
+// them, so icons and thumbnails go on top. Round on Windows 11.
+unsafe fn paint_sel(cd: &NMLVCUSTOMDRAW, tint: u32) {
+    let lv = cd.nmcd.hdr.hwndFrom;
+    let mut rc = RECT { left: LVIR_SELECTBOUNDS as i32, ..Default::default() };
+    if SendMessageW(lv, LVM_GETITEMRECT, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(&mut rc as *mut _ as isize))).0 == 0 {
+        return;
+    }
+    let radius = 4 * GetDpiForWindow(lv) as i32 / 96;
+    round_fill(cd.nmcd.hdc, rc, radius, tint, pal().card);
 }
 
 // The themed list draws group titles ("Devices and drives" in This PC) in the light theme's navy
@@ -1322,18 +1445,9 @@ pub(crate) unsafe fn uxtheme(ordinal: usize) -> FARPROC {
 }
 
 // Undoes dark_list on a pane's current list: what a list made in the light theme has. Its subclasses
-// stay on but check DARK_ON, so they do nothing now.
+// stay on but check DARK_ON, so they do nothing now (the view's still paints the selection colour).
 pub(crate) unsafe fn light_list(pane: HWND) {
-    extern "system" fn collect(h: HWND, out: LPARAM) -> BOOL {
-        let mut c = [0u16; 32];
-        let n = unsafe { GetClassNameW(h, &mut c) } as usize;
-        if String::from_utf16_lossy(&c[..n]) == "SysListView32" {
-            unsafe { (*(out.0 as *mut Vec<HWND>)).push(h) };
-        }
-        true.into()
-    }
-    let mut lists: Vec<HWND> = Vec::new();
-    _ = EnumChildWindows(Some(pane), Some(collect), LPARAM(&mut lists as *mut _ as isize));
+    let lists = children_of(pane, "SysListView32");
     let (bg, text) = (GetSysColor(COLOR_WINDOW) as isize, GetSysColor(COLOR_WINDOWTEXT) as isize);
     for lv in lists {
         _ = SetWindowTheme(lv, w!("Explorer"), PCWSTR::null());

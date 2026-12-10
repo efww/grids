@@ -351,6 +351,28 @@ pub(crate) fn quiet_accent(accent: u32, card: u32) -> u32 {
     blend(blend(accent, grey, 0.75), card, 0.3)
 }
 
+// A selected file in the list that has the keyboard: the selection colour mixed into the plate (light 40 %,
+// dark 55 %), less where the text would read under 4.5:1 on it (a deep Windows accent).
+pub(crate) fn sel_tint(accent: u32, card: u32, text: u32, dark: bool) -> u32 {
+    let mut t: f32 = if dark { 0.55 } else { 0.4 };
+    while t > 0.0 && contrast(text, blend(card, accent, t)) < 4.5 {
+        t -= 0.05;
+    }
+    blend(card, accent, t.max(0.0))
+}
+
+// The selection colour on screen (accent_now) as last painted, for the file lists: they paint while Grids
+// may hold App, so they read it here instead of borrowing. NO_SYS until the first paint_accent.
+static SEL_ACCENT: AtomicU32 = AtomicU32::new(NO_SYS);
+
+pub(crate) fn set_sel_accent(c: u32) {
+    SEL_ACCENT.store(c, Ordering::Relaxed);
+}
+
+pub(crate) fn sel_accent() -> Option<u32> {
+    Some(SEL_ACCENT.load(Ordering::Relaxed)).filter(|&c| c != NO_SYS)
+}
+
 // Text/icons on a coloured fill: near-black on light colours, white on dark ones (black accent -> white text).
 // Under high contrast the highlight takes the theme's own highlight text.
 pub(crate) fn on_color(bg: u32) -> u32 {
