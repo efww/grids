@@ -452,6 +452,7 @@ Ctrl+M\t⇄ menu from the file list: open in another pane, copy / move the selec
 Ctrl+Shift+R\tBatch rename the selected items (none selected: every file in the folder): rules such as replace, numbering, date, case; live preview, Undo, presets. In the window: Ctrl+Enter renames, Esc closes; in the rule list Space switches a rule on/off, Ins adds, Del removes, Alt+↑/↓ moves it\n\
 Num+ / Ctrl+Shift+A\tSelect files by pattern (*.jpg;*.png or part of a name; by size or date modified too: >10MB, <7d; Shift+Enter deselects)\n\
 Num−\tDeselect files by pattern\n\
+Alt+Num+ / Alt+Num−\tNumber pad: add every file with the focused file's extension to the selection / take them out of it (on a folder: every folder; the rest of the selection stays)\n\
 Num*\tInvert the selection\n\
 Num/\tRestore the earlier selection in this folder: the items selected before a stray click, Esc or a trip to another folder (again: back to the one before; also T in the ⇄ menu)\n\
 Shift+F2\tCompare with another pane's folder: the files only on one side or newer there are selected in both panes (by name, size and date modified; then Ctrl+M, C copies them; also I in the ⇄ menu)\n\
@@ -545,6 +546,7 @@ Ctrl+M\t파일 목록에서 ⇄ 메뉴 열기: 다른 패널에서 열기, 선�
 Ctrl+Shift+R\t선택한 항목(선택 없으면 폴더의 모든 파일) 일괄 이름 바꾸기: 바꾸기·번호·날짜·대소문자 같은 규칙, 실시간 미리보기, 되돌리기, 프리셋. 창 안에서 Ctrl+Enter 바꾸기, Esc 닫기, 규칙 목록에서 Space 켜기/끄기, Ins 추가, Del 빼기, Alt+↑/↓ 순서 바꾸기\n\
 Num+ / Ctrl+Shift+A\t패턴으로 파일 선택 (*.jpg;*.png 또는 이름 일부, 크기·수정한 날짜로도: >10MB, <7d, Shift+Enter는 선택 해제)\n\
 Num−\t패턴으로 파일 선택 해제\n\
+Alt+Num+ / Alt+Num−\t숫자 키패드: 포커스한 파일과 같은 확장명의 파일을 모두 선택에 더하기 / 선택에서 빼기 (폴더에서는 모든 폴더, 나머지 선택은 그대로)\n\
 Num*\t선택 반전\n\
 Num/\t이 폴더의 이전 선택 되살리기: 잘못 누른 클릭·Esc·다른 폴더에 다녀오기 전에 골라 둔 항목 (다시 누르면 그 전 선택으로, ⇄ 메뉴 T도 같음)\n\
 Shift+F2\t다른 패널 폴더와 비교: 한쪽에만 있거나 더 새 파일을 양쪽 패널에서 선택 (이름·크기·수정한 날짜 기준, 이어서 Ctrl+M, C로 복사, ⇄ 메뉴 I도 같음)\n\

@@ -166,17 +166,18 @@ pub(crate) enum Fail {
     RunSelTooLong,
     RunSelPercent,
     RunSelNotProg,
+    SameExtNone,
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 44] = {
+pub(crate) const FAILS: [Fail; 45] = {
     use Fail::*;
     [
         AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, SortHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
-        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg,
+        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone,
     ]
 };
 
@@ -226,6 +227,7 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::RunSelTooLong => ("Not run: the selected paths are too long for one command line", "실행 안 함: 고른 경로가 한 명령줄에 넣기엔 너무 김"),
         Fail::RunSelPercent => ("Not run: a selected path has % in it, which the batch file '{name}' would misread", "실행 안 함: 고른 경로에 %가 있어 배치 파일 '{name}'이(가) 잘못 읽을 수 있음"),
         Fail::RunSelNotProg => ("Not run: '{name}' is not a program · Ctrl+Enter hands the files to a program or script", "실행 안 함: '{name}'은(는) 프로그램이 아님 · Ctrl+Enter는 고른 파일을 프로그램·스크립트에 넘김"),
+        Fail::SameExtNone => ("No focused item to match · move to a file in the list first", "기준이 될 포커스 항목이 없음 · 먼저 목록에서 파일로 옮기세요"),
         Fail::SessionKept => ("Couldn't save the session '{name}' · the saved file is unchanged", "세션 '{name}'을(를) 저장하지 못함 · 저장돼 있던 파일은 그대로입니다"),
     }
 }
@@ -438,6 +440,82 @@ pub(crate) unsafe fn invert_selection(i: usize) {
     if let Some(n) = n {
         set_note(if KO.load(Ordering::Relaxed) { format!("선택 반전 ({n}개)") } else { format!("Selection inverted ({n})") });
     }
+}
+
+// ---------- Alt+Num+ / Alt+Num−: the focused item's extension (Total Commander's Select / Unselect Current Extension) ----------
+
+/// What Alt+Num+ / Alt+Num− group by: a real folder None (every folder goes together), else the extension in lower
+/// case, "" for none. A name whose only '.' leads it (".gitignore") has none; "a.tar.gz" is "gz".
+pub(crate) fn ext_key(name: &str, folder: bool) -> Option<String> {
+    if folder {
+        return None;
+    }
+    Some(match name.rfind('.') {
+        Some(d) if d > 0 => name[d + 1..].to_lowercase(),
+        _ => String::new(),
+    })
+}
+
+// What the status line calls the group: "*.jpg", files with no extension, folders.
+fn ext_what(key: Option<&str>, ko: bool) -> String {
+    match (key, ko) {
+        (None, false) => "folders".into(),
+        (None, true) => "폴더".into(),
+        (Some(""), false) => "files with no extension".into(),
+        (Some(""), true) => "확장명 없는 파일".into(),
+        (Some(e), _) => format!("*.{e}"),
+    }
+}
+
+/// The status line after Alt+Num+ / Alt+Num−: `n` items of the group selected / deselected.
+pub(crate) fn same_ext_note(ko: bool, key: Option<&str>, n: usize, desel: bool) -> String {
+    let what = ext_what(key, ko);
+    match (ko, desel) {
+        (true, false) => format!("{what} {n}개 선택"),
+        (true, true) => format!("{what} {n}개 선택 해제"),
+        (false, false) => format!("Selected {n} · {what}"),
+        (false, true) => format!("Deselected {n} · {what}"),
+    }
+}
+
+/// Alt+Num− with none of the group selected: nothing changed.
+pub(crate) fn same_ext_none_note(ko: bool, key: Option<&str>) -> String {
+    let what = ext_what(key, ko);
+    if ko { format!("선택 해제할 항목 없음 · {what}") } else { format!("Nothing to deselect · {what}") }
+}
+
+// Alt+Num+ (desel: Alt+Num−) in pane i: every item with the focused one's extension (real folders: every folder) is
+// added to the selection (taken out of it); the rest of the selection and the focus stay as they are. The parsing
+// name is read, so hidden extensions don't matter; a ZIP counts as a file.
+pub(crate) unsafe fn select_same_ext(i: usize, desel: bool) {
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let key_of = |k: i32| -> Option<Option<String>> {
+        let it = fv.GetItem::<IShellItem>(k).ok()?;
+        let folder = real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).unwrap_or_default().0);
+        let name = if folder { String::new() } else { pwstr(it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()?) };
+        Some(ext_key(&name, folder))
+    };
+    let Some(want) = fv.GetFocusedItem().ok().filter(|&k| k >= 0).and_then(key_of) else { return fail(Fail::SameExtNone, "") };
+    let selected = |k: i32| {
+        let Ok(pidl) = fv.Item(k) else { return false };
+        let state = fv.GetSelectionState(pidl);
+        CoTaskMemFree(Some(pidl as _));
+        state.is_ok_and(|s| s & SVSI_SELECT.0 as u32 != 0)
+    };
+    // the keys compared as they are (no PathMatchSpec): an extension with '[' or ';' in it matches only itself.
+    // Alt+Num− counts only what it takes out; no SVSI_FOCUSED / SVSI_ENSUREVISIBLE, so the list doesn't jump.
+    let flag = if desel { SVSI_DESELECT } else { SVSI_SELECT };
+    let n = bulk_select(&fv, |k| key_of(k).is_some_and(|x| x == want) && (!desel || selected(k)) && fv.SelectItem(k, flag.0 as u32).is_ok());
+    let Some(n) = n else { return };
+    let ko = KO.load(Ordering::Relaxed);
+    if n == 0 && desel {
+        return warn(same_ext_none_note(ko, want.as_deref()));
+    }
+    if n == 0 {
+        _ = MessageBeep(MB_ICONWARNING); // the view took none of them (the focused one matches itself)
+        return;
+    }
+    set_note(same_ext_note(ko, want.as_deref(), n, desel));
 }
 
 // ---------- Num/: the earlier selection back (Total Commander's / Directory Opus's "Restore selection") ----------

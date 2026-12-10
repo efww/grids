@@ -5189,6 +5189,24 @@ mod tests { tr("in", "안") }
         assert_eq!(filter_icon_rect(RECT { right: 100, ..filt }, 24), None);
     }
 
+    // Alt+Num+ / Alt+Num−: what groups with the focused item, and what the status line says.
+    #[test]
+    fn same_ext_keys() {
+        let k = |n: &str| ext_key(n, false);
+        assert_eq!((k("IMG_01.JPG"), k("b.jpg"), k("a.tar.gz")), (Some("jpg".into()), Some("jpg".into()), Some("gz".into())));
+        // no extension, a leading dot only, a trailing dot: the files with none
+        assert_eq!((k("Makefile"), k(".gitignore"), k("a.")), (Some(String::new()), Some(String::new()), Some(String::new())));
+        assert_eq!((k("x.[1]"), k("Report.PDF")), (Some("[1]".into()), Some("pdf".into())));
+        // a folder's dot is no extension: every folder together; a ZIP is read as a file by the caller
+        assert_eq!((ext_key("photos.2024", true), ext_key("a.zip", false)), (None, Some("zip".into())));
+        assert_eq!(same_ext_note(false, Some("jpg"), 23, false), "Selected 23 · *.jpg");
+        assert_eq!(same_ext_note(true, Some("jpg"), 23, false), "*.jpg 23개 선택");
+        assert_eq!(same_ext_note(true, None, 5, true), "폴더 5개 선택 해제");
+        assert_eq!(same_ext_note(false, Some(""), 2, true), "Deselected 2 · files with no extension");
+        assert_eq!(same_ext_note(true, Some(""), 2, false), "확장명 없는 파일 2개 선택");
+        assert_eq!(same_ext_none_note(false, None), "Nothing to deselect · folders");
+    }
+
     #[test]
     fn held_keys() {
         let (enter, a) = (VK_RETURN.0, VK_A.0);
@@ -8013,6 +8031,11 @@ mod tests { tr("in", "안") }
         assert_eq!(route_with("", "Space", true, 9, Some(Duration::from_millis(300))), Shell);
         assert_eq!(l("Space"), Peek);
         assert_eq!((l("Ctrl+Shift+S"), l("Ctrl+F4"), l("Shift+Num+"), l("Num\u{2212}")), (Save, FocusAddr, Match(false), Match(true)));
+        // Alt+Num+ / Alt+Num−: the focused item's extension, in the list only; Num+ alone, Ctrl+Num+ (column fit),
+        // Alt+Shift+Num+, AltGr (Ctrl+Alt) and the boxes (hex input) stay as they were
+        assert_eq!((l("Alt+Num+"), l("Alt+Num\u{2212}"), l("Num+"), l("Alt+Num*")), (SameExt(false), SameExt(true), Match(false), Shell));
+        assert_eq!((l("Ctrl+Num+"), l("Alt+Shift+Num+"), l("Ctrl+Alt+Num+")), (Shell, Shell, Typing));
+        assert_eq!((route("addr", "Alt+Num+"), route("filter", "Alt+Num\u{2212}"), route("rename", "Alt+Num+")), (BoxKey, BoxKey, Shell));
         assert_eq!((l("Alt+1"), l("Alt+9"), l("Ctrl+Shift+Tab"), l("Ctrl+Shift+PgUp")), (NthTab(1), NthTab(9), CyclePane(-1), MoveTab(-1)));
         // Ctrl+E: the list's own (editor); the tree keeps Ctrl+Shift+E, the boxes keep their Ctrl+E
         assert_eq!((l("Ctrl+E"), l("Ctrl+Shift+E")), (Edit, Tree));

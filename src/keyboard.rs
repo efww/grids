@@ -429,6 +429,12 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             app(|x| x.held = Some(vk.0));
             open_match(a, desel);
         }
+        // held until released, like Match: once per press, and a Num+ repeat after Alt is let go never opens the
+        // pattern box. Used here, so no WM_SYSCHAR beep and no view menu when Alt goes up (menu_key_step).
+        KeyRoute::SameExt(desel) => {
+            app(|x| x.held = Some(vk.0));
+            select_same_ext(a, desel);
+        }
         KeyRoute::Invert => {
             app(|x| x.held = Some(vk.0));
             invert_selection(a);
@@ -568,6 +574,7 @@ pub(crate) enum KeyRoute {
     Usage,
     MoveMenu,
     Match(bool),
+    SameExt(bool),
     Invert,
     QuickFind,
     RestoreSel,
@@ -713,6 +720,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_U if ctrl && shift && !alt && list() => Usage,
         // Ctrl+M: the ⇄ menu, opened when M is let go
         VK_M if ctrl && !shift && !alt && list() => MoveMenu,
+        // Alt+Num+ / Alt+Num−: the focused item's extension (or every folder) into / out of the selection, as in Total
+        // Commander; only in the list (a box's Alt+Num+ stays its own: hex input). Ctrl+Alt+Num+ is AltGr's, above.
+        k @ (VK_ADD | VK_SUBTRACT) if alt && !ctrl && !shift && list() => SameExt(k == VK_SUBTRACT),
         // (Ctrl+Num+ stays Explorer's column fit)
         k @ (VK_ADD | VK_SUBTRACT | VK_MULTIPLY) if !ctrl && !alt && list() => match k {
             VK_MULTIPLY => Invert,
