@@ -268,7 +268,7 @@ unsafe fn touch_work(files: &[String], dir: &str, taken: bool, ko: bool) -> Opti
             return None;
         }
         let now = m.last_write_time();
-        if cloud_only(m.file_attributes()) {
+        if held_cloud_only(m.file_attributes()) {
             c.online += 1;
             continue;
         }
@@ -322,7 +322,7 @@ unsafe fn touch_work(files: &[String], dir: &str, taken: bool, ko: bool) -> Opti
             c.fail(f);
             continue;
         };
-        if cloud_only(m.file_attributes()) {
+        if held_cloud_only(m.file_attributes()) {
             c.online += 1;
             continue;
         }

@@ -186,8 +186,10 @@ fn io_why(e: &std::io::Error) -> Why {
     }
 }
 
-// FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS: OneDrive & co. would download it on read
-pub(crate) const ONLINE_ONLY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+// FILE_ATTRIBUTE_OFFLINE | RECALL_ON_DATA_ACCESS: OneDrive & co. would download it on read. Every use reads a
+// file's own handle (std::fs::metadata / symlink_metadata), where 0x4_0000 is FILE_ATTRIBUTE_EA, not RECALL_ON_OPEN
+// (see held_cloud_only): a local file with extended attributes is hashed like any other.
+pub(crate) const ONLINE_ONLY: u32 = 0x1000 | 0x40_0000;
 
 // None = cancelled. `each` gets the bytes read so far.
 pub(crate) fn hash_file(path: &str, stop: &dyn Fn() -> bool, each: &mut dyn FnMut(u64)) -> Option<Got> {
@@ -659,6 +661,49 @@ mod tests {
         assert_eq!(stopped_first, None);
         assert_eq!(stopped_later, None);
         assert_eq!(halt_each, 1);
+    }
+
+    // A local file with an extended attribute (WSL permissions, a code-integrity cache on an .exe): its own handle
+    // reports 0x4_0000 (FILE_ATTRIBUTE_EA), which must not read as "online-only". Whether NtSetEaFile works and the
+    // bit shows up depends on the file system, so those are only printed; the verdict is asserted either way.
+    #[test]
+    fn extended_attributes_stay_local() {
+        use std::os::windows::io::AsRawHandle;
+        windows_core::link!("ntdll.dll" "system" fn NtSetEaFile(h: HANDLE, iosb: *mut [usize; 2], buf: *const core::ffi::c_void, len: u32) -> i32);
+        let dir = std::env::temp_dir().join(format!("grids-ea-test-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ea.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        // FILE_FULL_EA_INFORMATION, 4-byte aligned: next 0, flags 0, name length 5, value length 1, "GRIDS\0", "1"
+        let mut buf = [0u32; 4];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), 16) };
+        bytes[5] = 5;
+        bytes[6] = 1;
+        bytes[8..14].copy_from_slice(b"GRIDS\0");
+        bytes[14] = b'1';
+        let status = {
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let mut iosb = [0usize; 2];
+            unsafe { NtSetEaFile(HANDLE(f.as_raw_handle()), &mut iosb, buf.as_ptr().cast(), 15) }
+        };
+        let own = std::fs::metadata(&path).unwrap().file_attributes();
+        let listed = std::fs::read_dir(&dir).unwrap().flatten().next().and_then(|d| d.metadata().ok()).map(|m| m.file_attributes());
+        let p = path.to_string_lossy().into_owned();
+        let got = hash_file(&p, &|| false, &mut |_| {});
+        _ = std::fs::remove_dir_all(&dir);
+        println!("NtSetEaFile status {status:#x}; own handle attributes {own:#x} (EA bit {}); listing {listed:#x?}", own & 0x4_0000 != 0);
+        if let Some(a) = listed {
+            println!("listing cloud_only: {}", cloud_only(a));
+        }
+
+        // the verdict table: OFFLINE and RECALL_ON_DATA_ACCESS still online-only, EA alone and folders local
+        assert!(held_cloud_only(0x20 | 0x1000) && held_cloud_only(0x20 | 0x40_0000));
+        assert!(!held_cloud_only(0x20 | 0x4_0000) && !held_cloud_only(0x4_0000) && !held_cloud_only(0x10 | 0x1000));
+        assert!(0x4_0000 & ONLINE_ONLY == 0 && 0x1000 & ONLINE_ONLY != 0 && 0x40_0000 & ONLINE_ONLY != 0);
+        // the real file: local, and hashed
+        assert!(!held_cloud_only(own) && own & ONLINE_ONLY == 0, "attributes {own:#x}");
+        assert_eq!(got, Some(Got::Sum(ABC.into())));
     }
 
     #[test]

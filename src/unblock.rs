@@ -380,7 +380,8 @@ unsafe fn unblock_work(items: &[String], ko: bool) -> Option<UnblockCount> {
     let mut tops = Vec::new();
     for p in items {
         match std::fs::symlink_metadata(p) {
-            Ok(m) => tops.push(Entry { path: p.clone(), attr: m.file_attributes(), link: m.file_type().is_symlink() }),
+            // its own handle: 0x4_0000 is FILE_ATTRIBUTE_EA here, not RECALL_ON_OPEN as in a listing (held_cloud_only)
+            Ok(m) => tops.push(Entry { path: p.clone(), attr: m.file_attributes() & !0x4_0000, link: m.file_type().is_symlink() }),
             Err(e) => c.fail(p, &e, ko), // gone since the menu
         }
     }
@@ -421,7 +422,7 @@ unsafe fn unblock_work(items: &[String], ko: bool) -> Option<UnblockCount> {
         progress(false, k, plan.len(), &mut shown);
         // the question may have stood a while: still a file on this PC
         match std::fs::metadata(f) {
-            Ok(m) if cloud_only(m.file_attributes()) => c.online += 1,
+            Ok(m) if held_cloud_only(m.file_attributes()) => c.online += 1,
             Ok(_) => match unblock_file(f) {
                 Ok(true) => c.done += 1,
                 Ok(false) => c.clean += 1,

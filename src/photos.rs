@@ -222,7 +222,7 @@ unsafe fn shrink_all(photos: &[String], edge: u32, ko: bool) -> ShrinkCount {
             c.bad += 1; // gone since the menu, or its folder was
             continue;
         };
-        if cloud_only(m.file_attributes()) {
+        if held_cloud_only(m.file_attributes()) {
             c.online += 1;
             continue;
         }

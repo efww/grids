@@ -971,7 +971,7 @@ unsafe fn start_taken() {
             if TAKEN_GEN.load(Ordering::SeqCst) != gen {
                 break; // the window closed or took other files
             }
-            let photo = std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && !cloud_only(m.file_attributes()));
+            let photo = std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && !held_cloud_only(m.file_attributes()));
             if let Some(d) = photo.then(|| date_taken(path)).flatten() {
                 got.push((*k, d));
             }

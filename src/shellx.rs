@@ -528,7 +528,7 @@ pub(crate) unsafe fn edit_files(i: usize) {
 unsafe fn edit_one(path: &str) -> Option<EditHow> {
     let ext = Path::new(path).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let dir = Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let online = std::fs::metadata(path).is_ok_and(|m| cloud_only(m.file_attributes()));
+    let online = std::fs::metadata(path).is_ok_and(|m| held_cloud_only(m.file_attributes()));
     let verb = !ext.is_empty() && has_edit_verb(&ext);
     if verb && shell_run(w!("edit"), path, None, false, &dir) {
         return Some(EditHow::Verb);

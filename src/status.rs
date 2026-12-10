@@ -626,8 +626,11 @@ pub(crate) enum SelKind {
     Unknown, // a drive or share root (its size is the free-space part), gone or unreadable
 }
 
-// cloud_only as a file's own handle reports its attributes (std::fs::metadata): RECALL_ON_OPEN's value is
-// FILE_ATTRIBUTE_EA there, so only OFFLINE and RECALL_ON_DATA_ACCESS count. Only attributes: nothing is downloaded.
+// cloud_only as a file's own handle reports its attributes (std::fs::metadata / symlink_metadata): RECALL_ON_OPEN's
+// value is FILE_ATTRIBUTE_EA there (WSL permissions, code-integrity caches on .exe), so only OFFLINE and
+// RECALL_ON_DATA_ACCESS count. A folder listing (read_dir's DirEntry, FindFirstFile) keeps cloud_only. Where
+// std::fs::metadata falls back to FindFirstFile (sharing violation, access denied) the file can't be read anyway,
+// so missing a RECALL_ON_OPEN there is harmless. Only attributes: nothing is downloaded.
 pub(crate) fn held_cloud_only(attr: u32) -> bool {
     cloud_only(attr & !0x4_0000)
 }

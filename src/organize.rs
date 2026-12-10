@@ -255,7 +255,7 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
             continue;
         }
         // online-only cloud files: the date taken would download the whole file
-        let taken = (photo_ext(s) && !cloud_only(m.file_attributes())).then(|| date_taken(s)).flatten();
+        let taken = (photo_ext(s) && !held_cloud_only(m.file_attributes())).then(|| date_taken(s)).flatten();
         let date = pick_date(taken, local_date(m.last_write_time()));
         items.push((s.clone(), bucket_name(date, level)));
     }
@@ -405,7 +405,8 @@ fn walk_empty(dir: &Path, depth: usize, cap: usize, seen: &mut usize, partial: &
 
 // Checked again right before the delete: still a plain folder, and still empty all the way down.
 fn still_empty(dir: &Path) -> bool {
-    let plain = std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_attributes() & 0x10 != 0 && !keep_dir(m.file_attributes()));
+    // its own handle: 0x4_0000 is FILE_ATTRIBUTE_EA here, not RECALL_ON_OPEN as in a listing (held_cloud_only)
+    let plain = std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_attributes() & 0x10 != 0 && !keep_dir(m.file_attributes() & !0x4_0000));
     let (mut seen, mut partial) = (0, false);
     plain && walk_empty(dir, 0, EMPTY_CAP, &mut seen, &mut partial).0 && !partial
 }
