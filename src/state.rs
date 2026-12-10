@@ -272,7 +272,7 @@ pub(crate) struct App {
     pub(crate) note: Option<(String, Instant)>, // status line confirmation and when it goes (runtime only)
     pub(crate) note_warn: Option<Instant>,      // end time of the last failure note (put_warn): that note shows as a warning
     pub(crate) note_hold: Option<(Instant, Instant)>, // the shown note's end time (its key) and the later end it's held to (note_until)
-    pub(crate) open_queue: Vec<Vec<String>>,    // second-instance arguments not opened yet, one entry per hand-over (open_queued)
+    pub(crate) open_queue: Vec<(Vec<String>, bool)>, // second-instance arguments not opened yet, one entry per hand-over (open_queued); true: Grids' own (handed_by_grids)
     pub(crate) open_front: bool,                // held back under a dialog: bring it forward once more at the next tick
     pub(crate) lost: usize,                     // missing folders the shown note counts (gone_note)
     pub(crate) tips_now: u16,                   // shortcut tips (bit = TIP_* action) already shown since Grids started (runtime only)

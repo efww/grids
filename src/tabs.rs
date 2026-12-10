@@ -148,6 +148,14 @@ pub(crate) unsafe fn open_in_tabs(i: usize, paths: &[String], switch: bool) -> b
     false
 }
 
+// A burst's later folder from another app (ext_open): a new tab at place k of pane i, nothing browsed.
+pub(crate) unsafe fn put_tab_behind(i: usize, k: usize, path: &str) {
+    if app(|a| a.s.put_tab(i, k, path)) {
+        repaint_tabs(i);
+        rehover_pane(i);
+    }
+}
+
 // Where a folder picked in the address bar (Alt+Enter), the favourites list or a folder menu opens.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Open {

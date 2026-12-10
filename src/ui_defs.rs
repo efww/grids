@@ -70,6 +70,7 @@ pub(crate) const ID_ASSOC: usize = 1144; // view menu: session files (.grids) op
 pub(crate) const ID_CTXMENU: usize = 1145; // view menu: "Open in Grids" in Explorer's right-click menu
 pub(crate) const ID_AUTOSTART: usize = 1146; // view menu: start with Windows, minimized
 pub(crate) const ID_DEFOPEN: usize = 1148; // view menu: folders open in Grids instead of Explorer (shellx.rs)
+pub(crate) const ID_EXT_TAB: usize = 1172; // view menu: folders from other apps open in a new tab (sessions_ui.rs ext_open; 1171 is ID_UNDELETE)
 pub(crate) const ID_UPDATES: usize = 1150; // view menu: check for updates
 pub(crate) const ID_STAR: usize = 1151; // view menu: star on GitHub
 pub(crate) const ID_TOUR: usize = 1152; // view menu: the getting started tour again

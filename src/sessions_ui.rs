@@ -551,8 +551,17 @@ pub(crate) unsafe fn hold_state(main: HWND) -> (bool, bool, bool) {
 }
 
 /// WM_COPYDATA's text as one queue entry: its arguments in order, never merged with an earlier hand-over.
-pub(crate) fn queue_args(q: &mut Vec<Vec<String>>, text: &str) {
-    q.push(text.split('\n').map(String::from).collect());
+/// `own`: Grids was in front when it came (handed_by_grids), so it opens where Grids' own picks do.
+pub(crate) fn queue_args(q: &mut Vec<(Vec<String>, bool)>, text: &str, own: bool) {
+    q.push((text.split('\n').map(String::from).collect(), own));
+}
+
+/// Whether a hand-over comes from Grids itself: a folder shortcut (.lnk), several folders opened with Enter or a
+/// folder's bold menu item go through grids.exe while folders open in Grids, and come back while Grids is in front.
+/// Taken in WM_COPYDATA, the sender still waiting for the answer: it puts Grids in front only after that.
+pub(crate) unsafe fn handed_by_grids(main: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    !fg.is_invalid() && (fg == main || GetAncestor(fg, GA_ROOTOWNER) == main)
 }
 
 // Open the waiting hand-overs one at a time, checking again before each. `posted`: from WM_OPEN_ARGS, which
@@ -579,18 +588,19 @@ pub(crate) unsafe fn open_queued(posted: bool) {
             app(|a| a.open_front = posted && front);
             return;
         }
-        let Some(args) = app(|a| (!a.open_queue.is_empty()).then(|| a.open_queue.remove(0))) else { break };
+        let Some((args, own)) = app(|a| (!a.open_queue.is_empty()).then(|| a.open_queue.remove(0))) else { break };
         app(|a| {
             if a.note.as_ref().is_some_and(|n| n.0 == wait) {
                 a.note = None;
             }
         });
-        open_args(args);
+        open_args(args, own);
     }
 }
 
-// Paths from the command line or a second instance: a session file loads, folders fill panes from the active one on.
-pub(crate) unsafe fn open_args(mut args: Vec<String>) {
+// Paths from the command line or a second instance: a session file loads, folders fill panes from the active one on
+// (from another app, with pane tabs and View > Open folders from other apps in a new tab on: ext_open).
+pub(crate) unsafe fn open_args(mut args: Vec<String>, own: bool) {
     let folders = take_folder_flag(&mut args); // a jump-list folder link or Explorer's "Open in Grids"
     if let Some(f) = session_arg(&args).filter(|_| !folders) {
         if load_session_file(Path::new(f)) {
@@ -617,6 +627,12 @@ pub(crate) unsafe fn open_args(mut args: Vec<String>) {
         }
         return focus_view(a);
     }
+    // a multi-folder "Open in Grids" starts once per folder and the first puts Grids in front: the later ones are
+    // the same burst of tabs (the first start's included), not Grids' own pick
+    let tab_burst = app(|x| tab_burst_live(x.menu_burst, Instant::now()));
+    if (!own || tab_burst) && tabs_on() && app(|x| x.s.ext_tab) {
+        return ext_open(&args, a, n);
+    }
     // Explorer starts Grids once per selected folder: a start right after the last one goes on in the next pane
     let prev = app(|x| x.menu_burst);
     let (start, take, next) = burst_plan(prev, Instant::now(), a, n, args.len());
@@ -642,27 +658,165 @@ pub(crate) unsafe fn open_args(mut args: Vec<String>) {
     }
 }
 
+// Folders from another app as tabs (ext_open_plan): one already open is gone to in its pane and tab; else a new
+// tab after the active pane's current one, the burst's later folders behind it. The status line says which.
+unsafe fn ext_open(args: &[String], a: usize, n: usize) {
+    let panes: Vec<Option<(Vec<String>, usize)>> = app(|x| {
+        (0..n)
+            .map(|i| {
+                x.panes[i].as_ref()?;
+                let t = x.s.tab_list(i);
+                let cur = x.s.tab[i].min(t.len() - 1);
+                Some((t, cur))
+            })
+            .collect()
+    });
+    let (steps, next) = ext_open_plan(args, &panes, a, app(|x| x.menu_burst), Instant::now());
+    let gone: Vec<usize> = steps.iter().filter_map(|(s, _)| if let ExtStep::Switch(i, _) | ExtStep::Front(i) = *s { Some(i) } else { None }).collect();
+    // claimed before any browse: a hand-over while it pumps messages goes on behind these. Panes given a folder
+    // no longer wait for a sign-in retry (keep_late would put that one over the new tab at the next save).
+    app(|x| (x.late.retain(|(i, _)| !gone.contains(i)), x.menu_burst = next));
+    let ko = KO.load(Ordering::Relaxed);
+    let mut note = None;
+    for (step, p) in &steps {
+        match *step {
+            ExtStep::Switch(i, k) => {
+                let cur = app(|x| x.s.tab[i].min(x.s.tab_list(i).len() - 1));
+                if k == cur || pick_tab(i, k) {
+                    note = Some(ext_open_note(Some(i), 1, ko));
+                }
+            }
+            ExtStep::Front(i) => {
+                // a path no tab can keep opens here (open_folder_as); one that can't open says so itself
+                if open_folder_as(i, p, Open::Front, false) && tab_path_ok(p) {
+                    note = Some(ext_open_note(None, 1, ko));
+                } else {
+                    app(|x| if x.menu_burst == next { x.menu_burst = None }); // no first tab: the next starts over
+                }
+            }
+            ExtStep::Behind(i, k) => {
+                put_tab_behind(i, k, p);
+                note = Some(ext_open_note(None, next.map_or(1, |b| b.placed), ko));
+            }
+        }
+    }
+    // after the folders are in: a slow one must not split the burst
+    app(|x| {
+        if let Some(b) = x.menu_burst.as_mut() {
+            b.at = Instant::now();
+        }
+    });
+    // the active pane too: restore_focus (Grids activated by the sender) goes back to s.active
+    let first = next.map_or(a, |b| b.first);
+    set_active(first);
+    focus_view(first);
+    let missed = args.len() - steps.len();
+    if missed > 0 {
+        let all = next.map_or(missed, |b| b.missed);
+        if all == missed {
+            _ = MessageBeep(MB_ICONWARNING); // the burst's first miss only
+        }
+        warn_note(ext_missed_note(all, ko), 5);
+    } else if let Some(t) = note {
+        set_note(t);
+    }
+}
+
+// The status line after ext_open: the pane it was already open in (index), or how many new tabs, and where to
+// turn it off.
+pub(crate) fn ext_open_note(pane: Option<usize>, n: usize, ko: bool) -> String {
+    match (pane, ko, n) {
+        (Some(i), false, _) => format!("Already open in pane {} · went there", i + 1),
+        (Some(i), true, _) => format!("이미 패널 {}에 열려 있어 그리로 이동", i + 1),
+        (None, false, 1) => "Opened in a new tab · View menu (Alt) to change".into(),
+        (None, false, n) => format!("Opened in {n} new tabs · View menu (Alt) to change"),
+        (None, true, 1) => "새 탭으로 열었습니다 · 보기 메뉴(Alt)에서 바꾸기".into(),
+        (None, true, n) => format!("새 탭 {n}개로 열었습니다 · 보기 메뉴(Alt)에서 바꾸기"),
+    }
+}
+
+pub(crate) fn ext_missed_note(m: usize, ko: bool) -> String {
+    match ko {
+        true => format!("새 탭은 한 번에 {OPEN_TABS_MAX}개까지라 폴더 {m}개를 열지 못함"),
+        false => format!("Up to {OPEN_TABS_MAX} new tabs at a time: {m} folder(s) not opened"),
+    }
+}
+
 /// Folders handed over one start at a time by a multi-folder "Open in Grids" (runtime only).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Burst {
     pub(crate) at: Instant,     // when the last of them was placed
     pub(crate) first: usize,    // the pane the burst began in (it keeps the focus)
-    pub(crate) placed: usize,   // panes filled so far, from `first` on
-    pub(crate) missed: usize,   // folders left out: every pane already had one of the burst
+    pub(crate) placed: usize,   // panes filled so far, from `first` on; new tabs put in `first` when `tab` is set
+    pub(crate) missed: usize,   // folders left out: every pane already had one of the burst (or OPEN_TABS_MAX tabs)
+    pub(crate) tab: Option<usize>, // a burst of new tabs (ext_open_plan): where in `first`'s tab list the next one goes
 }
 
 pub(crate) const BURST_GAP: Duration = Duration::from_millis(1500);
+
+// A burst of new tabs (ext_open_plan, or the first start's startup_tabs) still going on at `now`.
+pub(crate) fn tab_burst_live(b: Option<Burst>, now: Instant) -> bool {
+    b.is_some_and(|b| b.tab.is_some() && now.saturating_duration_since(b.at) <= BURST_GAP)
+}
 
 // Where `count` folder-mode folders go: (first pane, how many, the burst after them; its `at` is `now`).
 // Within BURST_GAP of the last, the burst goes on after its panes; otherwise a new one starts at the active pane.
 // A burst never wraps onto its own panes: the rest count as missed. One that no longer fits the layout starts over.
 pub(crate) fn burst_plan(prev: Option<Burst>, now: Instant, active: usize, n: usize, count: usize) -> (usize, usize, Burst) {
     let n = n.max(1);
-    let go_on = prev.filter(|p| now.saturating_duration_since(p.at) <= BURST_GAP && p.first < n && p.placed <= n);
-    let b = go_on.unwrap_or(Burst { at: now, first: active.min(n - 1), placed: 0, missed: 0 });
+    let go_on = prev.filter(|p| now.saturating_duration_since(p.at) <= BURST_GAP && p.first < n && p.placed <= n && p.tab.is_none());
+    let b = go_on.unwrap_or(Burst { at: now, first: active.min(n - 1), placed: 0, missed: 0, tab: None });
     let take = count.min(n - b.placed);
     let start = (b.first + b.placed) % n;
     (start, take, Burst { at: now, placed: b.placed + take, missed: b.missed + count - take, ..b })
+}
+
+/// What ext_open does with one folder handed over by another app.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ExtStep {
+    Switch(usize, usize), // already open: pane i, tab k (its current one, or a tab behind) is gone to
+    Front(usize),         // a new tab after pane i's current one, gone to
+    Behind(usize, usize), // a new tab at place k of pane i's list, the current one stays (a burst's later folders)
+}
+
+// Folders from other apps with pane tabs and View > Open folders from other apps in a new tab on.
+// panes[i] = (tab list, current tab) of each live pane. A burst's first folder goes to a live pane showing it
+// (the active one first, then from it on), else to a tab behind of one, else to a new tab after the active
+// pane's current one. Folders within BURST_GAP after it (or in the same hand-over) follow as new tabs behind it,
+// in order, the focus staying on the first; past OPEN_TABS_MAX new tabs they count as missed, as does a path no
+// tab can keep. Returns the steps with their folders and the burst after them (its `at` is `now`; None: no folder
+// and no burst going on).
+pub(crate) fn ext_open_plan(paths: &[String], panes: &[Option<(Vec<String>, usize)>], active: usize, prev: Option<Burst>, now: Instant) -> (Vec<(ExtStep, String)>, Option<Burst>) {
+    let n = panes.len().max(1);
+    let len = |i: usize| panes.get(i).and_then(|p| p.as_ref()).map_or(1, |p| p.0.len());
+    let mut b = prev
+        .filter(|p| now.saturating_duration_since(p.at) <= BURST_GAP && p.tab.is_some() && panes.get(p.first).is_some_and(Option::is_some))
+        .map(|p| Burst { tab: p.tab.map(|k| k.min(len(p.first))), ..p }); // tabs closed since: no further than the end
+    let mut steps = Vec::new();
+    for p in paths {
+        let Some(mut nb) = b else {
+            let (step, first) = match open_at(p, panes, active) {
+                Some((i, k)) => (ExtStep::Switch(i, k), Burst { at: now, first: i, placed: 0, missed: 0, tab: Some(k + 1) }),
+                None => {
+                    let a = active.min(n - 1);
+                    let cur = panes.get(a).and_then(|p| p.as_ref()).map_or(0, |p| p.1);
+                    (ExtStep::Front(a), Burst { at: now, first: a, placed: 1, missed: 0, tab: Some(cur + 2) })
+                }
+            };
+            steps.push((step, p.clone()));
+            b = Some(first);
+            continue;
+        };
+        match nb.tab {
+            Some(k) if nb.placed < OPEN_TABS_MAX && tab_path_ok(p) => {
+                steps.push((ExtStep::Behind(nb.first, k), p.clone()));
+                (nb.tab, nb.placed) = (Some(k + 1), nb.placed + 1);
+            }
+            _ => nb.missed += 1,
+        }
+        b = Some(Burst { at: now, ..nb });
+    }
+    (steps, b.map(|b| Burst { at: now, ..b }))
 }
 
 // Explorer folders not shown yet, paired with the panes that don't hold one of them, from the active pane on.
@@ -1169,7 +1323,7 @@ mod tests {
     fn menu_burst_from_the_first_start_and_edges() {
         let t0 = Instant::now();
         // the first start put its folder in pane 1 (index 0); the next goes to pane 2
-        let first = Burst { at: t0, first: 0, placed: 1, missed: 0 };
+        let first = Burst { at: t0, first: 0, placed: 1, missed: 0, tab: None };
         let (s, k, _) = burst_plan(Some(first), t0 + Duration::from_millis(300), 0, 4, 1);
         assert_eq!((s, k), (1, 1));
         // one pane: the first opens, the rest are missed
@@ -1178,11 +1332,79 @@ mod tests {
         let (s, k, b) = burst_plan(Some(b), t0, 0, 1, 1);
         assert_eq!((s, k, b.missed), (0, 0, 1));
         // the layout shrank under the burst: start over at the active pane
-        let wide = Burst { at: t0, first: 5, placed: 2, missed: 0 };
+        let wide = Burst { at: t0, first: 5, placed: 2, missed: 0, tab: None };
         let (s, k, b) = burst_plan(Some(wide), t0, 1, 4, 1);
         assert_eq!((s, k, b.first, b.placed), (1, 1, 1, 1));
-        let full = Burst { at: t0, first: 0, placed: 6, missed: 0 };
+        let full = Burst { at: t0, first: 0, placed: 6, missed: 0, tab: None };
         assert_eq!(burst_plan(Some(full), t0, 2, 4, 1).0, 2);
+        // a burst of new tabs (ext_open_plan) is not one of panes: the next pane-mode folder starts over
+        let tabs = Burst { at: t0, first: 0, placed: 1, missed: 0, tab: Some(2) };
+        assert_eq!(burst_plan(Some(tabs), t0, 2, 4, 1).2.first, 2);
+        // a burst of tabs going on takes the next start even with Grids in front (own); a pane burst or a late one doesn't
+        assert!(tab_burst_live(Some(tabs), t0 + BURST_GAP));
+        assert!(!tab_burst_live(Some(tabs), t0 + BURST_GAP + Duration::from_millis(1)));
+        assert!(!tab_burst_live(Some(full), t0) && !tab_burst_live(None, t0));
+    }
+
+    // Folders handed over by other apps with pane tabs and the View menu switch on (ext_open_plan).
+    #[test]
+    fn ext_open_plans() {
+        use ExtStep::*;
+        let t0 = Instant::now();
+        let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let pane = |v: &[&str], cur: usize| Some((s(v), cur));
+        // pane 0: C:\a; pane 1: D:\x with E:\y behind; pane 2 not live; pane 3 (active): C:\w, C:\v current
+        let panes = vec![pane(&[r"C:\a"], 0), pane(&[r"D:\x", r"E:\y"], 0), None, pane(&[r"C:\w", r"C:\v"], 1)];
+        // a folder shown in a pane: that pane (case and a trailing backslash aside), no new tab
+        let (st, b) = ext_open_plan(&s(&[r"c:\A\"]), &panes, 3, None, t0);
+        assert_eq!(st, [(Switch(0, 0), r"c:\A\".to_string())]);
+        assert_eq!(b.map(|b| (b.first, b.placed, b.tab)), Some((0, 0, Some(1))));
+        // the active pane goes first when two show it
+        let twice = vec![pane(&[r"C:\a"], 0), None, None, pane(&[r"C:\a"], 0)];
+        assert_eq!(ext_open_plan(&s(&[r"C:\a"]), &twice, 3, None, t0).0[0].0, Switch(3, 0));
+        // a tab behind: that tab is gone to
+        assert_eq!(ext_open_plan(&s(&[r"E:\y"]), &panes, 3, None, t0).0[0].0, Switch(1, 1));
+        // a current folder wins over a tab behind elsewhere
+        let behind = vec![pane(&[r"C:\q", r"E:\y"], 0), pane(&[r"E:\y"], 0), None, None];
+        assert_eq!(ext_open_plan(&s(&[r"E:\y"]), &behind, 0, None, t0).0[0].0, Switch(1, 0));
+        // open nowhere: a new tab after the active pane's current one; the next goes behind it
+        let (st, b) = ext_open_plan(&s(&[r"F:\n"]), &panes, 3, None, t0);
+        assert_eq!(st, [(Front(3), r"F:\n".to_string())]);
+        assert_eq!(b.map(|b| (b.first, b.placed, b.tab)), Some((3, 1, Some(3))));
+        // a burst (one hand-over or several within BURST_GAP): A, B, C stay in that order, the focus on A,
+        // even a folder already open elsewhere is a tab behind (no switching away from the first)
+        let (st, b) = ext_open_plan(&s(&[r"F:\A", r"F:\B"]), &panes, 3, None, t0);
+        assert_eq!(st.iter().map(|x| x.0).collect::<Vec<_>>(), [Front(3), Behind(3, 3)]);
+        let mut now = panes.clone(); // as the panes are once those two are in
+        now[3] = pane(&[r"C:\w", r"C:\v", r"F:\A", r"F:\B"], 2);
+        let (st, b2) = ext_open_plan(&s(&[r"F:\C", r"C:\a"]), &now, 0, b, t0 + Duration::from_millis(1500));
+        assert_eq!(st.iter().map(|x| x.0).collect::<Vec<_>>(), [Behind(3, 4), Behind(3, 5)]);
+        assert_eq!(b2.map(|b| (b.first, b.placed, b.missed)), Some((3, 4, 0)));
+        // later than BURST_GAP: a new burst, at the active pane
+        let (st, _) = ext_open_plan(&s(&[r"F:\D"]), &panes, 0, b2, t0 + Duration::from_millis(3001));
+        assert_eq!(st[0].0, Front(0));
+        // a pane-mode burst is not continued; nor one whose pane is gone
+        let old = Burst { at: t0, first: 0, placed: 1, missed: 0, tab: None };
+        assert_eq!(ext_open_plan(&s(&[r"F:\D"]), &panes, 3, Some(old), t0).0[0].0, Front(3));
+        let gone = Burst { at: t0, first: 2, placed: 1, missed: 0, tab: Some(1) };
+        assert_eq!(ext_open_plan(&s(&[r"F:\D"]), &panes, 3, Some(gone), t0).0[0].0, Front(3));
+        // tabs closed since: the next goes no further than the end of the list
+        let far = Burst { at: t0, first: 1, placed: 1, missed: 0, tab: Some(9) };
+        assert_eq!(ext_open_plan(&s(&[r"F:\D"]), &panes, 3, Some(far), t0).0[0].0, Behind(1, 2));
+        // at most OPEN_TABS_MAX new tabs a burst; the rest, and a path no tab can keep, are missed
+        let many: Vec<String> = (0..OPEN_TABS_MAX + 3).map(|k| format!(r"G:\{k}")).collect();
+        let (st, b) = ext_open_plan(&many, &panes, 3, None, t0);
+        assert_eq!((st.len(), b.unwrap().placed, b.unwrap().missed), (OPEN_TABS_MAX, OPEN_TABS_MAX, 3));
+        assert_eq!(st.last().unwrap(), &(Behind(3, 1 + OPEN_TABS_MAX), format!(r"G:\{}", OPEN_TABS_MAX - 1)));
+        let (st, b) = ext_open_plan(&s(&[r"G:\a|b"]), &panes, 3, b, t0);
+        assert_eq!((st.len(), b.unwrap().missed), (0, 4));
+        // nothing handed over, no burst going on: none started
+        assert_eq!(ext_open_plan(&[], &panes, 3, None, t0), (vec![], None));
+        // the notes
+        assert_eq!(ext_open_note(Some(1), 1, false), "Already open in pane 2 · went there");
+        assert_eq!(ext_open_note(None, 1, true), "새 탭으로 열었습니다 · 보기 메뉴(Alt)에서 바꾸기");
+        assert_eq!(ext_open_note(None, 3, false), "Opened in 3 new tabs · View menu (Alt) to change");
+        assert!(ext_missed_note(2, true).contains("2개"));
     }
 
     fn ini_dir(name: &str) -> PathBuf {

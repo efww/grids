@@ -672,6 +672,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_EXT => toggle_said(ID_EXT, false, || toggle_extensions()),
                 ID_DBLUP => toggle_said(ID_DBLUP, false, || app(|a| a.s.dblup ^= true)),
                 ID_SPOT => toggle_said(ID_SPOT, false, || app(|a| a.s.spot ^= true)),
+                ID_EXT_TAB => toggle_said(ID_EXT_TAB, false, || app(|a| a.s.ext_tab ^= true)),
                 ID_NET_REFRESH => toggle_said(ID_NET_REFRESH, false, || {
                     app(|a| {
                         a.s.net_refresh ^= true;
@@ -771,6 +772,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_DLGJUMP, jump);
                 check(ID_CTXMENU, ctx_menu_on()); // read from the registry, not a setting
                 check(ID_DEFOPEN, default_open_on()); // the same
+                check(ID_EXT_TAB, app(|a| a.s.ext_tab));
                 check(ID_ASSOC, assoc_on()); // the same: ticked only when it runs this exe
                 check(ID_UPDATES, app(|a| a.s.updates));
                 check(ID_KEY_TIPS, app(|a| a.s.key_tips));
@@ -828,8 +830,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 // copy first: the sender's buffer is only valid during this call
                 let text = String::from_utf16_lossy(std::slice::from_raw_parts(cd.lp as *const u16, cd.cb as usize / 2));
                 // opened from the message loop, not inside this call: a dialog or menu may be up (open_queued);
-                // should the post fail, the status tick opens it
-                app(|a| queue_args(&mut a.open_queue, &text));
+                // should the post fail, the status tick opens it. Who is in front is looked at now, while the
+                // sender still waits: it puts Grids in front only after this call.
+                let own = handed_by_grids(h);
+                app(|a| queue_args(&mut a.open_queue, &text, own));
                 _ = PostMessageW(Some(h), WM_OPEN_ARGS, WPARAM(0), LPARAM(0));
                 return LRESULT(1);
             }
@@ -3376,7 +3380,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 23] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 24] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -3398,6 +3402,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 23] = [
     (ID_DLGJUMP, "&Jump to Grids folders from file dialogs\tCtrl+Alt+G", "파일 대화 상자에서 Grids 폴더로 이동(&J)\tCtrl+Alt+G"),
     (ID_CTXMENU, "&Add \"Open in Grids\" to Explorer's right-click menu", "탐색기 오른쪽 클릭 메뉴에 \"Grids에서 열기\" 추가(&A)"),
     (ID_DEFOPEN, "Open folders in Grids &instead of Explorer", "폴더를 탐색기 대신 Grids로 열기(&I)"),
+    (ID_EXT_TAB, "Open folders from other apps in a new ta&b", "다른 앱에서 연 폴더는 새 탭으로(&B)"),
     (ID_ASSOC, "Open session &files (.grids) with Grids", "세션 파일(.grids)을 Grids로 열기(&F)"),
     (ID_FOLLOW, "Follow &Windows light/dark", "Windows 라이트·다크 따르기(&W)"),
 ];

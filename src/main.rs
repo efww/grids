@@ -280,9 +280,20 @@ fn main() -> Result<()> {
         // a session file becomes the save target; one that can't be read or isn't a session is named on the status line once the window is up
         let named = session_arg(&args).map(PathBuf::from);
         let saved_layout = bare || named.is_some(); // the panes' folders are the saved ones, none given
-        // folders from "Open in Grids" fill panes 1.. (apply_args); more selected folders, each its own start, go on after them
-        let burst = Some(args.len().saturating_sub(1).min(MAXP)).filter(|&k| k > 0 && args[0] == FOLDER_FLAG);
-        let (opened, pick) = startup_args(&mut s, args, |f| std::fs::read_to_string(f).ok());
+        // folders from "Open in Grids" fill panes 1.. (apply_args); more selected folders, each its own start, go on after them.
+        // With pane tabs and View > Open folders from other apps in a new tab on, the saved panes stay and they are
+        // new tabs of the active pane (startup_tabs); the next starts' folders go on behind them (ext_open_plan).
+        let tabbed = startup_tabs(&mut s, &args);
+        let burst = match tabbed {
+            Some((placed, next)) => Some(Burst { at: Instant::now(), first: s.active, placed, missed: 0, tab: Some(next) }),
+            None => Some(args.len().saturating_sub(1).min(MAXP))
+                .filter(|&k| k > 0 && args[0] == FOLDER_FLAG)
+                .map(|placed| Burst { at: Instant::now(), first: 0, placed, missed: 0, tab: None }),
+        };
+        let (opened, pick) = match tabbed {
+            Some(_) => (true, None),
+            None => startup_args(&mut s, args, |f| std::fs::read_to_string(f).ok()),
+        };
         let unread = named.filter(|_| !opened);
         // a new install started by hand with nothing to open: its panes on Documents, Downloads, Desktop, This PC
         // instead of This PC four times (an existing grids.ini, folders or a session given, the sign-in start: as saved)
@@ -631,8 +642,8 @@ fn main() -> Result<()> {
             tray_start(main); // a minimized sign-in start leaves the taskbar once the icon is there
         }
         refresh_jump_list(true); // taskbar / Start jump list: sessions, favourites, recent folders
-        if let Some(placed) = burst {
-            app(|a| a.menu_burst = Some(Burst { at: Instant::now(), first: 0, placed, missed: 0 }));
+        if let Some(b) = burst {
+            app(|a| a.menu_burst = Some(Burst { at: Instant::now(), ..b }));
         }
         start.release(); // panes are up: the next start finds this window and hands it its folders
         register_restart(); // a Windows update reboot opens it again, quietly (--startup)
@@ -967,10 +978,10 @@ mod tests {
         assert!(!defer_args(true, false, false));
         // each hand-over stays one entry, in arrival order, its arguments as sent
         let mut q = Vec::new();
-        queue_args(&mut q, r"C:\a.grids");
-        queue_args(&mut q, &format!("{FOLDER_FLAG}\nC:\\x\nD:\\y"));
-        assert_eq!(q, [vec![r"C:\a.grids".to_string()], vec![FOLDER_FLAG.to_string(), r"C:\x".into(), r"D:\y".into()]]);
-        assert_eq!(q.remove(0), [r"C:\a.grids"]);
+        queue_args(&mut q, r"C:\a.grids", false);
+        queue_args(&mut q, &format!("{FOLDER_FLAG}\nC:\\x\nD:\\y"), true);
+        assert_eq!(q, [(vec![r"C:\a.grids".to_string()], false), (vec![FOLDER_FLAG.to_string(), r"C:\x".into(), r"D:\y".into()], true)]);
+        assert_eq!(q.remove(0), (vec![r"C:\a.grids".to_string()], false));
         assert_eq!(q.len(), 1);
     }
 
@@ -6345,6 +6356,54 @@ mod tests { tr("in", "안") }
         assert_eq!(opened_tabs_note(1, false), "Opened 1 tab · Ctrl+PgDn to go there");
         assert_eq!(opened_tabs_note(3, false), "Opened 3 tabs · Ctrl+PgDn to go there");
         assert_eq!(opened_tabs_note(3, true), "탭 3개를 열었습니다 · Ctrl+PgDn으로 이동");
+    }
+
+    // Folders from other apps (View > Open folders from other apps in a new tab): a burst's later ones go in at a
+    // place, the current tab staying; the first start's open as new tabs of the active pane, the saved panes kept.
+    #[test]
+    fn tabs_from_other_apps() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut s = Session::default();
+        s.tabs[0] = v(&["x", "old", "z"]);
+        (s.tab[0], s.paths[0]) = (1, "y".into());
+        assert!(s.put_tab(0, 2, "p"));
+        assert_eq!((s.tabs[0].clone(), s.tab[0], s.paths[0].as_str()), (v(&["x", "y", "p", "z"]), 1, "y"));
+        // past the end: at the end; before the current one: the current one moves along
+        assert!(s.put_tab(0, 99, "q") && s.put_tab(0, 0, "w"));
+        assert_eq!((s.tabs[0].clone(), s.tab[0]), (v(&["w", "x", "y", "p", "z", "q"]), 2));
+        assert!(!s.put_tab(0, 1, r"C:\a|b"));
+        assert_eq!(s.tabs[0].len(), 6);
+        // the first start: new tabs after the active pane's current one, the first current and on display
+        let mut s = Session::default();
+        s.set_heights(vec![2, 2]);
+        (s.active, s.paths[1], s.paths[2]) = (2, r"D:\saved".into(), r"E:\saved".into());
+        let args = v(&[FOLDER_FLAG, r"F:\a", r"F:\a|b", r"F:\c"]);
+        assert_eq!(startup_tabs(&mut s, &args), Some((2, 3)));
+        assert_eq!((s.tabs[2].clone(), s.tab[2], s.paths[2].as_str()), (v(&[r"E:\saved", r"F:\a", r"F:\c"]), 1, r"F:\a"));
+        assert_eq!((s.active, s.paths[1].as_str(), s.panes()), (2, r"D:\saved", 4));
+        // a first folder already saved in a pane or a tab: that pane and tab, the rest new tabs behind it (no copy)
+        let mut s = Session::default();
+        s.set_heights(vec![2, 2]);
+        (s.active, s.paths[1]) = (2, r"D:\saved".into());
+        (s.tabs[3], s.tab[3], s.paths[3]) = (v(&[r"G:\x", r"F:\a\", r"G:\z"]), 0, r"G:\x".into());
+        assert_eq!(startup_tabs(&mut s, &v(&[FOLDER_FLAG, r"f:\A", r"F:\c"])), Some((1, 3)));
+        assert_eq!((s.active, s.tab[3], s.paths[3].as_str()), (3, 1, r"F:\a\"));
+        assert_eq!(s.tabs[3], v(&[r"G:\x", r"F:\a\", r"F:\c", r"G:\z"]));
+        // the pane showing it, a single tab: only made active, nothing else changes
+        let mut s = Session::default();
+        s.set_heights(vec![2, 2]);
+        s.paths[1] = r"D:\saved".into();
+        let mut want = s.clone();
+        want.active = 1;
+        assert_eq!(startup_tabs(&mut s, &v(&[FOLDER_FLAG, r"d:\saved\"])), Some((0, 1)));
+        assert_eq!(s, want);
+        // tabs off, the switch off, not a folder hand-over or nothing a tab can keep: startup_args as before
+        for (tabs_on, ext_tab, args) in [(false, true, args.clone()), (true, false, args.clone()), (true, true, v(&[r"F:\a"])), (true, true, v(&[FOLDER_FLAG, "a|b"]))] {
+            let mut s = Session { tabs_on, ext_tab, ..Session::default() };
+            let before = s.clone();
+            assert_eq!(startup_tabs(&mut s, &args), None);
+            assert_eq!(s, before);
+        }
     }
 
     // A folder picked in the favourites list or a folder menu: Ctrl behind, Ctrl+Shift in front, as the list's

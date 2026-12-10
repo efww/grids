@@ -3584,7 +3584,7 @@ impl ICommDlgBrowser_Impl for Host_Impl {
                 let name = Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let note = tr("Session loaded: {name}", "세션 불러옴: {name}").replace("{name}", &name);
                 let main = app(|a| {
-                    a.open_queue.push(vec![path]);
+                    a.open_queue.push((vec![path], true));
                     a.note = Some((note, Instant::now() + Duration::from_secs(4))); // a failed read says so instead
                     a.main
                 });

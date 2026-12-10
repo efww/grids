@@ -50,6 +50,7 @@ pub(crate) struct Session {
     pub(crate) net_refresh: bool,      // a network folder changed elsewhere is read again on its own (View menu), app-wide
     pub(crate) queue_copies: bool,     // copies and moves to one drive or share go one at a time (View menu, paste.rs), app-wide
     pub(crate) compact: bool,          // Compact spacing: thinner gaps between panes and tab strips (View menu, geometry.rs), app-wide
+    pub(crate) ext_tab: bool,          // folders handed over by other apps open in a new tab or go to the pane showing them (View menu, sessions_ui.rs ext_open), app-wide
 }
 
 impl Default for Session {
@@ -101,6 +102,7 @@ impl Default for Session {
             net_refresh: true,
             queue_copies: true,
             compact: false,
+            ext_tab: true,
         }
     }
 }
@@ -303,6 +305,7 @@ impl Session {
                 "last_item" => s.spot = v.trim() != "0",
                 "net_refresh" => s.net_refresh = v.trim() != "0",
                 "queue_copies" => s.queue_copies = v.trim() != "0",
+                "ext_tab" => s.ext_tab = v.trim() != "0",
                 "compact" => s.compact = v.trim() == "1",
                 "lang" => s.ko = v.trim() == "ko",
                 "session" => s.file = v.trim().to_string(),
@@ -393,6 +396,7 @@ impl Session {
         o += &format!("last_item={}\n", self.spot as u8); // older Grids skip the key
         o += &format!("net_refresh={}\n", self.net_refresh as u8); // the same
         o += &format!("queue_copies={}\n", self.queue_copies as u8); // the same
+        o += &format!("ext_tab={}\n", self.ext_tab as u8); // the same
         if self.compact {
             o += "compact=1\n"; // only when on: off (the default) leaves grids.ini as it was; older Grids skip the key
         }
@@ -514,6 +518,20 @@ impl Session {
         t.splice(cur + 1..cur + 1, paths.iter().cloned());
         (self.tabs[i], self.tab[i]) = (t, if switch { cur + 1 } else { cur });
         switch.then_some(first)
+    }
+
+    /// A folder from another app while a burst of them goes on (ext_open): a new tab at place k of pane i's list
+    /// (at most its end), the current tab and the folder on display staying. False for a path no tab can keep.
+    pub(crate) fn put_tab(&mut self, i: usize, k: usize, path: &str) -> bool {
+        if !tab_path_ok(path) {
+            return false;
+        }
+        let mut t = self.tab_list(i);
+        let cur = self.tab[i].min(t.len() - 1);
+        let k = k.min(t.len());
+        t.insert(k, path.to_string());
+        (self.tabs[i], self.tab[i]) = (t, if k <= cur { cur + 1 } else { cur });
+        true
     }
 
     /// Ctrl+K / the tab menu's Duplicate: a copy of tab k right after it, made current. The folder to browse to,
@@ -881,6 +899,15 @@ pub(crate) fn same_dir(a: &str, b: &str) -> bool {
     a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
 }
 
+/// Where folder p is already open: panes[i] = (tab list, current tab) of each live pane, from `active` on.
+/// A pane showing it comes first, then a tab behind of one. (pane, tab) or None.
+pub(crate) fn open_at(p: &str, panes: &[Option<(Vec<String>, usize)>], active: usize) -> Option<(usize, usize)> {
+    let n = panes.len().max(1);
+    let order = || (0..n).map(|k| (active + k) % n).filter_map(|i| Some((i, panes.get(i)?.as_ref()?)));
+    let shown = order().find(|(_, (t, cur))| t.get(*cur).is_some_and(|c| same_dir(c, p))).map(|(i, (_, cur))| (i, *cur));
+    shown.or_else(|| order().find_map(|(i, (t, _))| Some((i, t.iter().position(|c| same_dir(c, p))?))))
+}
+
 pub(crate) fn is_session_file(p: &Path) -> bool {
     // .qdr: sessions saved before the rename
     p.extension().is_some_and(|x| x.eq_ignore_ascii_case("grids") || x.eq_ignore_ascii_case("qdr"))
@@ -1005,6 +1032,46 @@ pub(crate) fn startup_args(s: &mut Session, mut args: Vec<String>, read: impl Fn
     let pick = take_pick(&mut args);
     apply_args(s, args);
     (true, pick)
+}
+
+// The first start's folders handed over by another app ("Open in Grids", folders set to open in Grids, a jump-list
+// folder) with pane tabs and View > Open folders from other apps in a new tab on: the saved panes stay, the folders
+// open as new tabs after the active pane's current one, the first of them current. How many were put; None when it
+// isn't such a start (startup_args takes it, as before). A first folder already in a saved pane or tab (open_at)
+// makes that pane and tab current instead, the rest new tabs behind it. Returns (new tabs put, the place in the
+// active pane's tab list where the burst's next folder goes).
+pub(crate) fn startup_tabs(s: &mut Session, args: &[String]) -> Option<(usize, usize)> {
+    if !(s.tabs_on && s.ext_tab) || args.first().map(String::as_str) != Some(FOLDER_FLAG) {
+        return None;
+    }
+    let paths: Vec<String> = args[1..].iter().filter(|p| tab_path_ok(p)).cloned().collect();
+    let first = paths.first()?;
+    let n = s.panes();
+    let panes: Vec<Option<(Vec<String>, usize)>> = (0..n)
+        .map(|i| {
+            let t = s.tab_list(i);
+            let cur = s.tab[i].min(t.len() - 1);
+            Some((t, cur))
+        })
+        .collect();
+    if let Some((i, k)) = open_at(first, &panes, s.active.min(n - 1)) {
+        let t = s.tab_list(i);
+        s.paths[i] = t[k].clone();
+        if t.len() > 1 {
+            (s.tabs[i], s.tab[i]) = (t, k); // the tab it was on keeps its folder
+        }
+        s.active = i;
+        // open_tabs(.., false) keeps the current tab and the folder on display
+        let put = paths[1..].len().min(OPEN_TABS_MAX);
+        s.open_tabs(i, &paths[1..], false);
+        return Some((put, k + 1 + put));
+    }
+    let i = s.active.min(n - 1);
+    // open_tabs leaves paths[i] alone and tab_list writes it over the current tab: the new folder goes there too
+    s.paths[i] = s.open_tabs(i, &paths, true)?;
+    s.active = i;
+    let put = paths.len().min(OPEN_TABS_MAX);
+    Some((put, s.tab[i] + put))
 }
 
 // The theme to switch to when following Windows: only when on, Windows says, and it differs from now.
@@ -1388,6 +1455,7 @@ mod tests {
             net_refresh: false,
             queue_copies: false,
             compact: true,
+            ext_tab: false,
         }
     }
 
@@ -1440,6 +1508,7 @@ mod tests {
             "last_item=0",
             "net_refresh=0",
             "queue_copies=0",
+            "ext_tab=0",
             "compact=1",
             "lang=ko",
             r"session=C:\Grids\sessions\일.grids",
@@ -1491,6 +1560,7 @@ mod tests {
             "last_item=1",
             "net_refresh=1",
             "queue_copies=1",
+            "ext_tab=1",
             "lang=en",
         ];
         assert_eq!(Session::default().to_ini(), lines(&want));
@@ -1593,6 +1663,7 @@ mod tests {
         assert!(s.spot); // before last_item=: a folder come back to selects its last item
         assert!(s.net_refresh); // before net_refresh=: network folders are read again on their own
         assert!(s.queue_copies); // before queue_copies=: copies to one disk go one at a time
+        assert!(s.ext_tab); // before ext_tab=: folders from other apps open in a new tab (when tabs are on)
         assert!(!s.compact); // before compact=: the spacing as it always was
         assert!(!s.tray); // before tray=: stays on the taskbar
         assert!(s.tree_quick); // before tree_quick=: Quick access shown atop the tree
@@ -1703,6 +1774,10 @@ mod tests {
         assert!(Session::parse("net_refresh=1\n").net_refresh);
         assert!(!Session::parse("queue_copies=0\n").queue_copies);
         assert!(Session::parse("queue_copies=1\n").queue_copies);
+        assert!(!Session::parse("ext_tab=0\n").ext_tab);
+        assert!(Session::parse("ext_tab=1\n").ext_tab);
+        let off = Session { ext_tab: false, ..Session::default() };
+        assert_eq!(Session::parse(&off.to_ini()), off);
         assert!(Session::parse("compact=1\n").compact);
         for v in ["compact=0\n", "compact=\n", "compact=yes\n", ""] {
             assert!(!Session::parse(v).compact, "{v:?}");
@@ -1774,6 +1849,7 @@ mod tests {
             net_refresh: true,
             queue_copies: true,
             compact: false,
+            ext_tab: true,
         };
         let snap = b.snapshot();
         for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
