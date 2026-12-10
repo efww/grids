@@ -2433,6 +2433,43 @@ pub(crate) unsafe fn set_empty_text(fv: &IFolderView2, spec: &str) {
 // The kind menu's own items after FILE_KINDS (English, Korean); README.md / README.ko.md name them word for word.
 pub(crate) const SAME_TYPE_ITEM: (&str, &str) = ("Same type as the selected file", "선택한 파일과 같은 형식");
 pub(crate) const CLEAR_FILTER_ITEM: (&str, &str) = ("Clear filter", "필터 지우기");
+pub(crate) const SEARCH_ITEM: (&str, &str) = ("Search this folder and subfolders (Windows Search)", "이 폴더와 하위 폴더 검색 (Windows 검색)");
+
+// Where Shift+Enter in the filter can search: a folder on a disk or a share, not This PC, a library or inside a ZIP.
+fn search_root(path: &str) -> bool {
+    disk_folder(path) && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+// Shift+Enter in the filter or the kind menu's search item: what is typed, searched by Windows (its index where
+// there is one) in pane i's folder and every folder under it, the results in the pane as Explorer's search box
+// shows them; Back comes back. The filter is emptied first, so it doesn't sieve the results, without reading the
+// folder being left again; if the search can't open, the filter is put back as it was. False when no search
+// started (the reason is on the status bar), so the caller can leave the focus in the filter.
+pub(crate) unsafe fn filter_search(i: usize) -> bool {
+    let (Some(h), Some(f)) = (app(|a| a.panes[i].as_ref().map(|p| p.hwnd)), pane_ctl(i, ID_FILTER)) else { return false };
+    let (folder, ko) = (app(|a| a.s.paths[i].clone()), KO.load(Ordering::Relaxed));
+    if !search_root(&folder) {
+        warn(tr("Windows Search: only in a folder on a disk or a network share", "Windows 검색: 디스크나 네트워크 공유의 폴더에서만 됩니다").into());
+        return false;
+    }
+    let Some(url) = search_ms_url(&text_of(f), &folder, ko) else {
+        warn(tr("Windows Search: type what to find in the filter first", "Windows 검색: 찾을 것을 먼저 필터 칸에 치세요").into());
+        return false;
+    };
+    _ = KillTimer(Some(h), TIMER_FILTER);
+    let old = FILTERS.lock().map(|mut fl| std::mem::take(&mut fl[i])).unwrap_or_default();
+    if navigate(i, &url) {
+        _ = SetWindowTextW(f, w!("")); // its EN_CHANGE finds the filter already empty: nothing is read again
+        _ = InvalidateRect(Some(h), None, false); // the filter badge goes
+        true
+    } else {
+        if let Ok(mut fl) = FILTERS.lock() {
+            fl[i] = old;
+        }
+        warn(tr("Windows Search could not open here", "여기서는 Windows 검색을 열 수 없습니다").into());
+        false
+    }
+}
 
 // Filter icon or Alt+↓ in the filter: show only one kind of file (folders stay), like Explorer's search "Kind".
 pub(crate) unsafe fn kind_menu(i: usize) {
@@ -2457,6 +2494,17 @@ pub(crate) unsafe fn kind_menu(i: usize) {
         Some(s) => _ = AppendMenuW(menu, MF_STRING, 100, &HSTRING::from(format!("{same_label} ({})", s.replace('&', "&&")))),
         None => _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 100, &HSTRING::from(same_label)),
     }
+    // what Shift+Enter would search, after the item's name (cut as the empty list's words are)
+    let typed = text_of(f);
+    let typed = typed.trim();
+    let search = tr(SEARCH_ITEM.0, SEARCH_ITEM.1);
+    let can = !filter_spec(typed).is_empty() && app(|a| search_root(&a.s.paths[i]));
+    let shown = match typed.char_indices().nth(EMPTY_SPEC_MAX) {
+        Some((cut, _)) => format!("{}…", &typed[..cut]),
+        None => typed.to_string(),
+    };
+    let label = if can { format!("{search}: “{}”\tShift+Enter", shown.replace('&', "&&")) } else { format!("{search}\tShift+Enter") };
+    _ = AppendMenuW(menu, if can { MF_STRING } else { MF_STRING | MF_GRAYED }, 102, &HSTRING::from(label));
     let clear = if cur.is_empty() && text_of(f).is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
     _ = AppendMenuW(menu, clear, 101, &HSTRING::from(tr(CLEAR_FILTER_ITEM.0, CLEAR_FILTER_ITEM.1)));
     let pg = pane_geo_of(h, app(|a| a.dpi));
@@ -2468,6 +2516,11 @@ pub(crate) unsafe fn kind_menu(i: usize) {
         1..=6 => Some(FILE_KINDS[pick - 1].2.to_string()),
         100 => same,
         101 => Some(String::new()),
+        // the filter's words searched, not put in the filter
+        102 => {
+            filter_search(i);
+            None
+        }
         _ => None,
     };
     if let Some(s) = spec {

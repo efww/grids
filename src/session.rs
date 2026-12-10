@@ -1215,6 +1215,24 @@ fn search_term(q: &str) -> Option<String> {
     })
 }
 
+/// Shift+Enter in the filter: a Windows search (search-ms:) for what is typed, in `folder` and every folder under
+/// it, as Explorer's search box makes it; "*.jpg;*.png" (a kind's spec) finds either ("*.jpg OR *.png"). Everything
+/// but letters, digits and - _ . ~ is percent-encoded, as Windows writes it, so & # = + in the words stay words.
+/// None when nothing is typed.
+pub(crate) fn search_ms_url(text: &str, folder: &str, ko: bool) -> Option<String> {
+    let term = text.split(';').map(str::trim).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" OR ");
+    if term.is_empty() {
+        return None;
+    }
+    let enc = |s: &str| {
+        let keep = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
+        s.bytes().map(|b| if keep(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()
+    };
+    let at = short_name(folder);
+    let name = if ko { format!("“{term}” 검색 결과 · {at}") } else { format!("Search results for “{term}” · {at}") };
+    Some(format!("search-ms:displayname={}&crumb=System.Generic.String%3A{}&crumb=location:{}", enc(&name), enc(&term), enc(folder)))
+}
+
 // Title bar, taskbar and Alt+Tab follow the active pane's folder.
 pub(crate) fn window_title(disp: &str) -> String {
     if disp.is_empty() { "Grids".into() } else { format!("{} - Grids", short_name(disp)) }
@@ -1915,5 +1933,32 @@ mod tests {
         let mut a = strs(&[r"C:\x", r"/select,C:\d\a.txt"]);
         assert_eq!(take_pick(&mut a), None);
         assert_eq!(a, [r"C:\x", r"C:\d"]);
+    }
+
+    // Shift+Enter in the filter: the search-ms address, every reserved byte percent-encoded (Windows' own
+    // "location:C%3A%5Cx" form), a kind's ';' list as OR, nothing typed none; a tab names it "Search: …" again.
+    #[test]
+    fn search_ms_url_round_trips() {
+        assert_eq!((search_ms_url("  ", r"C:\x", false), search_ms_url(" ; ;", r"C:\x", true)), (None, None));
+        let u = search_ms_url(" report ", r"C:\Users\Public", false).unwrap();
+        assert!(u.starts_with("search-ms:displayname=Search%20results%20for%20%E2%80%9Creport%E2%80%9D%20%C2%B7%20Public&"), "{u}");
+        assert!(u.ends_with("&crumb=System.Generic.String%3Areport&crumb=location:C%3A%5CUsers%5CPublic"), "{u}");
+        let u = search_ms_url("*.jpg; *.png", r"\\nas\photos", true).unwrap();
+        assert!(u.ends_with("&crumb=System.Generic.String%3A%2A.jpg%20OR%20%2A.png&crumb=location:%5C%5Cnas%5Cphotos"), "{u}");
+        assert!(u.starts_with("search-ms:displayname=%E2%80%9C%2A.jpg%20OR%20%2A.png%E2%80%9D%20"), "{u}");
+        // & # = + % and Hangul stay words: nothing in the address splits or ends early
+        for (typed, en, ko) in [
+            ("보고 서", "Search: 보고 서", "검색: 보고 서"),
+            ("R&D #2 = a+b 100%", "Search: R&D #2 = a+b 100%", "검색: R&D #2 = a+b 100%"),
+            ("*.jpg;*.png", "Search: *.jpg OR *.png", "검색: *.jpg OR *.png"),
+        ] {
+            for ko_ui in [false, true] {
+                let u = search_ms_url(typed, r"D:\자료 & 문서", ko_ui).unwrap();
+                assert!(u.is_ascii() && !u.contains([' ', '#', '+', '"', '?']), "{u}");
+                assert_eq!(u.matches('&').count(), 2, "{u}");
+                assert!(u.ends_with("&crumb=location:D%3A%5C%EC%9E%90%EB%A3%8C%20%26%20%EB%AC%B8%EC%84%9C"), "{u}");
+                assert_eq!((shell_place(&u, false).as_deref(), shell_place(&u, true).as_deref()), (Some(en), Some(ko)));
+            }
+        }
     }
 }

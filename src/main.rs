@@ -4172,9 +4172,10 @@ mod tests {
         let row = |text: &str, start: &str| text.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} row")).to_string();
         let (go, addr) = (("| Enter / Esc |", "| Enter / Esc |"), ("| Ctrl+L, Alt+D, F4 |", "| Ctrl+L, Alt+D, F4 |"));
         let kinds = ("| Alt+↓ (in the filter) |", "| Alt+↓ (필터 칸에서) |");
+        let search = ("| Shift+Enter (in the filter) |", "| Shift+Enter (필터 칸에서) |");
         let fields = [
             (ID_EDIT, vec![("Enter", go), ("Esc", go), ("Ctrl+Shift+Enter", addr), ("Ctrl+Enter", addr), ("cmd", addr), ("wt", addr), ("powershell", addr)]),
-            (ID_FILTER, vec![("Enter", go), ("Esc", go), ("Alt+↓", kinds)]),
+            (ID_FILTER, vec![("Enter", go), ("Esc", go), ("Alt+↓", kinds), ("Shift+Enter", search)]),
         ];
         for (id, keys) in fields {
             for ko in [false, true] {
@@ -4286,7 +4287,7 @@ mod tests {
         let go: Vec<(&str, &str)> = go_targets(false).into_iter().zip(go_targets(true)).filter_map(|(e, k)| pair(e, k)).collect();
         assert_eq!(go.len(), 12);
         let mut kinds: Vec<(&str, &str)> = FILE_KINDS.iter().map(|k| (k.0, k.1)).collect();
-        kinds.extend([SAME_TYPE_ITEM, CLEAR_FILTER_ITEM]);
+        kinds.extend([SAME_TYPE_ITEM, SEARCH_ITEM, CLEAR_FILTER_ITEM]);
         let toolbar = (line(md, "- **Per-pane toolbar**"), line(md_ko, "- **패널별 도구줄**"));
         let groups = [
             ("Ctrl+G menu", go, line(md, "| Ctrl+G |"), line(md_ko, "| Ctrl+G |"), ("", "")),
@@ -7719,6 +7720,10 @@ mod tests { tr("in", "안") }
         assert_eq!((route("addr", "Ctrl+Alt+Enter"), route("addr", "Alt+Shift+Enter")), (AddrGo(false), AddrGo(false)));
         assert_eq!((l("Alt+Enter"), route("filter", "Alt+Enter")), (Shell, FilterApply));
         assert_eq!(route("filter", "Ctrl+Shift+Enter"), FilterApply);
+        // the filter's Shift+Enter: a Windows search of the folder and its subfolders; every other Enter applies
+        assert_eq!((route("filter", "Shift+Enter"), route("filter", "Enter")), (FilterSearch, FilterApply));
+        assert_eq!((route("filter", "Alt+Shift+Enter"), route("filter", "Ctrl+Alt+Shift+Enter")), (FilterApply, FilterApply));
+        assert_eq!((route("addr", "Shift+Enter"), route_with("filter", "Shift+Enter", false, 1, None)), (AddrGo(false), FilterSearch));
         assert_eq!((route_with("", "Ctrl+4", true, 4, None), route_with("", "Ctrl+5", true, 4, None)), (Pane(3), Shell));
         // Ctrl+`: the last pane, from the list and the boxes; AltGr+` (Ctrl+Alt) types, Ctrl+Shift+` stays the view's
         assert_eq!((l("Ctrl+`"), route("addr", "Ctrl+`"), route("filter", "Ctrl+`")), (LastPane, LastPane, LastPane));

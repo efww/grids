@@ -321,6 +321,16 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             apply_filter(a);
             focus_view(a);
         }
+        // held, it searches once, and the Enter still down never reaches the list (its Shift+Enter is Explorer's
+        // "open in a new window"); when no search starts, the focus stays in the filter to fix what is typed
+        KeyRoute::FilterSearch => {
+            if !repeat {
+                app(|x| x.held = Some(VK_RETURN.0));
+                if filter_search(a) {
+                    focus_view(a);
+                }
+            }
+        }
         KeyRoute::AddrCancel => addr_reset(a, m.hwnd),
         KeyRoute::FilterClear => {
             _ = SetWindowTextW(m.hwnd, w!(""));
@@ -539,6 +549,7 @@ pub(crate) enum KeyRoute {
     AddrRunSel,
     AddrComplete(bool),
     FilterApply,
+    FilterSearch,
     AddrCancel,
     FilterClear,
     FocusRing,
@@ -656,6 +667,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_RETURN if addr && ctrl && !shift && !alt => AddrRunSel,
         // Ctrl+Shift+Enter: as administrator (Win+R's); any other Enter as typed
         VK_RETURN if addr => AddrGo(ctrl && shift && !alt),
+        // Shift+Enter: what is typed, searched by Windows in this folder and its subfolders (Explorer's search box)
+        VK_RETURN if filt && shift && !ctrl && !alt => FilterSearch,
         VK_RETURN if filt => FilterApply,
         VK_ESCAPE if addr => AddrCancel,
         VK_ESCAPE if filt => FilterClear,
