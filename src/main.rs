@@ -21,7 +21,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM};
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, ReleaseMutex, WaitForSingleObject, SetEvent, OpenProcess, INFINITE,QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, GetCurrentThreadId, ReleaseMutex, WaitForSingleObject, SetEvent, OpenProcess, INFINITE,QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromPoint, LiveSetting_Property_GUID, NotifyWinEvent, Polite, CLSID_AccPropServices, IAccPropServices, IAccessible, PROPID_ACC_DESCRIPTION, PROPID_ACC_NAME, PROPID_ACC_ROLE,
@@ -637,18 +637,18 @@ fn main() -> Result<()> {
         start.release(); // panes are up: the next start finds this window and hands it its folders
         register_restart(); // a Windows update reboot opens it again, quietly (--startup)
 
+        // double-click on empty space: presses are seen by any loop that takes them (press_hook), judged once let go
+        let press_watch = SetWindowsHookExW(WH_GETMESSAGE, Some(press_hook), None, GetCurrentThreadId()).ok();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             spot_input(&msg); // a key or click in a pane ends its wait to select the folder's last item
             if !pre_translate(&msg) {
-                // empty space is told after the press: nothing got selected
-                let press = press_before(&msg);
                 _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-                if let Some(i) = press.and_then(|p| press_after(p)) {
-                    browse(i, SBSP_PARENT);
-                }
             }
+        }
+        if let Some(h) = press_watch {
+            _ = UnhookWindowsHookEx(h);
         }
         unregister_restart(); // closed by the user: not to come back after a reboot
         // The window is gone; copies still running finish first. Waiting keeps COM calls and messages
@@ -755,14 +755,14 @@ mod tests {
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
-        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_TAB_CARD]);
+        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_TAB_CARD, TIMER_DBLUP]);
         distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
             WM_NARROW_AGAIN, WM_DROP_OPEN, WM_PEEK_DONE, WM_PANE_ICON, WM_DRIVES, WM_KIDS, WM_THEME_SYNC, WM_PEEK_LOST, WM_PEEK_HOSTED,
             WM_HASH, WM_SHELL_CHANGE, WM_GROUPED, WM_TOUR, WM_TRAY, WM_COPY_DONE, WM_USAGE, WM_FONT_SYNC, WM_BIN_COUNT, WM_BIN_CHANGE,
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
-            WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE,
+            WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE, WM_DBL_PRESS,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
@@ -1918,6 +1918,49 @@ mod tests {
         assert!(!confirm((5, 9), || (Some(9), None), g));
         assert!(!confirm((5, 9), || (None, Some(0)), g));
         assert!(confirm((5, 9), || (Some(9), Some(0)), g));
+    }
+
+    // press_hook → WM_DBL_PRESS → TIMER_DBLUP, in that order: the hook pairs the presses wherever they are handled,
+    // the timer waits for the button and has the last word
+    #[test]
+    fn dblclick_up_order() {
+        let ms = Duration::from_millis;
+        // what the hook does with a press, whichever loop takes it off the queue
+        let hook = |rec: &mut Option<Click>, c: Click, plain: bool| {
+            let (next, up) = next_click(*rec, c, plain, 500, 4, 4);
+            *rec = next;
+            up
+        };
+        let g0 = pane_gen(9);
+        let c = |time| Click { win: 7, gen: pane_gen(9), time, x: 10, y: 10 };
+        // the second press handled inside the list's own loop (no main loop turn between): still a pair
+        let mut rec = None;
+        assert!(!hook(&mut rec, c(100), true));
+        assert!(hook(&mut rec, c(180), true));
+        // the third press starts over: no second trip up
+        assert!(!hook(&mut rec, c(260), true));
+        // Ctrl / Shift or a press outside the list breaks the pair
+        let mut rec = None;
+        assert!(!hook(&mut rec, c(100), true));
+        assert!(!hook(&mut rec, c(180), false));
+        assert!(rec.is_none());
+        // the timer: button still down waits (a person lets go 50-100 ms later), let go judges
+        assert_eq!(dbl_step(g0, pane_gen(9), true, ms(10)), DblStep::Wait);
+        assert_eq!(dbl_step(g0, pane_gen(9), true, ms(90)), DblStep::Wait);
+        assert_eq!(dbl_step(g0, pane_gen(9), false, ms(100)), DblStep::Judge);
+        // held too long (a drag): dropped
+        assert_eq!(dbl_step(g0, pane_gen(9), true, DBL_HOLD_MAX), DblStep::Drop);
+        // another pane moving keeps it; this pane moving before the timer (a name's double-click opened it, the
+        // pane closed or swapped) drops it, held or not
+        bump_pane(10);
+        assert_eq!(dbl_step(g0, pane_gen(9), false, ms(20)), DblStep::Judge);
+        bump_pane(9);
+        assert_eq!(dbl_step(g0, pane_gen(9), false, ms(20)), DblStep::Drop);
+        assert_eq!(dbl_step(g0, pane_gen(9), true, ms(20)), DblStep::Drop);
+        // let go where it was pressed (4 × 4 box: ±2 px) judges; dragged out of the box (a marquee) does not
+        assert!(in_dbl_box(10, 10, 12, 8, 4, 4));
+        assert!(!in_dbl_box(10, 10, 13, 10, 4, 4));
+        assert!(!in_dbl_box(10, 10, 10, 40, 4, 4));
     }
 
     #[test]

@@ -1781,13 +1781,17 @@ pub(crate) fn next_click(prev: Option<Click>, now: Click, bg: bool, ms: u32, cx:
             if p.win == now.win
                 && p.gen == now.gen
                 && now.time.wrapping_sub(p.time) <= ms
-                && (now.x - p.x).abs() <= cx / 2
-                && (now.y - p.y).abs() <= cy / 2 =>
+                && in_dbl_box(p.x, p.y, now.x, now.y, cx, cy) =>
         {
             (None, true)
         }
         _ => (Some(now), false),
     }
+}
+
+// Within Windows' double-click rectangle (cx × cy, SM_CXDOUBLECLK / SM_CYDOUBLECLK) centred on (x0, y0).
+pub(crate) fn in_dbl_box(x0: i32, y0: i32, x: i32, y: i32, cx: i32, cy: i32) -> bool {
+    (x - x0).abs() <= cx / 2 && (y - y0).abs() <= cy / 2
 }
 
 // Roles that are never empty space: group box, column header, separator, push / check / split / collapse buttons,
@@ -1809,15 +1813,16 @@ pub(crate) fn bg_probe(gen: impl Fn() -> usize, probe: impl FnOnce() -> bool) ->
     (g0, b && gen() == g0)
 }
 
-// After dispatch: same view window, nothing selected, and no navigation since the click. The generation is
-// read last, after the queries that could run navigation callbacks.
+// Once the button is let go: the pressed list is still the view's, nothing selected, and no navigation since the
+// press. The generation is read last, after the queries that could run navigation callbacks.
 pub(crate) fn confirm(cand: (usize, isize), query: impl FnOnce() -> (Option<isize>, Option<u32>), gen: impl Fn() -> usize) -> bool {
     let (view, sel) = query();
     view == Some(cand.1) && sel == Some(0) && gen() == cand.0
 }
 
-// Whether the press may be on empty space, asked before it is handled. Same-thread window, so WM_GETOBJECT runs
-// inline; call outside app(). No answer from accessibility counts as background: confirm() has the last word.
+// Whether the press was on empty space, asked once the pair is complete and the button let go. Same-thread window,
+// so WM_GETOBJECT runs inline; call outside app(). No answer from accessibility counts as background: confirm()
+// (nothing selected) is asked too.
 pub(crate) unsafe fn on_background(i: usize, m: &MSG) -> bool {
     let mut win = RECT::default();
     _ = GetWindowRect(m.hwnd, &mut win);
@@ -1847,49 +1852,127 @@ pub(crate) unsafe fn on_background(i: usize, m: &MSG) -> bool {
     bg
 }
 
-// A left press in a pane's list, noted before it is handled.
+// A double-click pair seen by press_hook, waiting for the button to be let go (dblup_tick).
 #[derive(Clone, Copy)]
-pub(crate) struct Press {
+pub(crate) struct DblWait {
     i: usize,
-    view: isize,
-    click: Click,
-    ok: bool, // in the list, no Ctrl / Shift, not on a column header, button or scroll bar
+    click: Click, // the second press
+    at: Instant,
 }
 
-pub(crate) unsafe fn press_before(m: &MSG) -> Option<Press> {
-    if !matches!(m.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) || !app(|a| a.s.dblup) {
-        return None;
+thread_local! {
+    static DBL_WAIT: Cell<Option<DblWait>> = const { Cell::new(None) };
+}
+
+// Held longer than this after the second press (a drag, a held button): no going up.
+pub(crate) const DBL_HOLD_MAX: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum DblStep {
+    Wait,  // the button is still down: look again on the next tick
+    Drop,  // the pane moved since the press (a folder opened, the pane closed or swapped), or held too long
+    Judge, // let go, nothing moved: is it empty space?
+}
+
+// Each TIMER_DBLUP tick, before anything is asked of the list.
+pub(crate) fn dbl_step(gen0: usize, gen_now: usize, held: bool, waited: Duration) -> DblStep {
+    if gen_now != gen0 || (held && waited >= DBL_HOLD_MAX) {
+        DblStep::Drop
+    } else if held {
+        DblStep::Wait
+    } else {
+        DblStep::Judge
     }
-    let i = pane_of(m.hwnd)?;
-    let svh = Cell::new(HWND::default());
-    let (g0, ok) = bg_probe(
-        || pane_gen(i),
-        || {
-            let Some(h) = view_of::<IShellView>(i).and_then(|v| v.GetWindow().ok()) else {
-                return false;
-            };
-            svh.set(h);
-            in_view_list(h, m.hwnd) && m.wParam.0 & (MK_CONTROL.0 | MK_SHIFT.0) as usize == 0 && on_background(i, m)
-        },
-    );
-    let click = Click { win: m.hwnd.0 as isize, gen: g0, time: m.time, x: m.pt.x, y: m.pt.y };
-    Some(Press { i, view: svh.get().0 as isize, click, ok })
 }
 
-// Once handled, the press was on empty space if nothing is selected in the same view and this pane hasn't moved
-// (a press on a name selects it). A double-click on empty space goes up a folder: the pane, when this press
-// completes such a pair.
-pub(crate) unsafe fn press_after(p: Press) -> Option<usize> {
-    let query = || {
-        let view = view_of::<IShellView>(p.i).and_then(|v| v.GetWindow().ok()).map(|h| h.0 as isize);
-        let sel = view_of::<IFolderView2>(p.i).and_then(|fv| fv.ItemCount(SVGIO_SELECTION).ok()).map(|n| n as u32);
-        (view, sel)
+// The UI thread's WH_GETMESSAGE hook. The shell's list takes presses in loops of its own (marquee, capture, COM
+// calls, accessibility queries) that never come back to the main loop between two quick clicks; every message
+// taken off this thread's queue, by any loop, passes here. Only left presses are looked at, without COM, MSAA or
+// a second borrow of the app: the pair is told from where and when the presses were, the rest once let go.
+pub(crate) unsafe extern "system" fn press_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wp.0 == PM_REMOVE.0 as usize && lp.0 != 0 {
+        note_press(&*(lp.0 as *const MSG));
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+unsafe fn note_press(m: &MSG) {
+    if !matches!(m.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+        return;
+    }
+    // the app is borrowed when a loop runs inside app(): this press is left alone
+    let seen = APP.try_with(|a| {
+        let a = a.try_borrow().ok()?;
+        if !a.s.dblup {
+            return None;
+        }
+        let i = a.panes.iter().position(|p| p.as_ref().is_some_and(|p| p.hwnd == m.hwnd || IsChild(p.hwnd, m.hwnd).as_bool()))?;
+        Some((a.main, i))
+    });
+    let Some((main, i)) = seen.ok().flatten() else {
+        return;
     };
-    let bg = p.ok && confirm((p.click.gen, p.view), query, || pane_gen(p.i));
+    // in the file list (which view it belongs to is asked once let go), no Ctrl / Shift
+    let plain = list_class(m.hwnd) && m.wParam.0 & (MK_CONTROL.0 | MK_SHIFT.0) as usize == 0;
+    let click = Click { win: m.hwnd.0 as isize, gen: pane_gen(i), time: m.time, x: m.pt.x, y: m.pt.y };
     let (cx, cy) = (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK));
-    let (next, up) = next_click(LAST_CLICK.get(), p.click, bg, GetDoubleClickTime(), cx, cy);
+    let (next, up) = next_click(LAST_CLICK.get(), click, plain, GetDoubleClickTime(), cx, cy);
     LAST_CLICK.set(next);
-    up.then_some(p.i)
+    if up {
+        DBL_WAIT.set(Some(DblWait { i, click, at: Instant::now() }));
+        _ = PostMessageW(Some(main), WM_DBL_PRESS, WPARAM(0), LPARAM(0));
+    }
+}
+
+// WM_DBL_PRESS: the pair is judged from a timer, which comes only once no input is waiting, so the press (and
+// usually its release) is handled by the list first.
+pub(crate) unsafe fn dbl_press(main: HWND) {
+    SetTimer(Some(main), TIMER_DBLUP, USER_TIMER_MINIMUM, None);
+}
+
+// TIMER_DBLUP: once the button is up, a pair on empty space (the pressed list still the view's, nothing selected,
+// not a column header, button or scroll bar, the pane not moved) goes up a folder. A name's double-click leaves
+// it selected or opens it (a new generation), so it never counts.
+pub(crate) unsafe fn dblup_tick(main: HWND) {
+    let Some(w) = DBL_WAIT.get() else {
+        _ = KillTimer(Some(main), TIMER_DBLUP);
+        return;
+    };
+    let step = dbl_step(w.click.gen, pane_gen(w.i), GetKeyState(VK_LBUTTON.0 as i32) < 0, w.at.elapsed());
+    if step == DblStep::Wait {
+        return;
+    }
+    _ = KillTimer(Some(main), TIMER_DBLUP);
+    DBL_WAIT.set(None);
+    if step == DblStep::Drop {
+        LAST_CLICK.set(None); // nor half a pair made before the move
+        return;
+    }
+    if !app(|a| a.s.dblup) {
+        return;
+    }
+    // let go away from the press (the second press dragged a marquee over nothing): not a double-click
+    let mut at = POINT::default();
+    let (cx, cy) = (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK));
+    if GetCursorPos(&mut at).is_err() || !in_dbl_box(w.click.x, w.click.y, at.x, at.y, cx, cy) {
+        LAST_CLICK.set(None);
+        return;
+    }
+    let (i, list) = (w.i, HWND(w.click.win as _));
+    let query = || {
+        let view = view_of::<IShellView>(i).and_then(|v| v.GetWindow().ok());
+        let ours = view.is_some_and(|v| in_view_list(v, list)).then_some(w.click.win);
+        let sel = view_of::<IFolderView2>(i).and_then(|fv| fv.ItemCount(SVGIO_SELECTION).ok()).map(|n| n as u32);
+        (ours, sel)
+    };
+    if !confirm((w.click.gen, w.click.win), query, || pane_gen(i)) {
+        return;
+    }
+    let m = MSG { hwnd: list, pt: POINT { x: w.click.x, y: w.click.y }, ..Default::default() };
+    let (g, bg) = bg_probe(|| pane_gen(i), || on_background(i, &m));
+    if bg && g == w.click.gen {
+        browse(i, SBSP_PARENT);
+    }
 }
 
 // What a screen reader hears on moving to a pane or tab by key, as Windows Terminal / VS Code read "tab 2 of 3":

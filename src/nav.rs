@@ -2587,11 +2587,14 @@ pub(crate) unsafe fn dui_list(i: usize) -> bool {
 // Whether h is the file list of the view window. The list is a SysListView32 on some systems and a
 // DirectUIHWND on others, where view_list finds nothing; both are the list when they sit inside the view.
 pub(crate) unsafe fn in_view_list(view: HWND, h: HWND) -> bool {
+    !view.0.is_null() && list_class(h) && (view == h || IsChild(view, h).as_bool())
+}
+
+// A file list's window class, either kind. No COM, no message: press_hook may ask.
+pub(crate) unsafe fn list_class(h: HWND) -> bool {
     let mut c = [0u16; 32];
-    let n = GetClassNameW(h, &mut c) as usize;
-    !view.0.is_null()
-        && matches!(String::from_utf16_lossy(&c[..n]).as_str(), "DirectUIHWND" | "SysListView32")
-        && (view == h || IsChild(view, h).as_bool())
+    let n = (GetClassNameW(h, &mut c).max(0) as usize).min(c.len());
+    matches!(String::from_utf16_lossy(&c[..n]).as_str(), "DirectUIHWND" | "SysListView32")
 }
 
 // Explorer puts a floor under some columns (Size stops at 90 px) so numbers never get cut, and puts it

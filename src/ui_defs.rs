@@ -37,6 +37,8 @@ pub(crate) const TIMER_BIN: usize = 1530; // on main: the Recycle Bin is counted
 pub(crate) const TIMER_EJECT: usize = 1580; // on main: a held Eject runs once the panes have moved off its drive
 pub(crate) const WM_EJECT_GO: u32 = WM_APP + 76; // a removal query for drive wParam (a letter): its panes move off
 pub(crate) const WM_EJECT_SYNC: u32 = WM_APP + 77; // a pane moved, or a watched removal ended: eject_watch_sync
+pub(crate) const WM_DBL_PRESS: u32 = WM_APP + 79; // from press_hook: a double-click pair on a list, judged by TIMER_DBLUP
+pub(crate) const TIMER_DBLUP: usize = 1610; // on main: that pair goes up a folder once the button is let go (dblup_tick)
 pub(crate) const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 // menu ids
 pub(crate) const ID_HIDDEN: usize = 1100;

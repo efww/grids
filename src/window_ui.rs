@@ -260,6 +260,8 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_TIMER if wp.0 == TIMER_TRAY => tray_retry(h),
             WM_TIMER if wp.0 == TIMER_CTRL_HINT => ctrl_hint_tick(h),
             WM_TIMER if wp.0 == TIMER_TAB_CARD => tab_card_tick(h),
+            WM_TIMER if wp.0 == TIMER_DBLUP => dblup_tick(h),
+            WM_DBL_PRESS => dbl_press(h),
             m if m != 0 && m == taskbar_msg() => taskbar_created(h),
             // WA_ACTIVE (Alt+Tab, taskbar, a popup closing, a second grids.exe): focus back where it was.
             // WA_CLICKACTIVE: as before, so the click lands on what was under it (crumbs stay crumbs); TIMER_FOCUS
