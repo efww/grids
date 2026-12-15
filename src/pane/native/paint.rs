@@ -1301,7 +1301,7 @@ impl Renderer {
             unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             // Medium photos keep the line around the fitted bitmap. A large
             // thumbnail has no tile and no extra stroke.
-            if !file_tile && frame.shell_icon != 96 {
+            if !file_tile && frame.shell_icon != 96 && !row.dir {
                 hairline(&self.target, dest, &self.line);
             }
             drew = true;

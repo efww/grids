@@ -6,7 +6,8 @@
 //! calls `GetImage`. A cell paints its shell icon (or the placeholder) first. When
 //! the thumbnail arrives, only that cell is invalidated.
 //!
-//! Folders stay on the folder icon. Details and small icons do not ask.
+//! Folders ask like files: the shell answers with the folder icon plus a preview of what is
+//! inside (an empty folder has none and keeps the folder icon). Details and small icons do not ask.
 //! Offline and recall-on-open files use `SIIGBF_INCACHEONLY`, so a placeholder is
 //! never hydrated. A file that has no thumbnail is remembered and not asked again
 //! until its path, size, last-write time, or view size changes.
@@ -129,7 +130,7 @@ pub(crate) fn cell_face(icon_ready: bool, thumb: ThumbState) -> &'static str {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThumbState {
-    /// This view, or a folder, does not take a thumbnail.
+    /// This view does not take a thumbnail.
     Off,
     /// Not asked yet, or the answer has not arrived.
     Missing,
@@ -195,8 +196,8 @@ impl ThumbCache {
         self.gen = self.gen.wrapping_add(1).max(1);
     }
 
-    fn decide(&mut self, id: &ThumbId, folder: bool) -> Decide {
-        if folder || id.px == 0 {
+    fn decide(&mut self, id: &ThumbId, _folder: bool) -> Decide {
+        if id.px == 0 {
             return Decide::Skip;
         }
         match self.view(id) {
@@ -206,8 +207,8 @@ impl ThumbCache {
         }
     }
 
-    fn state(&mut self, id: &ThumbId, folder: bool, ask: bool) -> ThumbState {
-        if !ask || folder || id.px == 0 {
+    fn state(&mut self, id: &ThumbId, _folder: bool, ask: bool) -> ThumbState {
+        if !ask || id.px == 0 {
             return ThumbState::Off;
         }
         match self.view(id) {
@@ -736,7 +737,7 @@ mod tests {
         assert_eq!(cache.decide(&ThumbId::new(r"C:\box\a.png", 10, 101, 96), false), Decide::Fetch);
         assert_eq!(cache.decide(&ThumbId::new(r"C:\box\a.png", 10, 100, 256), false), Decide::Fetch);
         assert_eq!(cache.decide(&ThumbId::new(r"C:\BOX\A.PNG", 10, 100, 96), false), Decide::Hit);
-        assert_eq!(cache.decide(&id, true), Decide::Skip);
+        assert_eq!(cache.decide(&id, true), Decide::Hit, "a folder asks like a file");
     }
 
     #[test]
