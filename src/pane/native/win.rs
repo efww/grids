@@ -5149,7 +5149,7 @@ fn rename_text_is(name: &str) -> bool {
 
 fn list_edit_font(dpi: i32, icon: bool) -> HFONT {
     let px = if icon { (crate::LIST_FONT_BODY * dpi.max(96) / 96).max(1) } else { super::layout::explorer_font_px(dpi) };
-    unsafe { CreateFontIndirectW(&crate::ui::logfont(crate::ui_face(), px)) }
+    crate::ui::ui_font_px(px)
 }
 
 fn text_width(font: HFONT, text: &str) -> i32 {

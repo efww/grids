@@ -2115,12 +2115,12 @@ mod tests {
         check(tx(crate::Key::NativeListHint));
 
         crate::UI.store(2, Ordering::Relaxed);
-        assert_eq!(tx(crate::Key::NativeList), "新しいファイル一覧 (試験)");
+        assert_eq!(tx(crate::Key::NativeList), "新しいファイル一覧 (ベータ)");
         assert_eq!(
             tx(crate::Key::NativeListHint),
             "通常のフォルダーは Maguro が描く高速な一覧です。特殊フォルダーは引き続きエクスプローラーの一覧です。"
         );
-        check("新しいファイル一覧 (試験)");
+        check("新しいファイル一覧 (ベータ)");
         check(tx(crate::Key::NativeListHint));
     }
 

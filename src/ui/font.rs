@@ -15,6 +15,11 @@ pub(crate) fn logfont(face: &str, px: i32) -> LOGFONTW {
     lf
 }
 
+/// UI face at a pixel height, for a window that owns one font (an inline edit box). The caller deletes it.
+pub(crate) fn ui_font_px(px: i32) -> HFONT {
+    unsafe { CreateFontIndirectW(&logfont(ui_face(), px)) }
+}
+
 /// Body face at `dpi` for a test that needs a real dialog font. The caller deletes it.
 #[cfg(test)]
 pub(crate) fn test_body_font(dpi: i32) -> HFONT {
