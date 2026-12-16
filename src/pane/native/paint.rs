@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::layout::{
-    col_index, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, row_selected, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
+    col_index, detail_margin_px, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, row_selected, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
     PxRect, RowLook,
 };
 use crate::{px, LIST_FONT_BODY, LIST_FONT_GROUP, LIST_FONT_META, LIST_SEL_BAR_DIP, LIST_SEL_RADIUS_DIP};
@@ -845,7 +845,10 @@ impl Renderer {
     /// A run of selected rows is one block, so the shared edge has no stroke.
     /// Dark is always the focused fill plus the left accent strip.
     fn row_back(&self, frame: &Frame, look: RowLook, focus_live: bool, join_above: bool, join_below: bool, top: i32) {
-        let row = detail_row_fill(frame.client_w, top, frame.row_h);
+        // Light: 14 DIP of background, then the plate. Dark: the accent strip is x=0.
+        // The icon and the labels are drawn later, at their existing x.
+        let inset = detail_margin_px(self.colors.bar_focus.is_some(), frame.dpi);
+        let row = detail_row_fill(frame.client_w, top, frame.row_h, inset);
         debug_assert_eq!(row.radius, 0);
         let rect = d2rect(row.left as f32, row.top as f32, row.right as f32, row.bottom as f32);
         if rect.bottom <= rect.top || rect.right <= rect.left {

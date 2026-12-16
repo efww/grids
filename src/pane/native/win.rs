@@ -3924,11 +3924,13 @@ fn band_ids(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<u32> {
         let top = st.top;
         let header_h = m.header_h;
         let row_h = m.row_h;
+        let row_left = detail_strip(st);
         let flow = &st.flow;
         select::visual_hits_var(
             top,
             flow.detail_len(),
             width,
+            row_left,
             rect,
             |visual| (flow.detail_screen_y(visual, top, header_h, row_h, gh), flow.detail_px_h(visual, row_h, gh)),
             |visual| match flow.place_details(visual) {
@@ -3941,7 +3943,7 @@ fn band_ids(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<u32> {
         icon_band_hits(&g.rows, st.top, width, g.body_h, rect)
     } else {
         let m = metrics(st.dpi);
-        select::details_hits(st.top, st.rows.len(), m.header_h, m.row_h, width, rect)
+        select::details_hits(st.top, st.rows.len(), m.header_h, m.row_h, width, detail_strip(st), rect)
     };
     views.into_iter().filter_map(|view| st.rows.get(view).copied()).collect()
 }
@@ -6604,34 +6606,45 @@ fn grouped_detail_band(st: &State, body: i32, row_h: i32) -> (usize, usize) {
     st.flow.detail_visible_band(st.top, body, row_h, gh)
 }
 
+/// Details pointer strip, both themes. Painting uses [`layout::detail_margin_px`].
+/// Icon views do not call this.
+fn detail_strip(st: &State) -> i32 {
+    layout::detail_hit_margin_px(st.dpi)
+}
+
 fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
-    if st.grouped() {
-        if st.icon() {
+    if st.icon() {
+        if st.grouped() {
             return match st.flow.icon_hit(x, y, st.scroll_y) {
                 Place::Header(band) => Hit::Group(band),
                 Place::Item(index) => Hit::Row(index),
                 Place::Miss => Hit::None,
             };
         }
-        let m = metrics(st.dpi);
-        if y < m.header_h {
-            return hit_columns(st, x, y, st.flow.detail_len());
-        }
-        return match st.flow.detail_hit(y, m.header_h, m.row_h, st.top) {
-            Place::Header(band) => Hit::Group(band),
-            Place::Item(index) => Hit::Row(index),
-            Place::Miss => Hit::None,
-        };
-    }
-    if st.icon() {
         let g = icon_geom(hwnd, st);
         return match g.rows.hit(x, y, st.top) {
             Some(index) => Hit::Row(index),
             None => Hit::None,
         };
     }
-    let _ = hwnd;
-    hit_columns(st, x, y, st.rows.len())
+    let hit = if st.grouped() {
+        let m = metrics(st.dpi);
+        if y < m.header_h {
+            hit_columns(st, x, y, st.flow.detail_len())
+        } else {
+            match st.flow.detail_hit(y, m.header_h, m.row_h, st.top) {
+                Place::Header(band) => Hit::Group(band),
+                Place::Item(index) => Hit::Row(index),
+                Place::Miss => Hit::None,
+            }
+        }
+    } else {
+        hit_columns(st, x, y, st.rows.len())
+    };
+    // Both themes: the left strip is empty space, so a press there clears and a
+    // drag starts a marquee. The column header and a group band are not the
+    // strip. Dark still paints the selection from x=0.
+    layout::detail_margin_hit(hit, x, detail_strip(st))
 }
 
 fn shown_of(st: &State) -> &[Column] {

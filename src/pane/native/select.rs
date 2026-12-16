@@ -472,14 +472,23 @@ fn range_ids(order: &[u32], anchor: u32, click: u32) -> Option<Vec<u32>> {
 }
 
 /// View indexes whose cells meet `band`. `top` is the first visible view index.
-pub(crate) fn details_hits(top: usize, count: usize, header: i32, row_h: i32, width: i32, band: Rect) -> Vec<usize> {
+///
+/// `row_left` is the details pointer strip, 14 DIP in both themes. Icon views
+/// pass 0. A band that stays left of that edge does not meet the row. One that
+/// crosses it does, including a drag that started in the strip. Dark paints
+/// the selection from x=0; the marquee still uses this edge.
+pub(crate) fn details_hits(top: usize, count: usize, header: i32, row_h: i32, width: i32, row_left: i32, band: Rect) -> Vec<usize> {
     if row_h <= 0 || count == 0 || width <= 0 {
+        return Vec::new();
+    }
+    let left = row_left.max(0).min(width);
+    if left >= width {
         return Vec::new();
     }
     let mut out = Vec::new();
     for index in top..count {
         let y = header + (index - top) as i32 * row_h;
-        let row = Rect { left: 0, top: y, right: width, bottom: y + row_h };
+        let row = Rect { left, top: y, right: width, bottom: y + row_h };
         if band.intersects(row) {
             out.push(index);
         }
@@ -510,8 +519,8 @@ pub(crate) fn icon_hits(top: usize, columns: usize, cell_w: i32, cell_h: i32, co
 }
 
 /// `place` maps a visual row to an item index. `None` is a header or a gap.
-pub(crate) fn visual_hits(top: usize, visual_len: usize, header: i32, row_h: i32, width: i32, band: Rect, mut place: impl FnMut(usize) -> Option<usize>) -> Vec<usize> {
-    let rows = details_hits(top, visual_len, header, row_h, width, band);
+pub(crate) fn visual_hits(top: usize, visual_len: usize, header: i32, row_h: i32, width: i32, row_left: i32, band: Rect, mut place: impl FnMut(usize) -> Option<usize>) -> Vec<usize> {
+    let rows = details_hits(top, visual_len, header, row_h, width, row_left, band);
     let mut out = Vec::new();
     for visual in rows {
         if let Some(item) = place(visual) {
@@ -524,10 +533,15 @@ pub(crate) fn visual_hits(top: usize, visual_len: usize, header: i32, row_h: i32
 }
 
 /// Variable-height visual rows. `span` is that row's client top and height.
-/// A row is hit when `band` overlaps `[y, y + h)` across the same horizontal
-/// span as [`details_hits`]: the full client width. `place` drops headers.
-pub(crate) fn visual_hits_var(top: usize, visual_len: usize, width: i32, band: Rect, mut span: impl FnMut(usize) -> (i32, i32), mut place: impl FnMut(usize) -> Option<usize>) -> Vec<usize> {
+/// A row is hit when `band` overlaps `[y, y + h)` and `[row_left, width)`.
+/// `place` drops headers. Group headers are taller than item rows, so a band
+/// that only covers a header must not take the item underneath it.
+pub(crate) fn visual_hits_var(top: usize, visual_len: usize, width: i32, row_left: i32, band: Rect, mut span: impl FnMut(usize) -> (i32, i32), mut place: impl FnMut(usize) -> Option<usize>) -> Vec<usize> {
     if visual_len == 0 || width <= 0 {
+        return Vec::new();
+    }
+    let left = row_left.max(0).min(width);
+    if left >= width {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -536,7 +550,7 @@ pub(crate) fn visual_hits_var(top: usize, visual_len: usize, width: i32, band: R
         if h <= 0 {
             continue;
         }
-        let row = Rect { left: 0, top: y, right: width, bottom: y.saturating_add(h) };
+        let row = Rect { left, top: y, right: width, bottom: y.saturating_add(h) };
         if band.intersects(row) {
             if let Some(item) = place(visual) {
                 if !out.contains(&item) {
@@ -793,11 +807,11 @@ mod tests {
 
     #[test]
     fn band_hit_tests_account_for_scroll_in_details_icons_and_groups() {
-        let details = details_hits(10, 30, 28, 28, 400, Rect::norm(0, 28, 100, 28 + 28 * 2));
+        let details = details_hits(10, 30, 28, 28, 400, 0, Rect::norm(0, 28, 100, 28 + 28 * 2));
         assert_eq!(details, vec![10, 11]);
         let icons = icon_hits(4, 2, 100, 80, 10, 0, 0, Rect::norm(0, 80, 200, 160));
         assert_eq!(icons, vec![6, 7]);
-        let grouped = visual_hits(0, 6, 0, 10, 200, Rect::norm(0, 10, 50, 50), |visual| match visual {
+        let grouped = visual_hits(0, 6, 0, 10, 200, 0, Rect::norm(0, 10, 50, 50), |visual| match visual {
             0 | 3 => None,
             1 => Some(0),
             2 => Some(1),
@@ -822,8 +836,45 @@ mod tests {
                 _ => Some(1),
             }
         }
-        assert!(visual_hits_var(0, 3, 200, Rect::norm(0, 0, 40, 32), spans, place).is_empty());
-        assert_eq!(visual_hits_var(0, 3, 200, Rect::norm(10, 32, 40, 53), spans, place), vec![0]);
+        assert!(visual_hits_var(0, 3, 200, 0, Rect::norm(0, 0, 40, 32), spans, place).is_empty());
+        assert_eq!(visual_hits_var(0, 3, 200, 0, Rect::norm(10, 32, 40, 53), spans, place), vec![0]);
+    }
+
+    #[test]
+    fn a_band_from_the_left_strip_crosses_grouped_detail_rows() {
+        let margin = super::super::layout::detail_hit_margin_px(96);
+        assert_eq!(margin, 14);
+        assert_eq!(super::super::layout::detail_margin_px(true, 96), 0, "dark paint still starts at x=0");
+        // Column header 28, then a 32 px group header, two 21 px items, another
+        // 32 px header, and one item. A uniform 21 px map would treat y=50 as
+        // the first item; that y is still inside the tall header.
+        fn spans(visual: usize) -> (i32, i32) {
+            match visual {
+                0 => (28, 32),
+                1 => (60, 21),
+                2 => (81, 21),
+                3 => (102, 32),
+                4 => (134, 21),
+                _ => (0, 0),
+            }
+        }
+        fn place(visual: usize) -> Option<usize> {
+            match visual {
+                1 => Some(0),
+                2 => Some(1),
+                4 => Some(2),
+                _ => None,
+            }
+        }
+        assert!(visual_hits_var(0, 5, 400, margin, Rect::norm(0, 49, 40, 59), spans, place).is_empty());
+        assert!(visual_hits_var(0, 5, 400, margin, Rect::norm(1, 60, 13, 80), spans, place).is_empty(), "the strip is not part of the row");
+        assert_eq!(visual_hits_var(0, 5, 400, margin, Rect::norm(2, 60, 40, 80), spans, place), vec![0]);
+        assert_eq!(visual_hits_var(0, 5, 400, margin, Rect::norm(0, 70, 80, 110), spans, place), vec![0, 1]);
+        assert_eq!(visual_hits_var(0, 5, 400, margin, Rect::norm(4, 110, 90, 150), spans, place), vec![2]);
+        assert_eq!(details_hits(0, 3, 28, 21, 400, margin, Rect::norm(0, 28, 10, 80)), Vec::<usize>::new());
+        assert_eq!(details_hits(0, 3, 28, 21, 400, margin, Rect::norm(0, 28, 20, 49)), vec![0]);
+        assert_eq!(details_hits(0, 3, 28, 21, 400, margin, Rect::norm(6, 28, 13, 80)), Vec::<usize>::new(), "a band that stays in the strip misses in both themes");
+        assert_eq!(details_hits(0, 3, 28, 21, 400, 0, Rect::norm(0, 28, 10, 49)), vec![0], "icon views pass 0 and hit from the client edge");
     }
 
     #[test]
