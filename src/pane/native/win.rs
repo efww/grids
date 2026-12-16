@@ -33,7 +33,7 @@ use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::grid::{self, Mode};
 use crate::pane::native::group::{self, Flow, GroupKey, GroupSpec, Place, SlotKey};
 use crate::pane::native::layout::{
-    self, anchor_row, autofit_span, band_clear_rect, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_paint_rows, invalidate_rects, list_colors_accent, metrics, next_sort, page_rows, partial_band_clips, row_invalidate_rect, row_look, row_style,
+    self, anchor_row, autofit_span, band_clear_rect, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_paint_rows, invalidate_rects, list_colors_accent, metrics, next_sort, page_rows, partial_band_clips, row_invalidate_rect, row_look, row_style, selection_is_live,
     rows_touching, scroll_paint, shown_width, update_covers_most, visible_band, wheel_delta_rows, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
 };
 use crate::pane::native::snap;
@@ -2625,13 +2625,15 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_SETFOCUS => {
             clear_tracked_mods(super::props::AltEvent::FocusChange);
-            invalidate_chrome(hwnd);
+            // Paint reads list focus again. Keyboard focus just arrived on this list.
+            repaint_selection_focus(hwnd);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
             clear_tracked_mods(super::props::AltEvent::FocusChange);
             interrupt_rename(hwnd, super::rename_click::Interrupt::FocusLeft);
-            invalidate_chrome(hwnd);
+            // The list lost the keyboard. The next paint uses the idle grey.
+            repaint_selection_focus(hwnd);
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
@@ -3792,7 +3794,56 @@ fn visible_views(hwnd: HWND, st: &State) -> Vec<usize> {
 }
 
 fn diff_tokens(hwnd: HWND, st: &State, before: &select::Selection) -> Vec<Option<usize>> {
-    select::changed_views(&st.rows, before, &st.sel, visible_views(hwnd, st)).into_iter().map(|view| Some(paint_token(st, view))).collect()
+    let changed = select::changed_views(&st.rows, before, &st.sel, visible_views(hwnd, st));
+    let mut out = Vec::new();
+    for view in changed {
+        push_paint_token(&mut out, st, view);
+        // The neighbour's shared edge gains or loses its border when this row flips.
+        let (above, below) = detail_neighbors(st, view);
+        if let Some(above) = above {
+            push_paint_token(&mut out, st, above);
+        }
+        if let Some(below) = below {
+            push_paint_token(&mut out, st, below);
+        }
+    }
+    out
+}
+
+fn push_paint_token(out: &mut Vec<Option<usize>>, st: &State, view: usize) {
+    if view >= st.rows.len() {
+        return;
+    }
+    let token = Some(paint_token(st, view));
+    if !out.contains(&token) {
+        out.push(token);
+    }
+}
+
+/// Item rows that share an edge with `view` in details. Icon cells do not join.
+fn detail_neighbors(st: &State, view: usize) -> (Option<usize>, Option<usize>) {
+    if st.icon() {
+        return (None, None);
+    }
+    if st.grouped() {
+        if st.flow.bands.is_empty() {
+            return (None, None);
+        }
+        let Some(visual) = st.flow.detail_row_of_item(view) else { return (None, None) };
+        let above = if visual > 0 { item_at_visual(st, visual - 1) } else { None };
+        let below = item_at_visual(st, visual + 1);
+        return (above, below);
+    }
+    let above = if view > 0 { Some(view - 1) } else { None };
+    let below = if view + 1 < st.rows.len() { Some(view + 1) } else { None };
+    (above, below)
+}
+
+fn item_at_visual(st: &State, visual: usize) -> Option<usize> {
+    match st.flow.place_details(visual) {
+        Place::Item(index) => Some(index),
+        _ => None,
+    }
 }
 
 fn click_row(hwnd: HWND, st: &mut State, view: usize, mods: Mods) -> Vec<Option<usize>> {
@@ -6653,6 +6704,29 @@ fn mark_paint(st: &mut State, why: &'static str, all: bool) {
     }
 }
 
+/// The top-level window was activated or deactivated. `GetFocus` stays on the
+/// list, so the selection would keep the live blue until something else painted.
+pub(crate) fn on_activate() {
+    let hwnds = crate::app(|app| {
+        app.panes
+            .iter()
+            .flatten()
+            .filter(|pane| pane.list.is_native() && !pane.native_hwnd.0.is_null())
+            .map(|pane| pane.native_hwnd)
+            .collect::<Vec<_>>()
+    });
+    for hwnd in hwnds {
+        repaint_selection_focus(hwnd);
+    }
+}
+
+/// Light selection changes between the live blue and the idle grey when keyboard
+/// focus or frame activation changes. Dark selection keeps the focused fill.
+/// The paint reads [`list_focus_live`].
+fn repaint_selection_focus(hwnd: HWND) {
+    invalidate_chrome(hwnd);
+}
+
 /// Redraw every native list so a mark add, remove, or the star setting shows at once.
 pub(crate) fn repaint_marks() {
     let hwnds = crate::app(|app| {
@@ -7292,7 +7366,7 @@ fn a11y_live(hwnd: HWND, st: &mut State) -> super::a11y::Live {
         rows: st.rows.clone(),
         sel: st.sel.clone(),
         focus,
-        window_focused: unsafe { GetFocus() } == hwnd,
+        window_focused: list_focus_live(hwnd),
         icon_columns: geom.as_ref().map(|g| g.grid.columns.max(1)).unwrap_or(1),
         grid_x: geom.as_ref().map(|g| g.grid.origin_x).unwrap_or(0),
         grid_y: geom.as_ref().map(|g| g.grid.origin_y).unwrap_or(0),
@@ -7572,9 +7646,53 @@ fn visible_rows_in_region(region: HRGN, top: usize, count: usize, m: &layout::Me
     rows
 }
 
+/// Live blue selection.
+///
+/// The main test is keyboard focus on this list control (`GetFocus() == hwnd`).
+/// The list's top-level window must also be active. Deactivation leaves
+/// `GetFocus` on the list, and that selection is the idle grey. Activation is
+/// not "the system foreground window equals `GA_ROOT`": an embedded list whose
+/// frame is owned by the active host stays blue while it has the keyboard.
+fn list_focus_live(hwnd: HWND) -> bool {
+    let keyboard = unsafe { GetFocus() } == hwnd;
+    selection_is_live(keyboard, top_level_active(hwnd))
+}
+
+/// The frame that owns this list is the active window, is the foreground
+/// window, or is embedded in that window (the host owns this frame).
+fn top_level_active(hwnd: HWND) -> bool {
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root.0.is_null() {
+            return false;
+        }
+        let active = GetActiveWindow();
+        let foreground = GetForegroundWindow();
+        if active == root || foreground == root {
+            return true;
+        }
+        let owner = GetAncestor(root, GA_ROOTOWNER);
+        !owner.0.is_null() && owner != root && (owner == active || owner == foreground)
+    }
+}
+
+/// Details selection shares an edge with the row above or below. Icon cells do not.
+fn detail_joins(st: &State, index: usize, visual: usize, selected: bool) -> (bool, bool) {
+    if !selected || st.icon() {
+        return (false, false);
+    }
+    if st.grouped() {
+        let above = visual > 0 && matches!(st.flow.place_details(visual - 1), Place::Item(i) if row_selected(st, i));
+        let below = matches!(st.flow.place_details(visual + 1), Place::Item(i) if row_selected(st, i));
+        return (above, below);
+    }
+    let _ = visual;
+    (index > 0 && row_selected(st, index - 1), row_selected(st, index + 1))
+}
+
 fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &[usize]) -> Frame {
     let m = metrics(st.dpi);
-    let focused = unsafe { GetFocus() } == hwnd;
+    let focused = list_focus_live(hwnd);
     let mut rows = Vec::with_capacity(rows_to_draw.len());
     let mut group_headers = Vec::new();
     let marked_names = super::stars::ok_names(&st.path);
@@ -7653,8 +7771,8 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 _ => (0, 0),
             };
             let selected = st.rows.get(list_index).is_some_and(|id| st.sel.contains(*id));
-            let is_focus = st.focus == list_index && !st.rows.is_empty();
             let look = row_look(selected, focused, st.hover == Some(list_index) || st.drop_hot == Some(list_index));
+            let (join_above, join_below) = detail_joins(st, list_index, slot, selected);
             let cut = super::clip::row_is_cut(&cuts, &name_text);
             // The paint brushes use this same look. The call keeps the colour table live.
             let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
@@ -7676,8 +7794,9 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 thumb_h,
                 look,
                 cut,
-                focused: is_focus,
                 focus_live: focused,
+                join_above,
+                join_below,
                 slot,
                 placed,
                 origin_x,

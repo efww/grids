@@ -31,10 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::layout::{
-    col_index, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
+    col_index, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, row_selected, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
     PxRect, RowLook,
 };
-use crate::{px, LIST_FONT_BODY, LIST_FONT_GROUP, LIST_FONT_META, LIST_SEL_BAR_DIP};
+use crate::{px, LIST_FONT_BODY, LIST_FONT_GROUP, LIST_FONT_META, LIST_SEL_BAR_DIP, LIST_SEL_RADIUS_DIP};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
 
@@ -57,10 +57,14 @@ pub(crate) struct RowPaint {
     pub look: RowLook,
     /// Clipboard cut. The icon is drawn at half strength. The name stays the ordinary colour.
     pub cut: bool,
-    /// Keyboard focus. A 1px outline, including when the row is not selected.
-    pub focused: bool,
-    /// The list window has focus, so the outline uses the accent.
+    /// The list control has keyboard focus and its top-level window is active.
+    /// Light live selection uses the blue fill and border; otherwise the grey
+    /// fill with no border. Dark selection keeps the focused fill and accent strip.
     pub focus_live: bool,
+    /// Selected details row continues into the row above, so that edge has no border.
+    pub join_above: bool,
+    /// Selected details row continues into the row below.
+    pub join_below: bool,
     /// Index in the filtered view, not the position inside `Frame::rows`.
     /// In a grouped details list this is the visual row, header included.
     pub slot: usize,
@@ -170,6 +174,8 @@ pub(crate) struct Renderer {
     sel_idle_hover: ID2D1SolidColorBrush,
     bar_focus: ID2D1SolidColorBrush,
     bar_idle: ID2D1SolidColorBrush,
+    sel_border: ID2D1SolidColorBrush,
+    sel_idle_border: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     header_text: ID2D1SolidColorBrush,
     group_text: ID2D1SolidColorBrush,
@@ -519,6 +525,8 @@ impl Renderer {
         let sel_idle_hover = solid(&target, colors.sel_idle_hover)?;
         let bar_focus = solid(&target, colors.bar_focus.unwrap_or(colors.accent))?;
         let bar_idle = solid(&target, colors.bar_idle.unwrap_or(colors.accent))?;
+        let sel_border = solid(&target, colors.sel_border.unwrap_or(colors.accent))?;
+        let sel_idle_border = solid(&target, colors.sel_idle_border.unwrap_or(colors.accent))?;
         let accent = solid(&target, colors.accent)?;
         let header_text = solid(&target, colors.header_text)?;
         let group_text = solid(&target, colors.group_text)?;
@@ -559,6 +567,8 @@ impl Renderer {
             sel_idle_hover,
             bar_focus,
             bar_idle,
+            sel_border,
+            sel_idle_border,
             accent,
             header_text,
             group_text,
@@ -720,6 +730,8 @@ impl Renderer {
         self.sel_idle_hover = solid(&self.target, colors.sel_idle_hover)?;
         self.bar_focus = solid(&self.target, colors.bar_focus.unwrap_or(colors.accent))?;
         self.bar_idle = solid(&self.target, colors.bar_idle.unwrap_or(colors.accent))?;
+        self.sel_border = solid(&self.target, colors.sel_border.unwrap_or(colors.accent))?;
+        self.sel_idle_border = solid(&self.target, colors.sel_idle_border.unwrap_or(colors.accent))?;
         self.accent = solid(&self.target, colors.accent)?;
         self.header_text = solid(&self.target, colors.header_text)?;
         self.group_text = solid(&self.target, colors.group_text)?;
@@ -828,27 +840,22 @@ impl Renderer {
         }
     }
 
-    /// Details selection, hover, and the idle selection. Explorer's items view
-    /// paints a sharp full-pitch rectangle and no separate focus outline, so
-    /// this fill does too. Icon cells keep their rounded fill.
-    fn row_back(&self, frame: &Frame, look: RowLook, _focused: bool, _focus_live: bool, top: i32, _bottom: i32) {
+    /// Details selection and hover. Light: keyboard focus plus an active frame
+    /// is the blue fill and 1 px border; otherwise the grey fill with no border.
+    /// A run of selected rows is one block, so the shared edge has no stroke.
+    /// Dark is always the focused fill plus the left accent strip.
+    fn row_back(&self, frame: &Frame, look: RowLook, focus_live: bool, join_above: bool, join_below: bool, top: i32) {
         let row = detail_row_fill(frame.client_w, top, frame.row_h);
         debug_assert_eq!(row.radius, 0);
         let rect = d2rect(row.left as f32, row.top as f32, row.right as f32, row.bottom as f32);
         if rect.bottom <= rect.top || rect.right <= rect.left {
             return;
         }
-        if let Some(brush) = self.look_brush(look) {
-            // A soft edge blends into the next row. The retained target then
-            // presents that pale line after the pointer has moved on.
-            unsafe {
-                let previous = self.target.GetAntialiasMode();
-                self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-                fill(&self.target, &rect, brush);
-                self.target.SetAntialiasMode(previous);
-            }
+        if !row_selected(look) {
+            self.fill_sharp(rect, look);
+            return;
         }
-        self.paint_bar(look, rect.left, rect.top, rect.right, rect.bottom, frame.dpi);
+        self.selection_plate(rect, look, focus_live, join_above, join_below, true, frame.dpi);
     }
 
     fn name_brush(&self, row: &RowPaint) -> ID2D1SolidColorBrush {
@@ -874,7 +881,7 @@ impl Renderer {
         }
     }
 
-    /// 3 DIP bar on the left of a dark selection. Light rows have none.
+    /// 3 DIP accent strip on the left of a dark selection. Light rows have none.
     fn paint_bar(&self, look: RowLook, left: f32, top: f32, right: f32, bottom: f32, dpi: i32) {
         let Some(brush) = self.bar_brush(look) else { return };
         let width = px(dpi, LIST_SEL_BAR_DIP).max(1) as f32;
@@ -884,23 +891,98 @@ impl Renderer {
         }
     }
 
-    /// 1px outline, inset so the stroke stays inside the rounded fill.
-    fn focus_outline(&self, rr: &D2D1_ROUNDED_RECT, live: bool) {
-        let brush = if live { &self.accent } else { &self.line };
-        let inset = D2D1_ROUNDED_RECT {
-            rect: d2rect(rr.rect.left + 0.5, rr.rect.top + 0.5, rr.rect.right - 0.5, rr.rect.bottom - 0.5),
-            radiusX: (rr.radiusX - 0.5).max(0.0),
-            radiusY: (rr.radiusY - 0.5).max(0.0),
-        };
-        if inset.rect.right <= inset.rect.left || inset.rect.bottom <= inset.rect.top {
-            return;
+    fn border_brush(&self, focus_live: bool) -> Option<&ID2D1SolidColorBrush> {
+        if focus_live {
+            self.colors.sel_border.is_some().then_some(&self.sel_border)
+        } else {
+            self.colors.sel_idle_border.is_some().then_some(&self.sel_idle_border)
         }
+    }
+
+    /// Hover and other non-selected fills. No border, and not the accent.
+    fn fill_sharp(&self, rect: D2D_RECT_F, look: RowLook) {
+        let Some(brush) = self.look_brush(look) else { return };
+        // A soft edge blends into the next row. The retained target then
+        // presents that pale line after the pointer has moved on.
         unsafe {
             let previous = self.target.GetAntialiasMode();
             self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            let _ = self.target.DrawRoundedRectangle(&inset, brush, 1.0, None);
+            fill(&self.target, &rect, brush);
             self.target.SetAntialiasMode(previous);
         }
+    }
+
+    /// Selected fill, the light 1 px border when this state has one, and the dark accent strip.
+    ///
+    /// Light corners are about 2 px. A details run extends the rounded rect
+    /// past a joined edge and clips back to the row, so the shared edge is
+    /// flush and only the outer corners stay rounded.
+    fn selection_plate(&self, rect: D2D_RECT_F, look: RowLook, focus_live: bool, join_above: bool, join_below: bool, draw_bar: bool, dpi: i32) {
+        let Some(brush) = self.look_brush(look) else { return };
+        if rect.bottom <= rect.top || rect.right <= rect.left {
+            return;
+        }
+        let radius = self.selection_radius(dpi, &rect);
+        unsafe {
+            let previous = self.target.GetAntialiasMode();
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            if radius < 1.0 {
+                fill(&self.target, &rect, brush);
+                if let Some(border) = self.border_brush(focus_live) {
+                    self.stroke_box(&rect, border);
+                }
+            } else {
+                // One pixel past the curve, so the clip holds only the straight run.
+                let grow = radius + 1.0;
+                let draw = d2rect(
+                    rect.left,
+                    if join_above { rect.top - grow } else { rect.top },
+                    rect.right,
+                    if join_below { rect.bottom + grow } else { rect.bottom },
+                );
+                let rr = D2D1_ROUNDED_RECT { rect: draw, radiusX: radius, radiusY: radius };
+                self.target.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
+                self.target.FillRoundedRectangle(&rr, brush);
+                if let Some(border) = self.border_brush(focus_live) {
+                    let inset = D2D1_ROUNDED_RECT {
+                        rect: d2rect(draw.left + 0.5, draw.top + 0.5, draw.right - 0.5, draw.bottom - 0.5),
+                        radiusX: (radius - 0.5).max(0.0),
+                        radiusY: (radius - 0.5).max(0.0),
+                    };
+                    if inset.rect.right > inset.rect.left && inset.rect.bottom > inset.rect.top {
+                        let _ = self.target.DrawRoundedRectangle(&inset, border, 1.0, None);
+                    }
+                }
+                self.target.PopAxisAlignedClip();
+            }
+            self.target.SetAntialiasMode(previous);
+        }
+        if draw_bar {
+            self.paint_bar(look, rect.left, rect.top, rect.right, rect.bottom, dpi);
+        }
+    }
+
+    /// Light selection radius. Dark has no border, so its fill stays square.
+    fn selection_radius(&self, dpi: i32, rect: &D2D_RECT_F) -> f32 {
+        if self.colors.sel_border.is_none() && self.colors.sel_idle_border.is_none() {
+            return 0.0;
+        }
+        let want = px(dpi, LIST_SEL_RADIUS_DIP).max(1) as f32;
+        let h = rect.bottom - rect.top;
+        let w = rect.right - rect.left;
+        want.min(h / 2.0).min(w / 2.0).max(0.0)
+    }
+
+    /// 1 px box, used when the selection is too small to round.
+    fn stroke_box(&self, rect: &D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        let (l, t, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
+        if r - l < 1.0 || b - t < 1.0 {
+            return;
+        }
+        fill(&self.target, &d2rect(l, t, r, (t + 1.0).min(b)), brush);
+        fill(&self.target, &d2rect(l, (b - 1.0).max(t), r, b), brush);
+        fill(&self.target, &d2rect(l, t, (l + 1.0).min(r), b), brush);
+        fill(&self.target, &d2rect((r - 1.0).max(l), t, r, b), brush);
     }
 
     fn draw_band(&self, frame: &Frame, band: PxRect) {
@@ -979,8 +1061,7 @@ impl Renderer {
         }
         for row in &frame.rows {
             let top = row.detail_y.unwrap_or(frame.header_h + (row.slot as i32 - frame.view_top as i32) * frame.row_h);
-            let bottom = top + frame.row_h;
-            self.row_back(frame, row.look, row.focused, row.focus_live, top, bottom);
+            self.row_back(frame, row.look, row.focus_live, row.join_above, row.join_below, top);
             self.cell(frame, top, Column::Name, row);
             self.cell_str(frame, top, Column::DateModified, &row.date, row);
             self.cell_str(frame, top, Column::Type, &row.kind, row);
@@ -1172,7 +1253,7 @@ impl Renderer {
                 continue;
             }
             let back_h = if frame.shell_icon >= 48 { super::grid::cell_box_h(h) } else { h };
-            self.cell_back(frame, row.look, row.focused, row.focus_live, x, y, back_h);
+            self.cell_back(frame, row.look, row.focus_live, x, y, back_h);
             let lines = if row.lines > 0 { row.lines } else { frame.label_lines };
             if lines <= 1 && frame.label_lines <= 1 {
                 self.tile_cell(frame, row, x, y, h);
@@ -1182,31 +1263,20 @@ impl Renderer {
         }
     }
 
-    fn cell_back(&self, frame: &Frame, look: RowLook, focused: bool, focus_live: bool, x: i32, y: i32, h: i32) {
-        // Explorer's icon selection is a square content box, left-aligned in the
-        // pitch, not a rounded fill of the whole cell.
+    fn cell_back(&self, frame: &Frame, look: RowLook, focus_live: bool, x: i32, y: i32, h: i32) {
+        // Explorer's icon selection is the content box, left-aligned in the pitch.
+        // Light live: fill plus a 1 px border, corners ~2 px. Light idle: grey
+        // fill, no border. Dark: fill plus a 3 px accent strip, focused or not.
         let w = frame.content_w.max(1).min(frame.cell_w);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: d2rect(x as f32, y as f32, (x + w) as f32, (y + h) as f32),
-            radiusX: 0.0,
-            radiusY: 0.0,
-        };
-        if rr.rect.bottom <= rr.rect.top || rr.rect.right <= rr.rect.left {
+        let rect = d2rect(x as f32, y as f32, (x + w) as f32, (y + h) as f32);
+        if rect.bottom <= rect.top || rect.right <= rect.left {
             return;
         }
-        if let Some(fill) = self.look_brush(look) {
-            unsafe {
-                let previous = self.target.GetAntialiasMode();
-                self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-                self.target.FillRoundedRectangle(&rr, fill);
-                self.target.SetAntialiasMode(previous);
-            }
+        if !row_selected(look) {
+            self.fill_sharp(rect, look);
+            return;
         }
-        let bar_r = (x + frame.content_w.max(1).min(frame.cell_w)) as f32;
-        self.paint_bar(look, x as f32, y as f32, bar_r, (y + h) as f32, frame.dpi);
-        if focused && focus_live {
-            self.focus_outline(&rr, true);
-        }
+        self.selection_plate(rect, look, focus_live, false, false, true, frame.dpi);
     }
 
     fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32) {

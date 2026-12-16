@@ -605,6 +605,8 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_ACTIVATE => {
                 crate::pane::dark_sel::on_front();
+                // GetFocus stays on the list after deactivation. Repaint so idle grey shows.
+                crate::pane::native::on_activate();
                 // Back in front: refresh Explorer pins and favourite files if either group is open.
                 // Debounced in request_pins. One read fills both lists.
                 let (state, min) = ((wp.0 & 0xffff) as u32, (wp.0 >> 16) & 0xffff != 0);

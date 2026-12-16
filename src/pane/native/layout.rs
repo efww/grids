@@ -8,7 +8,7 @@ use super::model::{Column, Direction, SortSpec};
 use crate::{
     px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_COLUMN_DARK, LIST_COLUMN_LIGHT, LIST_FONT_BODY, LIST_HEADER_HOVER_DARK,
     LIST_HEADER_HOVER_LIGHT, LIST_HOVER_DARK, LIST_HOVER_LIGHT, LIST_ICON_GAP_DIP, LIST_INFLATE_DIP, LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP,
-    LIST_RADIUS_DIP, LIST_SEL_FOCUS_LIGHT, LIST_SEL_HOT_LIGHT, LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT,
+    LIST_RADIUS_DIP, LIST_SEL_BORDER_LIGHT, LIST_SEL_FOCUS_LIGHT, LIST_SEL_HOT_LIGHT, LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT,
 };
 
 /// Colours for one theme. Fills match the embedded Explorer list on this PC.
@@ -28,8 +28,14 @@ pub(crate) struct ListColors {
     pub sel_idle: u32,
     pub sel_focus_hover: u32,
     pub sel_idle_hover: u32,
-    /// `None` in the light theme. The dark list paints a 3 DIP bar.
+    /// 1 px border on a focused light selection. None in the dark theme.
+    pub sel_border: Option<u32>,
+    /// Idle light selection has no border. None in the dark theme.
+    pub sel_idle_border: Option<u32>,
+    /// `None` in the light theme. Dark icon cells and details paint a 3 DIP
+    /// bar. Dark selection does not drop it when focus or activation changes.
     pub bar_focus: Option<u32>,
+    /// Same strip as [`Self::bar_focus`] in the dark theme. Light has none.
     pub bar_idle: Option<u32>,
     pub accent: u32,
     /// Column-header label. Not the row text colour.
@@ -50,10 +56,9 @@ pub(crate) fn list_colors(dark: bool) -> ListColors {
 
 pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
     if dark {
+        // Dark selection does not follow focus or activation. Idle uses the
+        // focused fill and the accent strip.
         let focus = crate::dark_list_sel(true, false, accent);
-        let focus_hot = crate::dark_list_sel(true, true, accent);
-        let idle = crate::dark_list_sel(false, false, accent);
-        let idle_hot = crate::dark_list_sel(false, true, accent);
         ListColors {
             bg: LIST_BG_DARK,
             header: LIST_BG_DARK,
@@ -66,12 +71,16 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             line_strong: LIST_LINE_STRONG_DARK,
             hover: LIST_HOVER_DARK,
             header_hover: LIST_HEADER_HOVER_DARK,
+            // Pointer hover keeps the selected fill. The accent bar stays on
+            // icon cells and details whether or not the list is live.
             sel_focus: focus.fill,
-            sel_idle: idle.fill,
-            sel_focus_hover: focus_hot.fill,
-            sel_idle_hover: idle_hot.fill,
+            sel_idle: focus.fill,
+            sel_focus_hover: focus.fill,
+            sel_idle_hover: focus.fill,
+            sel_border: None,
+            sel_idle_border: None,
             bar_focus: Some(focus.bar),
-            bar_idle: Some(idle.bar),
+            bar_idle: Some(focus.bar),
             accent,
             header_text: 0xDEDEDE,
             group_text: 0xFFFFFF,
@@ -96,6 +105,8 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             sel_idle: LIST_SEL_IDLE_LIGHT,
             sel_focus_hover: LIST_SEL_HOT_LIGHT,
             sel_idle_hover: LIST_SEL_IDLE_LIGHT,
+            sel_border: Some(LIST_SEL_BORDER_LIGHT),
+            sel_idle_border: None,
             bar_focus: None,
             bar_idle: None,
             accent,
@@ -108,7 +119,9 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
     }
 }
 
-/// How one row is painted. Selection is a fill. There is no separate focus outline.
+/// How one row is painted. Selection is a fill. A live light selection also has
+/// a 1 px border; the idle light fill has none. Dark selection adds the accent
+/// bar in every selected state. There is no separate caret outline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowLook {
     Normal,
@@ -119,8 +132,11 @@ pub(crate) enum RowLook {
     SelectedIdleHover,
 }
 
-pub(crate) fn row_look(selected: bool, window_focused: bool, hover: bool) -> RowLook {
-    match (selected, window_focused, hover) {
+/// `live` is keyboard focus on this list and an active top-level window.
+/// Light uses that: live is the blue fill, otherwise grey. Dark paints the
+/// focused fill and accent strip either way.
+pub(crate) fn row_look(selected: bool, live: bool, hover: bool) -> RowLook {
+    match (selected, live, hover) {
         (true, true, true) => RowLook::SelectedFocusHover,
         (true, true, false) => RowLook::SelectedFocus,
         (true, false, true) => RowLook::SelectedIdleHover,
@@ -128,6 +144,14 @@ pub(crate) fn row_look(selected: bool, window_focused: bool, hover: bool) -> Row
         (false, _, true) => RowLook::Hover,
         (false, _, false) => RowLook::Normal,
     }
+}
+
+/// Live blue selection in the light theme. The list control's keyboard focus
+/// is the main test. The top-level window must also be active: deactivation
+/// leaves keyboard focus on the list, and that light selection is the idle grey.
+/// Dark selection ignores this and keeps the focused look.
+pub(crate) fn selection_is_live(list_keyboard_focus: bool, top_level_active: bool) -> bool {
+    list_keyboard_focus && top_level_active
 }
 
 /// True for the four selected looks, focused or idle, hovered or not.
@@ -306,8 +330,9 @@ pub(crate) fn empty_text_band(dpi: i32, header_h: i32) -> (i32, i32) {
     (header_h.saturating_add(gap), band)
 }
 
-/// Sharp details-row fill. Full width of the items area, the whole pitch, no
-/// corner radius, so adjacent selected rows share an edge.
+/// Sharp details-row box. Full width of the items area, the whole pitch, no
+/// corner radius, so adjacent selected rows share an edge. The painter rounds
+/// the light selection's outer corners on top of this box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RowFill {
     pub left: i32,
@@ -1364,20 +1389,30 @@ mod tests {
             assert_eq!(idle_hot, list_colors(dark).sel_idle_hover);
             assert_eq!(bar, list_colors(dark).bar_idle);
         }
-        assert_eq!(row_style(false, RowLook::SelectedFocus).0, 0xCDE8FF);
+        assert_eq!(row_style(false, RowLook::SelectedFocus).0, 0xCCE8FF);
         assert_eq!(row_style(false, RowLook::SelectedFocus).1, None);
         assert_eq!(row_style(false, RowLook::SelectedFocusHover).0, 0xCCE8FF);
-        assert_eq!(row_style(false, RowLook::SelectedIdle).0, 0xCCE8FF);
-        assert_eq!(row_style(false, RowLook::SelectedIdleHover).0, 0xCCE8FF);
+        assert_eq!(row_style(false, RowLook::SelectedIdle).0, 0xD9D9D9);
+        assert_eq!(row_style(false, RowLook::SelectedIdle).1, None);
+        assert_eq!(row_style(false, RowLook::SelectedIdleHover).0, 0xD9D9D9);
         assert_eq!(row_style(false, RowLook::Hover).0, 0xE5F3FF);
         assert_eq!(row_style(false, RowLook::Hover).1, None);
+        assert_eq!(list_colors(false).sel_border, Some(0x99D1FF));
+        assert_eq!(list_colors(false).sel_idle_border, None);
+        assert_eq!(list_colors(false).sel_focus_hover, list_colors(false).sel_focus);
+        assert_eq!(list_colors(false).sel_idle_hover, list_colors(false).sel_idle);
         assert_eq!(row_style(true, RowLook::SelectedFocus).0, 0x165772);
         assert_eq!(row_style(true, RowLook::SelectedFocus).1, Some(0x0A9BD6));
-        assert_eq!(row_style(true, RowLook::SelectedFocusHover).0, 0x146484);
+        assert_eq!(row_style(true, RowLook::SelectedFocusHover).0, 0x165772);
         assert_eq!(row_style(true, RowLook::SelectedFocusHover).1, Some(0x0A9BD6));
-        assert_eq!(row_style(true, RowLook::SelectedIdle).0, 0x45484E);
-        assert_eq!(row_style(true, RowLook::SelectedIdle).1, Some(0x9AA0A8));
-        assert_eq!(row_style(true, RowLook::SelectedIdleHover).0, 0x4C4F56);
+        assert_eq!(row_style(true, RowLook::SelectedIdle).0, 0x165772);
+        assert_eq!(row_style(true, RowLook::SelectedIdle).1, Some(0x0A9BD6));
+        assert_eq!(row_style(true, RowLook::SelectedIdleHover).0, 0x165772);
+        assert_eq!(row_style(true, RowLook::SelectedIdleHover).1, Some(0x0A9BD6));
+        assert_eq!(list_colors(true).sel_border, None);
+        assert_eq!(list_colors(true).sel_idle_border, None);
+        assert_eq!(list_colors(true).sel_focus_hover, list_colors(true).sel_focus);
+        assert_eq!(list_colors(true).sel_idle_hover, list_colors(true).sel_idle);
         assert_eq!(row_style(true, RowLook::Hover).0, 0x202020);
         assert_eq!(row_style(true, RowLook::Hover).1, None);
         assert_eq!(empty_text_band(96, 28), (34, 33));
@@ -1388,6 +1423,10 @@ mod tests {
         assert_eq!(row_look(true, false, true), RowLook::SelectedIdleHover);
         assert_eq!(row_look(false, true, true), RowLook::Hover);
         assert_eq!(row_look(false, false, false), RowLook::Normal);
+        assert!(selection_is_live(true, true));
+        assert!(!selection_is_live(true, false));
+        assert!(!selection_is_live(false, true));
+        assert!(!selection_is_live(false, false));
     }
 
     #[test]
