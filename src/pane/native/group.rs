@@ -25,9 +25,9 @@ pub(crate) const MEDIUM_MAX: u64 = 1024 * 1024;
 pub(crate) const LARGE_MAX: u64 = 16 * 1024 * 1024;
 pub(crate) const HUGE_MAX: u64 = 128 * 1024 * 1024;
 
-/// Group header at 96 DPI. The same height as a details row, so a details scroll
-/// still moves by whole rows.
-pub(crate) const HEADER_DIP: i32 = 28;
+/// Group header height at 96 DPI in the icon views. Explorer uses 32. A details list gives
+/// a header one row, so a details scroll still moves by whole rows.
+pub(crate) const HEADER_DIP: i32 = 32;
 
 const KO_JAMO: [char; 19] = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
 const JA_ROW: [char; 10] = ['あ', 'か', 'さ', 'た', 'な', 'は', 'ま', 'や', 'ら', 'わ'];
@@ -1364,7 +1364,7 @@ mod tests {
         if collapsed_text {
             collapsed.insert(collapse_token(GroupKey::Date, "date:yesterday"));
         }
-        layout(spec(GroupKey::Date, GroupDir::Asc), bands, &collapsed, 4, 100, 40, 28)
+        layout(spec(GroupKey::Date, GroupDir::Asc), bands, &collapsed, 4, 100, 40, 32)
     }
 
     #[test]
@@ -1383,16 +1383,16 @@ mod tests {
         // Scrolled so visual row 4 is the first row under the column header.
         assert_eq!(flow.detail_hit(28 + 1, 28, 40, 4), Place::Header(1));
 
-        // 4 columns, 3 items -> one cell row under a 28 px header. Second group: header + one row.
-        assert_eq!(flow.content_h(), 28 + 40 + 28 + 40);
+        // 4 columns, 3 items -> one cell row under a 32 px header. Second group: header + one row.
+        assert_eq!(flow.content_h(), 32 + 40 + 32 + 40);
         assert_eq!(flow.icon_hit(10, 4, 0), Place::Header(0));
-        assert_eq!(flow.icon_hit(10, 28 + 4, 0), Place::Item(0));
-        assert_eq!(flow.icon_hit(210, 28 + 4, 0), Place::Item(2));
-        assert_eq!(flow.icon_hit(10, 28 + 40 + 4, 0), Place::Header(1));
-        assert_eq!(flow.item_origin(4), Some((100, 28 + 40 + 28)));
-        let visible = flow.items_in_y(0, 28 + 40);
+        assert_eq!(flow.icon_hit(10, 32 + 4, 0), Place::Item(0));
+        assert_eq!(flow.icon_hit(210, 32 + 4, 0), Place::Item(2));
+        assert_eq!(flow.icon_hit(10, 32 + 40 + 4, 0), Place::Header(1));
+        assert_eq!(flow.item_origin(4), Some((100, 32 + 40 + 32)));
+        let visible = flow.items_in_y(0, 32 + 40);
         assert_eq!(visible, vec![0, 1, 2]);
-        let (on_screen, prefetch) = flow.prefetch_items(0, 28 + 40);
+        let (on_screen, prefetch) = flow.prefetch_items(0, 32 + 40);
         assert_eq!(on_screen, vec![0, 1, 2]);
         assert!(prefetch.len() >= on_screen.len());
 
@@ -1414,8 +1414,8 @@ mod tests {
         let keys = [SlotKey::Type(7), SlotKey::Type(3), SlotKey::Type(7)];
         let label = |token: u32| if token == 7 { "Zip".into() } else { "Text".into() };
         let (_, bands) = partition(&order, spec(GroupKey::Type, GroupDir::Asc), |index| keys[index as usize], label);
-        let details = layout(spec(GroupKey::Type, GroupDir::Asc), bands.clone(), &collapsed, 1, 28, 28, 28);
-        let icons = layout(spec(GroupKey::Type, GroupDir::Asc), bands, &collapsed, 4, 144, 160, 28);
+        let details = layout(spec(GroupKey::Type, GroupDir::Asc), bands.clone(), &collapsed, 1, 28, 28, 32);
+        let icons = layout(spec(GroupKey::Type, GroupDir::Asc), bands, &collapsed, 4, 144, 160, 32);
         assert!(details.bands.iter().any(|band| band.id == "type:7" && band.collapsed));
         assert!(icons.bands.iter().any(|band| band.id == "type:7" && band.collapsed));
         assert!(details.bands.iter().any(|band| band.id == "type:3" && !band.collapsed));
@@ -1423,7 +1423,7 @@ mod tests {
         // Re-sort puts the text file first. The zip band stays collapsed.
         let keys = [SlotKey::Type(3), SlotKey::Type(7), SlotKey::Type(7)];
         let (_, bands) = partition(&[0, 1, 2], spec(GroupKey::Type, GroupDir::Desc), |index| keys[index as usize], label);
-        let again = layout(spec(GroupKey::Type, GroupDir::Desc), bands, &collapsed, 8, 96, 104, 28);
+        let again = layout(spec(GroupKey::Type, GroupDir::Desc), bands, &collapsed, 8, 96, 104, 32);
         let zip = again.bands.iter().find(|band| band.id == "type:7").unwrap();
         assert!(zip.collapsed);
         assert_eq!(zip.item_len, 2);
@@ -1433,14 +1433,14 @@ mod tests {
     #[test]
     fn grouped_icons_use_the_same_left_margin_as_the_flat_grid() {
         let bands = vec![Band { id: "type:1".into(), name: "Text".into(), count: 3, item_start: 0, item_len: 3, collapsed: false, rank: 0 }];
-        let mut flow = layout(spec(GroupKey::Type, GroupDir::Asc), bands, &HashSet::new(), 4, 86, 114, 28);
-        assert_eq!(flow.item_origin(0), Some((0, 28)));
-        assert_eq!(flow.icon_hit(10, 28 + 10, 0), Place::Item(0));
+        let mut flow = layout(spec(GroupKey::Type, GroupDir::Asc), bands, &HashSet::new(), 4, 86, 114, 32);
+        assert_eq!(flow.item_origin(0), Some((0, 32)));
+        assert_eq!(flow.icon_hit(10, 32 + 10, 0), Place::Item(0));
         flow.origin_x = 14;
-        assert_eq!(flow.item_origin(1), Some((14 + 86, 28)));
-        assert_eq!(flow.icon_hit(13, 28 + 10, 0), Place::Miss);
-        assert_eq!(flow.icon_hit(14, 28 + 10, 0), Place::Item(0));
-        assert_eq!(flow.icon_hit(14 + 86, 28 + 10, 0), Place::Item(1));
+        assert_eq!(flow.item_origin(1), Some((14 + 86, 32)));
+        assert_eq!(flow.icon_hit(13, 32 + 10, 0), Place::Miss);
+        assert_eq!(flow.icon_hit(14, 32 + 10, 0), Place::Item(0));
+        assert_eq!(flow.icon_hit(14 + 86, 32 + 10, 0), Place::Item(1));
         // The header still spans the full width, including the margin.
         assert_eq!(flow.icon_hit(2, 4, 0), Place::Header(0));
     }
@@ -1449,7 +1449,7 @@ mod tests {
     fn an_icon_scroll_inside_a_group_can_blit() {
         let mut bands = Vec::new();
         bands.push(Band { id: "type:1".into(), name: "Text".into(), count: 40, item_start: 0, item_len: 40, collapsed: false, rank: 0 });
-        let flow = layout(spec(GroupKey::Type, GroupDir::Asc), bands, &HashSet::new(), 4, 144, 160, 28);
+        let flow = layout(spec(GroupKey::Type, GroupDir::Asc), bands, &HashSet::new(), 4, 144, 160, 32);
         let body = 800;
         let shift = icon_shift(&flow, 0, 160 * 3, body, 900, 2).expect("three cell rows stay aligned");
         assert_eq!(shift.dy, 480);
@@ -1472,22 +1472,22 @@ mod tests {
     #[test]
     fn grouped_icon_rows_use_the_short_pitch_until_a_name_wraps() {
         let bands = vec![Band { id: "a".into(), name: "A".into(), count: 6, item_start: 0, item_len: 6, collapsed: false, rank: 0 }];
-        let mut flow = layout(spec(GroupKey::Name, GroupDir::Asc), bands, &HashSet::new(), 3, 86, 114, 28);
+        let mut flow = layout(spec(GroupKey::Name, GroupDir::Asc), bands, &HashSet::new(), 3, 86, 114, 32);
         // Row 0 fits. Item 3 wraps, so row 1 is the tall step.
         assign_icon_rows(&mut flow, 69, 114, &[1, 1, 1, 4, 1, 1]);
-        assert_eq!(flow.item_origin(0), Some((0, 28)));
+        assert_eq!(flow.item_origin(0), Some((0, 32)));
         assert_eq!(flow.item_h(0), 69);
-        assert_eq!(flow.item_origin(3), Some((0, 28 + 69)));
+        assert_eq!(flow.item_origin(3), Some((0, 32 + 69)));
         assert_eq!(flow.item_h(3), 114);
-        assert_eq!(flow.item_origin(4), Some((86, 28 + 69)));
-        assert_eq!(flow.content_h(), 28 + 69 + 114);
-        assert_eq!(flow.icon_hit(10, 28 + 4, 0), Place::Item(0));
-        assert_eq!(flow.icon_hit(10, 28 + 69 + 4, 0), Place::Item(3));
-        assert_eq!(flow.icon_hit(86 + 4, 28 + 69 + 4, 0), Place::Item(4));
-        assert!(flow.icon_hit(10, 28 + 69 + 114 + 4, 0) != Place::Item(3));
+        assert_eq!(flow.item_origin(4), Some((86, 32 + 69)));
+        assert_eq!(flow.content_h(), 32 + 69 + 114);
+        assert_eq!(flow.icon_hit(10, 32 + 4, 0), Place::Item(0));
+        assert_eq!(flow.icon_hit(10, 32 + 69 + 4, 0), Place::Item(3));
+        assert_eq!(flow.icon_hit(86 + 4, 32 + 69 + 4, 0), Place::Item(4));
+        assert!(flow.icon_hit(10, 32 + 69 + 114 + 4, 0) != Place::Item(3));
         assert!(!flow.uniform_icons());
-        assert_eq!(flow.items_in_y(28, 28 + 69), vec![0, 1, 2]);
-        assert_eq!(flow.items_in_y(28 + 69, 28 + 69 + 114), vec![3, 4, 5]);
+        assert_eq!(flow.items_in_y(32, 32 + 69), vec![0, 1, 2]);
+        assert_eq!(flow.items_in_y(32 + 69, 32 + 69 + 114), vec![3, 4, 5]);
         // A uniform group still blits. A mixed one does not.
         assert!(icon_shift(&flow, 0, 40, 400, 300, 2).is_none());
     }

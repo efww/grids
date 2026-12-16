@@ -5917,7 +5917,7 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods, alt: bool, pane_was_activ
             Hit::Group(band) => {
                 // The chevron is a fixed client-x target; it does not scroll
                 // with the columns. Everything else in the header is text.
-                let press = if open::group_chevron_hit(x, metrics(st.dpi).pad_x, st.dpi) {
+                let press = if open::group_chevron_hit(x, metrics(st.dpi).pad_x / 2, st.dpi) {
                     open::Press::GroupChevron
                 } else {
                     open::Press::GroupText
@@ -5984,7 +5984,7 @@ fn on_double(hwnd: HWND, (x, y): (i32, i32), wp: u32) {
             Hit::Divider(index) => open::Press::Divider(index),
             Hit::Row(row) => open::Press::Item(row),
             Hit::Group(_) => {
-                if open::group_chevron_hit(x, metrics(st.dpi).pad_x, st.dpi) {
+                if open::group_chevron_hit(x, metrics(st.dpi).pad_x / 2, st.dpi) {
                     open::Press::GroupChevron
                 } else {
                     open::Press::GroupText

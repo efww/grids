@@ -34,6 +34,10 @@ pub(crate) struct ListColors {
     pub accent: u32,
     /// Column-header label. Not the row text colour.
     pub header_text: u32,
+    /// Group header label. Explorer draws it dark blue in the light list.
+    pub group_text: u32,
+    /// Group header rule next to the label.
+    pub group_line: u32,
     /// 1 px rule at the right edge of each header cell. Dark matches the header fill.
     pub header_rule: u32,
     /// Sort chevron stroke.
@@ -70,6 +74,8 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             bar_idle: Some(idle.bar),
             accent,
             header_text: 0xDEDEDE,
+            group_text: 0xFFFFFF,
+            group_line: LINE_DARK,
             header_rule: LIST_BG_DARK,
             sort_mark: 0xC6C6C6,
         }
@@ -94,6 +100,8 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             bar_idle: None,
             accent,
             header_text: 0x4C607A,
+            group_text: 0x1E3287,
+            group_line: 0xE5E5E5,
             header_rule: 0xE5E5E5,
             sort_mark: 0x595959,
         }
@@ -1325,6 +1333,9 @@ mod tests {
         assert_eq!(light.sort_mark, 0x595959);
         assert_eq!(dark.header_text, 0xDEDEDE);
         assert_eq!(dark.header_rule, LIST_BG_DARK);
+        assert_eq!(light.group_text, 0x1E3287);
+        assert_eq!(light.group_line, 0xE5E5E5);
+        assert_eq!(dark.group_text, 0xFFFFFF);
         assert_eq!(dark.sort_mark, 0xC6C6C6);
         assert_eq!(light.hover, LIST_HOVER_LIGHT);
         assert_eq!(dark.hover, LIST_HOVER_DARK);

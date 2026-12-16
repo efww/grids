@@ -34,7 +34,7 @@ use super::layout::{
     col_index, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
     PxRect, RowLook,
 };
-use crate::{px, LIST_FONT_BODY, LIST_FONT_META, LIST_SEL_BAR_DIP};
+use crate::{px, LIST_FONT_BODY, LIST_FONT_GROUP, LIST_FONT_META, LIST_SEL_BAR_DIP};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
 
@@ -147,6 +147,7 @@ pub(crate) struct Renderer {
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
     col_head: IDWriteTextFormat,
+    group: IDWriteTextFormat,
     tile: IDWriteTextFormat,
     label: IDWriteTextFormat,
     center: IDWriteTextFormat,
@@ -167,6 +168,8 @@ pub(crate) struct Renderer {
     bar_idle: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     header_text: ID2D1SolidColorBrush,
+    group_text: ID2D1SolidColorBrush,
+    group_line: ID2D1SolidColorBrush,
     sort_mark: ID2D1SolidColorBrush,
     header_rule: ID2D1SolidColorBrush,
     /// White back plate and its 1 px edge. Large icons only.
@@ -247,6 +250,8 @@ enum TextRole {
     Center = 8,
     /// Details file name. 9 pt, not the 13 DIP icon body.
     Name = 9,
+    /// Group header label. 12 pt regular, like Explorer.
+    Group = 10,
 }
 
 /// Natural width for auto-fit. Wrapping is off, so this only has to be wider than a name.
@@ -262,6 +267,7 @@ struct TextFormats {
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
     col_head: IDWriteTextFormat,
+    group: IDWriteTextFormat,
     tile: IDWriteTextFormat,
     label: IDWriteTextFormat,
     center: IDWriteTextFormat,
@@ -279,6 +285,7 @@ impl Clone for TextFormats {
             head: self.head.clone(),
             size_meta: self.size_meta.clone(),
             col_head: self.col_head.clone(),
+            group: self.group.clone(),
             tile: self.tile.clone(),
             label: self.label.clone(),
             center: self.center.clone(),
@@ -317,6 +324,7 @@ fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::R
         head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
         size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
         col_head: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, name_px)?,
+        group: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, LIST_FONT_GROUP as f32 * scale)?,
         tile: name_format(name_px, false)?,
         label: name_format(name_px, true)?,
         center: centered_line(name_px)?,
@@ -509,6 +517,8 @@ impl Renderer {
         let bar_idle = solid(&target, colors.bar_idle.unwrap_or(colors.accent))?;
         let accent = solid(&target, colors.accent)?;
         let header_text = solid(&target, colors.header_text)?;
+        let group_text = solid(&target, colors.group_text)?;
+        let group_line = solid(&target, colors.group_line)?;
         let sort_mark = solid(&target, colors.sort_mark)?;
         let header_rule = solid(&target, colors.header_rule)?;
         let plate = solid(&target, crate::LIST_TILE_FILL)?;
@@ -527,6 +537,7 @@ impl Renderer {
             head: formats.head,
             size_meta: formats.size_meta,
             col_head: formats.col_head,
+            group: formats.group,
             tile: formats.tile,
             label: formats.label,
             center: formats.center,
@@ -546,6 +557,8 @@ impl Renderer {
             bar_idle,
             accent,
             header_text,
+            group_text,
+            group_line,
             sort_mark,
             header_rule,
             plate,
@@ -680,6 +693,7 @@ impl Renderer {
             self.head = formats.head;
             self.size_meta = formats.size_meta;
             self.col_head = formats.col_head;
+            self.group = formats.group;
             self.tile = formats.tile;
             self.label = formats.label;
             self.center = formats.center;
@@ -704,6 +718,8 @@ impl Renderer {
         self.bar_idle = solid(&self.target, colors.bar_idle.unwrap_or(colors.accent))?;
         self.accent = solid(&self.target, colors.accent)?;
         self.header_text = solid(&self.target, colors.header_text)?;
+        self.group_text = solid(&self.target, colors.group_text)?;
+        self.group_line = solid(&self.target, colors.group_line)?;
         self.sort_mark = solid(&self.target, colors.sort_mark)?;
         self.header_rule = solid(&self.target, colors.header_rule)?;
         self.colors = *colors;
@@ -1068,6 +1084,7 @@ impl Renderer {
     }
 
     fn group_chrome(&mut self, frame: &Frame) {
+        let scale = frame.dpi.max(96) as f32 / 96.0;
         for header in &frame.group_headers {
             if header.h <= 0 || header.y >= self.h as i32 {
                 continue;
@@ -1084,18 +1101,30 @@ impl Renderer {
                     unsafe { self.target.FillRoundedRectangle(&rr, fill) };
                 }
             }
-            let scale = frame.dpi.max(96) as f32 / 96.0;
+            // Explorer: in the tall icon-view header the label and its rule sit 17 DIP below the top.
+            // A one-row details header centres them.
+            let mid_y = if header.h as f32 >= 30.0 * scale { header.y as f32 + 17.0 * scale } else { header.y as f32 + header.h as f32 * 0.5 };
+            // The dark Explorer list shows the label alone, with no chevron and no rule.
+            let dark = self.colors.bg == crate::LIST_BG_DARK;
             let mark = 10.0 * scale;
-            let left = frame.pad_x as f32;
-            let mid_y = header.y as f32 + header.h as f32 * 0.5;
+            let left = frame.pad_x as f32 / 2.0;
             let brush = self.sub.clone();
-            self.chevron(left, mid_y, mark, (1.6 * scale).max(1.25), header.collapsed, &brush);
-            let text_left = left + mark + (6.0 * scale).max(4.0);
-            let rect = d2rect(text_left, header.y as f32, (frame.client_w - frame.pad_x).max(text_left as i32 + 1) as f32, bottom as f32);
-            let text = self.text.clone();
-            self.draw_cached(&header.text, TextRole::Head, rect, &text);
-            let y1 = bottom as f32 - 1.0;
-            line(&self.target, 0.0, y1, frame.client_w.max(1) as f32, y1, &self.line);
+            if !dark {
+                self.chevron(left, mid_y, mark, (1.6 * scale).max(1.25), header.collapsed, &brush);
+            }
+            let text_left = if dark { left + 1.0 * scale } else { left + mark + (6.0 * scale).max(4.0) };
+            let right_edge = (frame.client_w as f32 - 8.0 * scale).max(text_left + 1.0);
+            let half = 12.0 * scale;
+            let rect = d2rect(text_left, mid_y - half, right_edge, mid_y + half);
+            let text = self.group_text.clone();
+            self.draw_cached(&header.text, TextRole::Group, rect, &text);
+            let max_w = (rect.right - rect.left).round().max(1.0) as i32;
+            let text_w = self.cache.width_of(&header.text, TextRole::Group as u8, max_w).unwrap_or(0);
+            let line_x = text_left + text_w as f32 + 8.0 * scale;
+            if !dark && line_x < right_edge {
+                let y1 = mid_y.floor() + 0.5;
+                line(&self.target, line_x, y1, right_edge, y1, &self.group_line);
+            }
         }
     }
 
@@ -1392,6 +1421,7 @@ impl Renderer {
             TextRole::Head => &self.head,
             TextRole::SizeMeta => &self.size_meta,
             TextRole::ColHead => &self.col_head,
+            TextRole::Group => &self.group,
             TextRole::Tile => &self.tile,
             TextRole::Label => &self.label,
             TextRole::Center => &self.center,

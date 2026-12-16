@@ -156,6 +156,8 @@ pub(crate) const LIST_INFLATE_DIP: i32 = 2;
 pub(crate) const LIST_FONT_BODY: i32 = 13;
 /// Date, type, and size em size, DIP.
 pub(crate) const LIST_FONT_META: i32 = 12;
+/// Group header label em size, DIP (Explorer: 12 pt).
+pub(crate) const LIST_FONT_GROUP: i32 = 16;
 /// Sheet width of a selection bar, DIP. The dark native list paints one.
 pub(crate) const LIST_SEL_BAR_DIP: i32 = 3;
 /// List surface, light `#FFFFFF`. The window behind it stays [`BG_LIGHT`].
@@ -399,6 +401,7 @@ mod tests {
         assert_eq!(LIST_INFLATE_DIP, 2);
         assert_eq!(LIST_FONT_BODY, 13);
         assert_eq!(LIST_FONT_META, 12);
+        assert_eq!(LIST_FONT_GROUP, 16);
         assert_eq!(LIST_SEL_BAR_DIP, 3);
         assert_eq!(LIST_BG_LIGHT, 0xFFFFFF);
         assert_eq!(LIST_BG_DARK, 0x202020);
