@@ -523,6 +523,31 @@ pub(crate) fn visual_hits(top: usize, visual_len: usize, header: i32, row_h: i32
     out
 }
 
+/// Variable-height visual rows. `span` is that row's client top and height.
+/// A row is hit when `band` overlaps `[y, y + h)` across the same horizontal
+/// span as [`details_hits`]: the full client width. `place` drops headers.
+pub(crate) fn visual_hits_var(top: usize, visual_len: usize, width: i32, band: Rect, mut span: impl FnMut(usize) -> (i32, i32), mut place: impl FnMut(usize) -> Option<usize>) -> Vec<usize> {
+    if visual_len == 0 || width <= 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for visual in top..visual_len {
+        let (y, h) = span(visual);
+        if h <= 0 {
+            continue;
+        }
+        let row = Rect { left: 0, top: y, right: width, bottom: y.saturating_add(h) };
+        if band.intersects(row) {
+            if let Some(item) = place(visual) {
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Where a right-click or the keyboard menu landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClickPlace {
@@ -781,6 +806,24 @@ mod tests {
             _ => None,
         });
         assert_eq!(grouped, vec![0, 1, 2]);
+        // A 32px header then 21px items. The band covers only the header, so a
+        // uniform 21px map would also take the first item.
+        fn spans(visual: usize) -> (i32, i32) {
+            match visual {
+                0 => (0, 32),
+                1 => (32, 21),
+                _ => (53, 21),
+            }
+        }
+        fn place(visual: usize) -> Option<usize> {
+            match visual {
+                0 => None,
+                1 => Some(0),
+                _ => Some(1),
+            }
+        }
+        assert!(visual_hits_var(0, 3, 200, Rect::norm(0, 0, 40, 32), spans, place).is_empty());
+        assert_eq!(visual_hits_var(0, 3, 200, Rect::norm(10, 32, 40, 53), spans, place), vec![0]);
     }
 
     #[test]

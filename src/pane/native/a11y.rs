@@ -296,11 +296,12 @@ impl Book {
                     return Rect { x: self.origin_x + x, y: self.origin_y + y_content - self.scroll_y, w: self.cell_w.max(0), h: flow.item_h(index).max(0) };
                 }
             } else if let Some(visual) = flow.detail_row_of_item(index) {
+                let gh = flow.detail_group_h(self.row_h);
                 return Rect {
                     x: self.origin_x,
-                    y: self.origin_y + self.header_h + (visual as i32 - self.top as i32) * self.row_h,
+                    y: self.origin_y + flow.detail_screen_y(visual, self.top, self.header_h, self.row_h, gh),
                     w: self.client_w.max(0),
-                    h: self.row_h.max(0),
+                    h: flow.detail_px_h(visual, self.row_h, gh).max(0),
                 };
             }
         }
@@ -338,12 +339,13 @@ impl Book {
     fn group_rect(&self, band: usize) -> Rect {
         let Some(flow) = &self.flow else { return Rect { x: 0, y: 0, w: 0, h: 0 } };
         if self.details {
-            let visual = flow.detail_header(band).unwrap_or(0) as i32;
+            let visual = flow.detail_header(band).unwrap_or(0);
+            let gh = flow.detail_group_h(self.row_h);
             Rect {
                 x: self.origin_x,
-                y: self.origin_y + self.header_h + (visual - self.top as i32) * self.row_h,
+                y: self.origin_y + flow.detail_screen_y(visual, self.top, self.header_h, self.row_h, gh),
                 w: self.client_w.max(0),
-                h: self.row_h.max(0),
+                h: flow.detail_px_h(visual, self.row_h, gh).max(0),
             }
         } else {
             let y_content = flow.header_content_y(band).unwrap_or(0);
@@ -388,7 +390,8 @@ impl Book {
     fn detail_groups(&self) -> Vec<Body> {
         let Some(flow) = &self.flow else { return Vec::new() };
         let body_h = (self.client_h - self.header_h).max(0);
-        let (start, end) = on_screen(self.top, body_h, self.row_h, flow.detail_len());
+        let gh = flow.detail_group_h(self.row_h);
+        let (start, end) = flow.detail_visible_band(self.top, body_h, self.row_h, gh);
         let mut out = Vec::new();
         for visual in start..end {
             match flow.place_details(visual) {
@@ -1761,7 +1764,7 @@ mod tests {
         book.names = Names::Plain(vec!["a".into(), "b".into(), "c".into()]);
         book.marks = Marks::Flags(flags(3, &[0]));
         book.focus = Some(0);
-        book.client_h = 28 + 21 * 5;
+        book.client_h = 28 + 32 + 21 + 21 + 32 + 21;
         let bands = vec![
             super::super::group::Band { id: "a".into(), name: "A".into(), count: 2, item_start: 0, item_len: 2, collapsed: false, rank: 0 },
             super::super::group::Band { id: "b".into(), name: "B".into(), count: 1, item_start: 2, item_len: 1, collapsed: false, rank: 1 },
@@ -1771,6 +1774,9 @@ mod tests {
         assert_eq!(book.len(), 3);
         let labels: Vec<_> = tree(&book).children.iter().map(|child| format!("{}:{}", child.control, child.name)).collect();
         assert_eq!(labels, vec!["Header:", "Group:A (2)", "ListItem:a", "ListItem:b", "Group:B (1)", "ListItem:c"]);
+        let node = tree(&book);
+        assert_eq!((node.children[1].y, node.children[1].h), (20 + 28, 32), "group header is 32px");
+        assert_eq!((node.children[2].y, node.children[2].h), (20 + 28 + 32, 21), "first item starts under the header");
     }
 
     #[test]

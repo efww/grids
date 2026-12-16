@@ -54,8 +54,10 @@ impl Mods {
 }
 
 /// Geometry the step needs. `page_rows` is fully visible rows: visual rows in
-/// details, grid rows in icons. A partial bottom row is not included. `top` is
+/// flat details, grid rows in icons. A partial bottom row is not included. `top` is
 /// the first visible item, or the first visible visual row when details are grouped.
+/// Grouped details paging uses `body_h` and `row_h` when both are positive.
+/// Zero keeps counting `page_rows` as uniform visual rows.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Geom {
     pub count: usize,
@@ -64,6 +66,10 @@ pub(crate) struct Geom {
     pub icon: bool,
     pub grouped: bool,
     pub top: usize,
+    /// Body height under the column header, in pixels.
+    pub body_h: i32,
+    /// Details item-row height. Group headers scale from this.
+    pub row_h: i32,
 }
 
 /// `true` when this keydown is list navigation. F2, copy, cut, paste, and
@@ -221,18 +227,23 @@ fn grouped_step(flow: &Flow, focus: usize, geom: Geom, step: Step, times: u32) -
                 let delta = if step == Step::PageUp { -page } else { page };
                 icon_rows(flow, focus, delta)
             } else {
-                let full = geom.page_rows.max(1);
                 let len = flow.detail_len();
                 if len == 0 {
                     return focus;
                 }
                 let mut focus = snap_open(flow, focus);
-                let mut top = geom.top;
+                let mut top = geom.top.min(len - 1);
                 let down = step == Step::PageDown;
+                let px = geom.row_h > 0 && geom.body_h > 0;
+                let gh = if px { flow.detail_group_h(geom.row_h) } else { 0 };
                 for _ in 0..times.max(1) {
-                    focus = grouped_page(flow, focus, top, full, down);
+                    focus = grouped_page(flow, focus, top, geom.page_rows.max(1), geom.body_h, geom.row_h, down);
                     let vis = flow.detail_row_of_item(focus).unwrap_or(0);
-                    top = super::layout::reveal(vis, top, full, len);
+                    top = if px {
+                        flow.detail_reveal(vis, top, geom.body_h, geom.row_h, gh)
+                    } else {
+                        super::layout::reveal(vis, top, geom.page_rows.max(1), len)
+                    };
                 }
                 focus
             }
@@ -415,21 +426,48 @@ fn place_cell(start: usize, len: usize, cols: usize, row: usize, col: usize) -> 
     start + row_start + col.min(row_len - 1)
 }
 
+/// Last visual whose bottom is at or before the body bottom (`top` pixel + `body_h`).
+/// The first row stands in when it is taller than the body, so a page still has an edge.
+fn last_full_visual(flow: &Flow, top: usize, body_h: i32, row_h: i32, gh: i32) -> usize {
+    let len = flow.detail_len();
+    if len == 0 {
+        return 0;
+    }
+    let top = top.min(len - 1);
+    let base = flow.detail_px_top(top, row_h, gh);
+    let mut last = None;
+    let mut visual = top;
+    while visual < len {
+        let bottom = flow.detail_px_top(visual, row_h, gh).saturating_add(flow.detail_px_h(visual, row_h, gh));
+        if bottom - base <= body_h {
+            last = Some(visual);
+            visual += 1;
+        } else {
+            break;
+        }
+    }
+    last.unwrap_or(top)
+}
+
 /// Grouped details page, in visual rows. Headers are not stops. The landing item is the
 /// last fully visible item for Page Down, and the first for Page Up.
-fn grouped_page(flow: &Flow, focus: usize, top: usize, full: usize, down: bool) -> usize {
+/// Positive `body_h` and `row_h` measure that page in pixels. Otherwise `full` is a
+/// count of uniform visual rows.
+fn grouped_page(flow: &Flow, focus: usize, top: usize, full: usize, body_h: i32, row_h: i32, down: bool) -> usize {
     let len = flow.detail_len();
     if len == 0 {
         return focus;
     }
-    let full = full.max(1);
     let focus = snap_open(flow, focus);
     let focus_vis = flow.detail_row_of_item(focus).unwrap_or(0).min(len - 1);
-    let max_top = len.saturating_sub(full);
     let top = top.min(len - 1);
+    let px = row_h > 0 && body_h > 0;
+    let gh = if px { flow.detail_group_h(row_h) } else { 0 };
+    let full = if px { flow.detail_full_rows(top, body_h, row_h, gh) } else { full.max(1) };
+    let max_top = if px { flow.detail_max_top(body_h, row_h, gh) } else { len.saturating_sub(full) };
+    let edge = if px { last_full_visual(flow, top, body_h, row_h, gh) } else { top.saturating_add(full - 1).min(len - 1) };
     let span = full.saturating_sub(1).max(1);
     if down {
-        let edge = top.saturating_add(full - 1).min(len - 1);
         let Some(edge_item) = item_on_or_before(flow, edge) else { return focus };
         let edge_vis = flow.detail_row_of_item(edge_item).unwrap_or(0);
         if focus_vis < edge_vis {
@@ -439,7 +477,7 @@ fn grouped_page(flow: &Flow, focus: usize, top: usize, full: usize, down: bool) 
             return item_on_or_before(flow, len - 1).unwrap_or(focus);
         }
         let new_top = top.saturating_add(span).min(max_top);
-        let dest = new_top.saturating_add(full - 1).min(len - 1);
+        let dest = if px { last_full_visual(flow, new_top, body_h, row_h, gh) } else { new_top.saturating_add(full - 1).min(len - 1) };
         item_on_or_before(flow, dest).unwrap_or(focus)
     } else {
         let Some(first_item) = item_on_or_after(flow, top) else { return focus };
@@ -651,7 +689,7 @@ mod tests {
     }
 
     fn flat_at(count: usize, columns: usize, page_rows: usize, top: usize) -> Geom {
-        Geom { count, columns, page_rows, icon: columns > 1, grouped: false, top }
+        Geom { count, columns, page_rows, icon: columns > 1, grouped: false, top, body_h: 0, row_h: 0 }
     }
 
     fn names_of(names: &[&str]) -> Vec<Vec<u16>> {
@@ -712,7 +750,7 @@ mod tests {
     #[test]
     fn groups_cross_headers_and_skip_a_collapsed_band() {
         let open = sample(false, 1);
-        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0 };
+        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0, body_h: 0, row_h: 0 };
         assert_eq!(step_to(Some(&open), 2, geom, Step::Down, 1), 3, "across the next header");
         assert_eq!(step_to(Some(&open), 3, geom, Step::Up, 1), 2);
         assert_eq!(step_to(Some(&open), 4, geom, Step::Down, 1), 5);
@@ -728,7 +766,7 @@ mod tests {
     fn grouped_details_page_uses_the_visible_edge_and_skips_headers() {
         let open = sample(false, 1);
         assert_eq!(open.detail_len(), 12);
-        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0 };
+        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0, body_h: 0, row_h: 0 };
         // Visual rows 0..3 are fully visible. The last of them is item 2.
         assert_eq!(step_to(Some(&open), 0, geom, Step::PageDown, 1), 2);
         // Already there: the next page's last focusable row is item 4 (the row after is a header).
@@ -743,9 +781,26 @@ mod tests {
     }
 
     #[test]
+    fn grouped_details_page_counts_32px_headers() {
+        let open = sample(false, 1);
+        let row_h = 21;
+        let body = 126;
+        let gh = open.detail_group_h(row_h);
+        assert_eq!(gh, 32);
+        // 32 + 21 * 3 = 95, and the next header does not fit in 126. A uniform
+        // page of 126/21 = 6 would treat visual row 5 as fully visible.
+        assert_eq!(open.detail_full_rows(0, body, row_h, gh), 4);
+        let geom = Geom { count: 9, columns: 1, page_rows: 6, icon: false, grouped: true, top: 0, body_h: body, row_h };
+        assert_eq!(step_to(Some(&open), 0, geom, Step::PageDown, 1), 2, "last fully visible item");
+        assert_eq!(step_to(Some(&open), 2, geom, Step::PageDown, 1), 4, "next page keeps one visual row");
+        let up = Geom { top: 2, ..geom };
+        assert_eq!(step_to(Some(&open), 4, up, Step::PageUp, 1), 1, "page up lands on the first visible item");
+    }
+
+    #[test]
     fn grouped_icons_keep_the_column_across_a_header() {
         let open = sample(false, 4);
-        let geom = Geom { count: 9, columns: 4, page_rows: 2, icon: true, grouped: true, top: 0 };
+        let geom = Geom { count: 9, columns: 4, page_rows: 2, icon: true, grouped: true, top: 0, body_h: 0, row_h: 0 };
         assert_eq!(step_to(Some(&open), 2, geom, Step::Right, 1), 3);
         assert_eq!(step_to(Some(&open), 0, geom, Step::Down, 1), 3, "same column in the next group");
         assert_eq!(step_to(Some(&open), 2, geom, Step::Down, 1), 4, "partial row clamps the column");

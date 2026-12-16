@@ -69,6 +69,8 @@ pub(crate) struct RowPaint {
     pub placed: bool,
     pub origin_x: i32,
     pub origin_y: i32,
+    /// Grouped details: client y of this row's top, because group headers are taller than rows. None = uniform rows.
+    pub detail_y: Option<i32>,
     /// Icon row pitch. Zero uses [`Frame::row_h`].
     pub cell_h: i32,
     /// Label lines for this icon cell. Zero uses [`Frame::label_lines`].
@@ -122,6 +124,8 @@ pub(crate) struct Frame {
     pub group_headers: Vec<GroupHeaderPaint>,
     /// Grouped paints draw the body once. A clip only clears the new band, so the scroll copy stays.
     pub grouped: bool,
+    /// Grouped details list: group headers use the centred label placement.
+    pub details_groups: bool,
     /// Rubber-band rectangle in client pixels. Drawn after the rows.
     pub band: Option<PxRect>,
     /// Shell view mode and logical icon size. The star box uses the same pair as the overlay.
@@ -974,7 +978,7 @@ impl Renderer {
             return;
         }
         for row in &frame.rows {
-            let top = frame.header_h + (row.slot as i32 - frame.view_top as i32) * frame.row_h;
+            let top = row.detail_y.unwrap_or(frame.header_h + (row.slot as i32 - frame.view_top as i32) * frame.row_h);
             let bottom = top + frame.row_h;
             self.row_back(frame, row.look, row.focused, row.focus_live, top, bottom);
             self.cell(frame, top, Column::Name, row);
@@ -1102,8 +1106,9 @@ impl Renderer {
                 }
             }
             // Explorer: in the tall icon-view header the label and its rule sit 17 DIP below the top.
-            // A one-row details header centres them.
-            let mid_y = if header.h as f32 >= 30.0 * scale { header.y as f32 + 17.0 * scale } else { header.y as f32 + header.h as f32 * 0.5 };
+            // A details header, including the 32 DIP grouped one, centres them.
+            let tall_icon = header.h as f32 >= 30.0 * scale && !frame.details_groups;
+            let mid_y = if tall_icon { header.y as f32 + 17.0 * scale } else { header.y as f32 + header.h as f32 * 0.5 };
             // The dark Explorer list shows the label alone, with no chevron and no rule.
             let dark = self.colors.bg == crate::LIST_BG_DARK;
             let mark = 10.0 * scale;

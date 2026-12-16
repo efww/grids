@@ -25,9 +25,13 @@ pub(crate) const MEDIUM_MAX: u64 = 1024 * 1024;
 pub(crate) const LARGE_MAX: u64 = 16 * 1024 * 1024;
 pub(crate) const HUGE_MAX: u64 = 128 * 1024 * 1024;
 
-/// Group header height at 96 DPI in the icon views. Explorer uses 32. A details list gives
-/// a header one row, so a details scroll still moves by whole rows.
+/// Group header height at 96 DPI in the icon views only. Details group headers use
+/// [`DETAIL_HEADER_DIP`].
 pub(crate) const HEADER_DIP: i32 = 32;
+
+/// Details group header height at 96 DPI. Explorer's details group header is 32 px at 96 DPI
+/// (measured: rule-to-rule pitch 53/74/95 px for groups of 1/2/3 items with 21 px rows).
+pub(crate) const DETAIL_HEADER_DIP: i32 = 32;
 
 const KO_JAMO: [char; 19] = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
 const JA_ROW: [char; 10] = ['あ', 'か', 'さ', 'た', 'な', 'は', 'ま', 'や', 'ら', 'わ'];
@@ -734,11 +738,112 @@ impl Flow {
         if y < column_header || row_h <= 0 {
             return Place::Miss;
         }
-        let visual = top.saturating_add(((y - column_header) / row_h) as usize);
-        if visual >= self.detail_len() {
-            return Place::Miss;
+        let group_h = self.detail_group_h(row_h);
+        let px = self.detail_px_top(top, row_h, group_h).saturating_add(y - column_header);
+        match self.detail_visual_at_px(px, row_h, group_h) {
+            Some(visual) => self.place_details(visual),
+            None => Place::Miss,
         }
-        self.place_details(visual)
+    }
+
+    /// Number of details group headers strictly above visual row `visual` (visual may equal detail_len()).
+    fn detail_headers_before(&self, visual: usize) -> usize {
+        let bands = self.bands.len();
+        if bands == 0 { return 0; }
+        if visual >= self.detail_len() { return bands; }
+        let Some(band) = self.band_at_detail(visual) else { return 0 };
+        if visual == self.detail[band] as usize { band } else { band + 1 }
+    }
+
+    /// Pixel offset of the top of details visual row `visual` from the top of the content.
+    /// Header rows are `group_h` tall, item rows `row_h` tall.
+    pub(crate) fn detail_px_top(&self, visual: usize, row_h: i32, group_h: i32) -> i32 {
+        let visual = visual.min(self.detail_len());
+        let headers = self.detail_headers_before(visual);
+        let items = visual.saturating_sub(headers);
+        (headers as i32).saturating_mul(group_h.max(0)).saturating_add((items as i32).saturating_mul(row_h.max(0)))
+    }
+
+    /// Height of details visual row `visual`.
+    pub(crate) fn detail_px_h(&self, visual: usize, row_h: i32, group_h: i32) -> i32 {
+        match self.place_details(visual) {
+            Place::Header(_) => group_h,
+            _ => row_h,
+        }
+    }
+
+    /// Total pixel height of the grouped details content.
+    pub(crate) fn detail_content_px(&self, row_h: i32, group_h: i32) -> i32 {
+        self.detail_px_top(self.detail_len(), row_h, group_h)
+    }
+
+    /// Client y of the top of details visual row `visual` when `top` is the first visual row.
+    pub(crate) fn detail_screen_y(&self, visual: usize, top: usize, column_header: i32, row_h: i32, group_h: i32) -> i32 {
+        column_header.saturating_add(self.detail_px_top(visual, row_h, group_h)).saturating_sub(self.detail_px_top(top, row_h, group_h))
+    }
+
+    /// Details visual row whose vertical span contains content pixel `px` (from content top). None past the end.
+    pub(crate) fn detail_visual_at_px(&self, px: i32, row_h: i32, group_h: i32) -> Option<usize> {
+        if px < 0 || row_h <= 0 || px >= self.detail_content_px(row_h, group_h) { return None; }
+        let len = self.detail_len();
+        let mut lo = 0usize;
+        let mut hi = len; // exclusive
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if self.detail_px_top(mid, row_h, group_h) <= px { lo = mid; } else { hi = mid; }
+        }
+        Some(lo)
+    }
+
+    /// Largest first visual row that still keeps the end of the content at or below the body bottom.
+    /// The result is aligned to a visual row top. 0 when everything fits.
+    pub(crate) fn detail_max_top(&self, body_h: i32, row_h: i32, group_h: i32) -> usize {
+        let content = self.detail_content_px(row_h, group_h);
+        if content <= body_h || row_h <= 0 { return 0; }
+        let want = content - body_h.max(0);
+        // smallest visual whose top is >= want
+        let len = self.detail_len();
+        let mut t = 0usize;
+        while t < len && self.detail_px_top(t, row_h, group_h) < want { t += 1; }
+        t
+    }
+
+    /// Visual rows [start, end) that intersect the body when `top` is first, plus one extra row below.
+    pub(crate) fn detail_visible_band(&self, top: usize, body_h: i32, row_h: i32, group_h: i32) -> (usize, usize) {
+        let len = self.detail_len();
+        let start = top.min(len);
+        if body_h <= 0 || row_h <= 0 { return (start, start); }
+        let limit = self.detail_px_top(start, row_h, group_h).saturating_add(body_h);
+        let mut end = start;
+        while end < len && self.detail_px_top(end, row_h, group_h) < limit { end += 1; }
+        (start, end.saturating_add(1).min(len))
+    }
+
+    /// Number of visual rows from `top` that are fully inside the body (at least 1).
+    pub(crate) fn detail_full_rows(&self, top: usize, body_h: i32, row_h: i32, group_h: i32) -> usize {
+        let len = self.detail_len();
+        let base = self.detail_px_top(top, row_h, group_h);
+        let mut n = 0usize;
+        let mut v = top;
+        while v < len && self.detail_px_top(v, row_h, group_h).saturating_add(self.detail_px_h(v, row_h, group_h)) - base <= body_h { n += 1; v += 1; }
+        n.max(1)
+    }
+
+    /// Scroll so details visual row `visual` is fully visible, moving as little as possible. Returns the new top.
+    pub(crate) fn detail_reveal(&self, visual: usize, top: usize, body_h: i32, row_h: i32, group_h: i32) -> usize {
+        let len = self.detail_len();
+        if len == 0 || row_h <= 0 { return 0; }
+        let visual = visual.min(len - 1);
+        let mut top = top.min(self.detail_max_top(body_h, row_h, group_h));
+        if visual < top { top = visual; }
+        let bottom = self.detail_px_top(visual, row_h, group_h).saturating_add(self.detail_px_h(visual, row_h, group_h));
+        while top < visual && bottom - self.detail_px_top(top, row_h, group_h) > body_h { top += 1; }
+        top.min(self.detail_max_top(body_h, row_h, group_h))
+    }
+
+    /// Details group header height scaled like `row_h` (row_h is 21 DIP scaled by DPI).
+    pub(crate) fn detail_group_h(&self, row_h: i32) -> i32 {
+        ((row_h as i64 * DETAIL_HEADER_DIP as i64 + 10) / 21).max(1) as i32
     }
 
     pub(crate) fn icon_hit(&self, x: i32, y: i32, scroll: i32) -> Place {
@@ -1378,10 +1483,12 @@ mod tests {
         assert_eq!(flow.place_details(4), Place::Header(1));
         assert_eq!(flow.place_details(6), Place::Item(4));
         assert_eq!(flow.detail_row_of_item(3), Some(5));
-        assert_eq!(flow.detail_hit(28 + 40 + 1, 28, 40, 0), Place::Item(0));
-        assert_eq!(flow.detail_hit(28 + 4 * 40 + 1, 28, 40, 0), Place::Header(1));
+        // Details: 61 px headers, 40 px item rows.
+        let (row_h, group_h) = (40, 61);
+        assert_eq!(flow.detail_hit(28 + group_h + 1, 28, row_h, 0), Place::Item(0));
+        assert_eq!(flow.detail_hit(28 + group_h + 3 * row_h + 1, 28, row_h, 0), Place::Header(1));
         // Scrolled so visual row 4 is the first row under the column header.
-        assert_eq!(flow.detail_hit(28 + 1, 28, 40, 4), Place::Header(1));
+        assert_eq!(flow.detail_hit(28 + 1, 28, row_h, 4), Place::Header(1));
 
         // 4 columns, 3 items -> one cell row under a 32 px header. Second group: header + one row.
         assert_eq!(flow.content_h(), 32 + 40 + 32 + 40);
@@ -1403,6 +1510,35 @@ mod tests {
         assert!(collapsed.items_in_y(0, 10_000).iter().all(|&item| item < 3));
         assert_eq!(collapsed.detail_row_of_item(3), Some(4), "a collapsed item points at its header");
         assert_eq!(header_text("오늘", 12), "오늘 (12)");
+    }
+
+    #[test]
+    fn details_group_headers_are_taller_than_rows() {
+        let flow = sample_flow(false);
+        let (r, g) = (21, 32);
+        // sample_flow layout: header, items..., header, items... check against detail_len
+        assert_eq!(flow.detail_px_top(0, r, g), 0);
+        assert_eq!(flow.detail_px_h(0, r, g), g);
+        let h1 = flow.detail_header(1).unwrap();
+        // header 0 then its items then header 1
+        assert_eq!(flow.detail_px_top(1, r, g), g);
+        assert_eq!(flow.detail_px_top(h1, r, g), g + (h1 as i32 - 1) * r);
+        assert_eq!(flow.detail_content_px(r, g), 2 * g + (flow.detail_len() as i32 - 2) * r);
+        // hit: inside header 0, inside first item, inside header 1
+        assert_eq!(flow.detail_hit(28 + 31, 28, r, 0), Place::Header(0));
+        assert_eq!(flow.detail_hit(28 + 32, 28, r, 0), Place::Item(0));
+        assert_eq!(flow.detail_hit(28 + g + (h1 as i32 - 1) * r + 5, 28, r, 0), Place::Header(1));
+        // scrolled so header 1 is the top row
+        assert_eq!(flow.detail_hit(28 + 5, 28, r, h1), Place::Header(1));
+        assert_eq!(flow.detail_screen_y(h1 + 1, h1, 28, r, g), 28 + g);
+        let body = 100;
+        let max_top = flow.detail_max_top(body, r, g);
+        assert!(flow.detail_content_px(r, g) - flow.detail_px_top(max_top, r, g) <= body);
+        assert!(max_top == 0 || flow.detail_content_px(r, g) - flow.detail_px_top(max_top - 1, r, g) > body);
+        let last = flow.detail_len() - 1;
+        let t = flow.detail_reveal(last, 0, body, r, g);
+        assert!(flow.detail_px_top(last, r, g) + r - flow.detail_px_top(t, r, g) <= body);
+        assert_eq!(flow.detail_reveal(0, t, body, r, g), 0);
     }
 
     #[test]
