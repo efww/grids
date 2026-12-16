@@ -1388,12 +1388,16 @@ impl Renderer {
         } else {
             true
         };
-        let plated = super::grid::draw_plate(frame.shell_icon, row.dir, thumb.is_some(), row.look, small_glyph);
+        // Light Explorer puts a white tile behind a centred document glyph.
+        // Dark Explorer does not: the icon sits on the list background.
+        // Medium (48), small (16), and details never ask for the tile.
+        let dark = self.colors.bg == crate::LIST_BG_DARK;
+        let plated = super::grid::draw_plate(frame.shell_icon, row.dir, thumb.is_some(), row.look, small_glyph, dark);
         if plated {
             let rect = d2rect(x, y, x + icon as f32, y + icon as f32);
             fill(&self.target, &rect, &self.plate);
             hairline(&self.target, rect, &self.plate_edge);
-        } else if file_tile && small_glyph && super::layout::row_selected(row.look) && self.colors.bg != crate::LIST_BG_DARK {
+        } else if file_tile && small_glyph && super::layout::row_selected(row.look) && !dark {
             // Explorer keeps the plate's 1 px edge on a selected tile but drops the white fill.
             let rect = d2rect(x, y, x + icon as f32, y + icon as f32);
             hairline(&self.target, rect, &self.plate_edge_sel);

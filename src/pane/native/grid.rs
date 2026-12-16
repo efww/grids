@@ -202,11 +202,12 @@ pub(crate) fn label_lines(mode: Mode) -> u8 {
     if matches!(mode, Mode::Medium | Mode::Large | Mode::ExtraLarge) { 2 } else { 1 }
 }
 
-/// Large-icon tile plate. Explorer draws the 96 px white tile for a file icon
-/// such as `.txt`. A folder has no plate. A photographic thumbnail is the
-/// picture itself, so it has no plate either. A big glyph that fills the 96 px
-/// box (a `noext` generic page, an `.exe`'s own icon) is not a centred small
-/// glyph, so [`draw_plate`] leaves it without a plate too.
+/// Large-icon tile plate. Light Explorer draws the 96 px white tile for a file
+/// icon such as `.txt`. The dark list does not. A folder has no plate. A
+/// photographic thumbnail is the picture itself, so it has no plate either.
+/// A big glyph that fills the 96 px box (a `noext` generic page, an `.exe`'s
+/// own icon) is not a centred small glyph, so [`draw_plate`] leaves it
+/// without a plate too.
 ///
 /// This is the folder/thumbnail half of the rule; [`draw_plate`] adds the
 /// glyph size.
@@ -214,13 +215,15 @@ pub(crate) fn large_tile_has_frame(is_folder: bool, has_thumbnail: bool) -> bool
     !is_folder && !has_thumbnail
 }
 
-/// Whether the large-icon white plate is drawn. Explorer paints it behind an
-/// unselected file icon only: a selected tile is filled with the selection
+/// Whether the large-icon white plate is drawn. Light Explorer paints it behind
+/// an unselected file icon only: a selected tile is filled with the selection
 /// colour and the icon sits directly on it, with no plate and no edge.
+/// The dark list never paints it. A `.txt` (and the same centred document
+/// glyph) sits on the dark background, in large, medium, small, and details.
 /// A large glyph (a 256 px picture scaled to fill the box) gets no plate; a
-/// small glyph centred in the box does.
-pub(crate) fn draw_plate(shell_icon: i32, dir: bool, has_thumb: bool, look: RowLook, small_glyph: bool) -> bool {
-    shell_icon == 96 && small_glyph && large_tile_has_frame(dir, has_thumb) && !row_selected(look)
+/// small glyph centred in the box does, in the light theme only.
+pub(crate) fn draw_plate(shell_icon: i32, dir: bool, has_thumb: bool, look: RowLook, small_glyph: bool, dark: bool) -> bool {
+    !dark && shell_icon == 96 && small_glyph && large_tile_has_frame(dir, has_thumb) && !row_selected(look)
 }
 
 /// Top-left of the square icon box. The box is `icon` px on a side and starts `pad` below the cell.
@@ -1374,14 +1377,35 @@ mod tests {
     }
 
     #[test]
-    fn draw_plate_is_for_an_unselected_large_file_tile_only() {
-        assert!(draw_plate(96, false, false, RowLook::Normal, true), "unselected small glyph");
-        assert!(draw_plate(96, false, false, RowLook::Normal, true), "unknown counts as small");
-        assert!(!draw_plate(96, false, false, RowLook::Normal, false), "large glyph");
-        assert!(!draw_plate(96, false, false, RowLook::SelectedFocus, true), "selected file");
-        assert!(!draw_plate(96, true, false, RowLook::Normal, true), "folder");
-        assert!(!draw_plate(96, false, true, RowLook::Normal, true), "thumbnail");
-        assert!(!draw_plate(48, false, false, RowLook::Normal, true), "non-96 shell icon");
+    fn draw_plate_is_for_an_unselected_light_large_file_tile_only() {
+        assert!(draw_plate(96, false, false, RowLook::Normal, true, false), "unselected small glyph");
+        assert!(draw_plate(96, false, false, RowLook::Hover, true, false), "light hover keeps the plate");
+        assert!(draw_plate(96, false, false, RowLook::Normal, true, false), "unknown counts as small");
+        assert!(!draw_plate(96, false, false, RowLook::Normal, false, false), "large glyph");
+        assert!(!draw_plate(96, false, false, RowLook::SelectedFocus, true, false), "selected file");
+        assert!(!draw_plate(96, true, false, RowLook::Normal, true, false), "folder");
+        assert!(!draw_plate(96, false, true, RowLook::Normal, true, false), "thumbnail");
+        assert!(!draw_plate(48, false, false, RowLook::Normal, true, false), "medium");
+        assert!(!draw_plate(16, false, false, RowLook::Normal, true, false), "small and details");
+    }
+
+    #[test]
+    fn dark_theme_draws_no_white_plate_behind_a_document_icon() {
+        // Large 96, medium 48, small and details 16. The dark Explorer list
+        // has no tile: the glyph sits on the dark background.
+        for (shell_icon, look) in [
+            (96, RowLook::Normal),
+            (96, RowLook::Hover),
+            (96, RowLook::SelectedFocus),
+            (96, RowLook::SelectedIdle),
+            (48, RowLook::Normal),
+            (48, RowLook::Hover),
+            (16, RowLook::Normal),
+            (16, RowLook::Hover),
+        ] {
+            assert!(!draw_plate(shell_icon, false, false, look, true, true), "dark {shell_icon} {look:?}");
+        }
+        assert!(draw_plate(96, false, false, RowLook::Normal, true, false), "light large document icon keeps the plate");
     }
 
     #[test]
