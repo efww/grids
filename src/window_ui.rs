@@ -713,10 +713,18 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }),
                 ID_BRING_HERE => toggle_said(ID_BRING_HERE, false, || app(|a| a.s.bring_here ^= true)),
                 ID_TO_MOUSE => toggle_said(ID_TO_MOUSE, false, || app(|a| a.s.to_mouse ^= true)),
+                // one hook and key serve both: it stays while either is on
                 ID_DLGJUMP => toggle_said(ID_DLGJUMP, false, || {
                     let on = app(|a| {
                         a.s.dlgjump ^= true;
-                        a.s.dlgjump
+                        a.s.dlgjump || a.s.explorer_grab
+                    });
+                    dialog_jump::enable(on);
+                }),
+                ID_EXPLORER_GRAB => toggle_said(ID_EXPLORER_GRAB, false, || {
+                    let on = app(|a| {
+                        a.s.explorer_grab ^= true;
+                        a.s.dlgjump || a.s.explorer_grab
                     });
                     dialog_jump::enable(on);
                 }),
@@ -771,6 +779,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_STARTMENU, startmenu_on()); // the App Paths key and the Start menu shortcut, not a setting
                 check(ID_TRAY, app(|a| a.tray_on)); // the icon really there, as Win+Alt+E above
                 check(ID_DLGJUMP, jump);
+                check(ID_EXPLORER_GRAB, app(|a| a.s.explorer_grab));
                 check(ID_CTXMENU, ctx_menu_on()); // read from the registry, not a setting
                 check(ID_DEFOPEN, default_open_on()); // the same
                 check(ID_EXT_TAB, app(|a| a.s.ext_tab));
@@ -3381,7 +3390,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 24] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 25] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -3401,6 +3410,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 24] = [
     (ID_STARTMENU, "Find Grids from the Start &menu and Run box", "시작 메뉴·실행 창에서 Grids 찾기(&M)"),
     (ID_TRAY, "Minimize to the &notification area", "최소화하면 알림 영역으로(&N)"),
     (ID_DLGJUMP, "&Jump to Grids folders from file dialogs\tCtrl+Alt+G", "파일 대화 상자에서 Grids 폴더로 이동(&J)\tCtrl+Alt+G"),
+    (ID_EXPLORER_GRAB, "Move the Explorer &window in front to Grids\tCtrl+Alt+G", "앞에 있는 탐색기 창을 Grids로 옮기기(&W)\tCtrl+Alt+G"),
     (ID_CTXMENU, "&Add \"Open in Grids\" to Explorer's right-click menu", "탐색기 오른쪽 클릭 메뉴에 \"Grids에서 열기\" 추가(&A)"),
     (ID_DEFOPEN, "Open folders in Grids &instead of Explorer", "폴더를 탐색기 대신 Grids로 열기(&I)"),
     (ID_EXT_TAB, "Open folders from other apps in a new ta&b", "다른 앱에서 연 폴더는 새 탭으로(&B)"),

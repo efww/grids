@@ -793,18 +793,20 @@ unsafe fn ev_open(k: Option<usize>, into: bool) {
 }
 
 // Pane i shows folder `to`, then (TIMER_EV_SELECT) selects `name` there once its list has it. Also folder usage's Enter.
-pub(crate) unsafe fn show_in_pane(i: usize, to: String, name: Option<String>) {
+// false: the folder couldn't be opened (said on the status line).
+pub(crate) unsafe fn show_in_pane(i: usize, to: String, name: Option<String>) -> bool {
     let main = app(|a| a.main);
     let here = app(|a| same_dir(&a.s.paths[i], &to));
     if !here && !navigate(i, &to) {
         warn(format!("{}: {to}", tr("Can't open", "열 수 없음")));
         focus_view(i);
-        return;
+        return false;
     }
     focus_view(i);
     if let Some(name) = name {
         pick_later(main, i, to, name, Duration::from_secs(5));
     }
+    true
 }
 
 // Selects `name` in pane i (TIMER_EV_SELECT) once the pane shows `dir` and its list has it, trying for `wait`.

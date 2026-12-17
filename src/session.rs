@@ -24,6 +24,7 @@ pub(crate) struct Session {
     pub(crate) tree_quick: bool,       // Explorer's Quick access (its pinned folders) as the tree's first root
     pub(crate) hotkey: bool,          // Win+Alt+E brings Grids to the front, app-wide (not part of a layout)
     pub(crate) dlgjump: bool,          // Ctrl+Alt+G in other apps' file dialogs lists Grids' folders (dialog_jump.rs)
+    pub(crate) explorer_grab: bool,    // Ctrl+Alt+G in an Explorer window moves its folder to Grids (dialog_jump.rs), app-wide
     pub(crate) bring_here: bool,       // called (Win+Alt+E, the icon, a second start) from another virtual desktop: Grids moves there, app-wide
     pub(crate) to_mouse: bool,         // Win+Alt+E with the mouse on another monitor: Grids moves to that one (window_ui.rs), app-wide
     pub(crate) tray: bool,             // minimized, Grids leaves the taskbar for a notification area icon (tray.rs), app-wide
@@ -77,6 +78,7 @@ impl Default for Session {
             tree_quick: true,
             hotkey: true,
             dlgjump: true,
+            explorer_grab: true,
             bring_here: true,
             to_mouse: true,
             tray: false,
@@ -358,6 +360,7 @@ impl Session {
                 "tree_quick" => s.tree_quick = v.trim() != "0",
                 "hotkey" => s.hotkey = v.trim() != "0",
                 "dialog_jump" => s.dlgjump = v.trim() != "0",
+                "explorer_grab" => s.explorer_grab = v.trim() != "0",
                 "follow_desktop" => s.bring_here = v.trim() != "0",
                 "follow_monitor" => s.to_mouse = v.trim() != "0",
                 "tray" => s.tray = v.trim() == "1",
@@ -446,6 +449,7 @@ impl Session {
         o += &format!("dblup={}\ntree={}\ntree_quick={}\n", self.dblup as u8, self.tree as u8, self.tree_quick as u8);
         o += &format!("hotkey={}\n", self.hotkey as u8);
         o += &format!("dialog_jump={}\n", self.dlgjump as u8);
+        o += &format!("explorer_grab={}\n", self.explorer_grab as u8);
         o += &format!("follow_desktop={}\n", self.bring_here as u8);
         o += &format!("follow_monitor={}\n", self.to_mouse as u8);
         o += &format!("tray={}\n", self.tray as u8);
@@ -1501,6 +1505,7 @@ mod tests {
             tree_quick: false,
             hotkey: false,
             dlgjump: false,
+            explorer_grab: false,
             bring_here: false,
             to_mouse: false,
             tray: true,
@@ -1566,6 +1571,7 @@ mod tests {
             "tree_quick=0",
             "hotkey=0",
             "dialog_jump=0",
+            "explorer_grab=0",
             "follow_desktop=0",
             "follow_monitor=0",
             "tray=1",
@@ -1622,6 +1628,7 @@ mod tests {
             "tree_quick=1",
             "hotkey=1",
             "dialog_jump=1",
+            "explorer_grab=1",
             "follow_desktop=1",
             "follow_monitor=1",
             "tray=0",
@@ -1761,7 +1768,7 @@ mod tests {
         };
         assert_eq!(s, want);
         // the settings that came later read as they do today, not whatever Default may drift to
-        assert_eq!((s.follow, s.dblup, s.tree, s.hotkey, s.dlgjump, s.updates), (false, true, true, true, true, true));
+        assert_eq!((s.follow, s.dblup, s.tree, s.hotkey, s.dlgjump, s.explorer_grab, s.updates), (false, true, true, true, true, true, true));
         assert_eq!((s.tabs_on, s.ev_here, s.ev_sort, s.ev_cols, s.ko), (false, false, 1, None, false));
         assert_eq!((s.accent_dark, s.order.len(), s.tints.iter().all(|&t| t == 0)), (DARK.accents[1].1, 0, true));
         assert!(!s.accent_sys); // before accent_sys=: the saved colour, as always
@@ -1984,6 +1991,7 @@ mod tests {
             tree_quick: true,
             hotkey: true,
             dlgjump: true,
+            explorer_grab: true,
             bring_here: true,
             to_mouse: true,
             tray: false,

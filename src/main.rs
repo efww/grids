@@ -635,7 +635,7 @@ fn main() -> Result<()> {
             let on = set_hotkey(main, true);
             app(|a| a.hot_on = on);
         }
-        if app(|a| a.s.dlgjump) {
+        if app(|a| a.s.dlgjump || a.s.explorer_grab) {
             dialog_jump::enable(true);
         }
         repair_default_open(); // folders set to open in Grids, and Grids moved: they follow this exe

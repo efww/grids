@@ -196,15 +196,20 @@ unsafe fn dialog_layout(h: HWND) -> HKL {
     if tid == 0 { HKL::default() } else { GetKeyboardLayout(tid) }
 }
 
-/// Hotkey on while a foreign file dialog is in front, off otherwise.
+/// An Explorer window (the desktop is Progman / WorkerW, not this).
+unsafe fn explorer_window(h: HWND) -> bool {
+    !h.is_invalid() && class_of(h) == "CabinetWClass"
+}
+
+/// Hotkey on while a foreign file dialog (or, with explorer_grab, an Explorer window) is in front, off otherwise.
 unsafe fn sync() {
     let fg = GetForegroundWindow();
-    let (main, on) = app(|a| (a.main, a.s.dlgjump));
+    let (main, on, grab) = app(|a| (a.main, a.s.dlgjump, a.s.explorer_grab));
     let is_dlg = on && file_dialog(fg).is_some();
     // Windows sends AltGr as Ctrl+Alt: where AltGr+G types a character the key stays with the dialog.
     // Switching to such a layout with the dialog open is caught in on_hotkey; switching away from one
     // leaves the key free until a dialog next comes to the front.
-    let want = is_dlg && altgr_g(dialog_layout(fg)).is_none();
+    let want = (is_dlg || grab && explorer_window(fg)) && altgr_g(dialog_layout(fg)).is_none();
     let live = with(|w| w.live);
     if want && !live {
         let ok = RegisterHotKey(Some(main), DLG_HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G' as u32).is_ok();
@@ -263,16 +268,108 @@ pub(crate) unsafe fn on_timer(id: usize) {
 
 pub(crate) unsafe fn on_hotkey() {
     let fg = GetForegroundWindow();
-    let list = app(|a| jump_list(&a.s.paths[..a.s.panes()], a.s.active));
+    let (list, on, grab) = app(|a| (jump_list(&a.s.paths[..a.s.panes()], a.s.active), a.s.dlgjump, a.s.explorer_grab));
     // the layout was switched (Win+Space) with the dialog open and AltGr+G now types a character: no menu,
     // and sync() lets the key go so the next press reaches the dialog
     let types = altgr_g(dialog_layout(fg)).is_some();
-    if let (Some(dlg), false, false) = (file_dialog(fg), list.is_empty(), types) {
+    if grab && !types && explorer_window(fg) {
+        grab_explorer(fg);
+    } else if let (true, Some(dlg), false, false) = (on, file_dialog(fg), list.is_empty(), types) {
         if let Some(path) = pick(dlg, &list) {
             go(dlg, &path);
         }
     }
     sync();
+}
+
+/// Of the shell windows' tabs, as (in the window in front, the tab in front): the one to take and whether the
+/// window may close (it has no other tab). None unless exactly one tab of that window is the one in front.
+pub(crate) fn grab_pick(tabs: &[(bool, bool)]) -> Option<(usize, bool)> {
+    let mut front = tabs.iter().enumerate().filter(|(_, &(mine, top))| mine && top).map(|(k, _)| k);
+    let k = front.next().filter(|_| front.next().is_none())?;
+    Some((k, tabs.iter().filter(|t| t.0).count() == 1))
+}
+
+/// The status line after a move: closed, or left open for its other tabs.
+pub(crate) fn grab_note(pane: usize, closed: bool, ko: bool) -> String {
+    match (closed, ko) {
+        (true, false) => format!("Explorer window moved to pane {}", pane + 1),
+        (true, true) => format!("탐색기 창을 패널 {}로 옮김", pane + 1),
+        (false, false) => format!("Explorer tab moved to pane {} · the window stays for its other tabs", pane + 1),
+        (false, true) => format!("탐색기 탭을 패널 {}로 옮김 · 다른 탭이 있어 창은 그대로 둠", pane + 1),
+    }
+}
+
+// The window's Windows 11 tabs, each a ShellTabWindowClass child (0 on a window without them).
+unsafe fn shell_tabs(fg: HWND) -> usize {
+    let (mut n, mut h) = (0, None);
+    while let Ok(t) = FindWindowExW(Some(fg), h, w!("ShellTabWindowClass"), PCWSTR::null()) {
+        (n, h) = (n + 1, Some(t));
+    }
+    n
+}
+
+static GRABBING: AtomicBool = AtomicBool::new(false);
+
+// Ctrl+Alt+G in an Explorer window: its folder (and the one selected item) opens in the active pane, then the
+// window closes. Calls into explorer.exe pump messages, so they stay outside app() and a second press waits.
+unsafe fn grab_explorer(fg: HWND) {
+    if GRABBING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // Windows 11 tabs share the window; the tab in front is its first ShellTabWindowClass child
+    let top = FindWindowExW(Some(fg), None, w!("ShellTabWindowClass"), PCWSTR::null()).unwrap_or_default();
+    let mut tabs = Vec::new();
+    if let Ok(wins) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) {
+        for i in 0..wins.Count().unwrap_or(0) {
+            let sb = wins.Item(&VARIANT::from(i)).and_then(|d| d.cast::<IServiceProvider>()?.QueryService::<IShellBrowser>(&SID_STopLevelBrowser));
+            let Ok(sb) = sb else { continue };
+            let Ok(h) = sb.GetWindow() else { continue };
+            tabs.push((sb, GetAncestor(h, GA_ROOT) == fg, h == top || h == fg));
+        }
+    }
+    let flags: Vec<(bool, bool)> = tabs.iter().map(|t| (t.1, t.2)).collect();
+    let read = |sb: &IShellBrowser| -> Result<(String, Option<String>)> {
+        let fv = sb.QueryActiveShellView()?.cast::<IFolderView>()?;
+        let it = fv.GetFolder::<IShellItem>()?;
+        let dir = it.GetDisplayName(SIGDN_FILESYSPATH).or_else(|_| it.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING))?;
+        // only one selected item can be picked again in the pane (select_quiet); none or several: just the folder
+        let name = (fv.ItemCount(SVGIO_SELECTION).unwrap_or(0) == 1)
+            .then(|| fv.Items::<IShellItemArray>(SVGIO_SELECTION).and_then(|a| a.GetItemAt(0)?.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)).ok())
+            .flatten();
+        Ok((pwstr(dir), name.map(|p| pwstr(p))))
+    };
+    match grab_pick(&flags) {
+        None => {
+            _ = MessageBeep(MB_ICONWARNING);
+            warn_note(tr("Can't tell which Explorer tab is in front: nothing moved", "앞에 있는 탐색기 탭을 알 수 없어 옮기지 않음").into(), 4);
+        }
+        Some((k, close)) => match read(&tabs[k].0) {
+            Err(_) => {
+                _ = MessageBeep(MB_ICONWARNING);
+                warn_note(tr("This Explorer view isn't a folder: it can't move to Grids", "이 탐색기 보기는 폴더가 아니라 옮길 수 없음").into(), 4);
+            }
+            Ok((dir, name)) => {
+                drop(tabs); // the shell's objects let go before the window is asked to close
+                let (main, i) = app(|a| (a.main, a.s.active));
+                bring_front(main);
+                // a save / delete box is up in Grids: the pane behind it doesn't move and the window stays
+                if !IsWindowEnabled(main).as_bool() {
+                    _ = MessageBeep(MB_ICONWARNING);
+                    warn_note(tr("Grids has a box open: close it, then try again", "Grids에 열린 창이 있어 옮기지 않음: 닫고 다시 누르세요").into(), 4);
+                // a place a pane can't open (Control Panel, a search) says so itself and the window stays
+                } else if show_in_pane(i, dir, name) {
+                    // tabs whose shell didn't answer were skipped above: count the window's own tabs too
+                    let close = close && shell_tabs(fg) <= 1;
+                    if close {
+                        _ = PostMessageW(Some(fg), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    set_note(grab_note(i, close, KO.load(Ordering::Relaxed)));
+                }
+            }
+        },
+    }
+    GRABBING.store(false, Ordering::Relaxed);
 }
 
 unsafe fn pick(dlg: HWND, list: &[(usize, String)]) -> Option<String> {
@@ -431,6 +528,30 @@ mod tests {
         let mut cur = base.clone();
         cur.take_layout(&Session::parse("dialog_jump=0\n"));
         assert!(cur.dlgjump);
+        // explorer_grab the same way, apart from dialog_jump
+        assert!(Session::parse("dialog_jump=0\n").explorer_grab);
+        assert!(!Session::parse("explorer_grab=0\n").explorer_grab && Session::parse("explorer_grab=0\n").dlgjump);
+        for on in [false, true] {
+            assert_eq!(Session::parse(&Session { explorer_grab: on, ..Session::default() }.to_ini()).explorer_grab, on);
+        }
+        cur.take_layout(&Session::parse("explorer_grab=0\n"));
+        assert!(cur.explorer_grab);
+    }
+
+    #[test]
+    fn explorer_grab_pick() {
+        // (in the window in front, the tab in front)
+        assert_eq!(grab_pick(&[(false, false), (true, true)]), Some((1, true))); // its only tab: the window closes
+        assert_eq!(grab_pick(&[(true, false), (false, true), (true, true)]), Some((2, false))); // other tabs: it stays
+        assert_eq!(grab_pick(&[(true, false), (true, false)]), None); // no tab known to be in front
+        assert_eq!(grab_pick(&[(true, true), (true, true)]), None); // two: can't tell
+        assert_eq!(grab_pick(&[(false, true)]), None); // another window's
+        assert_eq!(grab_pick(&[]), None);
+        for closed in [true, false] {
+            let (en, ko) = (grab_note(1, closed, false), grab_note(1, closed, true));
+            assert!(en.contains("pane 2") && ko.contains("패널 2") && en != ko);
+            assert_eq!(en.contains("stays"), ko.contains("그대로"));
+        }
     }
 
     #[test]

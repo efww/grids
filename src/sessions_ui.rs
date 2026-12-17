@@ -626,7 +626,7 @@ pub(crate) unsafe fn open_args(mut args: Vec<String>, own: bool) {
         app(|x| x.late.retain(|(i, _)| (0..args.len().min(n)).all(|k| (a + k) % n != *i)));
         for (k, p) in args.iter().take(n).enumerate() {
             match pick.take().filter(|_| k == 0) {
-                Some((dir, name)) => show_in_pane(a, dir, Some(name)),
+                Some((dir, name)) => _ = show_in_pane(a, dir, Some(name)),
                 None => _ = go_near((a + k) % n, p),
             }
         }

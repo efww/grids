@@ -2161,7 +2161,7 @@ unsafe fn recent_files_menu(i: usize, h: HWND, x: i32, y: i32) {
     RECENT_OPEN.store(false, Ordering::Relaxed);
     _ = DestroyMenu(menu);
     match pick.checked_sub(RECENT_ID).and_then(|k| files.get(k)).and_then(|p| split_file(p)) {
-        Some((dir, name)) => show_in_pane(i, dir, Some(name)),
+        Some((dir, name)) => _ = show_in_pane(i, dir, Some(name)),
         None => focus_view(i),
     }
 }
