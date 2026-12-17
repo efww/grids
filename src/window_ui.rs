@@ -1804,13 +1804,7 @@ pub(crate) fn drive_of(path: &str) -> Option<u8> {
 // The drive's kind only: reading a volume label can wait on a sleeping disk or a dead share. A local drive's
 // free space follows its name once the space worker has it (`space`: free, total).
 pub(crate) fn drive_tip(c: u8, kind: u32, space: Option<(u64, u64)>) -> String {
-    let name = match kind {
-        2 => tr("Removable drive", "이동식 드라이브"),
-        3 => tr("Local disk", "로컬 디스크"),
-        4 => tr("Network drive", "네트워크 드라이브"),
-        5 => tr("CD/DVD drive", "CD/DVD 드라이브"),
-        _ => tr("Drive", "드라이브"),
-    };
+    let name = drive_kind(kind, KO.load(Ordering::Relaxed));
     let free = space.filter(|s| s.1 > 0).map_or(String::new(), |(f, t)| format!(" · {}", space_words(KO.load(Ordering::Relaxed), f, t)));
     format!(
         "{name} ({}:){free} — {}",
@@ -1820,6 +1814,121 @@ pub(crate) fn drive_tip(c: u8, kind: u32, space: Option<(u64, u64)>) -> String {
             "지금 패널에서 열기 · 끌어 놓기: 복사·이동 · 오른쪽 클릭: 드라이브 메뉴(꺼내기·속성)"
         )
     )
+}
+
+// A drive kind's name (GetDriveTypeW), for its button's tooltip and the Alt+F1 menu.
+pub(crate) fn drive_kind(kind: u32, ko: bool) -> &'static str {
+    let (en, k) = match kind {
+        2 => ("Removable drive", "이동식 드라이브"),
+        3 => ("Local disk", "로컬 디스크"),
+        4 => ("Network drive", "네트워크 드라이브"),
+        5 => ("CD/DVD drive", "CD/DVD 드라이브"),
+        _ => ("Drive", "드라이브"),
+    };
+    if ko { k } else { en }
+}
+
+// ---------- Alt+F1: the top toolbar's drives and places as a menu (Total Commander's Alt+F1 drive list) ----------
+
+// Alt+F1's rows in the toolbar's order: each drive underlined by its letter, with its kind and a local drive's free
+// space; then the phones, WSL, network locations and clouds (`others`' names) numbered 1 … 9, later ones with no key
+// (a figure space first, so Windows' first-letter match can't take a missing drive's letter); then the Recycle Bin
+// on 0. None: a separator.
+pub(crate) fn place_rows(drives: &[(u8, u32, Option<(u64, u64)>)], others: &[String], ko: bool) -> Vec<Option<String>> {
+    let mut rows: Vec<Option<String>> = drives
+        .iter()
+        .map(|&(c, kind, space)| {
+            let free = space.filter(|s| s.1 > 0).map_or(String::new(), |(f, t)| format!("\t{}", space_words(ko, f, t)));
+            Some(format!("&{}:  {}{free}", c as char, drive_kind(kind, ko)))
+        })
+        .collect();
+    for (k, name) in others.iter().enumerate() {
+        if k == 0 && !rows.is_empty() {
+            rows.push(None);
+        }
+        let name = name.replace('&', "&&");
+        rows.push(Some(if k < 9 { format!("&{}  {name}", k + 1) } else { format!("\u{2007}  {name}") }));
+    }
+    if !rows.is_empty() {
+        rows.push(None);
+    }
+    rows.push(Some(format!("&0  {}", bin_label(ko))));
+    rows
+}
+
+// Where an Alt+F1 row goes. Names and paths are copies taken as the menu opens: a button may go (or the toolbar's
+// lists shift) while the menu is up, and a drive gone since says so (open_drive).
+enum PlaceGo {
+    Drive(u8),
+    Folder(String, String),      // a phone or cloud folder: name, path
+    Wake(String, String, String), // a WSL distribution or network location: name, path, the "starting…" note
+    Bin,
+}
+
+// Alt+F1 (pressed in pane i): the menu under the pane's address bar; the row picked opens in that pane, as a click
+// on its toolbar button does. Only what is in memory: no disk, share or volume label is read for it.
+pub(crate) unsafe fn place_menu(i: usize) {
+    let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) else { return };
+    let ko = KO.load(Ordering::Relaxed);
+    let (dpi, here, drives, others) = app(|a| {
+        let drives: Vec<(u8, u32, Option<(u64, u64)>)> = a.drives.iter().map(|d| (d.0, d.1, a.drive_space[(d.0 - b'A') as usize])).collect();
+        let mut others: Vec<(String, PlaceGo, i32)> = Vec::new();
+        for d in &a.devices {
+            let name = device_label(&d.reg.name);
+            others.push((name.clone(), PlaceGo::Folder(name, d.reg.parse.clone()), d.reg.ix));
+        }
+        for w in &a.wsls {
+            let n = w.reg.name.clone();
+            others.push((n.clone(), PlaceGo::Wake(n.clone(), wsl_path(&n), wsl_starting(ko, &n)), w.ix));
+        }
+        for n in &a.nets {
+            let name = n.reg.name.clone();
+            others.push((name.clone(), PlaceGo::Wake(name.clone(), n.reg.path.clone(), net_connecting(ko, &name)), drive_icon(4)));
+        }
+        for c in &a.clouds {
+            others.push((c.reg.name.clone(), PlaceGo::Folder(c.reg.name.clone(), c.reg.path.clone()), if c.ix >= 0 { c.ix } else { folder_icon() }));
+        }
+        (a.dpi, drive_of(&a.s.paths[i]), drives, others)
+    });
+    let names: Vec<String> = others.iter().map(|o| o.0.clone()).collect();
+    let rows = place_rows(&drives, &names, ko);
+    // each row's place and icon, in rows' order (separators left out)
+    let mut goes: Vec<(PlaceGo, i32)> = drives.iter().map(|d| (PlaceGo::Drive(d.0), drive_icon(d.1))).collect();
+    goes.extend(others.into_iter().map(|o| (o.1, o.2)));
+    goes.push((PlaceGo::Bin, bin_icon()));
+    let mut icons = MenuIcons::new(dpi); // dropped after DestroyMenu
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let mut k = 0;
+    for r in &rows {
+        let Some(label) = r else {
+            _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            continue;
+        };
+        let mine = matches!(goes[k].0, PlaceGo::Drive(c) if Some(c) == here);
+        _ = AppendMenuW(menu, if mine { MF_STRING | MF_CHECKED } else { MF_STRING }, k + 1, &HSTRING::from(label.as_str()));
+        icons.put(menu, k + 1, goes[k].1);
+        if mine {
+            _ = SetMenuDefaultItem(menu, k as u32 + 1, 0); // bold too: with an icon the check may show only as a frame
+        }
+        k += 1;
+    }
+    let mut rc = RECT::default();
+    if let Some(e) = pane_ctl(i, ID_EDIT) {
+        _ = GetWindowRect(e, &mut rc);
+    }
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0;
+    _ = DestroyMenu(menu);
+    let Some((go, _)) = (pick > 0).then(|| goes.into_iter().nth(pick as usize - 1)).flatten() else { return };
+    // the toolbar's actions open in the active pane
+    if app(|a| a.s.active) != i {
+        set_active(i);
+    }
+    match go {
+        PlaceGo::Drive(c) => open_drive(c),
+        PlaceGo::Folder(name, path) => open_cloud_at(&name, &path),
+        PlaceGo::Wake(name, path, note) => wake_place(name, path, note, None),
+        PlaceGo::Bin => open_bin(),
+    }
 }
 
 pub(crate) fn space_words(ko: bool, free: u64, total: u64) -> String {
@@ -2312,7 +2421,11 @@ pub(crate) fn bin_tip(ko: bool, seen: Option<(u64, u64)>) -> String {
 }
 
 fn bin_name() -> &'static str {
-    tr("Recycle Bin", "휴지통")
+    bin_label(KO.load(Ordering::Relaxed))
+}
+
+fn bin_label(ko: bool) -> &'static str {
+    if ko { "휴지통" } else { "Recycle Bin" }
 }
 
 // Once, at startup with the other toolbar buttons; laid out by relayout after the drive buttons.

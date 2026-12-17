@@ -3960,6 +3960,38 @@ mod tests {
         }
     }
 
+    // Alt+F1's menu: drive letters and place numbers never share a key, a name's & shows as itself, and a row with
+    // no key (past 9 places) can't be picked by Windows' first-letter match on a drive letter.
+    #[test]
+    fn place_menu_rows() {
+        let drives = [(b'C', 3, Some((120 << 30, 500 << 30))), (b'E', 2, None), (b'Z', 4, Some((0, 0)))];
+        let mut others: Vec<String> = (1..=11).map(|k| format!("Place {k}")).collect();
+        others[0] = "R&D share".into();
+        for ko in [false, true] {
+            let rows = place_rows(&drives, &others, ko);
+            assert_eq!(rows.len(), 3 + 1 + 11 + 1 + 1);
+            let keys: Vec<Option<char>> = rows.iter().flatten().map(|r| go_letter(&r.replace("&&", ""))).collect();
+            let mut seen: Vec<char> = keys.iter().flatten().copied().collect();
+            let n = seen.len();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(n, seen.len(), "a key is used twice");
+            assert_eq!(seen, ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', 'E', 'Z']);
+            for r in rows.iter().flatten().filter(|r| go_letter(&r.replace("&&", "")).is_none()) {
+                assert!(!r.chars().next().unwrap().is_alphanumeric(), "{r}");
+            }
+            assert_eq!((rows[3].as_deref(), rows[15].as_deref()), (None, None));
+            assert_eq!(rows[16].as_deref(), Some(if ko { "&0  휴지통" } else { "&0  Recycle Bin" }));
+        }
+        let en = place_rows(&drives, &others, false);
+        assert_eq!(en[0].as_deref(), Some("&C:  Local disk\t120.0 GB free of 500.0 GB"));
+        assert_eq!((en[1].as_deref(), en[2].as_deref()), (Some("&E:  Removable drive"), Some("&Z:  Network drive")));
+        assert_eq!((en[4].as_deref(), en[12].as_deref()), (Some("&1  R&&D share"), Some("&9  Place 9")));
+        assert_eq!(en[13].as_deref(), Some("\u{2007}  Place 10"));
+        // nothing but the bin: no stray separator
+        assert_eq!(place_rows(&[], &[], false), vec![Some("&0  Recycle Bin".to_string())]);
+    }
+
     // Ctrl+G, F: Recent Items' shortcuts read newest first; folders, paths without a folder and repeats left out.
     #[test]
     fn recent_files_list() {
@@ -8026,6 +8058,9 @@ mod tests { tr("in", "안") }
         assert_eq!(l("Ctrl+F"), FocusFilter);
         assert_eq!(route("filter", "Alt+↓"), KindMenu);
         assert_eq!(l("Alt+↓"), Recent);
+        // Alt+F1: the drives and places menu from the list and the boxes; F1 / Shift+F1 stay Help
+        assert_eq!((l("Alt+F1"), route("addr", "Alt+F1"), route("filter", "Alt+F1")), (DriveMenu, DriveMenu, DriveMenu));
+        assert_eq!((l("F1"), l("Shift+F1"), route("addr", "F1")), (Help, Help, Help));
         assert_eq!((l("F5"), route("addr", "F5")), (Refresh, Refresh));
         assert_eq!((l("Shift+F5"), route("addr", "Shift+F5"), l("Ctrl+Shift+F5")), (Stamp, BoxKey, Shell));
         // Shift+F2: the list's compare; F2 stays the view's rename, the boxes keep theirs

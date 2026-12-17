@@ -367,6 +367,14 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 go_menu(a);
             }
         }
+        // Alt+F1: the drives and places menu, opened when F1 is let go (as Ctrl+M's), so F1's repeats can't pick in
+        // it and Alt may go up first or after; held, it opens once
+        KeyRoute::DriveMenu => {
+            if !repeat {
+                app(|x| x.held = Some(VK_F1.0));
+                PLACE_KEY.set(Some(a));
+            }
+        }
         KeyRoute::Refresh => {
             resum_sizes();
             if let Some(sv) = view_of::<IShellView>(a) {
@@ -563,6 +571,7 @@ pub(crate) enum KeyRoute {
     FocusRing,
     KindMenu,
     GoMenu,
+    DriveMenu,
     Refresh,
     NoteLog,
     FullScreen,
@@ -690,6 +699,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_Y if ctrl && shift && !alt => Lock,
         VK_O if ctrl && shift && !alt => Gather,
         VK_R if ctrl && shift && !alt => Rename,
+        // Alt+F1: the top toolbar's drives and places, one letter away (Total Commander's drive list), from anywhere
+        VK_F1 if alt && !ctrl && !shift => DriveMenu,
         VK_F1 => Help,
         // Alt+Enter: a folder in a new tab, gone to (a browser's address bar), with tabs on (off: as typed)
         VK_RETURN if addr && alt && !ctrl && !shift && tabs => AddrTab,
@@ -1193,6 +1204,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             ctrl_hint_off(); // Ctrl let go (or any key): the keycaps go at once
             toggle_held_up(); // a held Ctrl+H / Ctrl+Shift+E: the state it ended on, read once
             let armed = app(|a| a.held) == Some(VK_M.0);
+            let f1 = app(|a| a.held) == Some(VK_F1.0);
             app(|a| a.held = a.held.filter(|&k| k != m.wParam.0 as u16));
             // Enter let go on the toolbar button it went down on: that button pressed
             if VIRTUAL_KEY(m.wParam.0 as u16) == VK_RETURN && toolbar_enter_up(m) {
@@ -1203,6 +1215,14 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
                 let pane = MENU_KEY.take().filter(|_| armed);
                 if let Some((i, h)) = pane.and_then(|i| app(|a| a.panes.iter().take(a.s.panes()).nth(i)?.as_ref().map(|p| (i, p.hwnd)))) {
                     open_in_menu(h, i, true);
+                    return true;
+                }
+            }
+            // Alt+F1 let go (Alt still down or not): the drives and places menu under that pane's address bar; a plain
+            // F1's release (Help) never held F1
+            if VIRTUAL_KEY(m.wParam.0 as u16) == VK_F1 {
+                if let Some(i) = PLACE_KEY.take().filter(|&i| f1 && app(|a| i < a.s.panes() && a.panes[i].is_some())) {
+                    place_menu(i);
                     return true;
                 }
             }
@@ -1270,6 +1290,8 @@ thread_local! {
     pub(crate) static LAST_TYPED: Cell<Option<Instant>> = const { Cell::new(None) };
     // the pane Ctrl+M was pressed in: its ⇄ menu opens when M is released
     pub(crate) static MENU_KEY: Cell<Option<usize>> = const { Cell::new(None) };
+    // the pane Alt+F1 was pressed in: its drives and places menu opens when F1 is released
+    pub(crate) static PLACE_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // Alt or F10 pressed alone: the view menu opens when it is let go (menu_key_step)
     pub(crate) static MENU_ARM: Cell<Option<u16>> = const { Cell::new(None) };
 }
