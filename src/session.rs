@@ -1640,6 +1640,39 @@ mod tests {
         assert_eq!(Session::default().to_ini(), lines(&want));
     }
 
+    // The grids.ini table in both READMEs ("What grids.ini holds" / "grids.ini에 들어 있는 것") names every key to_ini
+    // writes, in its order (a pane's p0, v4 … as pN, vN), plus the older grid= parse still reads, and nothing else.
+    #[test]
+    fn ini_keys_documented() {
+        let mut want: Vec<String> = Vec::new();
+        for l in every().to_ini().lines() {
+            let k = l.split_once('=').unwrap().0;
+            let (a, n) = k.split_at(1);
+            let k = if a.chars().all(|c| c.is_ascii_alphabetic()) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) { format!("{a}N") } else { k.to_string() };
+            if !want.contains(&k) {
+                want.push(k);
+            }
+        }
+        let at = want.iter().position(|k| k == "cols").unwrap() + 1;
+        want.insert(at, "grid".into());
+        let table = |md: &str, head: &str| -> Vec<String> {
+            let md = md.replace("\r\n", "\n");
+            let sec = md.split_once(head).unwrap_or_else(|| panic!("no {head:?} heading")).1;
+            let sec = sec.split("\n#").next().unwrap();
+            sec.lines().filter_map(|l| l.strip_prefix("| `")?.split_once('`').map(|(k, _)| k.to_string())).collect()
+        };
+        let en = table(include_str!("../README.md"), "\n### What grids.ini holds\n");
+        let ko = table(include_str!("../README.ko.md"), "\n### grids.ini에 들어 있는 것\n");
+        let mut bad = Vec::new();
+        for (file, rows) in [("README.md", &en), ("README.ko.md", &ko)] {
+            bad.extend(want.iter().filter(|k| !rows.contains(k)).map(|k| format!("{file}: add a row for `{k}`")));
+            bad.extend(rows.iter().filter(|k| !want.contains(k)).map(|k| format!("{file}: `{k}` is not a grids.ini key")));
+        }
+        assert!(bad.is_empty(), "the READMEs' grids.ini tables differ from the keys:\n{}", bad.join("\n"));
+        assert_eq!(en, want, "README.md's grids.ini table: rows not in grids.ini's order (or twice)");
+        assert_eq!(ko, want, "README.ko.md's grids.ini table: rows not in grids.ini's order (or twice)");
+    }
+
     // One start as main.rs runs it: grids.ini read, the window made on the primary monitor (`made`), moved hidden to its
     // saved monitor (`target`, WM_DPICHANGED when the DPI differs), then saved. `win_dpi`: the DPI under its old win=.
     fn start(ini: &str, win_dpi: Option<i32>, made: i32, target: i32) -> Session {

@@ -226,6 +226,63 @@ Files next to grids.exe, all gone with the folder. To keep your setup, back up `
 
 Outside the folder: the session shortcuts made with Create desktop shortcut (`<name> (Grids).lnk` on the desktop), which you delete yourself; the Start menu's `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Grids.lnk` made by Find Grids from the Start menu and Run box, which turning that item off deletes (delete it yourself only if you couldn't, and only when it is Grids', as above); and `%TEMP%\grids-hwp`, the pages of HWP previews (Grids clears them after a day; the folder can go any time).
 
+### What grids.ini holds
+
+Each line of `grids.ini` is `key=value`, in the order below. To edit it by hand, quit Grids first (also when it is hidden in the notification area): while it runs, autosave writes over your changes. Grids writes back only these keys, so any other line or comment is gone after the next save. A missing line reads as the default given here; a new install (no grids.ini at all) starts with tabs on and follows Windows' light/dark and display language, and when started without folders shows the getting started tour and opens its first panes on Documents, Downloads and Desktop. A switch defaulting to 1 is off only with 0, one defaulting to 0 is on only with 1. Lines marked internal are Grids' own records: leave them alone.
+
+| Key | What it is | Values (default) |
+|---|---|---|
+| `win` | The window's place when Grids last closed | left,top,right,bottom,maximized |
+| `win_at` | Internal: the window's place on each monitor setup | |
+| `side` | The folder tree's width in pixels | a number (0) |
+| `side_dpi` | Internal: the screen scale `side` was saved at | |
+| `cols` | Panes in each column, left to right: up to 4 columns of 1–4 | e.g. `2,2` (2,2) |
+| `grid` | Older Grids' even grid, only read (`cols` replaces it) | rows,columns |
+| `colr` | Column widths as parts of the window | e.g. `0.5,0.5` |
+| `rowr` | Row heights in each column, columns split by `\|` | e.g. `0.5,0.5\|0.5,0.5` |
+| `active` | The active pane, counting from 0 | a number (0) |
+| `accent` | View > Selection colour in the light theme | RRGGBB (C5C5C5, Gray) |
+| `accent_dark` | View > Selection colour in the dark theme | RRGGBB (4B4B4B, Gray) |
+| `accent_sys` | View > Selection colour > Windows accent colour | 0 or 1 (0) |
+| `dark` | The dark theme (View > Light / dark theme) | 0 or 1 (0) |
+| `follow_theme` | View > Follow Windows light/dark | 0 or 1 (0) |
+| `dblup` | View > Double-click empty space: parent folder | 0 or 1 (1) |
+| `tree` | View > Folder tree | 0 or 1 (1) |
+| `tree_quick` | View > Show Explorer Quick access in the folder tree | 0 or 1 (1) |
+| `hotkey` | View > Bring Grids to front from anywhere | 0 or 1 (1) |
+| `dialog_jump` | View > Jump to Grids folders from file dialogs | 0 or 1 (1) |
+| `follow_desktop` | View > Bring Grids to the desktop I'm using | 0 or 1 (1) |
+| `follow_monitor` | View > Win+Alt+E brings Grids to the monitor with the mouse | 0 or 1 (1) |
+| `tray` | View > Minimize to the notification area | 0 or 1 (0) |
+| `tabs` | View > Tabs in panes | 0 or 1 (0) |
+| `ev_here` | Everything search: only under the active pane's folder (Alt+O) | 0 or 1 (0) |
+| `ev_sort` | Everything search: the sort chosen by clicking a column title | a code (1, name A to Z) |
+| `update_check` | View > Check for updates (0: Grids uses no network) | 0 or 1 (1) |
+| `update_skip` | Internal: a version that was rolled back, not offered again | |
+| `ev_cols` | Internal: Everything search's column borders | |
+| `key_tips` | View > Show shortcut tips on the status line | 0 or 1 (1) |
+| `key_tips_seen` | Internal: how often each shortcut tip has shown | |
+| `start_tips` | Internal: which start tips have shown | |
+| `ctrl_hints` | View > Hold Ctrl to show shortcut hints | 0 or 1 (1) |
+| `last_item` | View > Revisited folders: select the last item | 0 or 1 (1) |
+| `net_refresh` | View > Auto-refresh network folders | 0 or 1 (1) |
+| `queue_copies` | View > Copy and move one at a time per disk | 0 or 1 (1) |
+| `ext_tab` | View > Open folders from other apps in a new tab | 0 or 1 (1) |
+| `compact` | View > Compact spacing (written only when on) | 0 or 1 (0) |
+| `lang` | The language (View > 한국어 (Korean)) | `en` or `ko` (en) |
+| `session` | The named session file being saved to | a path (none) |
+| `order` | Internal: the panes' order after moving them; ignored unless it holds each of 0–15 once | |
+| `fav` | A favourite folder, one line each | a path |
+| `recent` | A recently visited folder, one line each, up to 20 | a path |
+| `rename_preset` | A batch rename preset, one line each | the preset |
+| `pN` | Pane N+1's folder; N is 0–15, other numbers are ignored | a path (This PC) |
+| `vN` | Pane N+1's view and icon size | view,size |
+| `cN` | Internal: pane N+1's columns (order, widths, sort) | |
+| `tN` | Pane N+1's colour label | 0–6 (0, none) |
+| `bN` | Pane N+1's tabs: the current tab counting from 0, then each tab's folder | e.g. `1\|C:\a\|D:\b` |
+
+A named session file (`.grids`) has the same kind of lines, but opening one takes only `cols`, `colr`, `rowr`, `active` and the pane keys; any other line in it is ignored. Saving one leaves out `win`, `win_at`, `side_dpi`, `session`, `fav`, `recent`, `order`, `rename_preset`, `key_tips_seen`, `start_tips` and `update_skip`.
+
 ## Build
 
 Needs the Rust GNU toolchain (`x86_64-pc-windows-gnu`) and MSYS2's MinGW tools (`windres`, `dlltool`, `as` in `C:\msys64\mingw64\bin`).
