@@ -291,6 +291,7 @@ pub(crate) struct App {
     pub(crate) spots: Vec<(String, String)>,    // per folder (lower case), the item last selected there; newest first (runtime only)
     pub(crate) net: Vec<NetWatch>,              // per pane slot, its network folder's last stamps (nav.rs net_stamped; runtime only)
     pub(crate) net_at: Option<Instant>,         // when network folders were last asked for their stamps (net_tick)
+    pub(crate) saver: Option<bool>,             // Windows energy saver as net_tick last read it; None = not read yet
     pub(crate) prev_active: Option<usize>,      // the pane active before this one, for Ctrl+` (runtime only)
     pub(crate) lock: Option<Lock>,              // two panes navigating together (Ctrl+Shift+Y; runtime only)
     pub(crate) drop_hover: HWND,                         // pane whose top bar something openable is being dragged over
@@ -447,6 +448,7 @@ thread_local! {
         spots: Vec::new(),
         net: Vec::new(),
         net_at: None,
+        saver: None,
         prev_active: None,
         lock: None,
         drop_hover: HWND::default(),

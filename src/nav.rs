@@ -2501,9 +2501,11 @@ pub(crate) fn net_gap_ok(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|t| now.saturating_duration_since(t) >= NET_GAP)
 }
 
-/// How often to look, `idle_ms` after the last key or mouse input.
-pub(crate) fn net_every(idle_ms: u32) -> Duration {
-    if idle_ms >= NET_IDLE { NET_IDLE_EVERY } else { NET_EVERY }
+/// How often to look, `idle_ms` after the last key or mouse input. Under Windows energy saver (`saver`; as
+/// Chrome's and Edge's Energy Saver cut background work) only once a minute too, but a change waiting for its
+/// second look (`pending`) is still looked at again after NET_EVERY.
+pub(crate) fn net_every(idle_ms: u32, saver: bool, pending: bool) -> Duration {
+    if idle_ms >= NET_IDLE || saver && !pending { NET_IDLE_EVERY } else { NET_EVERY }
 }
 
 // TIMER_STATUS: a round of stamps once due. Not while minimized or hidden; on screen behind another app, still.
@@ -2511,10 +2513,18 @@ pub(crate) unsafe fn net_tick(h: HWND) {
     if !app(|a| a.s.net_refresh) || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
         return;
     }
+    let mut ps = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+    let saver = windows::Win32::System::Power::GetSystemPowerStatus(&mut ps).is_ok() && ps.SystemStatusFlag == 1;
+    let was = app(|a| a.saver.replace(saver));
     let mut li = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     let idle = if GetLastInputInfo(&mut li).as_bool() { windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime) } else { 0 };
-    let every = net_every(idle);
-    if app(|a| a.net_at.is_some_and(|t| t.elapsed() < every)) {
+    let pending = app(|a| {
+        let shown = |i: usize, w: &NetWatch| a.panes.get(i).is_some_and(|p| p.as_ref().is_some_and(|p| !p.stale)) && a.s.paths.get(i).is_some_and(|p| p.eq_ignore_ascii_case(&w.path));
+        a.net.iter().enumerate().any(|(i, w)| w.seen.is_some() && shown(i, w))
+    });
+    let every = net_every(idle, saver, pending);
+    // energy saver just switched: this tick goes ahead, so its note shows now and not up to a minute later
+    if was == Some(saver) && app(|a| a.net_at.is_some_and(|t| t.elapsed() < every)) {
         return;
     }
     app(|a| a.net_at = Some(Instant::now()));
@@ -2526,8 +2536,14 @@ pub(crate) unsafe fn net_tick(h: HWND) {
             dirs.push(p);
         }
     }
-    if !dirs.is_empty() {
-        ask_net(dirs);
+    if dirs.is_empty() {
+        return;
+    }
+    ask_net(dirs);
+    if was == Some(false) && saver {
+        let text = tr("Energy saver: network folders refresh once a minute · F5 refreshes now", "에너지 절약 모드: 네트워크 폴더 자동 새로 고침 1분 간격 · F5로 바로 새로 고침");
+        app(|a| a.note = Some((text.into(), Instant::now() + Duration::from_secs(5))));
+        update_status();
     }
 }
 
@@ -4413,9 +4429,23 @@ mod tests {
         assert!(done.windows(2).all(|p| step * (p[1] - p[0]) >= NET_GAP), "{done:?}");
         assert!(done.windows(2).any(|p| p[1] - p[0] > 2), "the gap never held one back: {done:?}");
         // looked at less often after a long time with no input
-        assert_eq!(net_every(0), NET_EVERY);
-        assert_eq!(net_every(9 * 60 * 1000), NET_EVERY);
-        assert!(net_every(10 * 60 * 1000) > NET_EVERY);
+        // (idle ms, energy saver, a change waiting for its second look) -> how often
+        let (busy, idle) = (9 * 60 * 1000, 10 * 60 * 1000);
+        for (idle_ms, saver, pending, want) in [
+            (0, false, false, NET_EVERY),
+            (busy, false, false, NET_EVERY),
+            (idle, false, false, NET_IDLE_EVERY),
+            (idle, false, true, NET_IDLE_EVERY),
+            // energy saver: once a minute, but a seen change is looked at again soon
+            (0, true, false, NET_IDLE_EVERY),
+            (busy, true, false, NET_IDLE_EVERY),
+            (0, true, true, NET_EVERY),
+            (idle, true, false, NET_IDLE_EVERY),
+            (idle, true, true, NET_IDLE_EVERY),
+        ] {
+            assert_eq!(net_every(idle_ms, saver, pending), want, "idle {idle_ms} ms, saver {saver}, pending {pending}");
+        }
+        assert!(NET_IDLE_EVERY > NET_EVERY);
     }
 
     #[test]
