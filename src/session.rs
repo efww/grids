@@ -1688,6 +1688,43 @@ mod tests {
         assert_eq!(ko, want, "README.ko.md's grids.ini table: rows not in grids.ini's order (or twice)");
     }
 
+    // Each switch row of those tables ("0 or 1 (d)" / "0 또는 1 (d)" as its last cell) gives the default parse uses:
+    // a missing line and a stray value (yes) both read as d, and 1-d reads (and is written back) as 1-d.
+    #[test]
+    fn ini_switch_defaults_documented() {
+        // a table row's key and its default, taken from the last cell only (descriptions hold "(0: …)" too)
+        let switches = |md: &str, pre: &str| -> Vec<(String, u8)> {
+            md.lines()
+                .filter_map(|l| {
+                    let k = l.strip_prefix("| `")?.split_once('`')?.0;
+                    let d = l.trim_end().strip_suffix('|')?.rsplit('|').next()?.trim().strip_prefix(pre)?.strip_suffix(')')?;
+                    Some((k.to_string(), d.parse::<u8>().ok().filter(|&d| d <= 1)?))
+                })
+                .collect()
+        };
+        let en = switches(include_str!("../README.md"), "0 or 1 (");
+        let ko = switches(include_str!("../README.ko.md"), "0 또는 1 (");
+        assert!(en.len() >= 20, "README.md: only {} switch rows read from the grids.ini table", en.len());
+        assert_eq!(en, ko, "README.md and README.ko.md give different switch defaults");
+        let ini = |t: String| Session::parse(&t).to_ini();
+        let mut bad = Vec::new();
+        for (k, d) in &en {
+            let (on, off) = (ini(format!("{k}={d}")), ini(format!("{k}={}", 1 - d)));
+            if ini(String::new()) != on {
+                bad.push(format!("`{k}`: a missing line doesn't read as the documented {d}"));
+            }
+            if ini(format!("{k}=yes")) != on {
+                bad.push(format!("`{k}`: a stray value doesn't read as the documented {d}"));
+            }
+            // a line written only when it isn't the default (compact, kind_ink) is missing at the default
+            let val = |o: &str| o.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a == k).map(|(_, v)| v.to_string()));
+            if on == off || val(&off).is_some_and(|v| v != (1 - d).to_string()) || val(&on).is_some_and(|v| v != d.to_string()) {
+                bad.push(format!("`{k}`: {k}={} isn't read and written back as {}", 1 - d, 1 - d));
+            }
+        }
+        assert!(bad.is_empty(), "the READMEs' grids.ini switch defaults differ from Session::parse:\n{}", bad.join("\n"));
+    }
+
     // One start as main.rs runs it: grids.ini read, the window made on the primary monitor (`made`), moved hidden to its
     // saved monitor (`target`, WM_DPICHANGED when the DPI differs), then saved. `win_dpi`: the DPI under its old win=.
     fn start(ini: &str, win_dpi: Option<i32>, made: i32, target: i32) -> Session {
