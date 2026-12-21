@@ -759,7 +759,7 @@ unsafe fn clip_text() -> Option<std::result::Result<String, String>> {
 }
 
 // Characters Windows refuses in a file name.
-const NOT_IN_NAMES: &str = "\\/:*?\"<>|";
+pub(crate) const NOT_IN_NAMES: &str = "\\/:*?\"<>|";
 
 // The file's name: the first non-blank line, characters Windows refuses turned to spaces, runs of spaces made
 // one, cut to 40 characters, no '.' or ' ' at the end. Blank or a reserved device name (rename_rules::reserved_name:

@@ -948,6 +948,7 @@ fn clipsel_filter(ko: bool, filtered: bool) -> &'static str {
 pub(crate) unsafe fn clipsel_menu(menu: HMENU, on_disk: bool) {
     let flags = if on_disk { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(menu, flags, ID_CLIPSEL, &HSTRING::from(tr2(M_CLIPSEL)));
+    _ = AppendMenuW(menu, flags, ID_MKLIST, &HSTRING::from(tr2(M_MKLIST)));
 }
 
 // Ctrl+M, V in pane i: the items the clipboard's list names are selected, the rest not, the first one focused and

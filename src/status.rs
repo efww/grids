@@ -1913,6 +1913,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_CLIPADD => ("Adds the selection to what's already copied, for one paste", "이미 복사한 것에 선택을 더해 한 번에 붙여 넣게 합니다"),
             ID_RESTORE => ("Selects again what was selected in this folder before", "이 폴더에서 전에 고른 항목을 다시 선택합니다"),
             ID_CLIPSEL => ("Selects the names or numbers copied from a mail, Excel or another pane", "메일·엑셀·다른 패널에서 복사한 이름·번호대로 선택합니다"),
+            ID_MKLIST => ("A folder here for each name copied from Excel or Notepad; asks first", "엑셀·메모장에서 복사한 이름마다 여기에 폴더를 만듭니다 (먼저 물어봄)"),
             ID_EXPLORER => ("This folder in an Explorer window, with the selection if it can", "이 폴더를 탐색기 창으로 엽니다 (되면 선택도 그대로)"),
             ID_WT_TABS => ("Each pane's folder as a tab of one new Windows Terminal window", "패널마다 그 폴더에서 시작하는 탭을 Windows 터미널 새 창에 엽니다"),
             ID_LINK => ("This pane goes to the folder of the shortcut's file and selects it", "바로 가기가 가리키는 파일의 폴더로 가서 그 파일을 선택합니다"),

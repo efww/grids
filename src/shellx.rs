@@ -429,6 +429,227 @@ pub(crate) fn ungrouped_note(ko: bool, n: usize, out: usize, left: usize, first:
     }
 }
 
+// ---------- ⇄ menu +: a folder for each name in a copied list ----------
+// (XYplorer's "New Items from list", Directory Opus' "several names at once" in its new folder box)
+
+pub(crate) const ID_MKLIST: usize = 1178; // ⇄ menu (1177 is ID_UNGROUP)
+
+// The folders a copied list names, as paths below this folder ("a\b": b inside a), in list order, one each in any
+// case; and the lines skipped. One line with tabs is an Excel row: a name per cell. Several lines with tabs are a
+// table: only the first column counts (not the phone numbers next to it). A line goes when any '\' or '/' piece
+// is empty or '.' / '..' once its trailing '.' and ' ' are cut ("\x", "\\srv", "C:\x" by its ':', "..\x"), holds a
+// character Windows refuses or a control one, or is a device name: nothing can land outside this folder.
+pub(crate) fn folder_list(text: &str) -> (Vec<String>, Vec<String>) {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let cells: Vec<&str> = match lines[..] {
+        [one] => one.split('\t').collect(),
+        _ => lines.iter().map(|l| l.split('\t').next().unwrap_or("")).collect(),
+    };
+    let (mut names, mut skipped, mut seen) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
+    for cell in cells.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+        if names.len() == LIST_MAX {
+            break;
+        }
+        let pieces: Vec<&str> = cell.split(['\\', '/']).map(|p| p.trim().trim_end_matches(['.', ' '])).collect();
+        let bad = |p: &&str| p.is_empty() || p.encode_utf16().count() > 255 || p.chars().any(|c| c.is_control() || NOT_IN_NAMES.contains(c)) || crate::rename_rules::reserved_name(p);
+        if pieces.iter().any(bad) {
+            skipped.push(cell.to_string());
+        } else {
+            let name = pieces.join("\\");
+            if seen.insert(name.to_lowercase()) {
+                names.push(name);
+            }
+        }
+    }
+    (names, skipped)
+}
+
+// "Made 12 folders · 3 already there · 1 skipped (CON: not a usable name)"
+pub(crate) fn made_note(ko: bool, made: usize, there: usize, skipped: usize, why: &str) -> String {
+    let mut s = match (ko, made) {
+        (true, n) => format!("폴더 {n}개 만듦"),
+        (false, 1) => "Made 1 folder".to_string(),
+        (false, n) => format!("Made {n} folders"),
+    };
+    if there > 0 {
+        s += &if ko { format!(" · {there}개는 이미 있음") } else { format!(" · {there} already there") };
+    }
+    if skipped > 0 {
+        s += &if ko { format!(" · {skipped}개 건너뜀") } else { format!(" · {skipped} skipped") };
+        if !why.is_empty() {
+            s += &format!(" ({why})");
+        }
+    }
+    s
+}
+
+fn cut40(s: &str) -> String {
+    if s.chars().count() > 40 { s.chars().take(40).collect::<String>() + "…" } else { s.to_string() }
+}
+
+// a finished run, for the UI thread (WM_MADE)
+struct Made {
+    pane: usize,
+    dir: String,
+    view: usize,
+    made: usize,
+    there: usize,
+    skipped: usize,
+    why: String,
+    tops: Vec<String>, // the top folders this run made (never one that was there before): selected once listed
+}
+
+static MADE: Mutex<Option<Made>> = Mutex::new(None);
+static MAKING: AtomicBool = AtomicBool::new(false);
+
+struct MakingDone;
+impl Drop for MakingDone {
+    fn drop(&mut self) {
+        MAKING.store(false, Ordering::SeqCst);
+    }
+}
+
+// Ctrl+M, +: the clipboard's list read now, asked about when it names 2 or more, made on a worker thread.
+pub(crate) unsafe fn make_from_list(i: usize) {
+    let (dir, main) = app(|a| (a.s.paths[i].clone(), a.main));
+    if stale(i) || !is_fs(&dir) {
+        return fail(Fail::NewFolder, "");
+    }
+    let ko = KO.load(Ordering::Relaxed);
+    let text = match clip_list(main) {
+        Ok(Some(ClipList::Text(t))) => t,
+        Err(ClipBusy(who)) => return warn(clip_busy_note(ko, &who)),
+        _ => String::new(), // copied files are no list of new names
+    };
+    let (names, skipped) = folder_list(&text);
+    let why = skipped.first().map_or(String::new(), |s| format!("{}: {}", cut40(s), tr("not a usable name", "쓸 수 없는 이름")));
+    if names.is_empty() {
+        return warn(match skipped.len() {
+            0 => tr("No list of names on the clipboard · copy the folder names first", "클립보드에 이름 목록 없음 · 폴더 이름을 먼저 복사하세요").to_string(),
+            n => made_note(ko, 0, 0, n, &why),
+        });
+    }
+    if names.len() > 1 {
+        let eg: Vec<String> = names.iter().take(3).map(|n| cut40(n)).collect();
+        let more = if names.len() > 3 { " …" } else { "" };
+        let ask = tr("Make {n} folders in\n{dir}?\n\nFor example: {eg}{more}", "아래 폴더에 폴더 {n}개를 만들까요?\n{dir}\n\n예: {eg}{more}");
+        let ask = ask.replace("{n}", &names.len().to_string()).replace("{dir}", &dir).replace("{eg}", &eg.join(", ")).replace("{more}", more);
+        if MessageBoxW(Some(main), &HSTRING::from(ask), w!("Grids"), MB_YESNO | MB_ICONQUESTION) != IDYES {
+            return;
+        }
+    }
+    if MAKING.swap(true, Ordering::SeqCst) {
+        _ = MessageBeep(MB_ICONWARNING); // the last list is still being made
+        return;
+    }
+    let done = MakingDone;
+    let (view, main) = (view_id(i), main.0 as usize);
+    let busy = Busy::new();
+    let job = std::thread::Builder::new().spawn(move || {
+        let (_busy, _done) = (busy, done);
+        let mut r = Made { pane: i, view, made: 0, there: 0, skipped: skipped.len(), why, tops: Vec::new(), dir };
+        for name in &names {
+            let mut p = PathBuf::from(&r.dir);
+            let mut last = Ok(true); // the last piece: made now / there already / the error
+            for (k, piece) in name.split('\\').enumerate() {
+                p.push(piece);
+                last = match std::fs::create_dir(&p) {
+                    Ok(()) => {
+                        SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, Some(HSTRING::from(p.as_os_str()).as_ptr() as _), None);
+                        if k == 0 {
+                            r.tops.push(p.to_string_lossy().into_owned());
+                        }
+                        Ok(true)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(false),
+                    Err(e) => Err(e),
+                };
+                if last.is_err() {
+                    break;
+                }
+            }
+            match last {
+                Ok(true) => r.made += 1,
+                Ok(false) => r.there += 1,
+                Err(e) => {
+                    r.skipped += 1;
+                    if r.why.is_empty() {
+                        r.why = format!("{}: {e}", cut40(name));
+                    }
+                }
+            }
+        }
+        *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        _ = PostMessageW(Some(HWND(main as _)), WM_MADE, WPARAM(0), LPARAM(0));
+    });
+    match job {
+        Ok(job) => keep_job(job),
+        Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
+// the new top folders still to select once the view lists them: (pane, folder, view, paths, ticks left,
+// something already selected)
+type MadeSel = (usize, String, usize, Vec<String>, u8, bool);
+// each tick runs on the UI thread, so a list of thousands only gets its first few hundred selected
+const MADE_SEL_MAX: usize = 300;
+thread_local! {
+    static MADE_SEL: RefCell<Option<MadeSel>> = const { RefCell::new(None) };
+}
+
+// WM_MADE on the main window: said on the status line (a warning when none was made), then the new folders
+// selected, only while that pane still shows the same view of that folder and nothing else has the keyboard.
+pub(crate) unsafe fn made_msg() {
+    let Some(r) = MADE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let note = made_note(KO.load(Ordering::Relaxed), r.made, r.there, r.skipped, &r.why);
+    if r.made == 0 {
+        return warn(note);
+    }
+    set_note(note);
+    if !r.tops.is_empty() && rename_ok(r.pane, &r.dir) && view_id(r.pane) == r.view {
+        let mut tops = r.tops;
+        tops.truncate(MADE_SEL_MAX);
+        MADE_SEL.with(|m| *m.borrow_mut() = Some((r.pane, r.dir, r.view, tops, 30, false)));
+        SetTimer(None, 0, 100, Some(made_sel_tick));
+    }
+}
+
+// Selects the new folders the view lists by now; stops once each was selected, after 3 s, or when the pane
+// shows something else or the keyboard went elsewhere (then whatever got selected stays, nothing more).
+unsafe extern "system" fn made_sel_tick(_: HWND, _: u32, id: usize, _: u32) {
+    let Some((i, dir, view, mut tops, left, started)) = MADE_SEL.with(|m| m.borrow_mut().take()) else {
+        _ = KillTimer(None, id);
+        return;
+    };
+    let Some(sv) = view_of::<IShellView>(i) else {
+        _ = KillTimer(None, id);
+        return;
+    };
+    if !rename_ok(i, &dir) || view_id(i) != view {
+        _ = KillTimer(None, id);
+        return;
+    }
+    // selected names leave the list, so each later tick only retries the ones not listed yet, and only the very
+    // first selection clears what was selected before (not again once the user may have changed it)
+    let mut started = started;
+    tops.retain(|p| {
+        let mut pidl = std::ptr::null_mut();
+        if SHParseDisplayName(&HSTRING::from(p.as_str()), None, &mut pidl, 0, None).is_err() {
+            return true;
+        }
+        let first = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0;
+        let ok = sv.SelectItem(ILFindLastID(pidl), (if started { SVSI_SELECT.0 } else { first }) as u32).is_ok();
+        CoTaskMemFree(Some(pidl as _));
+        started |= ok;
+        !ok
+    });
+    if tops.is_empty() || left == 0 {
+        _ = KillTimer(None, id);
+    } else {
+        MADE_SEL.with(|m| *m.borrow_mut() = Some((i, dir, view, tops, left - 1, started)));
+    }
+}
+
 // ---------- Shift+F5: dated copies of the selected items, next to them ----------
 // (Total Commander's Shift+F5 copy under a new name in the same folder, XYplorer's "duplicate with date stamp")
 
@@ -1860,7 +2081,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_skel_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_skel_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -1887,6 +2108,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_CLIPADD, picked, _) => add_to_clip(picked), // the selection the menu counted
         (ID_RESTORE, _, _) => restore_selection(src), // the menu's pane, looked up again in its folder now
         (ID_CLIPSEL, _, _) => select_from_clip(src), // the clipboard and the pane's folder, read now
+        (ID_MKLIST, _, _) => make_from_list(src), // the clipboard and the pane's folder, read now too
         (ID_EXPLORER, _, _) => reveal_in_explorer(src), // the pane's folder and selection, read again now
         (ID_WT_TABS, _, _) => open_wt_tabs(src), // the panes' folders, read again now
         (ID_LINK, _, _) => link_target(src), // the item read again now
@@ -2018,6 +2240,30 @@ mod tests {
         assert_eq!(ungrouped_note(false, 1, 12, 0, "Data"), "Took 12 items out of “Data”");
         assert_eq!(ungrouped_note(true, 2, 5, 1, "Data"), "폴더 2개를 풀어 5개를 꺼냄 · 폴더 1개는 남음 (건너뛴 항목이 있거나 지울 수 없음)");
         assert!(is_shell_pick(ID_UNGROUP) && open_in_pick(ID_UNGROUP) == OpenPick::Shell);
+    }
+
+    // Ctrl+M, +: what becomes a folder, and that nothing can point outside this one
+    #[test]
+    fn folders_from_a_list() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let names = |t: &str| folder_list(t).0;
+        assert_eq!(folder_list("Kim\r\n  Lee  \r\n\r\nkim\nPark.. \n"), (v(&["Kim", "Lee", "Park"]), v(&[])));
+        assert_eq!(names("Jan\tFeb\tMar"), v(&["Jan", "Feb", "Mar"])); // one Excel row: a folder per cell
+        assert_eq!(names("Kim\t010-1234\nLee\t010-5678"), v(&["Kim", "Lee"])); // a table: the first column only
+        assert_eq!(names("2026\\01\n2026/02\n a \\ b "), v(&["2026\\01", "2026\\02", "a\\b"]));
+        let bad = ["..", ".", "..\\x", "a\\..\\b", "C:\\x", "C:", "\\x", "/x", "\\\\srv\\share", "a\\", "a\\\\b", "CON", "com1.txt", "a\\NUL", "a*b", "a?", "x\u{1}y"];
+        for b in bad {
+            assert_eq!(folder_list(b), (v(&[]), v(&[b])), "{b:?}");
+        }
+        assert_eq!(folder_list("Ok\nCON\nBad:name"), (v(&["Ok"]), v(&["CON", "Bad:name"])));
+        assert_eq!(folder_list(" \n\t\n"), (v(&[]), v(&[])));
+        let long: String = (0..LIST_MAX + 5).map(|k| format!("{k}\n")).collect();
+        assert_eq!(names(&long).len(), LIST_MAX);
+        assert_eq!(made_note(false, 12, 3, 1, "CON: not a usable name"), "Made 12 folders · 3 already there · 1 skipped (CON: not a usable name)");
+        assert_eq!(made_note(false, 1, 0, 0, ""), "Made 1 folder");
+        assert_eq!(made_note(true, 12, 3, 1, "CON: 쓸 수 없는 이름"), "폴더 12개 만듦 · 3개는 이미 있음 · 1개 건너뜀 (CON: 쓸 수 없는 이름)");
+        assert_eq!(made_note(true, 0, 4, 0, ""), "폴더 0개 만듦 · 4개는 이미 있음");
+        assert!(is_shell_pick(ID_MKLIST) && open_in_pick(ID_MKLIST) == OpenPick::Shell);
     }
 
     #[test]

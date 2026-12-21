@@ -1576,6 +1576,8 @@ pub(crate) const M_WT_TABS: (&str, &str) = ("Open every pane's folder in Windows
 pub(crate) const M_LINK: (&str, &str) = ("&Jump to the shortcut's original  (Ctrl+Shift+J)", "바로 가기 원본 위치로 가기(&J)  (Ctrl+Shift+J)");
 pub(crate) const M_RESTORE: (&str, &str) = ("Res&tore the earlier selection ({n})  (Num/)", "이전 선택 {n}개 되살리기(&T)  (Num/)");
 pub(crate) const M_CLIPSEL: (&str, &str) = ("Select items gi&ven in a copied list", "복사한 목록의 항목 선택(&V)");
+// '+' in a tail: every letter is taken (P by the pane rows' "Pane 10"), and ';' '[' '-' '=' ','
+pub(crate) const M_MKLIST: (&str, &str) = ("Make folders from the copied list  (&+)", "복사한 목록으로 폴더 만들기(&+)");
 pub(crate) const M_DIFF: (&str, &str) = ("Select the files d&ifferent from  (Shift+F2)", "다른 패널과 비교해 다른 파일 선택(&I)  (Shift+F2)");
 pub(crate) const M_GREP: (&str, &str) = ("Find files b&y the text inside  (Alt+F7)", "파일 내용에서 찾기(&Y)  (Alt+F7)");
 pub(crate) const M_USAGE: (&str, &str) = ("Folder &usage: what takes up space here  (Ctrl+Shift+U)", "이 폴더 용량 분석(&U)  (Ctrl+Shift+U)");
@@ -1673,6 +1675,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_CLIPADD => MI_CLIPADD,
             ID_RESTORE => MI_RESTORE,
             ID_CLIPSEL => MI_CLIPSEL,
+            ID_MKLIST => MI_GROUP, // NewFolder
             ID_EXPLORER => MI_EXPLORER,
             ID_WT_TABS => MI_WT,
             ID_LINK => MI_SHORTCUT,
@@ -3016,6 +3019,7 @@ pub(crate) const WM_PEEK_LOST: u32 = WM_APP + 48; // the preview went inactive: 
 pub(crate) const WM_GROUPED: u32 = WM_APP + 52; // Ctrl+F7 moved everything in; the details stay in GROUPED
 pub(crate) const WM_STAMPED: u32 = WM_APP + 61; // Shift+F5's dated copies are done; the details stay in STAMPED
 pub(crate) const WM_UNGROUPED: u32 = WM_APP + 80; // Ctrl+Shift+F7's folders are taken apart; the details stay in UNGROUPED
+pub(crate) const WM_MADE: u32 = WM_APP + 81; // Ctrl+M, +'s folders are made; the details stay in MADE
 pub(crate) const WM_EDITED: u32 = WM_APP + 64; // Ctrl+E's files were handed to their editors; lParam = Box<Edited>
 pub(crate) const WM_FONT_SYNC: u32 = WM_APP + 58; // Windows' text size may have changed: refont if the UI font did
 pub(crate) static NARROWING: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1); // column << 32 | width
