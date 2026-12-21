@@ -808,18 +808,24 @@ pub(crate) unsafe fn date_taken_ft(path: &str) -> Option<u64> {
 
 // One shell operation for every file, each into its own date folder: one progress window, one undo record.
 // No owner window: the progress and conflict dialogs belong to the worker thread.
+// A file gone meanwhile (renamed by a browser or sync, deleted elsewhere) is left out; the rest still move.
 unsafe fn move_groups(parent: &str, groups: &[(String, Vec<String>)]) -> Result<IFileOperation> {
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
     op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD)?;
+    let mut any = false;
     for (name, files) in groups {
         let dir = Path::new(parent).join(name);
         let to: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dir.to_string_lossy().as_ref()), None)?;
-        for f in files {
-            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(f.as_str()), None)?;
-            op.MoveItem(&item, &to, PCWSTR::null(), None)?;
+        let (items, _) = crate::paste::split_missing(files, |f| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(f), None))?;
+        for item in &items {
+            op.MoveItem(item, &to, PCWSTR::null(), None)?;
         }
+        any |= !items.is_empty();
     }
-    op.PerformOperations()?;
+    // an empty operation would fail (E_UNEXPECTED); the caller's count then says "No files moved"
+    if any {
+        op.PerformOperations()?;
+    }
     Ok(op)
 }
 
@@ -1077,5 +1083,28 @@ mod tests {
         let want = [("Archives".to_string(), s(&[r"C:\p\s.zip"])), ("Documents".into(), s(&[r"C:\p\b.pdf", r"C:\p\c.docx"])), ("Pictures".into(), s(&[r"C:\p\a.jpg"]))];
         assert_eq!(groups, want);
         assert_eq!(rest, [r"C:\p\x.xyz"]);
+    }
+
+    // every chosen file gone while the question was up: no failure, nothing moved, no shell operation run
+    #[test]
+    fn move_groups_skips_gone_files() {
+        let root = std::env::temp_dir().join(format!("grids-organize-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("2026")).unwrap();
+        let files: Vec<String> = ["a.txt", "b.txt"].iter().map(|n| root.join(n).to_string_lossy().into_owned()).collect();
+        for f in &files {
+            std::fs::write(f, b"x").unwrap();
+            std::fs::remove_file(f).unwrap();
+        }
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let r = move_groups(&root.to_string_lossy(), &[("2026".to_string(), files)]);
+            assert!(r.is_ok(), "{r:?}");
+            drop(r);
+            if com {
+                CoUninitialize();
+            }
+        }
+        assert_eq!(std::fs::read_dir(root.join("2026")).unwrap().count(), 0);
+        _ = std::fs::remove_dir_all(&root);
     }
 }
