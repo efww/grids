@@ -1560,6 +1560,8 @@ pub(crate) const M_UNBLOCK: (&str, &str) = ("Unblock files downloaded from the i
 pub(crate) const M_UNPACK: (&str, &str) = ("Unpack the selected archives  (&;)", "선택한 압축 파일 풀기(&;)");
 // '[' in a tail: ';' and '.' are taken too, P by the pane rows ("Pane 10"). Its submenu: the pane digits, then O.
 pub(crate) const M_SKEL: (&str, &str) = ("Copy only the selected folders' structure (no files) to  (&[)", "선택한 폴더의 구조만 복사(&[) (파일 없이)");
+// '/' in a tail: every letter and '[' ']' ';' '-' '=' ',' '+' '.' ''' are taken. Its submenu: the pane digits, then O.
+pub(crate) const M_NEWER: (&str, &str) = ("Copy only new and changed files to  (&/)", "선택한 항목의 새 파일·바뀐 파일만 복사(&/)");
 // ']' in a tail: every letter and '[' ';' '-' '=' ',' '+' are taken
 pub(crate) const M_SPLIT: (&str, &str) = ("Split a file into pieces, or join them back  (&])", "파일 나누기·합치기(&])");
 pub(crate) const M_SPLIT_STOP: (&str, &str) = ("Stop splitting or joining ({p}%)  (&])", "나누기·합치기 중지(&]) ({p}%)");
@@ -1697,6 +1699,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_LINK => MI_SHORTCUT,
             p if is_unpack_pick(p) || is_pack_pick(p) => MI_UNPACK,
             p if is_skel_pick(p) => MI_SKEL,
+            p if is_newer_pick(p) => MI_NEWER,
             p if is_org_pick(p) => MI_ORG,
             p if is_photo_pick(p) => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
@@ -1843,7 +1846,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu
     for (k, _, _, t) in &items {
         if let Some(c) = tint_color(*t) {
-            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO] {
+            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO] {
                 chips.put(menu, base + k, Some(c));
             }
         }

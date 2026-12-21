@@ -716,57 +716,77 @@ pub(crate) fn skel_text(ko: bool, to: &str, m: &SkelMade, plan: &SkelPlan) -> (S
 // The ⇄ menu's entry: live with a folder among the selection, judged from the attributes the view holds (no_dirs),
 // so nothing is read from disk while the menu comes up. Rows: the other panes' folders, then any other.
 pub(crate) unsafe fn skel_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, no_dirs: bool, others: &[(usize, HSTRING, String)]) {
-    let Ok(sub) = CreatePopupMenu() else { return };
     let ok = picked.is_ok() && !no_dirs && !ORGANIZING.load(Ordering::SeqCst);
+    folder_sub(menu, ok, src, picked, others, (ID_SKEL_TO, ID_SKEL_CHOOSE), M_SKEL);
+}
+
+// A submenu of the other panes' folders (grey: a shell place, this folder, inside a selected folder), then any other.
+unsafe fn folder_sub(menu: HMENU, ok: bool, src: usize, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)], (base, choose): (usize, usize), title: (&'static str, &'static str)) {
+    let Ok(sub) = CreatePopupMenu() else { return };
     let here = app(|a| a.s.paths[src].clone());
     let keys = picked.as_ref().map(|p| src_keys(p)).unwrap_or_default();
     for (k, label, path) in others {
         let live = ok && is_fs(path) && !same_dir(path, &here) && !into_itself(&keys, path);
-        _ = AppendMenuW(sub, if live { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_SKEL_TO + k, label);
+        _ = AppendMenuW(sub, if live { MF_STRING } else { MF_STRING | MF_GRAYED }, base + k, label);
     }
     if !others.is_empty() {
         _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     }
-    _ = AppendMenuW(sub, if ok { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_SKEL_CHOOSE, &HSTRING::from(tr2(M_CHOOSE)));
-    _ = AppendMenuW(menu, if ok { MF_POPUP } else { MF_POPUP | MF_GRAYED }, sub.0 as usize, &HSTRING::from(tr2(M_SKEL)));
+    _ = AppendMenuW(sub, if ok { MF_STRING } else { MF_STRING | MF_GRAYED }, choose, &HSTRING::from(tr2(M_CHOOSE)));
+    _ = AppendMenuW(menu, if ok { MF_POPUP } else { MF_POPUP | MF_GRAYED }, sub.0 as usize, &HSTRING::from(tr2(title)));
 }
 
-// Picked from the ⇄ menu: pane k's folder as the menu showed it, or one chosen now; checked again here, then the
-// walk and the making on a worker thread (one at a time with the date sort and remove_empty).
-pub(crate) unsafe fn skel_pick(src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
-    let beep = || _ = MessageBeep(MB_ICONWARNING);
+// folder_sub's pick: pane k's folder as the menu showed it, or one chosen now, checked again; a refusal is said
+// (`why`: only a folder on disk, not into itself). None: cancelled or refused.
+unsafe fn folder_target(src: usize, p: usize, (base, choose): (usize, usize), srcs: &[String], others: &[(usize, HSTRING, String)], why: [&str; 2]) -> Option<String> {
     let say = |text: &str| {
-        beep();
+        _ = MessageBeep(MB_ICONWARNING);
         set_note(text.to_string());
     };
     let here = app(|a| a.s.paths[src].clone());
-    let dst = if p == ID_SKEL_CHOOSE {
+    let dst = if p == choose {
         let got = choose_folder(app(|a| a.main), &here, false);
         focus_view(src);
         match got {
             Ok(Some(d)) => d,
-            Ok(None) => return, // cancelled
-            Err(_) => return beep(),
+            Ok(None) => return None, // cancelled
+            Err(_) => {
+                _ = MessageBeep(MB_ICONWARNING);
+                return None;
+            }
         }
     } else {
-        let k = p - ID_SKEL_TO;
+        let k = p - base;
         let now = app(|a| a.s.paths.get(k).cloned().unwrap_or_default());
         if stale(k) || !others.iter().any(|(i, _, shown)| *i == k && *shown == now) {
-            return fail(Fail::SendChanged, "");
+            fail(Fail::SendChanged, "");
+            return None;
         }
         now
     };
-    let Ok(srcs) = picked else { return beep() };
-    // the picker opens at this folder: confirming it at once would only find every folder already there
+    // the picker opens at this folder: confirming it at once would only find everything already there
     if same_dir(&dst, &here) {
-        return say(tr("That is the folder they are in: pick another one", "고른 폴더가 있는 바로 그 폴더임: 다른 곳을 고르세요"));
+        say(tr("That is the folder they are in: pick another one", "고른 항목이 있는 바로 그 폴더임: 다른 곳을 고르세요"));
+    } else if !is_fs(&dst) {
+        say(why[0]);
+    } else if into_itself(&src_keys(srcs), &dst) {
+        say(why[1]);
+    } else {
+        return Some(dst);
     }
-    if !is_fs(&dst) {
-        return say(tr("Folder structures are made only in a folder on disk", "폴더 구조는 디스크 폴더에만 만들 수 있음"));
-    }
-    if into_itself(&src_keys(&srcs), &dst) {
-        return say(tr("A folder's structure can't go inside that folder itself", "폴더 구조를 그 폴더 자신의 안에 만들 수는 없음"));
-    }
+    None
+}
+
+// Picked from the ⇄ menu: checked again (folder_target), then the walk and the making on a worker thread (one at
+// a time with the date sort and remove_empty).
+pub(crate) unsafe fn skel_pick(src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    let beep = || _ = MessageBeep(MB_ICONWARNING);
+    let Ok(srcs) = picked else { return beep() };
+    let why = [
+        tr("Folder structures are made only in a folder on disk", "폴더 구조는 디스크 폴더에만 만들 수 있음"),
+        tr("A folder's structure can't go inside that folder itself", "폴더 구조를 그 폴더 자신의 안에 만들 수는 없음"),
+    ];
+    let Some(dst) = folder_target(src, p, (ID_SKEL_TO, ID_SKEL_CHOOSE), &srcs, others, why) else { return };
     if ORGANIZING.swap(true, Ordering::SeqCst) {
         return beep();
     }
@@ -789,6 +809,242 @@ pub(crate) unsafe fn skel_pick(src: usize, p: usize, picked: std::result::Result
         Ok(job) => keep_job(job),
         Err(_) => _ = MessageBeep(MB_ICONWARNING),
     }
+}
+
+// ---------- ⇄ menu: only the new and changed files copied to another folder ----------
+// Total Commander's "Overwrite all older", Directory Opus' "Replace if newer", robocopy /XO: the selection is
+// compared with the target down through the folders on both sides, planned in full, then one undoable shell copy
+// that never asks: only what the target lacks (a folder whole) and files more than 2 seconds newer (DIFF_SLACK, as
+// Shift+F2's) are in it. Links are never followed; anything unsure is left alone and counted.
+
+pub(crate) const ID_NEWER_TO: usize = 971; // ⇄ menu: + pane index (971–986; 951–966 are ID_PACK_TO's)
+pub(crate) const ID_NEWER_CHOOSE: usize = 990; // ⇄ menu: "Choose another folder…" of the same submenu
+pub(crate) const NEWER_CAP: usize = 100_000; // items looked at, at most: past it nothing is copied
+
+pub(crate) fn is_newer_pick(p: usize) -> bool {
+    (ID_NEWER_TO..ID_NEWER_TO + MAXP).contains(&p) || p == ID_NEWER_CHOOSE
+}
+
+// One item of a folder's listing; time = date modified (FILETIME). None: not read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UpdItem {
+    pub(crate) name: String,
+    pub(crate) dir: bool,
+    pub(crate) link: bool, // a symbolic link or junction (or a kind not read): never followed
+    pub(crate) size: Option<u64>,
+    pub(crate) time: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct UpdPlan {
+    pub(crate) copy: Vec<(PathBuf, PathBuf)>, // (source, the target's folder it goes into, already there)
+    pub(crate) new: usize,       // not in the target
+    pub(crate) newer: usize,     // replaces an older file
+    pub(crate) same: usize,      // files alike: left
+    pub(crate) kept: usize,      // newer in the target: left
+    pub(crate) size_only: usize, // the same date, another size: left
+    pub(crate) odd: usize,       // links, a file on one side and a folder on the other: left
+    pub(crate) unread: usize,    // a folder not listed (that whole branch), a date not read: left
+    pub(crate) seen: usize,
+    pub(crate) over: bool, // past the cap: copy is empty
+}
+
+pub(crate) type Lister<'a> = &'a dyn Fn(&Path) -> std::io::Result<Vec<UpdItem>>;
+
+// `tops` (the selection, by path) against `dst`; `list` reads one folder.
+pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize) -> UpdPlan {
+    let mut plan = UpdPlan::default();
+    let mut by_dir: BTreeMap<PathBuf, std::collections::HashSet<String>> = BTreeMap::new();
+    let mut taken = std::collections::HashSet::new();
+    for t in tops {
+        let p = Path::new(t);
+        match (p.parent(), p.file_name()) {
+            // picks from several folders (a search's results) all land in dst: a name already taken would replace the first unasked
+            (Some(_), Some(n)) if !taken.insert(n.to_string_lossy().to_lowercase()) => plan.odd += 1,
+            (Some(d), Some(n)) => _ = by_dir.entry(d.to_path_buf()).or_default().insert(n.to_string_lossy().to_lowercase()),
+            _ => plan.odd += 1, // a drive root
+        }
+    }
+    for (dir, names) in by_dir {
+        let Ok(all) = list(&dir) else {
+            plan.unread += names.len();
+            continue;
+        };
+        let items: Vec<UpdItem> = all.into_iter().filter(|it| names.contains(&it.name.to_lowercase())).collect();
+        plan.unread += names.len().saturating_sub(items.len()); // gone since they were picked
+        upd_walk(&dir, items, dst, list, cap, &mut plan);
+    }
+    if plan.over {
+        plan.copy.clear();
+    }
+    plan
+}
+
+fn upd_walk(src: &Path, items: Vec<UpdItem>, dst: &Path, list: Lister, cap: usize, plan: &mut UpdPlan) {
+    // a target folder not read is never taken as empty: a whole-folder copy into it would replace unasked
+    let Ok(there) = list(dst) else {
+        plan.unread += 1;
+        return;
+    };
+    // names in any case, as Windows matches them (Report.txt replaces report.txt)
+    let there: std::collections::HashMap<String, UpdItem> = there.into_iter().map(|t| (t.name.to_lowercase(), t)).collect();
+    for it in items {
+        plan.seen += 1;
+        if plan.seen > cap {
+            plan.over = true;
+        }
+        if plan.over {
+            return;
+        }
+        let from = src.join(&it.name);
+        match there.get(&it.name.to_lowercase()) {
+            _ if it.link => plan.odd += 1,
+            None => {
+                plan.new += 1;
+                plan.copy.push((from, dst.to_path_buf()));
+            }
+            Some(t) if t.link || t.dir != it.dir => plan.odd += 1,
+            Some(t) if it.dir => match list(&from) {
+                Ok(sub) => upd_walk(&from, sub, &dst.join(&t.name), list, cap, plan),
+                Err(_) => plan.unread += 1,
+            },
+            Some(t) => match (it.time, t.time) {
+                (Some(a), Some(b)) if a.saturating_sub(b) > DIFF_SLACK => {
+                    plan.newer += 1;
+                    plan.copy.push((from, dst.to_path_buf()));
+                }
+                (Some(a), Some(b)) if b.saturating_sub(a) > DIFF_SLACK => plan.kept += 1,
+                (Some(_), Some(_)) if it.size.is_some() && t.size.is_some() && it.size != t.size => plan.size_only += 1,
+                (Some(_), Some(_)) => plan.same += 1,
+                _ => plan.unread += 1, // a date not read is never newer
+            },
+        }
+    }
+}
+
+// The real listing: the entries' own data, a link never followed; an entry not read fails the whole folder.
+fn upd_list(dir: &Path) -> std::io::Result<Vec<UpdItem>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let (link, dir) = e.file_type().map_or((true, false), |t| (t.is_symlink(), t.is_dir()));
+        let m = e.metadata().ok();
+        out.push(UpdItem { name: e.file_name().to_string_lossy().into_owned(), dir, link, size: m.as_ref().map(|m| m.len()), time: m.map(|m| m.last_write_time()) });
+    }
+    Ok(out)
+}
+
+// The plan on one undoable shell copy that never asks: it holds only what the target lacks or has older.
+// Ok((aborted, items that couldn't be queued: a long path …, skipped)).
+unsafe fn upd_copy(copy: &[(PathBuf, PathBuf)]) -> Result<(bool, usize)> {
+    let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+    op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD | FOF_NOCONFIRMATION)?;
+    let item = |p: &Path| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p.as_os_str()), None);
+    let mut bad = 0;
+    // the plan runs folder by folder: one target item per folder, not per file (each is a round trip on a NAS)
+    let mut last: Option<(&Path, IShellItem)> = None;
+    for (from, to) in copy {
+        if last.as_ref().map_or(true, |(p, _)| *p != to.as_path()) {
+            last = item(to).ok().map(|t| (to.as_path(), t));
+        }
+        let queued = match (item(from), &last) {
+            (Ok(f), Some((_, t))) => op.CopyItem(&f, t, PCWSTR::null(), None).is_ok(),
+            _ => false,
+        };
+        bad += usize::from(!queued);
+    }
+    if bad == copy.len() {
+        return Ok((false, bad));
+    }
+    op.PerformOperations()?;
+    Ok((op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()), bad))
+}
+
+// The status line's words when it is over: (text, warn). Counts are the plan's: none claimed after a cancel.
+pub(crate) fn newer_text(ko: bool, to: &str, plan: &UpdPlan, aborted: bool, bad: usize) -> (String, bool) {
+    let n = plan.copy.len().saturating_sub(bad);
+    let mut s = match (ko, plan.over, aborted, n) {
+        (true, true, ..) => format!("새 것만 복사 → {to}: 항목이 10만 개를 넘어 아무것도 복사하지 않음"),
+        (false, true, ..) => format!("New and changed only → {to}: over 100,000 items, nothing copied"),
+        (true, _, true, _) => format!("새 것만 복사 → {to}: 끝 (일부 건너뜀 또는 취소)"),
+        (false, _, true, _) => format!("New and changed only → {to}: ended (some skipped or cancelled)"),
+        (true, _, _, 0) => format!("새 것만 복사 → {to}: 복사할 것 없음"),
+        (false, _, _, 0) => format!("New and changed only → {to}: nothing to copy"),
+        (true, ..) => format!("새 것만 복사 → {to}: {n}개 복사"),
+        (false, _, _, 1) => format!("New and changed only → {to}: 1 item copied"),
+        (false, ..) => format!("New and changed only → {to}: {n} items copied"),
+    };
+    let parts: [(usize, &str, &str); 6] = [
+        (if aborted { 0 } else { plan.newer }, "{k} older files replaced (read-only too)", "더 오래된 {k}개는 덮어씀 (읽기 전용도)"),
+        (plan.same, "{k} unchanged skipped", "같은 파일 {k}개 건너뜀"),
+        (plan.kept, "{k} newer in the target left as they were", "대상이 더 새로운 {k}개는 그대로"),
+        (plan.size_only, "{k} with the same date but another size left", "날짜가 같고 크기만 다른 {k}개는 그대로"),
+        (plan.odd, "{k} links or file / folder clashes skipped", "링크·파일/폴더 충돌 {k}개 건너뜀"),
+        (plan.unread + bad, "{k} couldn't be read, skipped", "읽지 못한 {k}개 건너뜀"),
+    ];
+    for (k, en, kr) in parts {
+        if k > 0 && !plan.over {
+            s += " · ";
+            s += &if ko { kr } else { en }.replace("{k}", &k.to_string());
+        }
+    }
+    (s, plan.over || aborted || plan.size_only + plan.odd + plan.unread + bad > 0)
+}
+
+// The ⇄ menu's entry: files or folders, to another pane's folder or one chosen.
+pub(crate) unsafe fn newer_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    folder_sub(menu, picked.is_ok(), src, picked, others, (ID_NEWER_TO, ID_NEWER_CHOOSE), M_NEWER);
+}
+
+// Picked from the ⇄ menu: checked again (folder_target), then on a worker in its turn for the target's disk (as a
+// copy's), planned right before the copy so the target has little time to change in between.
+pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    let Ok(srcs) = picked else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    let why = [tr("Copies go only to a folder on disk", "디스크 폴더에만 복사할 수 있음"), tr("A folder can't be copied into itself", "폴더를 그 폴더 자신의 안에 복사할 수는 없음")];
+    let Some(dst) = folder_target(src, p, (ID_NEWER_TO, ID_NEWER_CHOOSE), &srcs, others, why) else { return };
+    let (main, ko, to) = (app(|a| a.main.0 as isize), KO.load(Ordering::Relaxed), short_name(&dst));
+    let busy = Busy::new();
+    let turn = queue_key(&srcs, &dst, false).map(Turn::take);
+    let waits = turn_waits(turn.as_ref());
+    let job = std::thread::Builder::new().spawn(move || {
+        let _busy = busy;
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        // CopyRun and the turn let go before anything is said, as unpack_start's
+        let (res, start) = {
+            let _run = CopyRun::new();
+            let _turn = turn;
+            if let Some(t) = &_turn {
+                t.wait();
+            }
+            let start = Instant::now();
+            let plan = update_plan(&srcs, Path::new(&dst), &upd_list, NEWER_CAP);
+            let res = if plan.copy.is_empty() { Ok((false, 0)) } else { upd_copy(&plan.copy) };
+            (res.map(|(aborted, bad)| newer_text(ko, &to, &plan, aborted, bad)), start)
+        };
+        let said = match res {
+            Ok(said) => said,
+            Err(e) if e.code() == COPYENGINE_E_USER_CANCELLED || e.code() == ERROR_CANCELLED.to_hresult() => (String::new(), false),
+            Err(e) => (format!("{}{}", tr("Copying failed: ", "복사하지 못했습니다: "), e.message()), true),
+        };
+        if !said.0.is_empty() {
+            *UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((said.0, start.elapsed(), said.1));
+            _ = PostMessageW(Some(HWND(main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0));
+        }
+        if com {
+            CoUninitialize();
+        }
+    });
+    match job {
+        Ok(job) => keep_job(job),
+        Err(_) => {
+            _ = MessageBeep(MB_ICONWARNING);
+            return;
+        }
+    }
+    set_note(if waits > 0 { wait_text(waits) } else { tr("Comparing with the target folder…", "대상 폴더와 비교 중…").to_string() });
 }
 
 // The photo's date taken (EXIF), as a local date; None when it has none. COM must be on in the calling thread
@@ -1106,5 +1362,53 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(root.join("2026")).unwrap().count(), 0);
         _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_plan_rules() {
+        const T: u64 = 133_000_000_000_000_000;
+        let f = |n: &str, size: u64, time: Option<u64>| UpdItem { name: n.into(), size: Some(size), time, ..Default::default() };
+        let d = |n: &str| UpdItem { name: n.into(), dir: true, ..Default::default() };
+        let l = |n: &str| UpdItem { name: n.into(), link: true, ..Default::default() };
+        let fake = |p: &Path| -> std::io::Result<Vec<UpdItem>> {
+            Ok(match p.to_str().unwrap() {
+                r"C:\s" => vec![f("new.txt", 1, Some(T)), f("Report.txt", 1, Some(T + DIFF_SLACK + 1)), f("slack.txt", 1, Some(T + DIFF_SLACK)), f("old.txt", 1, Some(T)), f("size.txt", 2, Some(T)), f("kind", 1, Some(T)), l("link"), d("sub"), d("gone"), d("denied"), f("nodate.txt", 1, None), f("unpicked.txt", 1, Some(T + 9 * DIFF_SLACK))],
+                // the target: another case, newer, same within 2 s, a file / folder clash, a folder not readable
+                r"E:\b" => vec![f("report.TXT", 1, Some(T)), f("slack.txt", 1, Some(T)), f("old.txt", 1, Some(T + DIFF_SLACK + 1)), f("size.txt", 1, Some(T)), d("kind"), d("Sub"), d("denied"), f("nodate.txt", 1, Some(T)), f("unpicked.txt", 1, Some(T))],
+                r"C:\s\sub" => vec![f("deep.txt", 1, Some(T + 3 * DIFF_SLACK)), d("more")],
+                r"E:\b\Sub" => vec![f("deep.txt", 1, Some(T))],
+                r"C:\s\denied" => vec![f("x.txt", 1, Some(T))],
+                r"C:\t" => vec![f("NEW.txt", 1, Some(T))],
+                _ => return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            })
+        };
+        let names = ["new.txt", "Report.txt", "slack.txt", "old.txt", "size.txt", "kind", "link", "sub", "denied", "nodate.txt", "missing.txt"];
+        let tops: Vec<String> = names.iter().map(|n| format!(r"C:\s\{n}")).collect();
+        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 100);
+        let pb = |s: &str| PathBuf::from(s);
+        let copy = [(pb(r"C:\s\new.txt"), pb(r"E:\b")), (pb(r"C:\s\Report.txt"), pb(r"E:\b")), (pb(r"C:\s\sub\deep.txt"), pb(r"E:\b\Sub")), (pb(r"C:\s\sub\more"), pb(r"E:\b\Sub"))];
+        assert_eq!(p.copy, copy);
+        // a target folder not read (denied) is a branch left, never a whole copy into it; a missing pick and a date not read too
+        assert_eq!((p.new, p.newer, p.same, p.kept, p.size_only, p.odd, p.unread, p.over), (2, 2, 1, 1, 1, 2, 3, false));
+        // past the cap: nothing at all
+        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 3);
+        assert!(p.over && p.copy.is_empty());
+        // the target itself not read: nothing
+        let p = update_plan(&tops, Path::new(r"F:\x"), &fake, 100);
+        assert!(p.copy.is_empty() && p.unread == 2);
+        // picks from two folders with one name (a search's results): the first picked only, the other left
+        let p = update_plan(&[r"C:\t\NEW.txt".into(), r"C:\s\new.txt".into()], Path::new(r"E:\b"), &fake, 100);
+        assert_eq!((p.copy, p.new, p.odd), (vec![(pb(r"C:\t\NEW.txt"), pb(r"E:\b"))], 1, 1));
+        // the words: the same numbers in both languages
+        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 100);
+        let digits = |s: &str| s.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+        for (aborted, bad) in [(false, 0), (false, 1), (true, 0)] {
+            let (en, warn) = newer_text(false, "Backup", &p, aborted, bad);
+            let (ko, _) = newer_text(true, "Backup", &p, aborted, bad);
+            assert_eq!(digits(&en), digits(&ko), "{en} / {ko}");
+            assert!(warn);
+        }
+        assert_eq!(newer_text(false, "Backup", &p, false, 1).0, "New and changed only → Backup: 3 items copied · 2 older files replaced (read-only too) · 1 unchanged skipped · 1 newer in the target left as they were · 1 with the same date but another size left · 2 links or file / folder clashes skipped · 4 couldn't be read, skipped");
+        assert_eq!(newer_text(true, "백업", &UpdPlan { same: 5, ..Default::default() }, false, 0), ("새 것만 복사 → 백업: 복사할 것 없음 · 같은 파일 5개 건너뜀".to_string(), false));
     }
 }
