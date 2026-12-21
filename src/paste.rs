@@ -541,8 +541,9 @@ fn path_shaped(p: &str) -> bool {
 // The clipboard's first copied file (Ctrl+C in a pane or in Explorer), else the start of its text; never text a
 // password manager marked to be kept out of clipboard monitors. The clipboard is open only while they are read.
 // Ok: a copied file's real path, to be taken as it is; Err: text, still to be read as a path.
-unsafe fn clip_first() -> Option<std::result::Result<String, String>> {
-    OpenClipboard(Some(app(|x| x.main))).ok()?;
+// Busy: held by another program past the retries (the guard closes it here, before paste_go probes the disk).
+unsafe fn clip_first() -> std::result::Result<Option<std::result::Result<String, String>>, ClipBusy> {
+    let _open = clip_open(app(|x| x.main))?;
     let mut got = None;
     if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
         let drop = HDROP(h.0);
@@ -564,8 +565,7 @@ unsafe fn clip_first() -> Option<std::result::Result<String, String>> {
             }
         }
     }
-    _ = CloseClipboard();
-    got
+    Ok(got)
 }
 
 // Ctrl+Shift+V in a file list: the pane goes to the clipboard's path, a file shown selected in its folder and never
@@ -574,9 +574,10 @@ unsafe fn clip_first() -> Option<std::result::Result<String, String>> {
 pub(crate) unsafe fn paste_go(a: usize) {
     // a copied file's path is real already: no %NAME%, quotes or ":line" to undo in it
     let cands = match clip_first() {
-        Some(Ok(file)) => vec![file],
-        Some(Err(text)) => clip_paths(&text, |v| std::env::var(v).ok()),
-        None => Vec::new(),
+        Ok(Some(Ok(file))) => vec![file],
+        Ok(Some(Err(text))) => clip_paths(&text, |v| std::env::var(v).ok()),
+        Ok(None) => Vec::new(),
+        Err(ClipBusy(who)) => return warn(clip_busy_note(KO.load(Ordering::Relaxed), &who)),
     };
     let cur = Some(app(|x| x.s.paths[a].clone())).filter(|c| is_fs(c));
     // std::path::absolute is GetFullPathNameW: folds `..`, `.` and doubled \ so the path matches the pane's own

@@ -5294,6 +5294,22 @@ mod tests { tr("in", "안") }
         assert!(bad.is_empty(), "shortcut tips out of step:\n{}", bad.join("\n"));
     }
 
+    // The clipboard is opened in one place, clip_open (paste.rs): its retries and its "in use by X" note then
+    // reach every clipboard action. App code only, cut and with // comments skipped as in key_tips_consistent.
+    #[test]
+    fn clipboard_opened_once() {
+        let mut at = Vec::new();
+        for (file, src) in SOURCES {
+            let cut = src.match_indices("\n#[cfg(test)]").map(|(i, _)| i).find(|&i| src[i + 13..].trim_start().starts_with("mod "));
+            for (k, l) in src[..cut.unwrap_or(src.len())].lines().enumerate() {
+                if l.split("//").next().unwrap().contains("OpenClipboard(") {
+                    at.push(format!("src/{file}:{}", k + 1));
+                }
+            }
+        }
+        assert!(at.len() == 1 && at[0].starts_with("src/paste.rs:"), "OpenClipboard( outside clip_open_with: use clip_open instead\n{}", at.join("\n"));
+    }
+
     // Every reason a beep now comes with: both languages, one status line, the name in both, and seen by the
     // pair check above (one ("en", "ko") line each in select_pattern.rs).
     #[test]
