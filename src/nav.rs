@@ -687,6 +687,7 @@ unsafe fn redraw_nav(h: HWND, was: [bool; 3], now: [bool; 3]) {
         if was[k] != now[k] {
             if let Ok(b) = GetDlgItem(Some(h), id) {
                 _ = InvalidateRect(Some(b), None, false);
+                a11y_say(b, &pane_button_speech(id, now[k], false, KO.load(Ordering::Relaxed)), true);
             }
         }
     }
@@ -3323,6 +3324,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     if let Ok(b) = GetDlgItem(Some(h), ID_FAV) {
         _ = InvalidateRect(Some(b), None, false);
     }
+    name_fav_button(h, false);
     // ← / → before nav_counted takes it: Explorer puts back their selection itself
     let go = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).and_then(|p| p.moving)).unwrap_or(Go::New);
     nav_counted(i, pidl);

@@ -601,7 +601,7 @@ pub(crate) fn put_new(exe: &Path, data: &[u8]) -> std::result::Result<(), UpFail
 
 /// At startup: the (hidden) button, and the thread that looks for releases.
 pub(crate) unsafe fn start_updates(main: HWND) {
-    let b = child(main, w!("BUTTON"), w!("Update"), BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0), ID_TB_UPDATE, HFONT::default());
+    let b = child(main, w!("BUTTON"), PCWSTR(HSTRING::from(tr("Update", "업데이트")).as_ptr()), BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0), ID_TB_UPDATE, HFONT::default());
     _ = ShowWindow(b, SW_HIDE);
     add_tip(b, "");
     UPDATES_ON.store(app(|a| a.s.updates), Ordering::Relaxed);

@@ -317,8 +317,7 @@ unsafe fn draw_button_face(d: &DRAWITEMSTRUCT) {
     let fg = if tinted || hot || pressed { ink } else { pal().sub };
     if id == ID_FAV {
         // ★ filled (gray, or the header ink when tinted) in a favourite folder, otherwise ☆ with a small +
-        let fav = app(|a| a.panes.iter().position(|p| p.as_ref().is_some_and(|p| p.hwnd == parent)).is_some_and(|i| a.s.is_fav(&a.s.paths[i])));
-        if fav {
+        if pane_fav(parent) {
             return draw_star(dc, rc, if tinted { ink } else { pal().sub }, Star::Filled, dpi);
         }
         // ☆ exactly where ★ goes, with a + at its exact centre
@@ -893,10 +892,10 @@ pub(crate) unsafe fn tip_text(btn: HWND, tip: &str, msg: u32) {
         lpszText: PWSTR(tip.as_ptr() as *mut u16),
         ..Default::default()
     };
-    let (tips, main) = app(|a| (a.tip, a.main));
-    SendMessageW(tips, msg, None, Some(LPARAM(&ti as *const _ as isize)));
-    // a toolbar button's screen reader description is its tooltip, so the keys it names are read out with it
-    if ti.hwnd == main {
+    SendMessageW(app(|a| a.tip), msg, None, Some(LPARAM(&ti as *const _ as isize)));
+    // a toolbar or pane header button's screen reader description is its tooltip, so the keys it names are read out
+    // with it (buttons only: an edit's description is its own, name_fields)
+    if is_icon_button(btn) {
         a11y_desc(btn, (msg != TTM_DELTOOLW && !tip.is_empty()).then(|| tip.to_string()).as_deref());
     }
 }

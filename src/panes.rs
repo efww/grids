@@ -61,6 +61,16 @@ pub(crate) const PANE_TIPS: [(i32, (&str, &str), (&str, &str)); 5] = [
     (ID_OPEN_IN, ("Open in another pane", "다른 패널에서 열기"), ("Open in / copy or move to / swap with another pane  (Ctrl+M)", "다른 패널에서 열기 / 복사·이동 / 자리 바꾸기  (Ctrl+M)")),
     (ID_FAV, ("Favourite", "즐겨찾기"), ("Add to favourites (filled star: remove)  (Ctrl+Shift+B)", "즐겨찾기에 추가 (채워진 별: 빼기)  (Ctrl+Shift+B)")),
 ];
+// A header button's screen reader name: ←/→/↑ with nowhere to go (drawn faint, nav_dim) say so, ★ says which way a
+// click goes. Only the name: a faint button still clicks and right-clicks, so it is not marked unavailable.
+pub(crate) fn pane_button_speech(id: i32, dim: bool, fav: bool, ko: bool) -> String {
+    let lang = |en: &str, k: &str| if ko { k } else { en }.to_string();
+    if id == ID_FAV {
+        return if fav { lang("Remove from favourites", "즐겨찾기에서 빼기") } else { lang("Add to favourites", "즐겨찾기에 추가") };
+    }
+    let name = PANE_TIPS.iter().find(|t| t.0 == id).map_or(String::new(), |t| lang(t.1 .0, t.1 .1));
+    if dim { format!("{name} ({})", lang("nowhere to go", "갈 곳 없음")) } else { name }
+}
 pub(crate) const FILTER_TIP: (&str, &str) = ("Name filter (Ctrl+F) · icon or Alt+↓: file types", "이름 필터 (Ctrl+F) · 아이콘 또는 Alt+↓: 파일 종류");
 
 pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
@@ -68,8 +78,15 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     let style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN;
     let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("GridsPane"), w!(""), style, 0, 0, 0, 0, Some(main), None, None, None)?;
     let (btn, plain) = (BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0));
-    for (id, name, tip) in PANE_TIPS {
-        add_tip(child(h, w!("BUTTON"), PCWSTR(HSTRING::from(tr(name.0, name.1)).as_ptr()), btn, plain, id, font), tr(tip.0, tip.1));
+    let (ko, first) = (KO.load(Ordering::Relaxed), nav_dim(None, false)); // no step counted yet: ← and → faint
+    for (k, (id, name, tip)) in PANE_TIPS.into_iter().enumerate() {
+        let (b, tip) = (child(h, w!("BUTTON"), PCWSTR(HSTRING::from(tr(name.0, name.1)).as_ptr()), btn, plain, id, font), tr(tip.0, tip.1));
+        add_tip(b, tip);
+        // PANE_TIPS starts ←, →, ↑ as nav_dim does; ★ starts as "add" until on_nav names it for its folder
+        a11y_name(b, Some(&pane_button_speech(id, first.get(k).copied().unwrap_or(false), false, ko)));
+        if id == ID_FAV {
+            a11y_desc(b, tip_key(tip).as_deref()); // the whole tooltip would say "add" after a name saying "remove"
+        }
     }
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, plain, ID_EDIT, font);
     // Folder suggestions as you type, like Explorer's address bar; folders only, since navigate() only browses folders
@@ -206,7 +223,7 @@ pub(crate) unsafe fn destroy_pane(i: usize) {
         _ = p.eb.Unadvise(p.cookie);
         _ = IUnknown_SetSite(&p.eb, None);
         _ = p.eb.Destroy();
-        for id in [ID_EDIT, ID_FILTER] {
+        for id in [ID_EDIT, ID_FILTER, ID_BACK, ID_FWD, ID_UP, ID_OPEN_IN, ID_FAV] {
             a11y_clear(GetDlgItem(Some(p.hwnd), id).unwrap_or_default()); // name and description
         }
         _ = DestroyWindow(p.hwnd);
@@ -2675,6 +2692,28 @@ pub(crate) unsafe fn toggle_extensions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What a screen reader calls each header button, by state and language (ui_text_pairs_match checks the pairs)
+    #[test]
+    fn pane_button_speech_by_state() {
+        for (id, dim, fav, en, ko) in [
+            (ID_BACK, false, false, "Back", "뒤로"),
+            (ID_BACK, true, false, "Back (nowhere to go)", "뒤로 (갈 곳 없음)"),
+            (ID_FWD, true, true, "Forward (nowhere to go)", "앞으로 (갈 곳 없음)"),
+            (ID_UP, true, false, "Parent folder (nowhere to go)", "상위 폴더 (갈 곳 없음)"),
+            (ID_UP, false, false, "Parent folder", "상위 폴더"),
+            (ID_OPEN_IN, false, false, "Open in another pane", "다른 패널에서 열기"),
+            (ID_FAV, false, false, "Add to favourites", "즐겨찾기에 추가"),
+            (ID_FAV, false, true, "Remove from favourites", "즐겨찾기에서 빼기"),
+        ] {
+            assert_eq!((pane_button_speech(id, dim, fav, false), pane_button_speech(id, dim, fav, true)), (en.to_string(), ko.to_string()));
+        }
+        // a new pane's ← and → start with nowhere to go, ↑ not (create_pane names them so before any step)
+        assert_eq!(nav_dim(None, false), [true, true, false]);
+        // ★'s description is its keys alone, never the tooltip's "add" against a name saying "remove"
+        assert_eq!(tip_key(PANE_TIPS[4].2 .0).as_deref(), Some("Ctrl+Shift+B"));
+        assert_eq!(PANE_TIPS[4].0, ID_FAV);
+    }
 
     #[test]
     fn place_buttons_overflow_into_more() {

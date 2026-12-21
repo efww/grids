@@ -3739,10 +3739,18 @@ pub(crate) unsafe fn set_language(ko: bool) {
         let text = tr("Could not register .grids files with Grids again", ".grids 파일 연결을 다시 등록하지 못함");
         app(|a| put_warn(a, text.into(), 3));
     }
-    for (id, _, hint) in toolbar_tips() {
+    // a button's window text is its screen reader name, in the new language too; the layout button's (no name here)
+    // is the grid label drawn on it
+    for (id, name, hint) in toolbar_tips() {
         if let Ok(b) = GetDlgItem(Some(main), id) {
+            if !name.is_empty() {
+                _ = SetWindowTextW(b, &HSTRING::from(name));
+            }
             tip_text(b, hint, TTM_UPDATETIPTEXTW);
         }
+    }
+    if let Ok(b) = GetDlgItem(Some(main), ID_TB_UPDATE) {
+        _ = SetWindowTextW(b, &HSTRING::from(tr("Update", "업데이트")));
     }
     if let Ok(b) = GetDlgItem(Some(main), ID_TB_LAYOUT) {
         layout_a11y(b);

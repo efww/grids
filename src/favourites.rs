@@ -7,6 +7,20 @@ pub(crate) unsafe fn repaint_fav_buttons() {
         if let Ok(b) = GetDlgItem(Some(h), ID_FAV) {
             _ = InvalidateRect(Some(b), None, false);
         }
+        name_fav_button(h, true);
+    }
+}
+
+// Is pane window `pane`'s folder a favourite (★ filled)
+pub(crate) fn pane_fav(pane: HWND) -> bool {
+    app(|a| a.panes.iter().position(|p| p.as_ref().is_some_and(|p| p.hwnd == pane)).is_some_and(|i| a.s.is_fav(&a.s.paths[i])))
+}
+
+// ★'s screen reader name for its folder now (pane_button_speech); `say` announces it (a toggle, not every
+// navigation, where only the name follows the new folder). Never inside app(), as a11y_name
+pub(crate) unsafe fn name_fav_button(pane: HWND, say: bool) {
+    if let Ok(b) = GetDlgItem(Some(pane), ID_FAV) {
+        a11y_say(b, &pane_button_speech(ID_FAV, false, pane_fav(pane), KO.load(Ordering::Relaxed)), say);
     }
 }
 
