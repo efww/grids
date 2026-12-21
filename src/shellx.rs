@@ -151,7 +151,7 @@ unsafe fn view_id(i: usize) -> usize {
 // The pane still shows `dir` and nothing else is being typed into: no focus in this thread (another
 // program, or the move's own progress window, is in front), the focus in that pane's file list, or on
 // one of its top bar buttons (the ⇄ button keeps it after its menu).
-unsafe fn rename_ok(i: usize, dir: &str) -> bool {
+pub(crate) unsafe fn rename_ok(i: usize, dir: &str) -> bool {
     let pane = app(|a| a.panes.get(i)?.as_ref().filter(|_| i < a.s.panes() && same_dir(&a.s.paths[i], dir)).map(|p| p.hwnd));
     let (Some(pane), Some(sv)) = (pane, view_of::<IShellView>(i)) else { return false };
     let f = GetFocus();

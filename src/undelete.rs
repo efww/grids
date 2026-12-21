@@ -330,32 +330,107 @@ unsafe fn undelete_list(h: HWND, src: usize, dir: &str, scan: BinScan) {
     undelete_run(src, dir, items);
 }
 
-// The bin's own Restore on these items; then what really came back is told, and a lone item is selected.
+// A restore still under way on a shell thread, or waiting in Windows' name clash window: looked at on TIMER_UNDEL.
+// One at a time, a later restore replaces it.
+struct UndelWait {
+    src: usize,
+    dir: String,
+    items: Vec<Gone>,
+    start: Instant,
+    first: Option<Instant>, // when something was first seen back
+    at: usize,              // where in items the next tick looks from
+}
+
+thread_local! {
+    static UNDEL_WAIT: RefCell<Option<UndelWait>> = const { RefCell::new(None) };
+}
+
+const UNDEL_TICK_MS: u32 = 150;
+const UNDEL_LOOK: usize = 64; // items looked at in one tick, on the UI thread
+const UNDEL_SETTLE: Duration = Duration::from_millis(200); // from the first one back to the count
+const UNDEL_GIVE_UP: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+enum UndelStep {
+    Wait,
+    Done, // count and tell
+    Quit, // nothing came back (skipped, cancelled): nothing said
+}
+
+fn undel_step(any_gone: bool, since_start: Duration, since_first_gone: Option<Duration>) -> UndelStep {
+    match since_first_gone {
+        Some(d) if d >= UNDEL_SETTLE => UndelStep::Done,
+        None if !any_gone && since_start >= UNDEL_GIVE_UP => UndelStep::Quit,
+        _ => UndelStep::Wait,
+    }
+}
+
+// The items one tick looks at: UNDEL_LOOK from `at` on, round the end (the first ones may be the skipped ones).
+fn undel_look(at: usize, n: usize) -> impl Iterator<Item = usize> {
+    (0..n.min(UNDEL_LOOK)).map(move |k| (at + k) % n)
+}
+
+// Its $R file gone from the bin: back (a clash skipped or the window cancelled leaves it there).
+fn is_back(g: &Gone) -> bool {
+    !g.path.is_empty() && std::fs::symlink_metadata(&g.path).is_err()
+}
+
+// The bin's own Restore on these items; then what really came back is told, and a lone item is selected. The bin
+// may restore on a shell thread even when asked not to (CMIC_MASK_NOASYNC): with none back yet, TIMER_UNDEL looks.
 unsafe fn undelete_run(src: usize, dir: &str, items: Vec<Gone>) {
-    let (main, ko) = (app(|a| a.main), KO.load(Ordering::Relaxed));
+    let main = app(|a| a.main);
     if !invoke_undelete(main, &items) {
         return warn(tr("Can't restore: no longer in the Recycle Bin, or not yours to restore", "되살리지 못함: 휴지통에서 이미 없어졌거나 되살릴 수 없는 항목").into());
     }
-    // its $R file gone from the bin: back (a clash skipped or the window cancelled leaves it there). The bin may
-    // restore on a shell thread even when asked not to (CMIC_MASK_NOASYNC): with none gone yet they are counted
-    // again for a moment, and once some are, once more after they settle.
-    let gone = || items.iter().filter(|g| !g.path.is_empty() && std::fs::symlink_metadata(&g.path).is_err()).collect::<Vec<&Gone>>();
-    let mut back = gone();
-    if back.is_empty() {
-        for _ in 0..15 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            back = gone();
-            if !back.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                back = gone();
-                break;
-            }
+    drop(UNDEL_WAIT.take());
+    _ = KillTimer(Some(main), TIMER_UNDEL);
+    if items.iter().any(is_back) {
+        let name = undel_tell(&items);
+        if name.is_some() && app(|a| same_dir(&a.s.paths[src], dir)) {
+            show_in_pane(src, dir.to_string(), name);
         }
+    } else if items.iter().any(|g| !g.path.is_empty()) {
+        UNDEL_WAIT.set(Some(UndelWait { src, dir: dir.to_string(), items, start: Instant::now(), first: None, at: 0 }));
+        SetTimer(Some(main), TIMER_UNDEL, UNDEL_TICK_MS, None);
     }
-    let Some(first) = back.first() else { return };
-    set_note(undel_done_text(back.len(), &first.name, ko));
-    if items.len() == 1 && app(|a| same_dir(&a.s.paths[src], dir)) {
-        show_in_pane(src, dir.to_string(), Some(pick_name(&first.name, &first.path, first.folder)));
+}
+
+// Says how many are back; the name to select when only one was asked for.
+unsafe fn undel_tell(items: &[Gone]) -> Option<String> {
+    let back: Vec<&Gone> = items.iter().filter(|g| is_back(g)).collect();
+    let first = back.first()?;
+    set_note(undel_done_text(back.len(), &first.name, KO.load(Ordering::Relaxed)));
+    (items.len() == 1).then(|| pick_name(&first.name, &first.path, first.folder))
+}
+
+// TIMER_UNDEL. It also comes inside menu, drag and message box loops, and seconds after the pick: the item is
+// selected only with Grids in front, none of those up and nothing being typed (rename_ok); else it is only told.
+pub(crate) unsafe fn undel_tick(main: HWND) {
+    // taken out: nothing below runs with it borrowed
+    let Some(mut w) = UNDEL_WAIT.take() else {
+        _ = KillTimer(Some(main), TIMER_UNDEL);
+        return;
+    };
+    let any = w.first.is_some() || undel_look(w.at, w.items.len()).any(|k| is_back(&w.items[k]));
+    let step = undel_step(any, w.start.elapsed(), w.first.map(|t| t.elapsed()));
+    if step == UndelStep::Wait {
+        if any {
+            w.first.get_or_insert_with(Instant::now);
+        }
+        w.at = (w.at + UNDEL_LOOK) % w.items.len();
+        UNDEL_WAIT.set(Some(w));
+        return;
+    }
+    _ = KillTimer(Some(main), TIMER_UNDEL);
+    if step == UndelStep::Quit {
+        return;
+    }
+    let Some(name) = undel_tell(&w.items) else { return };
+    let (enabled, menu, busy) = hold_state(main);
+    // by now the bin may have been emptied instead: its $R file gone, but nothing back in the folder
+    let there = std::fs::symlink_metadata(Path::new(&w.dir).join(&name)).is_ok();
+    if there && GetForegroundWindow() == main && !defer_args(enabled, menu, busy) && rename_ok(w.src, &w.dir) {
+        show_in_pane(w.src, w.dir, Some(name));
     }
 }
 
@@ -458,6 +533,24 @@ mod tests {
         assert!(undel_nothing_text(Nothing::Unreadable, true).starts_with("휴지통을 읽을 수 없음"));
         assert!(!undel_nothing_text(Nothing::Closed, true).contains("원래 위치")); // the bin itself, not its items
         assert!(!undel_nothing_text(Nothing::Closed, false).contains("original location"));
+    }
+
+    #[test]
+    fn undelete_waits_then_tells_or_gives_up() {
+        let ms = Duration::from_millis;
+        assert_eq!(undel_step(false, ms(0), None), UndelStep::Wait);
+        assert_eq!(undel_step(false, ms(29_999), None), UndelStep::Wait);
+        assert_eq!(undel_step(false, ms(30_000), None), UndelStep::Quit);
+        assert_eq!(undel_step(true, ms(30_000), None), UndelStep::Wait); // first seen on the last tick: still told
+        assert_eq!(undel_step(true, ms(30_100), Some(ms(199))), UndelStep::Wait);
+        assert_eq!(undel_step(true, ms(300), Some(ms(200))), UndelStep::Done);
+        // a few: all of them each tick; many: every one within the wait, even at the scan's cap
+        assert_eq!(undel_look(0, 3).collect::<Vec<_>>(), [0, 1, 2]);
+        let n = UNDELETE_SCAN;
+        let ticks = (UNDEL_GIVE_UP.as_millis() / UNDEL_TICK_MS as u128) as usize;
+        let mut seen = vec![false; n];
+        (0..ticks).for_each(|t| undel_look(t * UNDEL_LOOK % n, n).for_each(|k| seen[k] = true));
+        assert!(seen.iter().all(|&s| s));
     }
 
     #[test]

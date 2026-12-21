@@ -261,6 +261,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_TIMER if wp.0 == TIMER_CTRL_HINT => ctrl_hint_tick(h),
             WM_TIMER if wp.0 == TIMER_TAB_CARD => tab_card_tick(h),
             WM_TIMER if wp.0 == TIMER_DBLUP => dblup_tick(h),
+            WM_TIMER if wp.0 == TIMER_UNDEL => undel_tick(h),
             WM_DBL_PRESS => dbl_press(h),
             m if m != 0 && m == taskbar_msg() => taskbar_created(h),
             m if m != 0 && m == taskbar_button_msg() => taskbar_button_created(),
