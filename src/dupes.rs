@@ -14,8 +14,20 @@ pub(crate) const ID_DUPES: usize = 1159; // ⇄ menu (1155–1157 ID_PHOTO, 1158
 pub(crate) const WM_DUPES: u32 = WM_APP + 67; // wParam = gen, lParam = 1 finished / 0 progress
 pub(crate) const HEAD: u64 = 64 * 1024;
 
-// A file the worker was given, and what it got: (SHA-256, size it had when read); None = not read.
-type Row = (String, Option<(String, u64)>);
+// A file the worker was given, and what it got: (SHA-256, size it had when read, hard link id); None = not read.
+type Row = (String, Option<(String, u64, Option<Id>)>);
+// A file with hard links: (volume serial number, file index, how many names it has on the volume).
+type Id = (u32, u64, u32);
+
+// The hard link id of an open file; None for a file with one name, or a file system without stable indexes.
+fn file_id(f: &std::fs::File) -> Option<Id> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.ok()?;
+    let index = (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64;
+    (i.nNumberOfLinks > 1 && index != 0).then_some((i.dwVolumeSerialNumber, index, i.nNumberOfLinks))
+}
 
 #[derive(Default)]
 struct DupJob {
@@ -62,22 +74,35 @@ pub(crate) struct DupItem {
     pub(crate) sum: String,
     pub(crate) size: u64,
     pub(crate) time: Option<u64>,
+    pub(crate) id: Option<Id>, // hard links of one file share it
 }
 
 // (items to select, groups, bytes they take). Per group of the same content and size, one is always left: the
 // oldest (a date not read counts as newest), then the shortest name, then the first by name; the rest selected.
-// Empty files are never duplicates of anything worth freeing.
+// Hard links of one file are one unit: all left with the kept one or all selected, and never a group by themselves.
+// A unit frees its size only when every name of the file is in the folder. Empty files are never duplicates.
 pub(crate) fn dup_marks(items: &[DupItem]) -> (Vec<usize>, usize, u64) {
     let mut groups: HashMap<(&str, u64), Vec<usize>> = HashMap::new();
     for (k, it) in items.iter().enumerate().filter(|(_, it)| it.size > 0) {
         groups.entry((it.sum.as_str(), it.size)).or_default().push(k);
     }
+    // the link count is left out of the key: it may change between two reads of the same file
+    let unit = |k: usize| items[k].id.map(|(v, i, _)| (v, i)).ok_or(k);
     let (mut pick, mut n, mut bytes) = (Vec::new(), 0, 0u64);
-    for ((_, size), ks) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
+    for ((_, size), ks) in groups {
+        let mut units: HashMap<_, (u64, u32)> = HashMap::new(); // names seen here, names it has
+        for &k in &ks {
+            let u = units.entry(unit(k)).or_default();
+            u.0 += 1;
+            u.1 = u.1.max(items[k].id.map_or(1, |x| x.2));
+        }
+        if units.len() < 2 {
+            continue;
+        }
         let keep = ks.iter().copied().min_by_key(|&k| (items[k].time.unwrap_or(u64::MAX), items[k].name.chars().count(), items[k].name.to_lowercase())).unwrap_or(ks[0]);
-        pick.extend(ks.iter().copied().filter(|&k| k != keep));
+        pick.extend(ks.iter().copied().filter(|&k| unit(k) != unit(keep)));
         n += 1;
-        bytes += size * (ks.len() as u64 - 1);
+        bytes += size * units.iter().filter(|&(u, &(seen, all))| *u != unit(keep) && seen >= all as u64).count() as u64;
     }
     pick.sort_unstable();
     (pick, n, bytes)
@@ -188,7 +213,7 @@ fn worker(main: isize, gen: usize, paths: Vec<String>) {
     }
     let todo = shared(heads, &mut gone);
     let mut base = gone;
-    let mut read: Vec<(String, String, u64, u64)> = Vec::new(); // path, sum, size, date modified when read
+    let mut read: Vec<(String, String, u64, u64, Option<Id>)> = Vec::new(); // path, sum, size, date modified when read, id
     for (p, sz, _) in todo {
         set(&mut |j| j.name = base_name(&p).to_string());
         let mut each = |b: u64| {
@@ -200,15 +225,16 @@ fn worker(main: isize, gen: usize, paths: Vec<String>) {
         };
         let Some(got) = hash_file(&p, &stop, &mut each) else { return };
         base += sz;
-        match (got, std::fs::metadata(&p)) {
-            (Got::Sum(s), Ok(m)) => read.push((p, s, m.len(), m.last_write_time())),
+        let f = std::fs::File::open(&p);
+        match (got, f.as_ref().map(|f| (f.metadata(), file_id(f)))) {
+            (Got::Sum(s), Ok((Ok(m), id))) => read.push((p, s, m.len(), m.last_write_time(), id)),
             _ => rows.push((p, None)),
         }
     }
     // looked at once more just before it is handed over: a file changed or gone since it was read is left out
-    for (p, s, sz, t) in read {
+    for (p, s, sz, t, id) in read {
         let same = std::fs::metadata(&p).is_ok_and(|m| m.len() == sz && m.last_write_time() == t);
-        rows.push((p, same.then_some((s, sz))));
+        rows.push((p, same.then_some((s, sz, id))));
     }
     let mut j = job();
     if j.gen == gen {
@@ -337,8 +363,8 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
     for (path, got) in &rows {
         let k = here.get(&base_name(path).to_lowercase()).copied();
         match (got, k) {
-            (Some((sum, size)), Some(k)) if items[k].1 == Some(*size) => {
-                list.push(DupItem { name: items[k].0.clone(), sum: sum.clone(), size: *size, time: items[k].2 });
+            (Some((sum, size, id)), Some(k)) if items[k].1 == Some(*size) => {
+                list.push(DupItem { name: items[k].0.clone(), sum: sum.clone(), size: *size, time: items[k].2, id: *id });
                 at.push(idx[k]);
             }
             (Some(_), None) => {}
@@ -359,7 +385,53 @@ mod tests {
     use super::*;
 
     fn it(name: &str, sum: &str, size: u64, time: Option<u64>) -> DupItem {
-        DupItem { name: name.into(), sum: sum.into(), size, time }
+        DupItem { name: name.into(), sum: sum.into(), size, time, id: None }
+    }
+
+    fn link(name: &str, time: u64, id: Id) -> DupItem {
+        DupItem { id: Some(id), ..it(name, "h", 100, Some(time)) }
+    }
+
+    // Hard links of one file are one unit: never a group by themselves, all selected or all kept together, and
+    // they free space only when every name of the file is in the folder.
+    #[test]
+    fn hard_links_are_not_copies() {
+        let (a, b, out) = ((1, 7, 2), (1, 8, 2), (1, 9, 3)); // `out` has a third name outside the folder
+        let cases: [(&[DupItem], &[usize], usize, u64); 5] = [
+            (&[link("x", 1, a), link("y", 2, a)], &[], 0, 0),
+            // the kept one (oldest) is a real copy: both links selected, and their one file freed
+            (&[link("x", 2, a), link("y", 3, a), it("z", "h", 100, Some(1))], &[0, 1], 1, 100),
+            // a link is the oldest: its whole unit stays, the copy goes
+            (&[link("x", 1, a), link("y", 3, a), it("z", "h", 100, Some(2))], &[2], 1, 100),
+            // a unit with a name outside the folder is selected but frees nothing
+            (&[it("z", "h", 100, Some(1)), link("x", 2, out), link("y", 3, out)], &[1, 2], 1, 0),
+            // two files each with two links: one unit kept, the other freed once
+            (&[link("x", 1, a), link("y", 2, a), link("p", 3, b), link("q", 4, b)], &[2, 3], 1, 100),
+        ];
+        for (k, (items, pick, groups, bytes)) in cases.into_iter().enumerate() {
+            assert_eq!(dup_marks(items), (pick.to_vec(), groups, bytes), "case {k}");
+        }
+        // a link count read differently for one name still makes one unit
+        assert_eq!(dup_marks(&[link("x", 1, (1, 7, 2)), link("y", 2, (1, 7, 3))]), (vec![], 0, 0));
+    }
+
+    // On a real disk: two hard links of a file get the same id, a copy none (it has one name).
+    #[test]
+    fn hard_link_ids_on_disk() {
+        let dir = std::env::temp_dir().join(format!("grids-dupes-links-{}", std::process::id()));
+        _ = std::fs::create_dir_all(&dir);
+        let (a, b, c) = (dir.join("a.txt"), dir.join("b.txt"), dir.join("c.txt"));
+        std::fs::write(&a, b"abc").unwrap();
+        std::fs::copy(&a, &c).unwrap();
+        let id = |p: &Path| std::fs::File::open(p).ok().and_then(|f| file_id(&f));
+        // a temp folder that is not NTFS can't hold hard links: that part is skipped there
+        if std::fs::hard_link(&a, &b).is_ok() {
+            let (ia, ib) = (id(&a), id(&b));
+            assert!(ia.is_some_and(|x| x.2 == 2), "{ia:?}");
+            assert_eq!(ia, ib);
+        }
+        assert_eq!(id(&c), None);
+        _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
