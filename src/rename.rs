@@ -1906,7 +1906,7 @@ unsafe fn preset_menu(h: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let Ok(forget) = CreatePopupMenu() else { return };
     for (k, (name, _, _)) in list.iter().enumerate().take(PRESETS_MAX) {
-        let name = HSTRING::from(name.as_str());
+        let name = HSTRING::from(preset_label(name));
         _ = AppendMenuW(menu, MF_STRING, MENU_LOAD + k, &name);
         _ = AppendMenuW(forget, MF_STRING, MENU_FORGET + k, &name);
     }
@@ -1920,15 +1920,38 @@ unsafe fn preset_menu(h: HWND) {
     _ = GetWindowRect(item(h, ID_PMENU), &mut rc);
     let k = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, rc.left, rc.bottom, None, h, None).0 as usize;
     _ = DestroyMenu(menu); // and the submenu with it
-    if (MENU_LOAD..MENU_LOAD + list.len()).contains(&k) {
-        let (name, ext, rules) = list[k - MENU_LOAD].clone();
-        edit_rules(|r| (r.rules, r.ext, r.cur) = (rules, ext, 0));
-        _ = SetWindowTextW(item(h, ID_PNAME), &HSTRING::from(name.as_str()));
-        report(h, format!("{} {name}", tr("Preset loaded:", "프리셋 불러옴:")), None);
-    } else if (MENU_FORGET..MENU_FORGET + list.len()).contains(&k) {
-        let name = list[k - MENU_FORGET].0.clone();
-        app(|a| a.s.rn_presets.retain(|p| parse_preset(p).is_none_or(|(n, _, _)| n != name)));
-        report(h, format!("{} {name}", tr("Preset deleted:", "프리셋 지움:")), None);
+    match preset_pick(k, list.len()) {
+        Some((false, i)) => {
+            let (name, ext, rules) = list[i].clone();
+            edit_rules(|r| (r.rules, r.ext, r.cur) = (rules, ext, 0));
+            _ = SetWindowTextW(item(h, ID_PNAME), &HSTRING::from(name.as_str()));
+            report(h, format!("{} {name}", tr("Preset loaded:", "프리셋 불러옴:")), None);
+        }
+        Some((true, i)) => {
+            let name = list[i].0.clone();
+            app(|a| a.s.rn_presets.retain(|p| parse_preset(p).is_none_or(|(n, _, _)| n != name)));
+            report(h, format!("{} {name}", tr("Preset deleted:", "프리셋 지움:")), None);
+        }
+        None => {}
+    }
+}
+
+const _: () = assert!(MENU_LOAD + PRESETS_MAX <= MENU_FORGET);
+
+// Menu text for a preset name: '&' would become an access key, and a tab would push the rest into the shortcut column.
+fn preset_label(name: &str) -> String {
+    name.replace('&', "&&").replace('\t', " ")
+}
+
+// The menu id picked -> (delete?, preset index). Only the first PRESETS_MAX presets are in the menu.
+fn preset_pick(id: usize, total: usize) -> Option<(bool, usize)> {
+    let shown = total.min(PRESETS_MAX);
+    if (MENU_LOAD..MENU_LOAD + shown).contains(&id) {
+        Some((false, id - MENU_LOAD))
+    } else if (MENU_FORGET..MENU_FORGET + shown).contains(&id) {
+        Some((true, id - MENU_FORGET))
+    } else {
+        None
     }
 }
 
@@ -2216,6 +2239,23 @@ pub(crate) extern "system" fn rename_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_menu_text_and_ids() {
+        assert_eq!(preset_label("R&D"), "R&&D");
+        assert_eq!(preset_label("&&"), "&&&&");
+        assert_eq!(preset_label("Photos & Videos"), "Photos && Videos");
+        assert_eq!(preset_label("사진 정리"), "사진 정리");
+        assert_eq!(preset_label("a\tb"), "a b");
+        assert_eq!(preset_pick(3050, 30), Some((false, 0)));
+        assert_eq!(preset_pick(3074, 30), Some((false, 24)));
+        assert_eq!(preset_pick(3075, 30), Some((true, 0)));
+        assert_eq!(preset_pick(3099, 30), Some((true, 24)));
+        assert_eq!(preset_pick(3100, 30), None);
+        assert_eq!(preset_pick(0, 30), None);
+        assert_eq!(preset_pick(3052, 2), None);
+        assert_eq!(preset_pick(3076, 2), Some((true, 1)));
+    }
 
     // A UTC wall-clock time as a FILETIME (100 ns since 1601-01-01).
     fn ft_utc(y: i64, mo: i64, d: i64, h: i64, mi: i64) -> u64 {
