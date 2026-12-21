@@ -86,6 +86,17 @@ pub(crate) struct Lock {
     pub(crate) at: [String; 2],
 }
 
+// Quick view (Ctrl+Q, nav.rs glance_tick): the folder focused in panes[0] shows in panes[1] without going in, as Total
+// Commander's quick view panel. `back`: what panes[1] showed before, put back when it is turned off; `seen`: the folder
+// focused at the last look (opened once it stays for two looks); `tried`: the last one opened. Runtime only.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Glance {
+    pub(crate) panes: [usize; 2],
+    pub(crate) back: String,
+    pub(crate) seen: String,
+    pub(crate) tried: String,
+}
+
 // What sets the name filter's wait in a slow folder (a network share, tens of thousands of items), where every
 // apply re-reads the whole folder: like Directory Opus / XYplorer on a network folder, filter once typing pauses.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -296,6 +307,7 @@ pub(crate) struct App {
     pub(crate) saver: Option<bool>,             // Windows energy saver as net_tick last read it; None = not read yet
     pub(crate) prev_active: Option<usize>,      // the pane active before this one, for Ctrl+` (runtime only)
     pub(crate) lock: Option<Lock>,              // two panes navigating together (Ctrl+Shift+Y; runtime only)
+    pub(crate) glance: Option<Glance>,          // quick view: a pane shows the folder focused in another (Ctrl+Q; runtime only)
     pub(crate) drop_hover: HWND,                         // pane whose top bar something openable is being dragged over
     pub(crate) app_away: bool,                           // another app has the keyboard (WM_ACTIVATEAPP; runtime only)
     pub(crate) help_pick: bool,                          // Shift+F1: the next click is explained, not done (window_ui.rs help_pick_start)
@@ -453,6 +465,7 @@ thread_local! {
         saver: None,
         prev_active: None,
         lock: None,
+        glance: None,
         drop_hover: HWND::default(),
         app_away: false,
         help_pick: false,

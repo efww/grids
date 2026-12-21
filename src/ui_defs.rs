@@ -402,6 +402,7 @@ pub(crate) const ICON_WARN: &str = "\u{E7BA}"; // a failure note's chip (MDL2 an
 pub(crate) const ICON_PREV: &str = "\u{E76B}";
 pub(crate) const ICON_NEXT: &str = "\u{E76C}";
 pub(crate) const ICON_LINK: &str = "\u{E71B}"; // two panes navigating together, by their numbers
+pub(crate) const ICON_EYE: &str = "\u{E7B3}"; // RedEye: a quick view's two panes, by their numbers
 pub(crate) const ICON_CHECK: &str = "\u{E73E}"; // CheckMark: a pane's selected count chip, a ticked row
 
 // The ⇄ menu's row icons (nav.rs menu_glyph): all from the E7xx–E8xx set the first Windows 10 MDL2 already had
@@ -489,6 +490,7 @@ Ctrl+Shift+M\tMaximize / restore the active pane (or double-click its header)\n\
 F11\tFull screen: Grids fills its monitor with no title bar, border or taskbar; F11 again goes back to the size and place it had (maximized if it was)\n\
 Ctrl+Shift+E\tHide / show the folder tree (its width is kept)\n\
 Ctrl+Shift+Y\tNavigate together: link the active pane with another one, so going into a subfolder, up or to the next folder in one takes the other to the same place relative to its own folder (a link mark shows under both numbers); again unlinks. With more than one other pane, pick it by its number (also G in the ⇄ menu)\n\
+Ctrl+Q\tQuick view from the file list: the folder you move to with ↑ / ↓ shows in another pane (the one used before, else the next) without going in (an eye mark under both numbers); folders on local disks only. Again turns it off and puts that pane back\n\
 F6 / Shift+F6\tMove between file list, address bar, filter, folder tree and the top toolbar (on the toolbar: ←/→ pick a button (its name and keys show under it), Enter press, Shift+F10 drive / Recycle Bin menu, Esc back to the list)\n\
 # Going to folders\n\
 Alt+← / Alt+→\tBack / forward\n\
@@ -589,6 +591,7 @@ Ctrl+Shift+M\t선택한 패널 크게 보기 / 복원 (머리줄 더블클릭도
 F11\t전체 화면: 제목 표시줄·테두리·작업 표시줄 없이 Grids가 모니터를 꽉 채움, F11을 다시 누르면 원래 크기와 위치로 (최대화였으면 최대화로)\n\
 Ctrl+Shift+E\t폴더 트리 숨기기 / 보이기 (폭은 그대로 유지)\n\
 Ctrl+Shift+Y\t함께 이동: 선택한 패널을 다른 패널과 묶어, 한쪽에서 하위 폴더로 들어가거나 위로 가거나 옆 폴더로 가면 다른 쪽도 제 폴더에서 같은 상대 위치로 따라감 (두 패널 번호 아래에 연결 표시). 다시 누르면 풀림. 다른 패널이 둘 이상이면 번호로 고름 (⇄ 메뉴 G도 같음)\n\
+Ctrl+Q\t파일 목록에서 빠른 보기: ↑ / ↓로 짚은 폴더의 안을 들어가지 않고 다른 패널(직전에 쓴 패널, 없으면 다음 패널)이 보여 줌 (두 패널 번호 아래에 눈 표시). 로컬 디스크 폴더만. 다시 누르면 꺼지고 그 패널은 원래 폴더로 돌아감\n\
 F6 / Shift+F6\t파일 목록·주소창·필터·폴더 트리·상단 도구줄 사이 이동 (도구줄에서 ←/→ 고르기 — 고른 버튼의 이름·단축키가 아래에 뜸, Enter 누르기, Shift+F10 드라이브·휴지통 메뉴, Esc 목록으로)\n\
 # 폴더 이동\n\
 Alt+← / Alt+→\t뒤로 / 앞으로\n\

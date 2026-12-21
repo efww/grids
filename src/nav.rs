@@ -3164,7 +3164,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     let parse = name(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
     let disp = name(pidl, SIGDN_DESKTOPABSOLUTEEDITING);
     let mut pass_on = None;
-    let (mut moved, mut up, mut kept) = (false, false, false);
+    let (mut moved, mut up, mut kept, mut glance_quit) = (false, false, false, false);
     let res = app(|a| {
         let fs = is_fs(&parse);
         let old = std::mem::replace(&mut a.s.paths[i], parse.clone());
@@ -3184,20 +3184,24 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         // a pane still waiting its turn (sync_panes) went somewhere first: its saved folder was never shown, so no
         // visit, and it no longer opens that one
         let waited = a.panes[i].as_mut().is_some_and(|p| std::mem::take(&mut p.wait_first));
+        // navigating together: a move of the user's is passed on to the partner (lock_follow, once this callback is
+        // over); one Grids made (a rename followed, a missing folder's parent, a pulled drive's This PC, a waiting
+        // pane's first folder, the partner's follow, a tab change) only makes the two folders the new starting point.
+        // Held outside a pair: a quick view's folder (or its way back), which is no visit either
+        let held = a.panes[i].as_mut().and_then(|p| rec_step(&mut p.lock_hold, Nav::Complete, &parse));
+        let glanced = held.is_some() && !a.lock.as_ref().is_some_and(|l| l.panes.contains(&i));
         if followed {
             follow_note(a, &disp);
-        } else if !waited {
+        } else if !waited && !glanced {
             visit(&mut a.s.recent, &old, &a.s.paths[i]);
         }
         let recovered = a.panes[i].as_mut().and_then(|p| rec_step(&mut p.recover, Nav::Complete, &parse));
         if let Some(m) = &recovered {
             gone_note(a, m, &disp); // update_status shows it
         }
-        // navigating together: a move of the user's is passed on to the partner (lock_follow, once this callback is
-        // over); one Grids made (a rename followed, a missing folder's parent, a pulled drive's This PC, a waiting
-        // pane's first folder, the partner's follow, a tab change) only makes the two folders the new starting point
-        let held = a.panes[i].as_mut().and_then(|p| rec_step(&mut p.lock_hold, Nav::Complete, &parse));
         let unplugged = a.panes[i].as_ref().is_some_and(|p| p.unplugged.is_some());
+        // the quick view's showing pane taken elsewhere by the user: off, left there (F5 or a filter isn't a move)
+        glance_quit = moved && held.is_none() && !followed && !waited && recovered.is_none() && !unplugged && a.glance.as_ref().is_some_and(|g| g.panes[1] == i);
         if let Some(l) = a.lock.as_mut().filter(|l| l.panes.contains(&i)) {
             if followed || waited || held.is_some() || unplugged || recovered.is_some() {
                 l.at = l.panes.map(|k| a.s.paths[k].clone());
@@ -3225,6 +3229,9 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     // posted, not browsed from here: the partner's own navigation stays out of this one's callback
     if let Some(main) = pass_on {
         _ = PostMessageW(Some(main), WM_LOCK_GO, WPARAM(i), LPARAM(0));
+    }
+    if glance_quit {
+        glance_off(false);
     }
     // the quick find box read this pane's old folder: it closes
     if moved {
@@ -3551,6 +3558,10 @@ pub(crate) unsafe fn lock_pair(src: usize, k: usize) {
         lock_off();
         return;
     }
+    // navigating together wins over a quick view on either pane
+    if app(|a| in_glance(a, src) || in_glance(a, k)) {
+        glance_off(true);
+    }
     let at = app(|a| {
         let live = |x: usize| x < a.s.panes() && a.panes[x].is_some();
         (src != k && live(src) && live(k)).then(|| [a.s.paths[src].clone(), a.s.paths[k].clone()])
@@ -3684,6 +3695,110 @@ pub(crate) unsafe fn lock_follow(i: usize) {
                 }
             }
         }
+    }
+}
+
+// ---------- quick view ----------
+// Total Commander's quick view panel (Ctrl+Q), ranger's / yazi's preview column, Finder's column view: the folder
+// focused in one pane (picked with ↑ / ↓, not gone into) shows in another. Its moves are opened as lock_browse opens a
+// follow, so on_nav keeps them out of the recent folders; folders on local disks only (a network folder could hang the
+// pane at every look). Ctrl+Q again puts the other pane back where it was. Runtime only.
+
+// The pane that shows: the one used before (Ctrl+`), else the next one by number; None with no other pane.
+pub(crate) fn glance_target(prev: Option<usize>, active: usize, panes: usize, live: impl Fn(usize) -> bool) -> Option<usize> {
+    prev.filter(|&p| p != active && p < panes && live(p)).or_else(|| (1..panes).map(|d| (active + d) % panes).find(|&k| live(k)))
+}
+
+// "Quick view: pane 2 shows the folder picked in pane 1 …"; numbers from 1.
+pub(crate) fn glance_note(ko: bool, on: bool, a: usize, b: usize) -> String {
+    let t = match (on, ko) {
+        (true, false) => "Quick view: pane {b} shows the folder picked in pane {a} · Ctrl+Q turns it off",
+        (true, true) => "빠른 보기: 패널 {a}에서 짚은 폴더를 패널 {b}가 보여 줌 · Ctrl+Q로 끄기",
+        (false, false) => "Quick view off: pane {b}",
+        (false, true) => "빠른 보기 꺼짐: 패널 {b}",
+    };
+    t.replace("{a}", &(a + 1).to_string()).replace("{b}", &(b + 1).to_string())
+}
+
+// Whether pane i is either pane of the quick view (the eye mark under its number).
+pub(crate) fn in_glance(a: &App, i: usize) -> bool {
+    a.glance.as_ref().is_some_and(|g| g.panes.contains(&i))
+}
+
+// A new quick view (or none): both old and new panes repaint, for the mark under their number. Returns the old one.
+unsafe fn glance_set(new: Option<Glance>) -> Option<Glance> {
+    let old = app(|a| std::mem::replace(&mut a.glance, new.clone()));
+    for k in old.iter().chain(new.iter()).flat_map(|g| g.panes) {
+        if let Some(h) = app(|a| a.panes.get(k)?.as_ref().map(|p| p.hwnd)) {
+            _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+    old
+}
+
+// Off; `restore`: the showing pane goes back to the folder it had (not after a move of the user's there).
+pub(crate) unsafe fn glance_off(restore: bool) {
+    let Some(g) = glance_set(None) else { return };
+    let j = g.panes[1];
+    if app(|a| restore && j < a.s.panes() && a.panes[j].is_some() && !g.back.is_empty() && !lock_same(&g.back, &a.s.paths[j])) {
+        _ = lock_browse(j, &g.back, ""); // a folder gone since: the pane stays where it is
+    }
+    set_note(glance_note(KO.load(Ordering::Relaxed), false, g.panes[0], j));
+}
+
+// Ctrl+Q in pane src: on, shown in the pane used before or the next one; on already, off. Not with a pane navigating
+// together (both marks would sit under one number, and the follow would fight the quick view).
+pub(crate) unsafe fn glance_key(src: usize) {
+    if app(|a| a.glance.is_some()) {
+        glance_off(true);
+        return;
+    }
+    let (j, locked) = app(|a| {
+        let j = glance_target(a.prev_active, src, a.s.panes(), |k| a.panes[k].is_some());
+        (j, a.lock.as_ref().is_some_and(|l| l.panes.contains(&src) || j.is_some_and(|j| l.panes.contains(&j))))
+    });
+    match j {
+        None => warn(tr("Quick view: no other pane to show the folder in", "빠른 보기: 폴더를 보여 줄 다른 패널이 없음").into()),
+        Some(_) if locked => warn(tr("Quick view: not with panes navigating together · Ctrl+Shift+Y unlinks", "빠른 보기: 함께 이동 중인 패널에서는 안 됨 · Ctrl+Shift+Y로 풀기").into()),
+        Some(j) => {
+            let back = app(|a| a.s.paths[j].clone());
+            glance_set(Some(Glance { panes: [src, j], back, seen: String::new(), tried: String::new() }));
+            set_note(glance_note(KO.load(Ordering::Relaxed), true, src, j));
+        }
+    }
+}
+
+// The focused item when it is a folder on a local disk (no file, ZIP, shell place or network folder): its path.
+unsafe fn focused_folder(fv: &IFolderView2) -> Option<String> {
+    let k = fv.GetFocusedItem().ok().filter(|&k| k >= 0)?;
+    let it = fv.GetItem::<IShellItem>(k).ok()?;
+    let attr = it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0 | SFGAO_FILESYSTEM.0)).ok()?.0;
+    if !real_folder(attr) || attr & SFGAO_FILESYSTEM.0 == 0 {
+        return None;
+    }
+    Some(pwstr(it.GetDisplayName(SIGDN_FILESYSPATH).ok()?)).filter(|p| !remote_path(p))
+}
+
+// update_status, every 0.3 s with pane i active: the quick view's folder, once the same one is focused at two looks in
+// a row (a held ↓ opens only where it stops), opens in the other pane, its focus left alone. Anything else leaves that
+// pane as it is; a folder that won't open (no access) is let go quietly, not tried again until another is picked.
+pub(crate) unsafe fn glance_tick(i: usize, fv: &IFolderView2) {
+    let Some((j, seen, tried, here)) = app(|a| a.glance.as_ref().filter(|g| g.panes[0] == i).map(|g| (g.panes[1], g.seen.clone(), g.tried.clone(), a.s.paths[i].clone()))) else {
+        return;
+    };
+    // a network folder's items aren't asked at all
+    let path = if remote_path(&here) { String::new() } else { focused_folder(fv).unwrap_or_default() };
+    let go = !path.is_empty() && path == seen && path != tried;
+    app(|a| {
+        if let Some(g) = a.glance.as_mut() {
+            g.seen = path.clone();
+            if go {
+                g.tried = path.clone();
+            }
+        }
+    });
+    if go && !app(|a| lock_same(&path, &a.s.paths[j])) {
+        _ = lock_browse(j, &path, "");
     }
 }
 

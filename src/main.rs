@@ -8277,6 +8277,8 @@ mod tests { tr("in", "안") }
         // F2 in a pane's rename box: its selection steps on; the box's Shift+F2 / Ctrl+F2 stay its own
         assert_eq!((route("rename", "F2"), route("rename", "Shift+F2"), route("rename", "Ctrl+F2"), route("addr", "F2")), (RenameCycle, Shell, Shell, BoxKey));
         assert_eq!((l("Ctrl+F3"), l("Ctrl+F5"), l("Ctrl+F6")), (Sort(0), Sort(1), Sort(2)));
+        // Ctrl+Q: the list's quick view; the boxes keep theirs, Ctrl+Shift+Q is not ours
+        assert_eq!((l("Ctrl+Q"), route("addr", "Ctrl+Q"), route("filter", "Ctrl+Q"), l("Ctrl+Shift+Q")), (Glance, BoxKey, BoxKey, Shell));
         assert_eq!(route_with("", "Ctrl+T", false, 9, None), Shell);
         // Ctrl+Shift+T: from the list and the boxes; tabs off or AltGr+Shift+T: not ours
         assert_eq!((l("Ctrl+Shift+T"), route("addr", "Ctrl+Shift+T"), route("filter", "Ctrl+Shift+T")), (ReopenTab, ReopenTab, ReopenTab));
@@ -8534,6 +8536,22 @@ mod tests { tr("in", "안") }
         assert_eq!(lock_note(true, false, 0, 1), "함께 이동 풀림: 패널 1, 2");
         assert_eq!(lock_missing_text(true, 1, r"D:\B\Reports"), "함께 이동: 패널 2에는 'Reports' 폴더가 없음");
         assert_eq!(lock_missing_text(false, 0, r"D:\B\Reports\"), "Navigate together: pane 1 has no folder 'Reports'");
+    }
+
+    // Quick view's showing pane: the one used before when it's still there, else the next one by number (wrapping).
+    #[test]
+    fn glance_targets() {
+        let all = |_: usize| true;
+        assert_eq!(glance_target(Some(3), 0, 4, all), Some(3));
+        assert_eq!(glance_target(None, 1, 4, all), Some(2));
+        assert_eq!(glance_target(None, 3, 4, all), Some(0)); // the last pane wraps to the first
+        assert_eq!(glance_target(Some(5), 1, 4, all), Some(2)); // a Ctrl+` pane the layout left out
+        assert_eq!(glance_target(Some(1), 1, 4, all), Some(2)); // nor the pane itself
+        assert_eq!(glance_target(Some(2), 0, 4, |k| k != 2 && k != 1), Some(3)); // gone ones skipped
+        assert_eq!(glance_target(None, 0, 1, all), None);
+        assert_eq!(glance_note(false, true, 0, 1), "Quick view: pane 2 shows the folder picked in pane 1 · Ctrl+Q turns it off");
+        assert_eq!(glance_note(true, true, 0, 1), "빠른 보기: 패널 1에서 짚은 폴더를 패널 2가 보여 줌 · Ctrl+Q로 끄기");
+        assert_eq!(glance_note(true, false, 2, 0), "빠른 보기 꺼짐: 패널 1");
     }
 
     // Ctrl+Shift+V's reading of the clipboard: the paths to try, best first; none for what is no path.

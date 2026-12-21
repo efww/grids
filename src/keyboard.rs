@@ -474,6 +474,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             app(|x| x.held = Some(vk.0));
             lock_key(a);
         }
+        // held, it turns on (or off) once
+        KeyRoute::Glance => {
+            app(|x| x.held = Some(vk.0));
+            glance_key(a);
+        }
         // held, it steps once (no flicker); the key never reaches the view
         KeyRoute::RenameCycle => {
             if !repeat {
@@ -612,6 +617,7 @@ pub(crate) enum KeyRoute {
     RestoreSel,
     Diff,
     Lock,
+    Glance,
     RenameCycle,
     Recent,
     NewFolder,
@@ -758,6 +764,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // match (cmd.exe's, PowerShell's); the filter's Tab stays its own
         VK_TAB if addr && !ctrl && !alt => AddrComplete(shift),
         _ if addr || filt => BoxKey,
+        // Ctrl+Q: quick view, the focused folder shown in another pane (Total Commander's); the list's only. AltGr+Q
+        // (Ctrl+Alt) stays a character
+        VK_Q if ctrl && !shift && !alt && list() => Glance,
         // Ctrl+Enter: the chosen folders as tabs behind this one, Ctrl+Shift+Enter: the focused folder in a new tab,
         // gone to (a browser's Ctrl+click / Ctrl+Shift+click). Files, no folder or tabs off: the view's own Enter.
         VK_RETURN if ctrl && !alt && tabs && list() => OpenTabs(shift),

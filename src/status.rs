@@ -904,6 +904,7 @@ pub(crate) unsafe fn update_status() {
             let settled = status_base(i, &path, main, &fv, n, sel, &spec, busy, zoom);
             app(|a| a.status_key = if settled { key } else { String::new() });
         }
+        glance_tick(i, &fv); // quick view (Ctrl+Q): the focused folder into the other pane
     }
     // every pane's selected count for the ✓ chip in its address pill (paint.rs crumb_area), read outside app()
     // (a list still opening counts 0); a changed one repaints that pill and renames its address for screen readers

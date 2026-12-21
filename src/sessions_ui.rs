@@ -44,10 +44,16 @@ unsafe fn ini_now() -> String {
         // keep its folder, so starting with the drive plugged in opens it again
         let mut keep = a.late.clone();
         keep.extend(a.panes.iter().enumerate().filter_map(|(i, p)| Some((i, p.as_ref()?.unplugged.as_ref()?.0.clone()))));
-        if keep.is_empty() {
+        // a quick view on: the showing pane is saved with its own folder, not the one picked last
+        let back = a.glance.as_ref().filter(|g| !g.back.is_empty() && g.panes[1] < a.s.paths.len()).map(|g| (g.panes[1], g.back.clone()));
+        if keep.is_empty() && back.is_none() {
             a.s.to_ini()
         } else {
-            keep_late(&a.s, &keep).to_ini()
+            let mut s = keep_late(&a.s, &keep);
+            if let Some((j, p)) = back {
+                s.paths[j] = p;
+            }
+            s.to_ini()
         }
     })
 }
@@ -512,6 +518,7 @@ pub(crate) unsafe fn load_session_file(path: &Path) -> bool {
         a.closed_tabs.clear(); // the last session's closed tabs don't come back into this one
         a.prev_active = None; // nor Ctrl+`'s pane: a number in the last layout
         a.lock = None; // nor two panes navigating together
+        a.glance = None; // nor a quick view
         a.s.file = path.to_string_lossy().into_owned();
         (a.base, a.dirty) = (Some(a.s.clone()), false);
         dropped

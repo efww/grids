@@ -231,6 +231,9 @@ pub(crate) unsafe fn sync_panes() {
     let mut fresh = Vec::new();
     // a pane navigating together that the layout leaves out unlinks the pair (a theme switch's rebuilt panes keep it)
     app(|a| a.lock = a.lock.take().filter(|l| l.panes.iter().all(|&k| k < n)));
+    if app(|a| a.glance.as_ref().is_some_and(|g| g.panes.iter().any(|&k| k >= n))) {
+        glance_off(true); // a quick view's too, the showing pane put back if it stays
+    }
     for i in 0..MAXP {
         let has = app(|a| a.panes[i].is_some());
         if i < n && !has {
@@ -2300,6 +2303,7 @@ pub(crate) unsafe fn swap_panes(i: usize, j: usize) {
     }) else {
         return;
     };
+    glance_off(true); // a swap ends a quick view, the showing pane put back first
     // each pane's cell before the move, for the two crossing rings; none out of a zoom (the swap unzooms too)
     let old = app(|a| a.zoom.is_none().then(|| [i, j].map(|k| a.panes[k].as_ref().map(|p| p.hwnd))))
         .and_then(|[hi, hj]| Some([(hi?, shown_rect(hi?)?), (hj?, shown_rect(hj?)?)]));
@@ -2482,6 +2486,9 @@ unsafe fn regrid(r: std::result::Result<Regrid, GridLimit>) {
 // and which goes to its `to` cell; its new pane starts on the active pane's folder and view, with no tabs or filter.
 unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Option<Regrid>) {
     app(|a| a.focus_req = HWND::default());
+    if kept.is_some() {
+        glance_off(true); // a split or close ends a quick view; a layout pick keeps it where its panes go
+    }
     for i in 0..MAXP {
         save_view(i);
     }
@@ -2533,6 +2540,9 @@ unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Op
         }
         if let Some(l) = a.lock.as_mut() {
             l.panes.iter_mut().for_each(|k| to(k)); // where they went; sync_panes unlinks one the layout leaves out
+        }
+        if let Some(g) = a.glance.as_mut() {
+            g.panes.iter_mut().for_each(|k| to(k)); // as the pair above
         }
         a.zoom = None;
         a.status_key.clear();
