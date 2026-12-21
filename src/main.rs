@@ -1325,6 +1325,15 @@ mod tests {
         assert_eq!(plan(&[], &[(0, "A")], 0, 1), (vec![], 0));
     }
 
+    // a pane key carries a zoom to a live pane; any other switch, or an empty slot, ends it
+    #[test]
+    fn zoom_follows_pane_keys() {
+        assert_eq!(zoom_after(None, 2, true, true), None);
+        assert_eq!(zoom_after(Some(0), 2, true, true), Some(2));
+        assert_eq!(zoom_after(Some(0), 2, false, true), None);
+        assert_eq!(zoom_after(Some(0), 2, true, false), None);
+    }
+
     #[test]
     fn neighbours() {
         let r = |left, top, right, bottom| RECT { left, top, right, bottom };

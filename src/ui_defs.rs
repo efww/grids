@@ -491,7 +491,7 @@ Ctrl+Alt+← / → / ↑ / ↓\tMove the active pane's splitter that way (hold t
 Alt+Shift+-\tSplit the active pane down: a new pane under it opens the same folder and takes the focus (up to 4 in a column)\n\
 Alt+Shift+=\tSplit the active pane right: a new column after it opens the same folder and takes the focus (up to 4 columns)\n\
 Ctrl+Shift+W\tClose the active pane: the pane next to it (above or left first) takes its room and the focus; the others keep their place and size\n\
-Ctrl+Shift+M\tMaximize / restore the active pane (or double-click its header)\n\
+Ctrl+Shift+M\tMaximize / restore the active pane (or double-click its header); while maximized, a pane key (Ctrl+Tab, Ctrl+1 … 9, Ctrl+`, Alt+Shift+arrows, Ctrl+P) shows that pane maximized\n\
 F11\tFull screen: Grids fills its monitor with no title bar, border or taskbar; F11 again goes back to the size and place it had (maximized if it was)\n\
 Ctrl+Shift+E\tHide / show the folder tree (its width is kept)\n\
 Ctrl+Shift+Y\tNavigate together: link the active pane with another one, so going into a subfolder, up or to the next folder in one takes the other to the same place relative to its own folder (a link mark shows under both numbers); again unlinks. With more than one other pane, pick it by its number (also G in the ⇄ menu)\n\
@@ -592,7 +592,7 @@ Ctrl+Alt+← / → / ↑ / ↓\t지금 패널의 경계선을 그쪽으로 옮�
 Alt+Shift+-\t지금 패널을 위아래로 나누기: 바로 아래 새 패널에 같은 폴더가 열리고 포커스가 감 (한 열에 4개까지)\n\
 Alt+Shift+=\t지금 패널을 좌우로 나누기: 바로 오른쪽 새 열에 같은 폴더가 열리고 포커스가 감 (열 4개까지)\n\
 Ctrl+Shift+W\t지금 패널 닫기: 이웃 패널(위·왼쪽 먼저)이 그 자리를 채우고 포커스를 받음, 다른 패널의 자리와 크기는 그대로\n\
-Ctrl+Shift+M\t선택한 패널 크게 보기 / 복원 (머리줄 더블클릭도 가능)\n\
+Ctrl+Shift+M\t선택한 패널 크게 보기 / 복원 (머리줄 더블클릭도 가능), 크게 보는 중 패널 키(Ctrl+Tab, Ctrl+1 … 9, Ctrl+`, Alt+Shift+방향키, Ctrl+P)로 간 패널도 크게 보임\n\
 F11\t전체 화면: 제목 표시줄·테두리·작업 표시줄 없이 Grids가 모니터를 꽉 채움, F11을 다시 누르면 원래 크기와 위치로 (최대화였으면 최대화로)\n\
 Ctrl+Shift+E\t폴더 트리 숨기기 / 보이기 (폭은 그대로 유지)\n\
 Ctrl+Shift+Y\t함께 이동: 선택한 패널을 다른 패널과 묶어, 한쪽에서 하위 폴더로 들어가거나 위로 가거나 옆 폴더로 가면 다른 쪽도 제 폴더에서 같은 상대 위치로 따라감 (두 패널 번호 아래에 연결 표시). 다시 누르면 풀림. 다른 패널이 둘 이상이면 번호로 고름 (⇄ 메뉴 G도 같음)\n\

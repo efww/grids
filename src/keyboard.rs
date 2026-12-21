@@ -171,9 +171,12 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 app(|x| x.peek_key = (!x.peek.0.is_null()).then_some(if vk == VK_F3 { HABIT_F3 } else { HABIT_SPACE }));
             }
         }
+        // held while zoomed, one pane per press: each step lays the whole grid out again
         KeyRoute::CyclePane(d) => {
-            cycle(d);
-            pane_said(a, repeat);
+            if !(repeat && app(|x| x.zoom.is_some())) {
+                cycle(d);
+                pane_said(a, repeat);
+            }
         }
         // the keys that have a mouse tip (mouse_tip) mark it learned
         KeyRoute::NewTab => {
@@ -200,7 +203,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         }),
         KeyRoute::NthTab(n) => tab_said(a, repeat, || pick_nth_tab(a, n)),
         KeyRoute::Pane(i) => {
-            set_active(i);
+            set_active_keep(i, true);
             focus_view(i);
             pane_said(a, repeat);
         }
@@ -209,7 +212,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             if !repeat {
                 match app(|x| x.prev_active.filter(|&k| k != x.s.active && k < x.s.panes() && x.panes[k].is_some())) {
                     Some(k) => {
-                        set_active(k);
+                        set_active_keep(k, true);
                         focus_view(k);
                         pane_said(a, false);
                     }
@@ -220,8 +223,10 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             }
         }
         KeyRoute::MovePane(dx, dy) => {
-            move_pane(dx, dy);
-            pane_said(a, repeat);
+            if !(repeat && app(|x| x.zoom.is_some())) {
+                move_pane(dx, dy);
+                pane_said(a, repeat);
+            }
         }
         KeyRoute::Swap(dx, dy) => swap_dir(dx, dy),
         // held, one split or close per press: a repeat would fill the grid or close every pane

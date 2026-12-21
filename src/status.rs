@@ -1689,9 +1689,9 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderV
     if let Some(z) = zoom {
         let z = z + 1;
         parts.push(if ko {
-            format!("패널 {z} 크게 보는 중 · Ctrl+Shift+M 또는 머리줄 더블클릭으로 복원")
+            format!("패널 {z} 크게 보는 중 · Ctrl+Shift+M 또는 머리줄 더블클릭으로 복원 · Ctrl+Tab: 다음 패널")
         } else {
-            format!("Pane {z} maximized · Ctrl+Shift+M or double-click its header to restore")
+            format!("Pane {z} maximized · Ctrl+Shift+M or double-click its header to restore · Ctrl+Tab: next pane")
         });
     }
     app(|a| a.status_base = (head, size, parts, disk));

@@ -826,7 +826,7 @@ unsafe fn ring_rgn(w: i32, h: i32, hole: RECT, dpi: i32) -> HRGN {
     rgn
 }
 
-// Called after set_active / focus_view (which may unzoom and lay out again), so the pane's rect is its final one.
+// Called after set_active / focus_view (which may unzoom, or carry the zoom over, and lay out again), so the pane's rect is its final one.
 pub(crate) unsafe fn flash_pane(i: usize) {
     let (w, main, pane, dpi) = app(|a| (a.flash, a.main, a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.hwnd), a.dpi));
     let Some(pane) = pane else { return };
@@ -1098,17 +1098,31 @@ pub(crate) unsafe fn redraw_all() {
     }
 }
 
+/// The zoom once pane `to` is made active: a pane key (`keep`) carries it to a live pane, as tmux's select-pane -Z;
+/// anything else (or no pane there, which would leave the grid empty) ends it.
+pub(crate) fn zoom_after(zoom: Option<usize>, to: usize, keep: bool, live: bool) -> Option<usize> {
+    zoom.filter(|_| keep && live).map(|_| to)
+}
+
 pub(crate) unsafe fn set_active(i: usize) {
-    let (old, hs) = app(|a| {
+    set_active_keep(i, false);
+}
+
+pub(crate) unsafe fn set_active_keep(i: usize, keep: bool) {
+    let (old, hs, zoomed) = app(|a| {
         let old = std::mem::replace(&mut a.s.active, i);
+        let mut zoomed = false;
         if old != i {
             a.focus_req = HWND::default();
             a.prev_active = Some(old); // Ctrl+` goes back to it
+            // with the active pane, in one go: relayout ends a zoom that is not on the active pane
+            zoomed = a.zoom.is_some();
+            a.zoom = zoom_after(a.zoom, i, keep, a.panes.get(i).is_some_and(|p| p.is_some()));
         }
-        (old, [old, i].map(|k| a.panes[k].as_ref().map(|p| p.hwnd)))
+        (old, [old, i].map(|k| a.panes[k].as_ref().map(|p| p.hwnd)), zoomed)
     });
     if old != i {
-        if app(|a| a.zoom.take()).is_some() {
+        if zoomed {
             relayout();
             redraw_all();
         }
@@ -2264,7 +2278,7 @@ pub(crate) unsafe fn say_pane(i: usize) {
 pub(crate) unsafe fn cycle(d: i32) {
     let (a, n) = app(|a| (a.s.active as i32, a.s.panes() as i32));
     let i = (a + d).rem_euclid(n) as usize;
-    set_active(i);
+    set_active_keep(i, true);
     focus_view(i);
 }
 
@@ -2292,7 +2306,7 @@ pub(crate) fn neighbour(cells: &[(usize, RECT)], cur: usize, dx: i32, dy: i32) -
 // Like Windows Terminal's Alt+arrow or tmux's prefix+arrow: move to the pane on screen in that direction.
 pub(crate) unsafe fn move_pane(dx: i32, dy: i32) {
     if let Some(j) = active_neighbour(dx, dy) {
-        set_active(j);
+        set_active_keep(j, true);
         focus_view(j);
     }
 }
@@ -2395,7 +2409,8 @@ pub(crate) unsafe fn swap_panes(i: usize, j: usize) {
     }
 }
 
-// Like tmux's pane zoom: the active pane takes the whole grid until toggled back or another pane is picked.
+// Like tmux's pane zoom: the active pane takes the whole grid until toggled back or another pane is picked
+// (a pane key, Ctrl+Tab … Ctrl+P, takes the zoom along to the pane it goes to).
 pub(crate) unsafe fn toggle_zoom() {
     if app(|a| a.drag.is_some() || a.s.panes() <= 1) {
         return;

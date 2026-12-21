@@ -323,7 +323,7 @@ pub(crate) unsafe fn sw_close(back: bool) {
 }
 
 // Enter / a click on row k: the popup closes first (closing gives the old pane its focus back), then that pane becomes
-// the active one (as Ctrl+1 … 9: a zoomed pane is let go), its tab is picked and the pane takes the focus. Panes and
+// the active one (as Ctrl+1 … 9: a zoom goes along to it), its tab is picked and the pane takes the focus. Panes and
 // tabs may have changed while the popup was open: a row no longer there only beeps.
 unsafe fn sw_go(k: usize) {
     let it = sw(|s| s.shown.get(k).and_then(|&j| s.items.get(j)).cloned());
@@ -339,7 +339,7 @@ unsafe fn sw_go(k: usize) {
         let n = a.s.tab_list(it.pane).len();
         (n, a.s.tab[it.pane].min(n - 1))
     });
-    set_active(it.pane);
+    set_active_keep(it.pane, true);
     let tab = tabs_on() && it.tab < n && it.tab != cur;
     if tab {
         // read out once its folder has opened (on_nav), or at once when nothing is browsed
