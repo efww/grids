@@ -1433,6 +1433,13 @@ pub(crate) unsafe fn go_edit_sel(i: usize) {
 pub(crate) unsafe fn open_in(src: usize, dst: usize) {
     let Some(fv) = view_of::<IFolderView2>(src) else { return };
     let is_dir = |it: &IShellItem| it.GetAttributes(SFGAO_FOLDER).is_ok_and(|f| f.0 & SFGAO_FOLDER.0 != 0);
+    // two or more selected folders: one per pane from dst on, in the list's order; else as it always was
+    let sel = fv.Items::<IShellItemArray>(_SVGIO(SVGIO_SELECTION.0 | SVGIO_FLAG_VIEWORDER.0)).or_else(|_| fv.GetSelection(false));
+    let all: Vec<IShellItem> = sel.map(|a| (0..a.GetCount().unwrap_or(0)).filter_map(|k| a.GetItemAt(k).ok()).collect()).unwrap_or_default();
+    let (dirs, rest): (Vec<IShellItem>, Vec<IShellItem>) = all.into_iter().partition(is_dir);
+    if dirs.len() >= 2 {
+        return open_spread(src, dst, &dirs, rest.len());
+    }
     let sel = fv.GetSelection(false).and_then(|a| a.GetItemAt(0)).ok().filter(is_dir);
     if let Some(item) = sel.or_else(|| fv.GetFolder::<IShellItem>().ok()) {
         // the target takes this pane's columns too (order, widths, sort): set one up, copy it around
@@ -1453,6 +1460,72 @@ pub(crate) unsafe fn open_in(src: usize, dst: usize) {
         browse_item(dst, &item);
         set_active(dst);
         focus_view(dst);
+    }
+}
+
+// The panes several folders opened from `src` at `dst` go to: dst, then the next live panes by number, round past the
+// last to the first, src left out (the panes the ⇄ menu lists). Nothing when dst isn't one of them.
+pub(crate) fn spread_slots(src: usize, dst: usize, live: &[usize]) -> Vec<usize> {
+    let mut v: Vec<usize> = live.iter().copied().filter(|&k| k != src).collect();
+    let Some(at) = v.iter().position(|&k| k == dst) else { return Vec::new() };
+    v.rotate_left(at);
+    v
+}
+
+// "Opening 3 folders in panes 2, 3, 4 · 1 not opened (not enough panes) · 2 files skipped". `panes` from 0.
+pub(crate) fn spread_note(ko: bool, panes: &[usize], short: usize, files: usize) -> String {
+    let (k, list) = (panes.len(), panes.iter().map(|p| (p + 1).to_string()).collect::<Vec<_>>().join(", "));
+    let s = if k == 1 { "" } else { "s" };
+    let mut parts = vec![if ko { format!("폴더 {k}개 열기 요청 → 패널 {list}") } else { format!("Opening {k} folder{s} in pane{s} {list}") }];
+    if short > 0 {
+        parts.push(if ko { format!("패널이 모자라 {short}개 안 엶") } else { format!("{short} not opened (not enough panes)") });
+    }
+    if files > 0 {
+        let s = if files == 1 { "" } else { "s" };
+        parts.push(if ko { format!("파일 {files}개 건너뜀") } else { format!("{files} file{s} skipped") });
+    }
+    parts.join(" · ")
+}
+
+// open_in with several folders: one per pane (spread_slots). Only dst takes src's columns, the others keep theirs;
+// a receiving pane linked to src or to another receiving pane holds its move, so the pair doesn't drag it elsewhere.
+unsafe fn open_spread(src: usize, dst: usize, dirs: &[IShellItem], files: usize) {
+    let slots = app(|a| spread_slots(src, dst, &(0..a.s.panes()).filter(|&k| a.panes[k].is_some()).collect::<Vec<_>>()));
+    let used = &slots[..slots.len().min(dirs.len())];
+    if used.is_empty() {
+        return;
+    }
+    if app(|a| a.zoom.take()).is_some() {
+        relayout();
+        redraw_all();
+    }
+    save_view(src);
+    app(|a| {
+        let cols = a.s.cols[src].clone();
+        if let Some(p) = a.panes[dst].as_mut() {
+            p.pending = Some(cols);
+        }
+    });
+    for (&k, item) in used.iter().zip(dirs) {
+        if app(|a| lock_partner(a, k).is_some_and(|p| p == src || used.contains(&p))) {
+            if let Ok(n) = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) {
+                let n = pwstr(n);
+                app(|a| hold_lock(a, k, &n));
+            }
+        }
+    }
+    for (&k, item) in used.iter().zip(dirs) {
+        browse_item(k, item);
+    }
+    set_active(dst);
+    focus_view(dst);
+    let short = dirs.len() - used.len();
+    let text = spread_note(KO.load(Ordering::Relaxed), used, short, files);
+    if short > 0 {
+        _ = MessageBeep(MB_ICONWARNING);
+        warn_note(text, 5);
+    } else {
+        set_note(text);
     }
 }
 
@@ -1599,7 +1672,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
         _ = AppendMenuW(menu, if *live { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_AGAIN, &HSTRING::from(text));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     }
-    _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("Open the selected folder (or this one) in:", "선택한 폴더(없으면 현재 폴더)를 열 패널:")));
+    _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("Open the selected folder(s) (or this one) in:", "선택한 폴더(없으면 현재 폴더)를 열 패널:")));
     _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     for (k, disp, _, t) in &items {
         _ = AppendMenuW(menu, MF_STRING, ID_OPEN_TO + k, &label(*k, *t, disp));

@@ -688,6 +688,22 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    // ⇄ menu, a pane number with several folders selected: dst first, then on by number, round, src left out
+    #[test]
+    fn open_in_spreads_folders() {
+        let live = [0, 1, 2, 4, 5]; // pane 4 (index 3) empty
+        assert_eq!(spread_slots(1, 4, &live), [4, 5, 0, 2]);
+        assert_eq!(spread_slots(0, 5, &live), [5, 1, 2, 4]); // the last pane: round to the first, src skipped
+        assert_eq!(spread_slots(0, 3, &live), Vec::<usize>::new()); // an empty pane isn't a target
+        assert_eq!(spread_slots(0, 0, &live), Vec::<usize>::new());
+        assert_eq!(spread_note(false, &[1, 2, 3], 0, 0), "Opening 3 folders in panes 2, 3, 4");
+        // the usual two-pane layout: only one pane takes them
+        assert_eq!(spread_slots(0, 1, &[0, 1]), [1]);
+        assert_eq!(spread_note(false, &[1], 2, 0), "Opening 1 folder in pane 2 · 2 not opened (not enough panes)");
+        assert_eq!(spread_note(false, &[4, 5, 0, 2], 2, 1), "Opening 4 folders in panes 5, 6, 1, 3 · 2 not opened (not enough panes) · 1 file skipped");
+        assert_eq!(spread_note(true, &[1, 2], 1, 3), "폴더 2개 열기 요청 → 패널 2, 3 · 패널이 모자라 1개 안 엶 · 파일 3개 건너뜀");
+    }
+
     // The pure part only: set_current_dir is process-wide and would upset tests running alongside.
     #[test]
     fn work_dir_is_the_exe_folder() {

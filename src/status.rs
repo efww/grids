@@ -1875,7 +1875,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
         (true, false) => ("Moves the selected items into that folder (grey: can't go there)", "선택한 항목을 그 폴더로 옮깁니다 (회색: 보낼 수 없는 곳)"),
     };
     let (en, k) = match open_in_pick(id) {
-        OpenPick::Open(_) => ("Opens the selected folder, or this one, in that pane", "선택한 폴더(없으면 지금 폴더)를 그 패널에서 엽니다"),
+        OpenPick::Open(_) => ("Opens the selected folder, or this one, there; several: one per pane from there", "선택한 폴더(없으면 지금 폴더)를 엽니다. 여러 개면 그 패널부터 하나씩"),
         OpenPick::Swap(_) if head => ("Trades places with another pane (needs 2 or more panes)", "다른 패널과 자리를 맞바꿉니다 (패널이 2개 이상일 때)"),
         OpenPick::Swap(_) => ("This pane and that one trade places in the grid", "이 패널과 고른 패널의 자리를 맞바꿉니다"),
         OpenPick::Diff(_) if head => ("Selects files only on one side or newer there (folders on disk)", "한쪽에만 있거나 더 새 파일을 선택합니다 (디스크의 폴더끼리)"),
