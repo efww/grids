@@ -881,6 +881,7 @@ pub(crate) fn resum_sizes() {
 pub(crate) unsafe fn update_status() {
     mark_drive();
     relay_tick();
+    taskbar_progress(); // a checksum's or duplicate search's progress comes through here at once
     let (i, path, main) = app(|a| (a.s.active, a.s.paths[a.s.active].clone(), a.main));
     // no list yet (a folder still opening): the counts wait, a new note still shows and is read out
     let mut seen = None; // the list's count and whether the name filter is on, for say_dir_tick
@@ -2003,9 +2004,96 @@ pub(crate) unsafe fn menu_select(wp: WPARAM, lp: LPARAM) {
     show_menu_help(text);
 }
 
+// ---------- taskbar progress: Grids' own long jobs fill its taskbar button, as Explorer's copies and browser
+// downloads do, so the wait can be watched from another app. Copies and moves: the shell's progress window has its own.
+
+/// The button's value (out of 1000) from the jobs running, each (done, of): None, nothing runs; Some(None), only
+/// jobs whose total isn't known yet (a busy bar); else the mean of the known jobs' shares (bytes and file counts
+/// don't add up, so each job weighs the same).
+pub(crate) fn combine(jobs: &[Option<(u64, u64)>]) -> Option<Option<u64>> {
+    let running: Vec<(u64, u64)> = jobs.iter().flatten().copied().collect();
+    if running.is_empty() {
+        return None;
+    }
+    let shares: Vec<u64> = running.iter().filter(|j| j.1 > 0).map(|&(d, t)| (d.min(t) as u128 * 1000 / t as u128) as u64).collect();
+    Some((!shares.is_empty()).then(|| shares.iter().sum::<u64>() / shares.len() as u64))
+}
+
+static TASKBAR_BUTTON: AtomicU32 = AtomicU32::new(0); // "TaskbarButtonCreated": Explorer restarted, or the button came back
+
+thread_local! {
+    // (the interface, it was tried, the value the button last took); main thread only
+    static TASKBAR: RefCell<(Option<ITaskbarList3>, bool, Option<Option<u64>>)> = const { RefCell::new((None, false, None)) };
+}
+
+pub(crate) fn taskbar_button_msg() -> u32 {
+    TASKBAR_BUTTON.load(Ordering::Relaxed)
+}
+
+/// Closing: let the interface go now, not in the thread-local destructor after COM's DLLs may be gone.
+pub(crate) fn taskbar_release() {
+    TASKBAR.with(|t| *t.borrow_mut() = (None, true, None));
+}
+
+/// The button was (re)made with no progress on it: draw it again, and try the interface again if it failed before.
+pub(crate) unsafe fn taskbar_button_created() {
+    TASKBAR.with(|t| {
+        let mut t = t.borrow_mut();
+        t.2 = None;
+        t.1 = t.0.is_some();
+    });
+    taskbar_progress();
+}
+
+/// The status line's updates and every TIMER_STATUS tick (minimized too): the jobs' progress onto the button.
+pub(crate) unsafe fn taskbar_progress() {
+    let now = combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress()]);
+    let main = app(|a| a.main);
+    let (tb, try_it) = TASKBAR.with(|t| {
+        let t = t.borrow();
+        (t.0.clone(), t.2 != now && t.0.is_none() && !t.1)
+    });
+    let tb = if try_it {
+        let m = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+        TASKBAR_BUTTON.store(m, Ordering::Relaxed);
+        if m != 0 {
+            _ = ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, None); // also when Grids runs elevated
+        }
+        // no taskbar (another shell, Server Core): nothing is shown, and it isn't tried again until a button comes
+        let made = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok().filter(|t| t.HrInit().is_ok());
+        TASKBAR.with(|t| *t.borrow_mut() = (made.clone(), true, None));
+        made
+    } else {
+        tb
+    };
+    let Some(tb) = tb else { return };
+    if TASKBAR.with(|t| t.borrow().2 == now) {
+        return;
+    }
+    let ok = match now {
+        None => tb.SetProgressState(main, TBPF_NOPROGRESS).is_ok(),
+        Some(None) => tb.SetProgressState(main, TBPF_INDETERMINATE).is_ok(),
+        Some(Some(v)) => tb.SetProgressValue(main, v, 1000).is_ok(), // also takes it off the busy bar
+    };
+    // failed (hidden to the tray, no button yet): not kept, so the next tick tries again
+    if ok {
+        TASKBAR.with(|t| t.borrow_mut().2 = now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taskbar_combine() {
+        assert_eq!(combine(&[None, None, None, None]), None);
+        assert_eq!(combine(&[Some((0, 0)), None]), Some(None)); // sizes still being added up: busy bar
+        assert_eq!(combine(&[Some((50, 100)), None]), Some(Some(500)));
+        // bytes and photos weigh the same; an unknown job doesn't pull the bar down
+        assert_eq!(combine(&[Some((1 << 30, 1 << 32)), Some((3, 4)), Some((0, 0))]), Some(Some(500)));
+        assert_eq!(combine(&[Some((7, 5))]), Some(Some(1000)));
+    }
 
     // Windows' notification time at its default (or shorter) leaves every note's own time; longer, it is a floor
     // counted once, from when the note was first seen (at 5 min even the 30 s notes stay longer). The mouse on

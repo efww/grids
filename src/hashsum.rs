@@ -252,6 +252,12 @@ pub(crate) fn hash_busy() -> Option<u64> {
     j.busy.then(|| (j.done * 100 / j.total.max(1)).min(99))
 }
 
+/// (bytes read, of) while a checksum runs, for the taskbar button (of 0: the sizes are still being added up).
+pub(crate) fn hash_progress() -> Option<(u64, u64)> {
+    let j = job();
+    j.busy.then_some((j.done, j.total))
+}
+
 /// The files a running checksum reads (none when idle): a drive with one of them is not stepped off for an eject.
 pub(crate) fn hash_paths() -> Vec<String> {
     let j = job();

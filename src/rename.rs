@@ -75,6 +75,15 @@ fn rn<R>(f: impl FnOnce(&mut Rn) -> R) -> R {
     RN.with(|r| f(&mut r.borrow_mut()))
 }
 
+// (steps done, of) while a batch runs, for the taskbar button. try_borrow: may be asked from inside rn().
+pub(crate) fn rename_progress() -> Option<(u64, u64)> {
+    RN.with(|r| {
+        let r = r.try_borrow().ok()?;
+        let p = &r.running.as_ref()?.prog;
+        Some((p.done.load(Ordering::Relaxed) as u64, p.total.load(Ordering::Relaxed) as u64))
+    })
+}
+
 // Panes moved (a layout change, a swap): the pane the window was opened from, under its new number. Outside app().
 pub(crate) fn rename_pane_moved(to: impl Fn(usize) -> usize) {
     rn(|r| r.pane = to(r.pane));

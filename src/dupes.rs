@@ -43,6 +43,12 @@ pub(crate) fn dupes_busy() -> Option<u64> {
     j.busy.then(|| (j.done * 100 / j.total.max(1)).min(99))
 }
 
+/// (bytes read, of) while duplicates are looked for, for the taskbar button (of 0: not known yet).
+pub(crate) fn dupes_progress() -> Option<(u64, u64)> {
+    let j = job();
+    j.busy.then_some((j.done, j.total))
+}
+
 /// The folder duplicates are being looked for in (none when idle).
 pub(crate) fn dupes_dir() -> Option<String> {
     let j = job();

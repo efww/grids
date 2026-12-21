@@ -42,6 +42,15 @@ static SHRINKING: AtomicBool = AtomicBool::new(false);
 // (the window waits for JOBS; a restart is let through once the photo being made is done). Cleared by the next run.
 pub(crate) static PHOTOS_STOP: AtomicBool = AtomicBool::new(false);
 
+// the run's photos done and of, for the taskbar button (read only while SHRINKING)
+static SHRUNK: AtomicUsize = AtomicUsize::new(0);
+static TO_SHRINK: AtomicUsize = AtomicUsize::new(0);
+
+/// (photos done, of) while smaller copies are being made.
+pub(crate) fn photos_progress() -> Option<(u64, u64)> {
+    SHRINKING.load(Ordering::SeqCst).then(|| (SHRUNK.load(Ordering::Relaxed) as u64, TO_SHRINK.load(Ordering::Relaxed) as u64))
+}
+
 struct ShrinkingDone;
 impl Drop for ShrinkingDone {
     fn drop(&mut self) {
@@ -177,6 +186,8 @@ pub(crate) unsafe fn shrink_photos(src: usize, k: usize, picked: std::result::Re
         return;
     }
     PHOTOS_STOP.store(false, Ordering::Relaxed); // a cancelled restart may have left it up
+    SHRUNK.store(0, Ordering::Relaxed);
+    TO_SHRINK.store(photos.len(), Ordering::Relaxed);
     let done = ShrinkingDone; // released when the worker ends, or right away if it can't start
     let ko = KO.load(Ordering::Relaxed);
     set_note(progress_text(ko, 0, photos.len()));
@@ -213,6 +224,7 @@ unsafe fn shrink_all(photos: &[String], edge: u32, ko: bool) -> ShrinkCount {
         if PHOTOS_STOP.load(Ordering::Relaxed) {
             break;
         }
+        SHRUNK.store(k, Ordering::Relaxed);
         // the status line at most once a second: each new note is read out by screen readers
         if k > 0 && shown.elapsed() >= Duration::from_secs(1) {
             *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(progress_text(ko, k, photos.len()));

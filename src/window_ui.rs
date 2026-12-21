@@ -263,6 +263,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_TIMER if wp.0 == TIMER_DBLUP => dblup_tick(h),
             WM_DBL_PRESS => dbl_press(h),
             m if m != 0 && m == taskbar_msg() => taskbar_created(h),
+            m if m != 0 && m == taskbar_button_msg() => taskbar_button_created(),
             // WA_ACTIVE (Alt+Tab, taskbar, a popup closing, a second grids.exe): focus back where it was.
             // WA_CLICKACTIVE: as before, so the click lands on what was under it (crumbs stay crumbs); TIMER_FOCUS
             // looks again once that click is handled.
@@ -525,6 +526,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     set_tick(h, p.ms);
                 }
                 awake_tick(); // before the status line, which says when sleep is held off
+                taskbar_progress(); // minimized too, where the status line isn't updated
                 update_ready_tick(); // just updated and running 5 s: the old version watching stops waiting
                 start_mark_tick(app(|a| !a.load_q.is_empty())); // panes open and 30 s gone: this start got all the way
                 if p.status {
@@ -941,6 +943,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_DESTROY => {
                 start_mark_clear(); // closed normally: the next start opens the saved folders as ever
                 _ = KillTimer(Some(h), TIMER_STATUS);
+                taskbar_release();
                 _ = KillTimer(Some(h), TIMER_PANE_LOAD);
                 _ = KillTimer(Some(h), TIMER_DEVICES);
                 _ = KillTimer(Some(h), TIMER_DEVICES_AGAIN);
