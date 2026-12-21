@@ -19,6 +19,7 @@ pub(crate) const ID_TB_FAV: i32 = 206;
 pub(crate) const ID_TB_VIEW: i32 = 203;
 pub(crate) const ID_TB_EV: i32 = 207; // orange magnifier: Everything search, shown while Everything runs
 pub(crate) const ID_TB_UPDATE: i32 = 208; // blue "Update", shown when a newer release is out
+pub(crate) const ID_TB_MORE: i32 = 211; // "…" after the places, shown when a narrow window squeezes some out
 pub(crate) const ID_STATUS: i32 = 209; // the status line: an owner-drawn static, so screen readers find it
 pub(crate) const ID_STATUS_NOTE: i32 = 210; // the note alone, a polite live region: what screen readers read out by themselves
 pub(crate) const ID_DRIVE: i32 = 1500; // + 0..25: drive buttons A: … Z:
@@ -449,6 +450,7 @@ pub(crate) fn glyph(id: i32) -> &'static str {
         ID_TB_LOAD => "\u{E838}",
         ID_TB_FAV => "\u{E734}",
         ID_TB_EV => ICON_SEARCH,
+        ID_TB_MORE => "\u{E712}", // More
         ID_BIN => "\u{E74D}", // a bin, only when the shell's own icon isn't there
         ID_CLOUD => "\u{E753}", // a cloud, only when neither its own nor the folder icon is there
         ID_DEVICE => "\u{E8EA}", // a phone, only when the device's own icon isn't there

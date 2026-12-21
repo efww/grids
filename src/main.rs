@@ -806,7 +806,7 @@ mod tests {
             }
         }
         // (b) main_proc's WM_COMMAND: toolbar and status line children, drive buttons, view menu, selection colours
-        let mut main = [ID_TB_LAYOUT, ID_TB_SAVE, ID_TB_VIEW, ID_TB_LOAD, ID_TB_THEME, ID_TB_FAV, ID_TB_EV, ID_TB_UPDATE, ID_STATUS, ID_STATUS_NOTE]
+        let mut main = [ID_TB_LAYOUT, ID_TB_SAVE, ID_TB_VIEW, ID_TB_LOAD, ID_TB_THEME, ID_TB_FAV, ID_TB_EV, ID_TB_UPDATE, ID_TB_MORE, ID_STATUS, ID_STATUS_NOTE]
             .map(|id| id as usize)
             .to_vec();
         main.extend((0..26).map(|d| ID_DRIVE as usize + d));
@@ -5578,7 +5578,7 @@ mod tests { tr("in", "안") }
             }
         };
         let bar: Vec<(i32, Option<String>)> = toolbar_tips().iter().map(|&(id, _, tip)| (id, tip_key(tip))).collect();
-        let want = [(ID_TB_LOAD, "Ctrl+O"), (ID_TB_VIEW, "Alt / F10"), (ID_TB_FAV, "Ctrl+B"), (ID_TB_EV, "Ctrl+Shift+F")];
+        let want = [(ID_TB_LOAD, "Ctrl+O"), (ID_TB_VIEW, "Alt / F10"), (ID_TB_FAV, "Ctrl+B"), (ID_TB_EV, "Ctrl+Shift+F"), (ID_TB_MORE, "Alt+F1")];
         for (id, k) in &bar {
             assert_eq!(k.as_deref(), want.iter().find(|w| w.0 == *id).map(|w| w.1), "toolbar button {id}");
         }

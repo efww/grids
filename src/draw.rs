@@ -480,6 +480,18 @@ unsafe fn draw_button_face(d: &DRAWITEMSTRUCT) {
         }
         return text(dc, rc, glyph(id), icon_font, fg, DT_CENTER);
     }
+    if id == ID_TB_MORE {
+        // the active pane's underline moves here while its drive's (or place's) button is one squeezed out
+        let (mark, accent) = app(|a| {
+            let drive = a.drive_mark.and_then(|c| a.drives.iter().find(|d| d.0 == c)).map(|d| d.2);
+            (drive.unwrap_or(a.cloud_mark), a.s.accent_now())
+        });
+        let marked = !mark.0.is_null() && !IsWindowVisible(mark).as_bool();
+        if marked {
+            fill(dc, RECT { left: rc.left + s(7), top: rc.bottom - s(2), right: rc.right - s(7), bottom: rc.bottom }, accent);
+        }
+        return text(dc, rc, glyph(id), icon_font, if marked { pal().text } else { fg }, DT_CENTER);
+    }
     // icon only, names live in the tooltips; save turns green with a dot while the layout differs
     if id == ID_TB_FAV {
         return draw_star(dc, rc, fg, Star::Outline, dpi);

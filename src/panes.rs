@@ -573,6 +573,20 @@ pub(crate) unsafe fn layout_pane(h: HWND) {
     head_rehover(h); // resized, or the tab strip shown / hidden: the tabs and the filter icon moved
 }
 
+// The toolbar's place buttons, each (left, width) left to right, in a toolbar ending at `limit`: which show, and the
+// … button's left. All fit: all shown and no … button, the layout as it always was. Else the ones that still fit
+// leave room for it, `gap` after the last of them (where the first was, none fitting); None when it doesn't fit either.
+pub(crate) fn place_fit(spans: &[(i32, i32)], limit: i32, gap: i32, more_w: i32) -> (Vec<bool>, Option<i32>) {
+    let fits = |lim: i32| spans.iter().map(|&(l, w)| l + w <= lim).collect::<Vec<_>>();
+    let all = fits(limit);
+    if all.iter().all(|&on| on) {
+        return (all, None);
+    }
+    let some = fits(limit - gap - more_w);
+    let at = spans.iter().zip(&some).filter(|t| *t.1).map(|(&(l, w), _)| l + w + gap).last().unwrap_or(spans[0].0);
+    (some, (at + more_w <= limit).then_some(at))
+}
+
 pub(crate) unsafe fn relayout() {
     ctrl_hint_off(); // Ctrl-held keycaps were placed for the old layout
     kbd_tip_hide(); // so was a toolbar button's tooltip (drive / update buttons come and go, the buttons move)
@@ -639,40 +653,38 @@ pub(crate) unsafe fn relayout() {
         let group = |c: i32| if c > 0 { c * (s(30) + s(2)) - s(2) + s(6) } else { 0 };
         let (cw, vw, lw, qw) = (group(m), group(k), group(l), group(q));
         let dw = if x + n * (s(46) + s(2)) - s(2) + s(6) + vw + lw + qw + cw + s(30) <= edge - s(12) { s(46) } else { s(32) };
+        // each place button where it goes; which of them show is judged once they are all placed (place_fit)
+        let mut places: Vec<(HWND, RECT)> = Vec::new();
+        let at = |l: i32, w: i32| RECT { left: l, top: s(5), right: l + w, bottom: s(5) + btn_h };
         let mut bx = x;
         for &(_, _, h) in &a.drives {
-            moves.push((h, RECT { left: x, top: s(5), right: x + dw, bottom: s(5) + btn_h }));
-            shown.push((h, x + dw <= edge - s(12)));
+            places.push((h, at(x, dw)));
             x += dw + s(2);
             bx = x - s(2) + s(6);
         }
         for d in &a.devices {
-            moves.push((d.h, RECT { left: bx, top: s(5), right: bx + s(30), bottom: s(5) + btn_h }));
-            shown.push((d.h, bx + s(30) <= edge - s(12)));
+            places.push((d.h, at(bx, s(30))));
             bx += s(30) + s(2);
         }
         if k > 0 {
             bx += s(6) - s(2);
         }
         for w in &a.wsls {
-            moves.push((w.h, RECT { left: bx, top: s(5), right: bx + s(30), bottom: s(5) + btn_h }));
-            shown.push((w.h, bx + s(30) <= edge - s(12)));
+            places.push((w.h, at(bx, s(30))));
             bx += s(30) + s(2);
         }
         if l > 0 {
             bx += s(6) - s(2);
         }
         for t in &a.nets {
-            moves.push((t.h, RECT { left: bx, top: s(5), right: bx + s(30), bottom: s(5) + btn_h }));
-            shown.push((t.h, bx + s(30) <= edge - s(12)));
+            places.push((t.h, at(bx, s(30))));
             bx += s(30) + s(2);
         }
         if q > 0 {
             bx += s(6) - s(2);
         }
         for c in &a.clouds {
-            moves.push((c.h, RECT { left: bx, top: s(5), right: bx + s(30), bottom: s(5) + btn_h }));
-            shown.push((c.h, bx + s(30) <= edge - s(12)));
+            places.push((c.h, at(bx, s(30))));
             bx += s(30) + s(2);
         }
         if m > 0 {
@@ -680,9 +692,19 @@ pub(crate) unsafe fn relayout() {
         }
         let bin = tb(ID_BIN);
         if !bin.0.is_null() {
-            moves.push((bin, RECT { left: bx, top: s(5), right: bx + s(30), bottom: s(5) + btn_h }));
-            shown.push((bin, bx + s(30) <= edge - s(12)));
+            places.push((bin, at(bx, s(30))));
         }
+        // the ones squeezed out of a narrow window gather behind the … button (its menu is Alt+F1's)
+        let spans: Vec<(i32, i32)> = places.iter().map(|p| (p.1.left, p.1.right - p.1.left)).collect();
+        let (fit, more) = place_fit(&spans, edge - s(12), s(6), s(28));
+        for ((h, r), on) in places.into_iter().zip(fit) {
+            moves.push((h, r));
+            shown.push((h, on));
+        }
+        if let Some(l) = more {
+            moves.push((tb(ID_TB_MORE), at(l, s(28))));
+        }
+        shown.push((tb(ID_TB_MORE), more.is_some()));
         if !a.status_hwnd.0.is_null() {
             moves.push((a.status_hwnd, status_rect(&g)));
         }
@@ -704,6 +726,9 @@ pub(crate) unsafe fn relayout() {
             focus_view(app(|a| a.s.active));
         }
         _ = ShowWindow(h, if on { SW_SHOW } else { SW_HIDE });
+    }
+    if let Ok(b) = GetDlgItem(Some(main), ID_TB_MORE) {
+        _ = InvalidateRect(Some(b), None, false); // its underline: whether the marked place is one it gathers
     }
     start_reveal(main); // sidebar size may have changed: keep its selection in view
     if let Ok(b) = GetDlgItem(Some(main), ID_TB_LAYOUT) {
@@ -2635,6 +2660,36 @@ pub(crate) unsafe fn toggle_extensions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_buttons_overflow_into_more() {
+        // drives 32 wide 2 apart from 100, a cloud s(6) after them, the bin s(6) after that
+        let spans = [(100, 32), (134, 32), (168, 32), (206, 30), (242, 30)];
+        // all fit (to the pixel): no … button, every button shown as before
+        assert_eq!(place_fit(&spans, 272, 6, 28), (vec![true; 5], None));
+        assert_eq!(place_fit(&[], 0, 6, 28), (vec![], None));
+        // the bin a pixel over: it goes and the … button takes its place, s(6) after the cloud
+        assert_eq!(place_fit(&spans, 271, 6, 28), (vec![true, true, true, true, false], Some(242)));
+        assert_eq!(place_fit(&spans, 270, 6, 28), (vec![true, true, true, true, false], Some(242)));
+        // a pixel less: the cloud goes too, to leave the … button its room
+        assert_eq!(place_fit(&spans, 269, 6, 28), (vec![true, true, true, false, false], Some(206)));
+        assert_eq!(place_fit(&spans, 234, 6, 28), (vec![true, true, true, false, false], Some(206)));
+        assert_eq!(place_fit(&spans, 233, 6, 28), (vec![true, true, false, false, false], Some(172)));
+        // room for the … button alone, where the first drive was; then for nothing: it hides too (theme / Update stay clear)
+        assert_eq!(place_fit(&spans, 165, 6, 28), (vec![false; 5], Some(100)));
+        assert_eq!(place_fit(&spans, 128, 6, 28), (vec![false; 5], Some(100)));
+        assert_eq!(place_fit(&spans, 127, 6, 28), (vec![false; 5], None));
+        // whatever the width: shown buttons are a prefix, and the … button shows only when one is hidden, never past
+        // the limit
+        for limit in 0..400 {
+            let (fit, more) = place_fit(&spans, limit, 6, 28);
+            assert!(fit.windows(2).all(|w| w[0] || !w[1]), "{limit}");
+            assert_eq!(fit.iter().all(|&on| on), limit >= 272, "{limit}");
+            if let Some(m) = more {
+                assert!(m + 28 <= limit && limit < 272, "{limit}");
+            }
+        }
+    }
 
     #[test]
     fn pane_fx_glides_from_old_cell_to_new_one() {

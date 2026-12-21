@@ -1487,7 +1487,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             // F1's release (Help) never held F1
             if VIRTUAL_KEY(m.wParam.0 as u16) == VK_F1 {
                 if let Some(i) = PLACE_KEY.take().filter(|&i| f1 && app(|a| i < a.s.panes() && a.panes[i].is_some())) {
-                    place_menu(i);
+                    place_menu(i, None);
                     return true;
                 }
             }

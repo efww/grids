@@ -670,6 +670,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 id if id == ID_TB_VIEW as usize => popup_menu(app(|a| a.view_menu), ID_TB_VIEW),
                 id if (ID_DRIVE as usize..ID_DRIVE as usize + 26).contains(&id) => open_drive(b'A' + (id - ID_DRIVE as usize) as u8),
                 id if id == ID_BIN as usize => open_bin(),
+                id if id == ID_TB_MORE as usize => more_click(),
                 id if (ID_CLOUD as usize..ID_CLOUD as usize + MAX_CLOUD).contains(&id) => open_cloud(id - ID_CLOUD as usize),
                 id if (ID_DEVICE as usize..ID_DEVICE as usize + MAX_DEVICE).contains(&id) => open_device(id - ID_DEVICE as usize),
                 id if (ID_WSL as usize..ID_WSL as usize + MAX_WSL).contains(&id) => wake_wsl(id - ID_WSL as usize, None),
@@ -1564,7 +1565,7 @@ pub(crate) unsafe fn about(owner: HWND) {
 }
 
 // Toolbar buttons: id, accessible name, tooltip.
-pub(crate) fn toolbar_tips() -> [(i32, &'static str, &'static str); 7] {
+pub(crate) fn toolbar_tips() -> [(i32, &'static str, &'static str); 8] {
     [
         (ID_TB_LAYOUT, "", tr("Layout: click = even grid, drag = rows per column", "레이아웃: 클릭 = 균등, 끌기 = 열마다 칸 수")),
         (ID_TB_SAVE, tr("Save session", "세션 저장"), ""), // tooltip set by refresh_save_button
@@ -1573,6 +1574,7 @@ pub(crate) fn toolbar_tips() -> [(i32, &'static str, &'static str); 7] {
         (ID_TB_FAV, tr("Favourites", "즐겨찾기"), tr("Favourite folders (Ctrl+B, then 1 … 9) · Ctrl+Shift+B: add / remove this folder", "즐겨찾기 폴더 (Ctrl+B, 1 … 9) · Ctrl+Shift+B: 지금 폴더 추가 / 빼기")),
         (ID_TB_THEME, tr("Theme", "테마"), theme_tip()),
         (ID_TB_EV, tr("Search with Everything", "Everything으로 검색"), tr("Search with Everything (Ctrl+Shift+F)", "Everything으로 검색 (Ctrl+Shift+F)")),
+        (ID_TB_MORE, tr("More drives and places", "드라이브·장소 더 보기"), tr("Drives and places that don't fit (Alt+F1)", "도구줄에 안 들어간 드라이브·장소 (Alt+F1)")),
     ]
 }
 
@@ -1890,8 +1892,8 @@ pub(crate) fn help_text(area: HelpArea, ko: bool) -> &'static str {
             "패널 사이 경계: 끌어서 크기 조절 · 더블클릭: 같은 크기로 · Ctrl+Alt+← / → / ↑ / ↓: 키보드로 옮기기",
         ),
         Toolbar => (
-            "Top toolbar: layout, sessions, favourites, drives and places · F6: reach it from the keys · Alt+F1: drives menu",
-            "상단 도구줄: 레이아웃·세션·즐겨찾기·드라이브·장소 · F6: 키보드로 가기 · Alt+F1: 드라이브 메뉴",
+            "Top toolbar: layout, sessions, favourites, drives and places (in a narrow window the rest behind …) · F6: reach it from the keys · Alt+F1: drives menu",
+            "상단 도구줄: 레이아웃·세션·즐겨찾기·드라이브·장소 (창이 좁으면 나머지는 … 버튼 안에) · F6: 키보드로 가기 · Alt+F1: 드라이브 메뉴",
         ),
     };
     if ko {
@@ -2120,9 +2122,34 @@ enum PlaceGo {
     Bin,
 }
 
-// Alt+F1 (pressed in pane i): the menu under the pane's address bar; the row picked opens in that pane, as a click
-// on its toolbar button does. Only what is in memory: no disk, share or volume label is read for it.
-pub(crate) unsafe fn place_menu(i: usize) {
+thread_local! {
+    // when the … button's menu closed with the button pressed on it (GetTickCount): that press's click doesn't reopen it
+    static MORE_CLOSED: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+// The toolbar's … button: Alt+F1's menu for the active pane, under the button.
+pub(crate) unsafe fn more_click() {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    let Ok(b) = GetDlgItem(Some(app(|a| a.main)), ID_TB_MORE) else { return };
+    if MORE_CLOSED.take().is_some_and(|t| GetTickCount().wrapping_sub(t) < 2000) {
+        return;
+    }
+    let mut rc = RECT::default();
+    _ = GetWindowRect(b, &mut rc);
+    place_menu(app(|a| a.s.active), Some(POINT { x: rc.left, y: rc.bottom }));
+    // a click on the button closed the menu: as it is let go it would open the menu again
+    let mut pt = POINT::default();
+    // the primary button is the physical right one when the mouse buttons are swapped
+    let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    if GetAsyncKeyState(primary.0 as i32) < 0 && GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == b {
+        MORE_CLOSED.set(Some(GetTickCount()));
+    }
+}
+
+// Alt+F1 (pressed in pane i): the menu under the pane's address bar (or at `at`, from the toolbar's … button); the
+// row picked opens in that pane, as a click on its toolbar button does. Only what is in memory: no disk, share or
+// volume label is read for it.
+pub(crate) unsafe fn place_menu(i: usize, at: Option<POINT>) {
     let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) else { return };
     let ko = KO.load(Ordering::Relaxed);
     let (dpi, here, drives, others) = app(|a| {
@@ -2171,7 +2198,8 @@ pub(crate) unsafe fn place_menu(i: usize) {
     if let Some(e) = pane_ctl(i, ID_EDIT) {
         _ = GetWindowRect(e, &mut rc);
     }
-    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0;
+    let at = at.unwrap_or(POINT { x: rc.left, y: rc.bottom });
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, h, None).0;
     _ = DestroyMenu(menu);
     let Some((go, _)) = (pick > 0).then(|| goes.into_iter().nth(pick as usize - 1)).flatten() else { return };
     // the toolbar's actions open in the active pane
@@ -3683,7 +3711,8 @@ pub(crate) unsafe fn mark_drive() {
 // The drive, device, WSL, network location and cloud folder buttons: the ones an underline may move between.
 pub(crate) fn place_buttons(a: &App) -> Vec<HWND> {
     let wsl = a.wsls.iter().map(|w| w.h).chain(a.nets.iter().map(|n| n.h));
-    a.drives.iter().map(|d| d.2).chain(a.devices.iter().map(|d| d.h)).chain(wsl).chain(a.clouds.iter().map(|c| c.h)).collect()
+    let more = unsafe { GetDlgItem(Some(a.main), ID_TB_MORE) }.ok(); // underlined for a marked place it gathers
+    a.drives.iter().map(|d| d.2).chain(a.devices.iter().map(|d| d.h)).chain(wsl).chain(a.clouds.iter().map(|c| c.h)).chain(more).collect()
 }
 
 // Switches the UI language now: menu, toolbar tooltips, and the panes (rebuilt with their tooltips).
