@@ -6808,6 +6808,30 @@ mod tests { tr("in", "안") }
         assert_eq!(opened_tabs_note(3, true), "탭 3개를 열었습니다 · Ctrl+PgDn으로 이동");
     }
 
+    // Alt+Shift+1 … 9 (send_tab): open_tabs in the other pane, then close_tab here; a pane's only tab stays
+    #[test]
+    fn tab_sent_to_pane() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut s = Session::default();
+        (s.tabs[0], s.tab[0], s.paths[0]) = (v(&["a", "b", "c"]), 1, "b".into());
+        (s.tabs[2], s.tab[2], s.paths[2]) = (v(&["x", "y"]), 0, "x".into());
+        let path = s.tab_list(0)[1].clone();
+        // right after pane 2's current tab, made current
+        assert_eq!(s.open_tabs(2, std::slice::from_ref(&path), true).as_deref(), Some("b"));
+        assert_eq!((s.tabs[2].clone(), s.tab[2]), (v(&["x", "b", "y"]), 1));
+        // out of pane 0: its right neighbour is browsed to
+        assert_eq!(s.close_tab(0, 1).as_deref(), Some("c"));
+        assert_eq!((s.tabs[0].clone(), s.tab[0]), (v(&["a", "c"]), 1));
+        // one tab: send_tab doesn't close it (close_tab wouldn't either), pane 0 is as it was
+        let mut s = Session::default();
+        s.paths[0] = "a".into();
+        let only = s.tab_list(0);
+        s.open_tabs(1, &only, true);
+        assert_eq!((s.tab_list(0), s.tab[0]), (v(&["a"]), 0));
+        assert_eq!(s.close_tab(0, 0), None);
+        assert_eq!((s.tab_list(1).len(), s.tab[1]), (2, 1));
+    }
+
     // Folders from other apps (View > Open folders from other apps in a new tab): a burst's later ones go in at a
     // place, the current tab staying; the first start's open as new tabs of the active pane, the saved panes kept.
     #[test]
@@ -8496,6 +8520,10 @@ mod tests { tr("in", "안") }
         assert_eq!((l("Ctrl+Num+"), l("Alt+Shift+Num+"), l("Ctrl+Alt+Num+")), (Shell, Shell, Typing));
         assert_eq!((route("addr", "Alt+Num+"), route("filter", "Alt+Num\u{2212}"), route("rename", "Alt+Num+")), (BoxKey, BoxKey, Shell));
         assert_eq!((l("Alt+1"), l("Alt+9"), l("Ctrl+Shift+Tab"), l("Ctrl+Shift+PgUp")), (NthTab(1), NthTab(9), CyclePane(-1), MoveTab(-1)));
+        // Alt+Shift+1 … 9: the tab to that pane, from the boxes too; tabs off or past the pane count: not ours,
+        // AltGr+Shift (Ctrl+Alt) types
+        assert_eq!((l("Alt+Shift+3"), route("addr", "Alt+Shift+1"), route("filter", "Alt+Shift+9")), (SendTab(2), SendTab(0), SendTab(8)));
+        assert_eq!((route_with("", "Alt+Shift+3", false, 9, None), route_with("", "Alt+Shift+5", true, 4, None), l("Ctrl+Alt+Shift+3")), (Shell, Shell, Typing));
         // Ctrl+E: the list's own (editor); the tree keeps Ctrl+Shift+E, the boxes keep their Ctrl+E
         assert_eq!((l("Ctrl+E"), l("Ctrl+Shift+E")), (Edit, Tree));
         assert_eq!((route("addr", "Ctrl+E"), route("filter", "Ctrl+E"), route("addr", "Ctrl+Shift+E")), (BoxKey, BoxKey, Tree));

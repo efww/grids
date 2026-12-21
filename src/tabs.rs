@@ -287,6 +287,47 @@ pub(crate) unsafe fn pick_nth_tab(i: usize, n: usize) -> bool {
     k < len && pick_tab(i, k)
 }
 
+// Alt+Shift+1 … 9, the tab menu's Move to another pane: tab k of pane i opens as a new tab after pane j's current
+// one and is gone to, the focus following it; only once it opened does it leave pane i (as a move, not a close:
+// Ctrl+Shift+T doesn't bring it back). Pane i's only tab stays. Only the folder goes: not its history, filter or selection.
+pub(crate) unsafe fn send_tab(i: usize, k: usize, j: usize) {
+    let (path, n, live) = app(|a| {
+        let t = a.s.tab_list(i);
+        (t.get(k).cloned(), t.len(), j < a.s.panes() && a.panes.get(j).is_some_and(|p| p.is_some()))
+    });
+    let Some(path) = path.filter(|p| tab_path_ok(p)) else { return fail(Fail::SendCant, "") };
+    if j == i {
+        return fail(Fail::TabSamePane, "");
+    }
+    if !live {
+        return fail(Fail::SendCant, "");
+    }
+    // as Ctrl+P: active first, so the new tab is read out once its folder has opened (on_nav)
+    set_active_keep(j, true);
+    let mut went = false;
+    tab_said(j, false, || {
+        went = open_in_tabs(j, std::slice::from_ref(&path), true);
+        went
+    });
+    if !went {
+        // tab_go said why (FolderCantOpen); the tab stays where it was
+        set_active_keep(i, true);
+        return focus_view(i);
+    }
+    if n > 1 {
+        // a neighbour that can't be opened keeps the tab here too (tab_go undid it and said so)
+        tab_go(i, |s| s.close_tab(i, k));
+    } else {
+        let p = (j + 1).to_string();
+        set_note(tr("Opened in pane {p} as a new tab · this pane's only tab stays", "패널 {p}에 새 탭으로 열었습니다 · 이 패널의 하나뿐인 탭은 남깁니다").replace("{p}", &p));
+    }
+    focus_view(j);
+    flash_pane(j);
+}
+
+// The tab menu's "Move to another pane" items: command TAB_PANE_CMD + pane.
+const TAB_PANE_CMD: usize = 100;
+
 // A tab's right-click menu, in menu order: (command, English, Korean); a line goes above Close tab. The README
 // test (menu_names_in_readmes) finds each name in the Tabs line of both READMEs.
 pub(crate) const TAB_MENU: [(usize, &str, &str); 5] = [
@@ -315,6 +356,18 @@ pub(crate) unsafe fn tab_menu(h: HWND, i: usize, k: usize, at: POINT) {
             _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
         _ = AppendMenuW(menu, on(yes), id, &HSTRING::from(tr(en, ko)));
+        // after Move right: the other panes, "1 · Downloads\tAlt+Shift+1" (no key past 9), this one greyed
+        if id == 4 {
+            if let Ok(sub) = CreatePopupMenu() {
+                let panes = app(|a| (0..a.s.panes()).map(|p| (a.panes[p].is_some(), place_label(&a.s.paths[p]))).collect::<Vec<_>>());
+                for (p, (live, name)) in panes.iter().enumerate() {
+                    let key = if p < 9 { format!("\tAlt+Shift+{}", p + 1) } else { String::new() };
+                    let text = format!("{} · {}", p + 1, name.replace('&', "&&")) + &key;
+                    _ = AppendMenuW(sub, on(*live && p != i), TAB_PANE_CMD + p, &HSTRING::from(text));
+                }
+                _ = AppendMenuW(menu, on(panes.len() > 1) | MF_POPUP, sub.0 as usize, &HSTRING::from(tr("Move to another pane", "다른 패널로 옮기기")));
+            }
+        }
     }
     set_active(i);
     let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, h, None).0;
@@ -325,6 +378,8 @@ pub(crate) unsafe fn tab_menu(h: HWND, i: usize, k: usize, at: POINT) {
         3 => move_tab(i, k, -1),
         4 => move_tab(i, k, 1),
         5 => _ = reopen_closed_tab(i),
+        // send_tab puts the focus where the tab went (or back here)
+        p if p >= TAB_PANE_CMD as i32 => return send_tab(i, k, p as usize - TAB_PANE_CMD),
         _ => {}
     }
     focus_view(i);

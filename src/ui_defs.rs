@@ -548,6 +548,7 @@ Ctrl+Shift+T\tReopen the last closed tab at its old place (again: the one before
 Ctrl+Enter / Ctrl+Shift+Enter\tIn the file list, with tabs on: open the selected folders (or the focused one) as new tabs after this one / open the focused folder in a new tab and go there\n\
 Ctrl+PgDn / Ctrl+PgUp\tNext / previous tab\n\
 Alt+1 … Alt+9\tGo to tab 1–8 of the active pane; Alt+9: its last tab\n\
+Alt+Shift+1 … Alt+Shift+9\tMove the current tab to pane 1–9 as a new tab there, the focus following it; only its folder goes, not its back / forward history (also on a tab's right-click menu)\n\
 Ctrl+Shift+PgDn / Ctrl+Shift+PgUp\tMove the current tab right / left (also on a tab's right-click menu)\n\
 # Files and selection\n\
 Ctrl+Shift+C\tCopy the full path of the selected items (or of the current folder); press again for names only, then paths without quotes\n\
@@ -649,6 +650,7 @@ Ctrl+Shift+T\t마지막으로 닫은 탭을 원래 자리에 다시 열기 (다�
 Ctrl+Enter / Ctrl+Shift+Enter\t파일 목록에서, 탭을 켰을 때: 선택한 폴더(또는 포커스한 폴더)를 지금 탭 뒤에 새 탭으로 열기 / 포커스한 폴더를 새 탭으로 열고 바로 그 탭으로\n\
 Ctrl+PgDn / Ctrl+PgUp\t다음 / 이전 탭\n\
 Alt+1 … Alt+9\t지금 패널의 1~8번째 탭으로 이동, Alt+9는 마지막 탭\n\
+Alt+Shift+1 … Alt+Shift+9\t지금 탭을 1~9번 패널의 새 탭으로 옮기고 포커스도 따라감. 폴더(경로)만 옮겨 가고 뒤로/앞으로 기록은 따라가지 않음 (탭 오른쪽 클릭 메뉴에도 있음)\n\
 Ctrl+Shift+PgDn / Ctrl+Shift+PgUp\t지금 탭을 오른쪽 / 왼쪽으로 옮기기 (탭 오른쪽 클릭 메뉴에도 있음)\n\
 # 파일·선택\n\
 Ctrl+Shift+C\t선택한 항목(없으면 현재 폴더)의 전체 경로 복사, 다시 누르면 이름만 → 따옴표 없는 경로\n\

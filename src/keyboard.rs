@@ -202,6 +202,12 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             false
         }),
         KeyRoute::NthTab(n) => tab_said(a, repeat, || pick_nth_tab(a, n)),
+        // held, it moves once (a repeat would move the next tab too)
+        KeyRoute::SendTab(j) => {
+            if !repeat {
+                send_tab(a, app(|x| x.s.tab[a].min(x.s.tab_list(a).len() - 1)), j);
+            }
+        }
         KeyRoute::Pane(i) => {
             set_active_keep(i, true);
             focus_view(i);
@@ -786,6 +792,7 @@ pub(crate) enum KeyRoute {
     StepTab(i32),
     MoveTab(i32),
     NthTab(usize),
+    SendTab(usize),
     Pane(usize),
     LastPane,
     MovePane(i32, i32),
@@ -922,6 +929,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         k @ (VK_NEXT | VK_PRIOR) if ctrl && shift && !alt && tabs => MoveTab(step(k)),
         // Alt+1 … Alt+9: the nth tab, 9 the last (as a browser's Ctrl+1 … 9; Ctrl+digits are the panes). Number pad keys stay out.
         k if alt && !ctrl && !shift && tabs && (VK_1.0..=VK_9.0).contains(&k.0) => NthTab((k.0 - VK_1.0 + 1) as usize),
+        // Alt+Shift+1 … 9: the current tab to that pane (Ctrl+digits are the panes, Alt+Shift the pane splits); from the boxes too
+        k if alt && shift && !ctrl && tabs && (VK_1.0..=VK_9.0).contains(&k.0) && ((k.0 - VK_1.0) as usize) < c.panes => SendTab((k.0 - VK_1.0) as usize),
         k if ctrl && !shift && !alt && (VK_1.0..=VK_9.0).contains(&k.0) && ((k.0 - VK_1.0) as usize) < c.panes => Pane((k.0 - VK_1.0) as usize),
         // Ctrl+`: back to the pane used before (key() reads the key left of 1 as `); from the boxes too
         VK_OEM_3 if ctrl && !shift && !alt => LastPane,

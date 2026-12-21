@@ -171,17 +171,18 @@ pub(crate) enum Fail {
     RunSelNotProg,
     SameExtNone,
     WtMissing,
+    TabSamePane,
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 49] = {
+pub(crate) const FAILS: [Fail; 50] = {
     use Fail::*;
     [
         AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, SortHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, UngroupEmpty, UngroupCant, UngroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
-        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing,
+        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing, TabSamePane,
     ]
 };
 
@@ -236,6 +237,7 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::RunSelNotProg => ("Not run: '{name}' is not a program · Ctrl+Enter hands the files to a program or script", "실행 안 함: '{name}'은(는) 프로그램이 아님 · Ctrl+Enter는 고른 파일을 프로그램·스크립트에 넘김"),
         Fail::SameExtNone => ("No focused item to match · move to a file in the list first", "기준이 될 포커스 항목이 없음 · 먼저 목록에서 파일로 옮기세요"),
         Fail::WtMissing => ("Windows Terminal isn't installed · get it from the Microsoft Store", "Windows 터미널이 설치돼 있지 않습니다 · Microsoft Store에서 받으세요"),
+        Fail::TabSamePane => ("This tab is in this pane already · pick another pane", "이미 이 패널의 탭임 · 다른 패널을 고르세요"),
         Fail::SessionKept => ("Couldn't save the session '{name}' · the saved file is unchanged", "세션 '{name}'을(를) 저장하지 못함 · 저장돼 있던 파일은 그대로입니다"),
     }
 }
