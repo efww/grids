@@ -912,7 +912,7 @@ unsafe fn update_preview() {
             Ok(names) => {
                 let moves: Vec<Move> = r.items.iter().zip(&names).map(|((d, s), n)| (*d, s.name.clone(), n.clone())).collect();
                 let ex = &r.existing;
-                let st = check(&moves, &|d, name| ex.get(d).is_some_and(|set| set.contains(name)));
+                let st = check(&moves, &|d, name| ex.get(d).is_some_and(|set| set.contains(name)), false);
                 r.rows = names.into_iter().zip(st).collect();
                 r.err = None;
             }
@@ -1568,7 +1568,7 @@ unsafe fn run_job(job: Job, items: &[(usize, Src)], wdirs: &[String], p: &Prog) 
                 moves.push((d, new.clone(), old.clone()));
             }
             let existing: Vec<HashSet<String>> = dirs.iter().map(|d| folder_names(d)).collect();
-            let st = check(&moves, &|d, n| existing[d].contains(n));
+            let st = check(&moves, &|d, n| existing[d].contains(n), true); // back to old names: a share's "a." too
             let mut ok = Vec::new();
             for (m, s) in moves.into_iter().zip(st) {
                 if s.blocks() {
@@ -2371,6 +2371,69 @@ mod tests {
         assert_eq!(api_path(r"C:\", "a b "), r"\\?\C:\a b ");
         assert_eq!(api_path(r"\\srv\share\d", "x."), r"\\?\UNC\srv\share\d\x.");
         assert_eq!(api_path(r"\\?\C:\d", "x"), r"\\?\C:\d\x");
+    }
+
+    // On real files: a swap through temporary names, a share's "keep." and a reserved CON.log renamed and put back
+    // by Undo; a clash made after the plan undone whole; a file held open refused before anything moves.
+    // One test in order: every batch journals next to the test exe, and an undo makes its own nonce.
+    #[test]
+    fn batch_renames_and_undoes_real_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = format!(r"\\?\{}", std::env::temp_dir().join(format!("grids-rename-run-test-{}", std::process::id())).display());
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut start = ["a.txt", "b.txt", "c.txt", "keep.", "CON.log"].map(String::from).to_vec();
+        for n in &start {
+            std::fs::write(api_path(&dir, n), n).unwrap(); // \\?\: a plain path would make "keep." "keep"
+        }
+        start.sort();
+        let names = || {
+            let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let journals = || std::fs::read_dir(ini_path().parent().unwrap()).map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(JOURNAL_PREFIX)).count()).unwrap_or(0);
+        let j0 = journals();
+        let dirs = vec![dir.clone()];
+        let mv = |o: &str, n: &str| (0, o.to_string(), n.to_string());
+        let batch = |moves: Vec<Move>, nonce| {
+            let steps = plan(&moves, &tmp_name(nonce));
+            unsafe { run_job(Job::Rename { dirs: dirs.clone(), moves, steps, nonce }, &[], &dirs, &Prog::default()) }
+        };
+        // (a) rename, (b) undo
+        let (a_done, undo) = match batch(vec![mv("a.txt", "b.txt"), mv("b.txt", "a.txt"), mv("keep.", "kept.txt"), mv("CON.log", "con-log.txt")], 9_001) {
+            Outcome::Done { dirs, moves, .. } => (true, moves.iter().map(|(d, o, n)| (dirs[*d].clone(), o.clone(), n.clone())).collect()),
+            _ => (false, Vec::new()),
+        };
+        let (a_names, a_swapped, a_journals) = (names(), std::fs::read_to_string(api_path(&dir, "a.txt")).unwrap_or_default(), journals());
+        let b_skipped = match unsafe { run_job(Job::Undo(undo), &[], &dirs, &Prog::default()) } {
+            Outcome::Done { skipped, .. } => Some(skipped),
+            _ => None,
+        };
+        let (b_names, b_journals) = (names(), journals());
+        // (c) a name taken after the plan: the swap done first is put back
+        std::fs::write(api_path(&dir, "d.txt"), "").unwrap();
+        let c_failed = matches!(batch(vec![mv("a.txt", "b.txt"), mv("b.txt", "a.txt"), mv("c.txt", "d.txt")], 9_002), Outcome::Failed(_, _, 0, _));
+        let (c_names, c_journals) = (names(), journals());
+        // (d) a file open without sharing
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(api_path(&dir, "a.txt")).unwrap();
+        let d_busy = matches!(batch(vec![mv("a.txt", "z.txt"), mv("c.txt", "y.txt")], 9_003), Outcome::InUse(v) if v.len() == 1 && v[0].starts_with("a.txt:"));
+        let d_names = names();
+        drop(held);
+        _ = std::fs::remove_dir_all(&dir);
+        assert!(a_done);
+        assert_eq!(a_names, ["a.txt", "b.txt", "c.txt", "con-log.txt", "kept.txt"]);
+        assert_eq!(a_swapped, "b.txt");
+        assert_eq!(b_skipped, Some(Vec::new()));
+        assert_eq!(b_names, start);
+        assert!(c_failed);
+        let mut with_d = start.clone();
+        with_d.push("d.txt".into());
+        with_d.sort();
+        assert_eq!(c_names, with_d);
+        assert!(d_busy);
+        assert_eq!(d_names, with_d);
+        assert_eq!((a_journals, b_journals, c_journals), (j0, j0, j0));
     }
 
     #[test]

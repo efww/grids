@@ -441,7 +441,9 @@ fn key(dir: usize, name: &str) -> (usize, String) {
 
 /// Status per item. existing(dir, lowercased name): a file of that name is in the folder now.
 /// A target that is another batch item's current name is fine: that one moves away first (see plan).
-pub(crate) fn check(items: &[Move], existing: &dyn Fn(usize, &str) -> bool) -> Vec<Status> {
+/// `back`: the targets are the files' own old names (undo), so a trailing dot or a reserved name it once had is
+/// allowed back (a file from a share or WSL); every other check stays.
+pub(crate) fn check(items: &[Move], existing: &dyn Fn(usize, &str) -> bool, back: bool) -> Vec<Status> {
     let sources: HashSet<(usize, String)> = items.iter().map(|(d, o, _)| key(*d, o)).collect();
     let mut seen: HashMap<(usize, String), usize> = HashMap::new();
     for (d, _, n) in items {
@@ -453,7 +455,7 @@ pub(crate) fn check(items: &[Move], existing: &dyn Fn(usize, &str) -> bool) -> V
             if n == o {
                 return if seen[&key(*d, n)] > 1 { Status::Duplicate } else { Status::Same };
             }
-            if let Some(bad) = invalid(n) {
+            if let Some(bad) = invalid(n).filter(|b| !(back && matches!(b, Status::TrailingDot | Status::Reserved))) {
                 return bad;
             }
             let k = key(*d, n);
@@ -837,16 +839,29 @@ mod tests {
         let exists = |_: usize, n: &str| disk.contains(&n);
         use Status::*;
         // swap is fine; a name another file already has is not; two items to one name are duplicates (any case)
-        assert_eq!(check(&m(&[("a", "b"), ("b", "a")]), &exists), [Ok, Ok]);
-        assert_eq!(check(&m(&[("a", "Other")]), &exists), [Exists]);
-        assert_eq!(check(&m(&[("a", "x"), ("b", "X")]), &exists), [Duplicate, Duplicate]);
+        assert_eq!(check(&m(&[("a", "b"), ("b", "a")]), &exists, false), [Ok, Ok]);
+        assert_eq!(check(&m(&[("a", "Other")]), &exists, false), [Exists]);
+        assert_eq!(check(&m(&[("a", "x"), ("b", "X")]), &exists, false), [Duplicate, Duplicate]);
         // an unchanged item still holds its name
-        assert_eq!(check(&m(&[("a", "c"), ("c", "c")]), &exists), [Duplicate, Duplicate]);
+        assert_eq!(check(&m(&[("a", "c"), ("c", "c")]), &exists, false), [Duplicate, Duplicate]);
         // case-only rename of itself
-        assert_eq!(check(&m(&[("a", "A"), ("b", "b")]), &exists), [Ok, Same]);
+        assert_eq!(check(&m(&[("a", "A"), ("b", "b")]), &exists, false), [Ok, Same]);
         // same name in another folder is no clash
         let two = vec![(0, "a".to_string(), "x".to_string()), (1, "a".to_string(), "x".to_string())];
-        assert_eq!(check(&two, &|_, _| false), [Ok, Ok]);
+        assert_eq!(check(&two, &|_, _| false, false), [Ok, Ok]);
+        // undo (back): a file's old trailing-dot or reserved name may come back; the rest is checked as before
+        for (v, want) in [
+            (&[("x", "a.")][..], [Ok].to_vec()),
+            (&[("x", "CON.txt")], [Ok].to_vec()),
+            (&[("x", "a "), ("y", "LPT1")], [Ok, Ok].to_vec()),
+            (&[("x", "other")], [Exists].to_vec()),
+            (&[("x", "q."), ("y", "Q.")], [Duplicate, Duplicate].to_vec()),
+            (&[("x", "a?")], [BadChar].to_vec()),
+            (&[("x", "")], [Empty].to_vec()),
+        ] {
+            assert_eq!(check(&m(v), &exists, true), want, "{v:?}");
+        }
+        assert_eq!(check(&m(&[("x", "a."), ("y", "CON.txt")]), &exists, false), [TrailingDot, Reserved]);
         assert!(Exists.blocks() && Reserved.blocks() && !Same.blocks() && !Ok.blocks());
     }
 
