@@ -6012,6 +6012,32 @@ mod tests { tr("in", "안") }
         }
     }
 
+    // The Load popup stays inside the button's work area: below as before, above when below is short.
+    #[test]
+    fn load_popup_place() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let (work, top_btn, low_btn) = (r(0, 0, 1536, 816), r(10, 40, 90, 70), r(10, 470, 90, 500));
+        // a maximized window: where it always opened, (button left, button bottom + gap)
+        assert_eq!(load_place(top_btn, work, 579, 578, 7, None), (r(10, 77, 589, 655), false));
+        // no monitor info (no limit): the same
+        let big = r(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4);
+        assert_eq!(load_place(low_btn, big, 579, 578, 7, None), (r(10, 507, 589, 1085), false));
+        // snapped to the bottom quarter: above the button; too tall even there, so against the work area's top
+        assert_eq!(load_place(low_btn, work, 579, 400, 7, None), (r(10, 63, 589, 463), true));
+        assert_eq!(load_place(low_btn, work, 579, 578, 7, None), (r(10, 0, 589, 578), true));
+        // opened above, then fewer cards: stays above with its bottom by the button (below would fit now)
+        assert_eq!(load_place(low_btn, work, 579, 150, 7, Some(true)), (r(10, 313, 589, 463), true));
+        // opened below, then taller: slides up to stay on screen
+        assert_eq!(load_place(low_btn, work, 579, 578, 7, Some(false)), (r(10, 238, 589, 816), false));
+        // snapped to the right half: against the right edge
+        assert_eq!(load_place(r(1300, 40, 1360, 70), r(683, 0, 1366, 728), 579, 578, 7, None), (r(787, 77, 1366, 655), false));
+        // a monitor left of and above the primary
+        let neg = r(-1920, -1080, 0, -40);
+        assert_eq!(load_place(r(-1910, -1050, -1850, -1020), neg, 579, 578, 7, None), (r(-1910, -1013, -1331, -435), false));
+        // bigger than the work area: shrunk to it, never past it
+        assert_eq!(load_place(top_btn, r(0, 0, 800, 600), 900, 700, 7, None), (r(0, 0, 800, 600), false));
+    }
+
     // Ctrl+O's pick moves over the cards as load_geo lays them out (three to a row), then down to the links.
     #[test]
     fn session_card_keys() {

@@ -215,10 +215,7 @@ unsafe fn open_load_as(keys: bool, keep: Option<usize>) {
     }
     let cards = session_cards();
     let g = load_geo(cards.len(), dpi);
-    let mut rc = RECT::default();
-    if let Ok(b) = GetDlgItem(Some(main), ID_TB_LOAD) {
-        _ = GetWindowRect(b, &mut rc);
-    }
+    let rc = load_at(main, g.w, g.h, dpi, None);
     let cur = current_card(&cards, &file);
     LOAD_CUR.store(cur.unwrap_or(usize::MAX), Ordering::Relaxed);
     let n = cards.len();
@@ -228,8 +225,8 @@ unsafe fn open_load_as(keys: bool, keep: Option<usize>) {
     app(|a| (a.cards, a.load_hot, a.load_keys, a.load_cursor) = (cards, hot, keys, (at.x, at.y)));
     // hidden until a screen reader has its role and name, so the first thing it reads is the list and its pick
     let style = WS_POPUP | WS_CLIPCHILDREN;
-    let y = rc.bottom + 6 * dpi / 96;
-    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsLoad"), w!(""), style, rc.left, y, g.w, g.h, Some(main), None, None, None) else {
+    let (pw, ph) = (rc.right - rc.left, rc.bottom - rc.top);
+    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsLoad"), w!(""), style, rc.left, rc.top, pw, ph, Some(main), None, None, None) else {
         return;
     };
     popup_chrome(h);
@@ -242,6 +239,38 @@ unsafe fn open_load_as(keys: bool, keep: Option<usize>) {
     a11y_desc(h, Some(keys_help));
     _ = ShowWindow(h, SW_SHOW);
     app(|a| a.load = h);
+}
+
+// Whether the popup opened above the Load button; a resize keeps that side so it doesn't jump under the mouse.
+static LOAD_UP: AtomicBool = AtomicBool::new(false);
+
+// Where a w × h popup goes for the Load button `b`: below it as before, above it when below is short and above has
+// more room (`up` forces the side), then slid and shrunk into `work`. Shrunk only when the popup is bigger than the
+// work area (huge scale): its bottom links stay cut off then (no scrolling). Returns the rect and the side used.
+pub(crate) fn load_place(b: RECT, work: RECT, w: i32, h: i32, gap: i32, up: Option<bool>) -> (RECT, bool) {
+    let (below, above) = (work.bottom - (b.bottom + gap), b.top - gap - work.top);
+    let up = up.unwrap_or(h > below && above > below);
+    let top = if up { b.top - gap - h } else { b.bottom + gap };
+    (fit(RECT { left: b.left, top, right: b.left + w, bottom: top + h }, work), up)
+}
+
+// The popup's rect on screen under (or over) the Load button, inside that button's monitor work area (the main
+// window's when the button can't be found); `up`: keep the side it opened on. No monitor info: no limit, as before.
+unsafe fn load_at(main: HWND, w: i32, h: i32, dpi: i32, up: Option<bool>) -> RECT {
+    let mut rc = RECT::default();
+    if let Ok(b) = GetDlgItem(Some(main), ID_TB_LOAD) {
+        _ = GetWindowRect(b, &mut rc);
+    }
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mon = if rc.right > rc.left { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) } else { MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST) };
+    let work = if GetMonitorInfoW(mon, &mut mi).as_bool() && mi.rcWork.bottom > mi.rcWork.top {
+        mi.rcWork
+    } else {
+        RECT { left: i32::MIN / 4, top: i32::MIN / 4, right: i32::MAX / 4, bottom: i32::MAX / 4 }
+    };
+    let (r, up) = load_place(rc, work, w, h, 6 * dpi / 96, up);
+    LOAD_UP.store(up, Ordering::Relaxed);
+    r
 }
 
 // Saved sessions, most recently changed first: (file, its layout, "5 min ago").
@@ -260,14 +289,15 @@ pub(crate) fn session_cards() -> Vec<(PathBuf, Session, String)> {
         .collect()
 }
 
-// Popup size for the cards it has now, rename box over its card's name: after a delete / rename and on DPI change.
+// Popup size and place (same side of the button) for the cards it has now, rename box over its card's name: after a delete / rename and on DPI change.
 pub(crate) unsafe fn fit_load() {
-    let (h, edit, editing, n, dpi, fh) = app(|a| (a.load, a.load_edit, a.load_editing, a.cards.len(), a.dpi, a.fh));
+    let (main, h, edit, editing, n, dpi, fh) = app(|a| (a.main, a.load, a.load_edit, a.load_editing, a.cards.len(), a.dpi, a.fh));
     if h.0.is_null() {
         return;
     }
     let g = load_geo(n, dpi);
-    _ = SetWindowPos(h, None, 0, 0, g.w, g.h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    let r = load_at(main, g.w, g.h, dpi, Some(LOAD_UP.load(Ordering::Relaxed)));
+    _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
     if let Some((card, thumb, _)) = editing.and_then(|k| g.cards.get(k)) {
         let r = load_name(card, thumb, dpi);
         let (inset, eh) = (4 * dpi / 96, fh.min(r.bottom - r.top - 2));
