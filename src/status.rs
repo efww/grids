@@ -1913,6 +1913,8 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             p if is_org_pick(p) => ("Moves the selected files, not folders, into year, month, day or kind folders", "선택한 파일을 연·월·일 또는 종류별 폴더로 옮깁니다 (파일만, 폴더 제외)"),
             p if is_photo_pick(p) => ("Smaller copies of the selected photos beside them; originals stay", "선택한 사진의 작은 사본을 옆에 만듭니다 (원본은 그대로)"),
             p if is_touch_pick(p) => ("Date modified to the date taken or to now, or back; asks first", "수정한 날짜를 찍은 날짜나 지금으로 바꾸거나 되돌립니다 (먼저 물어봄)"),
+            p if is_unpack_pick(p) && head => ("Each selected ZIP, 7z or RAR into a folder of its name; Ctrl+Z", "고른 ZIP·7z·RAR를 각각 이름이 같은 폴더에 풉니다 (Ctrl+Z로 되돌림)"),
+            p if is_unpack_pick(p) => ("Unpacks the selected archives into that folder (grey: can't go there)", "고른 압축 파일을 그 폴더에 풉니다 (회색: 풀 수 없는 곳)"),
             p if (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p) => ("Compares this folder with that pane's in WinMerge", "이 폴더와 그 패널 폴더를 WinMerge로 비교합니다"),
             _ => return None,
         },

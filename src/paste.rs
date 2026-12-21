@@ -961,10 +961,10 @@ pub(crate) fn queued() -> usize {
 
 // A job's place in the line, taken on the UI thread (so the order is the order asked). Let go however the job ends
 // (done, failed, cancelled, a panic, the thread not starting), so the next one on that disk starts.
-struct Turn(u64);
+pub(crate) struct Turn(u64);
 
 impl Turn {
-    fn take(key: String) -> Turn {
+    pub(crate) fn take(key: String) -> Turn {
         let id = QUEUE_NEXT.fetch_add(1, Ordering::Relaxed);
         queue().push((id, key, false));
         Turn(id)
@@ -972,7 +972,7 @@ impl Turn {
 
     // Blocks the worker until nothing before it writes to its disk, or the switch is turned off. Then marked
     // started, so the switch turned back on doesn't count it as waiting.
-    fn wait(&self) {
+    pub(crate) fn wait(&self) {
         let mut line = queue();
         while QUEUE_ON.load(Ordering::Relaxed) && self.blocked(&line) {
             line = QUEUE_TURN.wait(line).unwrap_or_else(|e| e.into_inner());
@@ -993,6 +993,15 @@ impl Drop for Turn {
         queue().retain(|(id, _, _)| *id != self.0);
         QUEUE_TURN.notify_all();
     }
+}
+
+// Jobs waiting now, this one too, when it has to wait for its turn; 0 = it starts now.
+pub(crate) fn turn_waits(turn: Option<&Turn>) -> usize {
+    turn.map_or(0, |t| {
+        let line = queue();
+        let on = QUEUE_ON.load(Ordering::Relaxed);
+        if on && t.blocked(&line) { queued_in(&line, on) } else { 0 }
+    })
 }
 
 // The switch flipped (View menu): turned off, every waiting job starts now.
@@ -1030,11 +1039,7 @@ pub(crate) unsafe fn queue_copy(srcs: Vec<String>, dst: String, rename: bool, mv
     let main = app(|x| x.main.0 as isize);
     // in line now, on the UI thread: the order asked is the order run
     let turn = queue_key(&srcs, &dst, mv).map(Turn::take);
-    let waits = turn.as_ref().map_or(0, |t| {
-        let line = queue();
-        let on = QUEUE_ON.load(Ordering::Relaxed);
-        if on && t.blocked(&line) { queued_in(&line, on) } else { 0 }
-    });
+    let waits = turn_waits(turn.as_ref());
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
         // before CopyRun and the wait: an unanswered question holds no sleep off; "No" or nothing left lets the
@@ -1369,17 +1374,18 @@ pub(crate) fn utf16_cut(s: &str, cap: usize) -> Vec<u16> {
 // WM_COPY_DONE on the main window.
 pub(crate) unsafe fn copy_done_msg(main: HWND) {
     let done: Vec<CopyDone> = std::mem::take(&mut *COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()));
-    if !done.is_empty() {
+    let unpacked = UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()).take(); // its own words (unpack.rs)
+    if !done.is_empty() || unpacked.is_some() {
         ask_space(false); // the drive buttons' bars: the target filled up, a move freed its source
     }
     // one that skipped sources not found is said over a plain "done" ending at the same time
-    let Some(d) = done.iter().rposition(|d| d.missing > 0).or(done.len().checked_sub(1)).map(|i| &done[i]) else { return };
-    let text = done_text(KO.load(Ordering::Relaxed), d);
-    if d.missing > 0 {
+    let d = done.iter().rposition(|d| d.missing > 0).or(done.len().checked_sub(1)).map(|i| &done[i]);
+    let Some((text, took, warn)) = unpacked.or_else(|| d.map(|d| (done_text(KO.load(Ordering::Relaxed), d), d.took, d.missing > 0))) else { return };
+    if warn {
         // the status chip goes in 5 s and a short copy has no notification: the beep says to look
         _ = MessageBeep(MB_ICONWARNING);
     }
-    let how = done_notice(d.took, app_in_front(), !IsWindowVisible(main).as_bool(), app(|a| a.tray_on));
+    let how = done_notice(took, app_in_front(), !IsWindowVisible(main).as_bool(), app(|a| a.tray_on));
     // Grids in front, but by another of its windows (a progress window, the preview) while the main one is
     // minimized or hidden: its status line is not seen, so keep the text for when it is shown again (WM_SIZE)
     if how.now && (IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool()) {

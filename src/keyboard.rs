@@ -497,6 +497,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 stamp_key(a);
             }
         }
+        KeyRoute::Unpack => {
+            if !repeat {
+                unpack_key(a);
+            }
+        }
         KeyRoute::Paste => {
             if !paste_key(repeat, || try_paste(a)) {
                 return shell();
@@ -597,6 +602,7 @@ pub(crate) enum KeyRoute {
     NewText,
     Group,
     Stamp,
+    Unpack,
     Paste,
     PasteGo,
     LinkTarget,
@@ -781,6 +787,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_F7 if ctrl && !shift && !alt && list() => Group,
         // Shift+F5: dated copies next to the selected items (Total Commander's copy-in-place); plain F5 is Refresh above
         VK_F5 if !ctrl && shift && !alt && list() => Stamp,
+        // Alt+F9: the selected archives unpacked into folders named after them (Total Commander's)
+        VK_F9 if alt && !ctrl && !shift && list() => Unpack,
         VK_V if ctrl && !shift && !alt && list() => Paste,
         // Ctrl+Shift+V: go to the path on the clipboard, from the list only (an edit box's Ctrl+Shift+V stays a paste)
         VK_V if ctrl && shift && !alt && list() => PasteGo,

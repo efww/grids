@@ -1546,6 +1546,9 @@ pub(crate) const M_PHOTO: (&str, &str) = ("Make smaller copies of the selected p
 pub(crate) const M_TOUCH: (&str, &str) = ("Change the date modified of the selected files  (&Z)", "선택한 파일의 수정한 날짜 바꾸기(&Z)");
 // Q, in a tail too: the last letter left
 pub(crate) const M_UNBLOCK: (&str, &str) = ("Unblock files downloaded from the internet  (&Q)", "인터넷에서 받은 파일 차단 해제(&Q)");
+// ';' in a tail: every letter, '-' and '=' are taken. Its submenu: H here, then the pane digits.
+pub(crate) const M_UNPACK: (&str, &str) = ("Unpack the selected archives  (&;)", "선택한 압축 파일 풀기(&;)");
+pub(crate) const M_UNPACK_HERE: (&str, &str) = ("&Here, into this folder  (Alt+F9)", "여기에(&H)  (Alt+F9)");
 pub(crate) const M_GROUP_N: (&str, &str) = ("Move {n} selected items into a &new folder  (Ctrl+F7)", "선택한 {n}개를 새 폴더로 묶기(&N)  (Ctrl+F7)");
 pub(crate) const M_GROUP: (&str, &str) = ("Move the selected items into a &new folder  (Ctrl+F7)", "선택한 항목을 새 폴더로 묶기(&N)  (Ctrl+F7)");
 pub(crate) const M_STAMP_N: (&str, &str) = ("Make a dated &backup copy of {n} selected items  (Shift+F5)", "선택한 {n}개의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
@@ -1751,7 +1754,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu
     for (k, _, _, t) in &items {
         if let Some(c) = tint_color(*t) {
-            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_LOCK_TO, ID_WM_PANE] {
+            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO] {
                 chips.put(menu, base + k, Some(c));
             }
         }

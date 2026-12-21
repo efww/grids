@@ -93,6 +93,7 @@ mod photos;
 mod dupes;
 mod touch;
 mod unblock;
+mod unpack;
 mod quickfind;
 mod undelete;
 
@@ -142,6 +143,7 @@ use photos::*;
 use dupes::*;
 use touch::*;
 use unblock::*;
+use unpack::*;
 use quickfind::*;
 use undelete::*;
 
@@ -739,7 +741,8 @@ mod tests {
             assert_eq!(open_in_pick(ID_WM_PANE + k), OpenPick::Shell);
             assert_eq!(open_in_pick(ID_DIFF_TO + k), OpenPick::Diff(k));
             assert_eq!(open_in_pick(ID_LOCK_TO + k), OpenPick::Lock(k));
-            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k]);
+            assert_eq!(open_in_pick(ID_UNPACK_TO + k), OpenPick::Shell);
+            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k]);
         }
         let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE];
         for p in shell {
@@ -761,7 +764,7 @@ mod tests {
         distinct("⇄ menu", &menu);
         assert_eq!(open_in_pick(0), OpenPick::Nothing);
         // just past each range: never an open in, or a copy / move to, a pane
-        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 1129, 1138, 3116, 5000] {
+        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 800, 817, 1129, 1138, 3116, 5000] {
             assert_eq!(open_in_pick(p), OpenPick::Unknown, "{p}");
         }
         for p in 0..5000 {
@@ -4281,7 +4284,7 @@ mod tests {
         let mut open: Vec<(usize, (&str, &str), bool)> = vec![];
         for k in [0, MAXP - 1] {
             open.extend([(ID_OPEN_TO + k, ("", ""), false), (ID_SWAP_TO + k, M_SWAP, true), (ID_COPY_TO + k, M_COPY, true), (ID_MOVE_TO + k, M_MOVE, true)]);
-            open.extend([(ID_DIFF_TO + k, M_DIFF, true), (ID_LOCK_TO + k, M_LOCK, true), (ID_WM_PANE + k, M_WM_PANE, true)]);
+            open.extend([(ID_DIFF_TO + k, M_DIFF, true), (ID_LOCK_TO + k, M_LOCK, true), (ID_WM_PANE + k, M_WM_PANE, true), (ID_UNPACK_TO + k, M_UNPACK, true)]);
         }
         for n in [0, SEND_SLOTS - 1] {
             open.extend([(ID_SEND_COPY + n, M_COPY, true), (ID_SEND_MOVE + n, M_MOVE, true)]);
@@ -4692,6 +4695,7 @@ mod tests {
             (format!("dupes::HEAD={}", dupes::HEAD), dup_en, format!("their first {} KiB", exact(dupes::HEAD, 1024, "dupes::HEAD")), dup_ko, format!("앞 {}KiB", dupes::HEAD / 1024)),
             (format!("SEND_MAX={send}"), dup_en, format!("Up to {} items. Like", commas(send)), dup_ko, format!("{}개까지. Directory", commas(send))),
             (format!("SEND_MAX={send}"), "| F8 / Shift+F8 |", format!("more than {} items", commas(send)), "| F8 / Shift+F8 |", format!("{} 개를 넘는", man(send))),
+            (format!("UNPACK_MAX={UNPACK_MAX}"), "- **Unpack archives**", format!("Up to {UNPACK_MAX} archives at once"), "- **압축 파일 풀기**", format!("한 번에 {UNPACK_MAX}개까지")),
             (format!("HASH_MAX={HASH_MAX}"), "- **Checksum check**", format!("(up to {HASH_MAX})"), "- **체크섬 확인**", format!("(최대 {HASH_MAX}개)")),
             (format!("TRAY_FAVS={TRAY_FAVS}"), "- **Minimize to the notification area**", format!("one of up to {TRAY_FAVS} favourite folders"), "- **최소화하면 알림 영역으로**", format!("즐겨찾기 폴더 {TRAY_FAVS}개까지")),
             (format!("GR_FILE_MAX={GR_FILE_MAX}"), grep_en, format!("files over {} MB", exact(GR_FILE_MAX, 1 << 20, "GR_FILE_MAX")), grep_ko, format!("{}MB 넘는 파일", GR_FILE_MAX >> 20)),
@@ -4913,7 +4917,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 50] = [
+    const SOURCES: [(&str, &str); 51] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -4956,6 +4960,7 @@ mod tests {
         ("tabs.rs", include_str!("tabs.rs")),
         ("touch.rs", include_str!("touch.rs")),
         ("unblock.rs", include_str!("unblock.rs")),
+        ("unpack.rs", include_str!("unpack.rs")),
         ("undelete.rs", include_str!("undelete.rs")),
         ("tour.rs", include_str!("tour.rs")),
         ("tray.rs", include_str!("tray.rs")),
@@ -5462,8 +5467,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 27] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 28] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it
@@ -8115,6 +8120,8 @@ mod tests { tr("in", "안") }
         assert_eq!((l("F1"), l("Shift+F1"), route("addr", "F1")), (Help, Help, Help));
         assert_eq!((l("F5"), route("addr", "F5")), (Refresh, Refresh));
         assert_eq!((l("Shift+F5"), route("addr", "Shift+F5"), l("Ctrl+Shift+F5")), (Stamp, BoxKey, Shell));
+        // Alt+F9: the list's unpack; the boxes and other F9s stay as they were
+        assert_eq!((l("Alt+F9"), route("addr", "Alt+F9"), l("F9"), l("Ctrl+Alt+F9")), (Unpack, BoxKey, Shell, Shell));
         // Shift+F2: the list's compare; F2 stays the view's rename, the boxes keep theirs
         assert_eq!((l("Shift+F2"), l("F2"), route("addr", "Shift+F2"), l("Ctrl+Shift+F2")), (Diff, Shell, BoxKey, Shell));
         // F2 in a pane's rename box: its selection steps on; the box's Shift+F2 / Ctrl+F2 stay its own
