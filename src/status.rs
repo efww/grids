@@ -1133,6 +1133,34 @@ pub(crate) unsafe fn mouse_tip(action: usize) {
     }
 }
 
+// Explorer habit tips (HABIT_TIPS): the key's note the first time, with tips on; inside app(), marks it told.
+pub(crate) fn habit_due(a: &mut App, i: usize, ko: bool) -> Option<String> {
+    let tip = habit_tip(i, a.s.habit_tips[i], a.s.key_tips, ko)?;
+    a.s.habit_tips[i] = 1;
+    Some(tip)
+}
+
+// A preview F3 / Space opened has closed: its habit tip for 8 seconds, only with Grids in front and no other note
+// up (else it waits for the next preview, nothing used up). Outside app(): update_status follows.
+pub(crate) unsafe fn habit_after_peek(i: usize) {
+    if !app_in_front() || SAVED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    let ko = KO.load(Ordering::Relaxed);
+    let now = Instant::now();
+    let shown = app(|a| {
+        if note_showing(a, now) {
+            return false;
+        }
+        let Some(tip) = habit_due(a, i, ko) else { return false };
+        a.note = Some((tip, now + Duration::from_secs(8)));
+        true
+    });
+    if shown {
+        update_status();
+    }
+}
+
 // The key itself was used: its tip never shows again.
 pub(crate) fn key_used(action: usize) {
     app(|a| a.s.key_tips_seen[action] = TIP_LEARNED);

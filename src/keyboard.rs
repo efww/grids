@@ -167,6 +167,8 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         KeyRoute::Peek => {
             if !repeat {
                 open_peek(a);
+                // it opened (a focused item): its habit tip waits for it to close, so the preview doesn't hide it
+                app(|x| x.peek_key = (!x.peek.0.is_null()).then_some(if vk == VK_F3 { HABIT_F3 } else { HABIT_SPACE }));
             }
         }
         KeyRoute::CyclePane(d) => {

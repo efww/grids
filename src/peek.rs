@@ -1967,8 +1967,14 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 unload_handler();
                 want_peek(None);
                 view(|v| (v.layout, v.y, v.x, v.said) = (None, 0, 0, None));
-                app(|a| a.peek = HWND::default());
+                let key = app(|a| {
+                    a.peek = HWND::default();
+                    a.peek_key.take()
+                });
                 a11y_clear(h);
+                if let Some(k) = key {
+                    habit_after_peek(k);
+                }
             }
             _ => return DefWindowProcW(h, msg, wp, lp),
         }

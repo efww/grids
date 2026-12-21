@@ -47,6 +47,7 @@ pub(crate) struct Session {
     pub(crate) key_tips: bool,         // a mouse action with a shortcut names it on the status line (View menu), app-wide
     pub(crate) key_tips_seen: [u8; TIP_N], // per action (TIP_KEYS): times its tip showed; TIP_LEARNED = its key was used
     pub(crate) start_tips: [u8; START_N], // per start tip (START_TIPS): 0 not yet, START_SHOWN shown, START_USED its key was used; app-wide
+    pub(crate) habit_tips: [u8; HABIT_N], // per Explorer habit tip (HABIT_TIPS): 1 = told once, never again; app-wide
     pub(crate) ctrl_hints: bool,       // Ctrl held alone shows each visible button's shortcut as a keycap (View menu), app-wide
     pub(crate) spot: bool,             // a folder come back to selects the item last selected there (View menu), app-wide
     pub(crate) net_refresh: bool,      // a network folder changed elsewhere is read again on its own (View menu), app-wide
@@ -102,6 +103,7 @@ impl Default for Session {
             key_tips: true,
             key_tips_seen: [0; TIP_N],
             start_tips: [0; START_N],
+            habit_tips: [0; HABIT_N],
             ctrl_hints: true,
             spot: true,
             net_refresh: true,
@@ -148,6 +150,26 @@ pub(crate) fn tips_seen_parse<const N: usize>(v: &str, max: u8) -> [u8; N] {
 // The digits as grids.ini keeps them; None (no line at all) while every one is still 0.
 fn tips_seen_text(seen: &[u8]) -> Option<String> {
     seen.iter().any(|&n| n != 0).then(|| seen.iter().map(|n| n.to_string()).collect())
+}
+
+// ---------- Explorer habit tips (VS Code's / JetBrains' keymap notes, Finder's "Space is Quick Look"): a key that
+// does something else in Explorer says so the first time it does its Grids thing ----------
+
+pub(crate) const HABIT_N: usize = 3;
+pub(crate) const HABIT_F3: usize = 0;
+pub(crate) const HABIT_SPACE: usize = 1;
+pub(crate) const HABIT_EDIT: usize = 2;
+/// (English, Korean), by HABIT_*: what the key does here, then the key for what it did in Explorer.
+pub(crate) const HABIT_TIPS: [(&str, &str); HABIT_N] = [
+    ("F3 here is quick preview · to find by name: Ctrl+F (Shift+Enter: subfolders too)", "F3은 여기서 미리보기 · 이름으로 찾기는 Ctrl+F (Shift+Enter: 하위 폴더까지)"),
+    ("Space here is quick preview · Ctrl+Space selects, as in Explorer", "Space는 여기서 미리보기 · 탐색기처럼 고르기만 하려면 Ctrl+Space"),
+    ("Ctrl+E here opens in an editor · to find by name: Ctrl+F", "Ctrl+E는 여기서 편집기로 열기 · 이름으로 찾기는 Ctrl+F"),
+];
+
+/// The habit tip for key `i`, if due: tips on (View > Show shortcut tips) and not told before (`seen` 0).
+pub(crate) fn habit_tip(i: usize, seen: u8, on: bool, ko: bool) -> Option<String> {
+    let (en, kr) = HABIT_TIPS.get(i)?;
+    (on && seen == 0).then(|| if ko { kr } else { en }.to_string())
 }
 
 // ---------- start tips (IntelliJ's / VS Code's Tip of the Day, as one status line note): a key-only feature, once a start ----------
@@ -375,6 +397,7 @@ impl Session {
                 "key_tips" => s.key_tips = v.trim() != "0",
                 "key_tips_seen" => s.key_tips_seen = tips_seen_parse(v, TIP_LEARNED),
                 "start_tips" => s.start_tips = tips_seen_parse(v, START_USED),
+                "habit_tips" => s.habit_tips = tips_seen_parse(v, 1),
                 "ctrl_hints" => s.ctrl_hints = v.trim() != "0",
                 "last_item" => s.spot = v.trim() != "0",
                 "net_refresh" => s.net_refresh = v.trim() != "0",
@@ -471,6 +494,9 @@ impl Session {
         if let Some(t) = tips_seen_text(&self.start_tips) {
             o += &format!("start_tips={t}\n"); // older Grids skip the key
         }
+        if let Some(t) = tips_seen_text(&self.habit_tips) {
+            o += &format!("habit_tips={t}\n"); // the same
+        }
         o += &format!("ctrl_hints={}\n", self.ctrl_hints as u8);
         o += &format!("last_item={}\n", self.spot as u8); // older Grids skip the key
         o += &format!("net_refresh={}\n", self.net_refresh as u8); // the same
@@ -526,10 +552,10 @@ impl Session {
     /// What goes into a named session file: no window position, no pointer to itself, no favourites or recent folders.
     pub(crate) fn snapshot(&self) -> String {
         // shortcut tips and Ctrl hints are app-wide: a session file carries the default switches and no counts
-        let (key_tips, key_tips_seen, start_tips, ctrl_hints) = (true, [0; TIP_N], [0; START_N], true);
+        let (key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints) = (true, [0; TIP_N], [0; START_N], [0; HABIT_N], true);
         // the tree width is not part of a session's layout (take_layout), so no DPI for it either
         // nor the skipped update: this PC's, not the layout's
-        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), recent: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
+        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), recent: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
     }
 
     /// Takes grid + folders from a named session; window position and sidebar width stay as they are.
@@ -1535,6 +1561,7 @@ mod tests {
             key_tips: false,
             key_tips_seen: [4, 0, 1, 2, 3, 4, 0, 1, 2],
             start_tips: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            habit_tips: [1, 0, 1],
             ctrl_hints: false,
             spot: false,
             net_refresh: false,
@@ -1592,6 +1619,7 @@ mod tests {
             "key_tips=0",
             "key_tips_seen=401234012",
             "start_tips=210000000001",
+            "habit_tips=101",
             "ctrl_hints=0",
             "last_item=0",
             "net_refresh=0",
@@ -2023,6 +2051,27 @@ mod tests {
     }
 
     #[test]
+    fn habit_tips_once_and_kept() {
+        assert_eq!(habit_tip(HABIT_F3, 0, true, false).as_deref(), Some(HABIT_TIPS[HABIT_F3].0));
+        assert_eq!(habit_tip(HABIT_SPACE, 0, true, true).as_deref(), Some(HABIT_TIPS[HABIT_SPACE].1));
+        assert_eq!(habit_tip(HABIT_EDIT, 1, true, false), None); // told once: never again
+        assert_eq!(habit_tip(HABIT_EDIT, 0, false, false), None); // shortcut tips off
+        assert_eq!(habit_tip(HABIT_N, 0, true, false), None);
+        // each pair names the same key first, in both languages
+        for (en, kr) in HABIT_TIPS {
+            let key = en.split(' ').next().unwrap();
+            assert!(kr.starts_with(key) && !kr.is_empty(), "{en} / {kr}");
+        }
+        let read = |v: &str| Session::parse(&format!("habit_tips={v}\n")).habit_tips;
+        assert_eq!(read("101"), [1, 0, 1]);
+        assert_eq!(read("2x1"), [0, 0, 1]); // only 0 and 1
+        assert!(!Session::default().to_ini().contains("habit_tips=")); // nothing told yet: no line
+        let s = Session { habit_tips: [0, 1, 0], ..Session::default() };
+        assert_eq!(Session::parse(&s.to_ini()).habit_tips, [0, 1, 0]);
+        assert_eq!(Session::parse(&s.snapshot()).habit_tips, [0; HABIT_N]); // app-wide: not in a session file
+    }
+
+    #[test]
     fn start_tips_read_and_pick() {
         let read = |v: &str| Session::parse(&format!("start_tips={v}\n")).start_tips;
         assert_eq!(read("210000000001"), [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -2123,6 +2172,7 @@ mod tests {
             key_tips: true,
             key_tips_seen: [1, 1, 1, 1, 0, 0, 0, 0, 0],
             start_tips: [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            habit_tips: [1, 1, 1],
             ctrl_hints: true,
             spot: true,
             net_refresh: true,
@@ -2132,7 +2182,7 @@ mod tests {
             ext_tab: true,
         };
         let snap = b.snapshot();
-        for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
+        for key in ["win=", "win_at=", "session=", "fav=", "recent=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
             assert!(!snap.lines().any(|l| l.starts_with(key)), "{key} in a session file");
         }
         let mut got = a.clone();

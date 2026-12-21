@@ -208,7 +208,7 @@ First start: on a new install (no grids.ini yet, started without folders, not th
 
 Getting started tour: the first time Grids starts on a new install (no grids.ini yet, started without folders), bubbles point at the layout button, the address bar, ⇄, save and the View button one by one, with how to use each and the moves that are easy to miss. → / Enter next, ← back, Tab between its buttons, Esc or a click elsewhere closes; screen readers read each step. View > Getting started tour shows it again any time (where grids.ini can't be written next to the exe, it comes up at every start).
 
-Shortcut tips: when you do something with the mouse that also has a key — a pane's ← / → / ↑ button, Load, ★ or the Everything magnifier on the toolbar, double-clicking a pane header, a tab's + or the current tab's × — the status line says so for a few seconds (e.g. "Tip: Alt+↑ does this too"). Each tip shows once per run and at most 3 times in all, never over another status note, and stops for good once you use that key. View > Show shortcut tips on the status line turns them off.
+Shortcut tips: when you do something with the mouse that also has a key — a pane's ← / → / ↑ button, Load, ★ or the Everything magnifier on the toolbar, double-clicking a pane header, a tab's + or the current tab's × — the status line says so for a few seconds (e.g. "Tip: Alt+↑ does this too"). Each tip shows once per run and at most 3 times in all, never over another status note, and stops for good once you use that key. Three keys that do something else in Windows Explorer explain themselves once ever, the first time you press them: F3 and Space (quick preview here; when the preview closes: "F3 here is quick preview · to find by name: Ctrl+F (Shift+Enter: subfolders too)", "Space here is quick preview · Ctrl+Space selects, as in Explorer") and Ctrl+E (open in an editor; after its own note: "· Ctrl+E here opens in an editor · to find by name: Ctrl+F"). View > Show shortcut tips on the status line turns them off.
 
 Start tips: from the second start on, Grids names one of 12 keys that have no button (Alt+F7, /, Ctrl+P, Ctrl+G, Alt+PgDn, Ctrl+Shift+V, Shift+F2, Ctrl+`, Ctrl+Shift+T, Ctrl+E, Shift+F5, Ctrl+Shift+I) on the status line for 8 seconds once its window is in front (e.g. "Tip: Alt+F7 finds text inside the files of this folder and its subfolders (all shortcuts: Ctrl+/)"). One per start, each only once, never over another note or the getting started tour; a key you have already used is not told, one that does nothing yet (Ctrl+P with a single pane, Ctrl+Shift+T with tabs off) waits for a start where it works. The same View > Show shortcut tips on the status line turns them off.
 
@@ -290,6 +290,7 @@ Each line of `grids.ini` is `key=value`, in the order below. To edit it by hand,
 | `key_tips` | View > Show shortcut tips on the status line | 0 or 1 (1) |
 | `key_tips_seen` | Internal: how often each shortcut tip has shown | |
 | `start_tips` | Internal: which start tips have shown | |
+| `habit_tips` | Internal: which Explorer habit tips (F3, Space, Ctrl+E) have shown | |
 | `ctrl_hints` | View > Hold Ctrl to show shortcut hints | 0 or 1 (1) |
 | `last_item` | View > Revisited folders: select the last item | 0 or 1 (1) |
 | `net_refresh` | View > Auto-refresh network folders | 0 or 1 (1) |
@@ -309,7 +310,7 @@ Each line of `grids.ini` is `key=value`, in the order below. To edit it by hand,
 | `tN` | Pane N+1's colour label | 0–6 (0, none) |
 | `bN` | Pane N+1's tabs: the current tab counting from 0, then each tab's folder | e.g. `1\|C:\a\|D:\b` |
 
-A named session file (`.grids`) has the same kind of lines, but opening one takes only `cols`, `colr`, `rowr`, `active` and the pane keys; any other line in it is ignored. Saving one leaves out `win`, `win_at`, `side_dpi`, `session`, `fav`, `recent`, `order`, `rename_preset`, `key_tips_seen`, `start_tips` and `update_skip`.
+A named session file (`.grids`) has the same kind of lines, but opening one takes only `cols`, `colr`, `rowr`, `active` and the pane keys; any other line in it is ignored. Saving one leaves out `win`, `win_at`, `side_dpi`, `session`, `fav`, `recent`, `order`, `rename_preset`, `key_tips_seen`, `start_tips`, `habit_tips` and `update_skip`.
 
 ## Build
 

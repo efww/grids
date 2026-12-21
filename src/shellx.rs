@@ -875,7 +875,7 @@ pub(crate) struct Edited {
 pub(crate) unsafe fn edit_files(i: usize) {
     let (paths, total) = edit_targets(i);
     if paths.is_empty() {
-        return fail(Fail::EditNone, "");
+        return warn(with_habit(fail_text(Fail::EditNone, "", KO.load(Ordering::Relaxed))));
     }
     let main = app(|a| a.main.0 as usize);
     let job = std::thread::Builder::new().spawn(move || {
@@ -996,9 +996,22 @@ pub(crate) unsafe fn edited_msg(lp: LPARAM) {
     match (e.opened, e.failed) {
         (0, Some(name)) => fail(Fail::AddrCantOpen, &name),
         (0, None) if e.online > 0 && e.binary == 0 => fail(Fail::EditOnline, ""),
-        (0, None) => fail(Fail::EditNone, ""),
+        (0, None) => warn(with_habit(fail_text(Fail::EditNone, "", KO.load(Ordering::Relaxed)))),
         // the rest were binary, online-only or taken by no editor
-        (n, _) => set_note(edited_note(KO.load(Ordering::Relaxed), n, e.picked, e.total, e.picked.saturating_sub(n))),
+        (n, _) => {
+            let note = edited_note(KO.load(Ordering::Relaxed), n, e.picked, e.total, e.picked.saturating_sub(n));
+            // the editor usually comes to the front and hides the bar: keep the tip for a time it can be seen
+            set_note(if app_in_front() { with_habit(note) } else { note })
+        }
+    }
+}
+
+// Ctrl+E's note with its Explorer habit tip after it, the first time (someone after Explorer's search box lands here).
+unsafe fn with_habit(note: String) -> String {
+    let ko = KO.load(Ordering::Relaxed);
+    match app(|a| habit_due(a, HABIT_EDIT, ko)) {
+        Some(tip) => format!("{note} · {tip}"),
+        None => note,
     }
 }
 

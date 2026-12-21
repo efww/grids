@@ -323,6 +323,7 @@ pub(crate) struct App {
     pub(crate) match_last: String,       // last pattern used (runtime only, never saved)
     pub(crate) peek: HWND,               // F3 quick preview while open
     pub(crate) peek_pane: usize,         // pane whose focused item it shows
+    pub(crate) peek_key: Option<usize>,  // the open preview came from F3 / Space: its habit tip (HABIT_*) when it closes
     pub(crate) peek_name: String,        // that item's display name
     pub(crate) ilist: Option<IImageList>, // system small icons, for the address bar (shared, never freed)
     pub(crate) tab_icons: IconMemo,       // folder icons looked up this run, for the tabs (runtime only)
@@ -481,6 +482,7 @@ thread_local! {
         match_last: String::new(),
         peek: HWND::default(),
         peek_pane: 0,
+        peek_key: None,
         peek_name: String::new(),
         ilist: None,
         tab_icons: IconMemo::default(),
