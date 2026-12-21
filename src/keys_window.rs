@@ -217,6 +217,81 @@ pub(crate) fn keys_close(width: i32, dpi: i32) -> RECT {
     RECT { left: width - s(44), top: s(6), right: width - s(12), bottom: s(38) }
 }
 
+// The print button, just left of ✕: the shortcuts as a printable page (open_keys_sheet).
+pub(crate) fn keys_print(width: i32, dpi: i32) -> RECT {
+    let c = keys_close(width, dpi);
+    RECT { left: c.left - (c.right - c.left) - 4 * dpi / 96, right: c.left - 4 * dpi / 96, ..c }
+}
+
+// The printable shortcut sheet, written over in %TEMP% each time (README's "Removing Grids" names it).
+pub(crate) const SHEET_FILE: &str = "grids-shortcuts.html";
+
+fn html_esc(t: &str) -> String {
+    t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+// key_rows as one HTML page: a heading and a table per group, keycaps as <kbd>, the mouse & buttons section last.
+// One column in print, only a row kept from breaking across pages (some descriptions run to several lines).
+pub(crate) fn keys_html(rows: &[Vec<KeyRow>; 2], ko: bool, ver: &str) -> String {
+    let (title, key_h, what_h, mouse) = if ko { ("Grids 단축키", "키", "하는 일", "마우스·버튼") } else { ("Grids keyboard shortcuts", "Keys", "What it does", "Mouse & buttons") };
+    let mut h = format!(
+        "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{title} {ver}</title><style>\n\
+body{{font:14px/1.45 'Segoe UI','Malgun Gothic',sans-serif;max-width:60em;margin:2em auto;padding:0 1em;color:#1b1b1b;background:#fff}}\n\
+table{{border-collapse:collapse;width:100%;margin-bottom:1em}}th,td{{text-align:left;vertical-align:top;padding:.35em .5em;border-bottom:1px solid #ddd}}\n\
+th{{font-weight:600;color:#555}}td:first-child{{width:30%}}kbd{{display:inline-block;margin:0 .2em .2em 0;padding:0 .4em;border:1px solid #888;border-radius:4px;font:inherit;white-space:nowrap}}\n\
+h2{{font-size:1.1em;margin:1.4em 0 .3em;break-after:avoid}}tr{{break-inside:avoid}}\n\
+@media (prefers-color-scheme:dark){{body{{color:#e6e6e6;background:#1e1e1e}}th{{color:#aaa}}th,td{{border-color:#444}}kbd{{border-color:#999}}}}\n\
+@media print{{body{{color:#000;background:#fff;margin:0;max-width:none}}th{{color:#000}}th,td{{border-color:#ccc}}kbd{{border-color:#000}}}}\n\
+</style></head><body><h1>{title} · {ver}</h1>\n",
+        if ko { "ko" } else { "en" }
+    );
+    let head = format!("<table><tr><th scope=\"col\">{key_h}</th><th scope=\"col\">{what_h}</th></tr>\n");
+    let mut last: Option<&str> = None;
+    for r in &rows[0] {
+        if last != Some(r.group.as_str()) {
+            if last.is_some() {
+                h += "</table>\n";
+            }
+            h += &format!("<h2>{}</h2>{head}", html_esc(&r.group));
+            last = Some(r.group.as_str());
+        }
+        let caps: String = r.keys.iter().map(|k| format!("<kbd>{}</kbd>", html_esc(k))).collect();
+        h += &format!("<tr><td>{caps}</td><td>{}</td></tr>\n", html_esc(&r.desc));
+    }
+    if last.is_some() {
+        h += "</table>\n";
+    }
+    if !rows[1].is_empty() {
+        h += &format!("<h2>{}</h2>{head}", html_esc(mouse));
+        for r in &rows[1] {
+            h += &format!("<tr><td>{}</td><td>{}</td></tr>\n", html_esc(&r.keys[0]), html_esc(&r.desc).replace('\n', "<br>"));
+        }
+        h += "</table>\n";
+    }
+    h + "</body></html>\n"
+}
+
+// Ctrl+P or the print button: the list (in the UI's language, your shortcuts too) as a page in the default
+// browser, to print or keep beside. The window stays: it closes by itself once the browser takes the front.
+unsafe fn open_keys_sheet() {
+    let ko = KO.load(Ordering::Relaxed);
+    let html = keys_html(&key_rows(&keys_text(tr(KEYS_EN, KEYS_KO), &user_keys(), ko)), ko, env!("CARGO_PKG_VERSION"));
+    let path = std::env::temp_dir().join(SHEET_FILE);
+    let why = match std::fs::write(&path, html) {
+        Err(e) => e.to_string(),
+        Ok(()) => {
+            // the path itself, not a file:// address, so a Korean user name stays as it is
+            let r = ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize;
+            if r > 32 {
+                return;
+            }
+            // 32 or less covers no associated program, access denied, policy blocks…: say only that it failed, with the code
+            if ko { format!("Windows가 열지 못함 (코드 {r})") } else { format!("Windows didn't open it (code {r})") }
+        }
+    };
+    warn(if ko { format!("인쇄용 단축키 표를 열 수 없음: {why}") } else { format!("Can't open the printable shortcut sheet: {why}") });
+}
+
 // One list item per row, as a screen reader reads it: "keys: description". The first item of a section
 // starts with the section's name, the first of a group with the group's; a mouse line's continuation joins
 // it with a space. Same rows as key_rows.
@@ -301,10 +376,10 @@ pub(crate) fn keys_filter(query: &str, shown: &[Vec<KeyRow>; 2], other: &[Vec<Ke
     [sec(0), sec(1)]
 }
 
-// The find box in the title bar, between the title (title_w wide) and ✕: its pill, and the edit inside it a line (lh) high.
+// The find box in the title bar, between the title (title_w wide) and the print button: its pill, and the edit inside it a line (lh) high.
 pub(crate) fn keys_find_rects(width: i32, dpi: i32, title_w: i32, lh: i32) -> (RECT, RECT) {
     let s = |v: i32| v * dpi / 96;
-    let right = keys_close(width, dpi).left - s(8);
+    let right = keys_print(width, dpi).left - s(8);
     let left = (right - s(280)).max(s(KEYS_PAD) + title_w + s(16)).min(right);
     let field = RECT { left, top: s(8), right, bottom: s(36) };
     let top = (field.top + field.bottom - lh) / 2;
@@ -604,6 +679,12 @@ pub(crate) unsafe fn keys_key(m: &MSG, keys: HWND, ctrl: bool, shift: bool, alt:
             }
         }
         VK_F if ctrl && !shift && !alt => keys_to_find(keys),
+        // Ctrl+P anywhere: the printable sheet. Held, once: repeats would open a tab each before the browser is in front
+        VK_P if ctrl && !shift && !alt => {
+            if m.lParam.0 & (1 << 30) == 0 {
+                open_keys_sheet();
+            }
+        }
         _ => return false,
     }
     true
@@ -643,6 +724,7 @@ pub(crate) unsafe fn paint_keys(h: HWND) {
             fill(dc, field, pal().pill);
             frame(dc, field, 1, pal().line);
         }
+        text(dc, keys_print(rc.right, dpi), "\u{E749}", icon_font, pal().sub, DT_CENTER);
         text(dc, keys_close(rc.right, dpi), "\u{E711}", icon_font, pal().sub, DT_CENTER);
         frame(dc, rc, 1, pal().line);
     });
@@ -746,6 +828,8 @@ pub(crate) extern "system" fn keys_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
                 if inside(r) {
                     close_keys();
+                } else if inside(keys_print(rc.right, app(|a| a.dpi))) {
+                    open_keys_sheet();
                 } else if inside(field) {
                     keys_to_find(h); // the field's edge around the edit
                 }

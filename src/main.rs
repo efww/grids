@@ -5056,7 +5056,7 @@ mod tests {
         both.push(classes(shellx::WINE_KEY));
         both.extend(update::OLD_EXES.iter().chain(&[update::NEW_EXE]).map(|n| format!("`{n}`")));
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
-        both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR)]);
+        both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{}`", keys_window::SHEET_FILE)]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
         both.push(format!("`{USER_KEYS_FILE}`"));
         both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));
@@ -5865,12 +5865,43 @@ mod tests { tr("in", "안") }
         // nothing left: no rows, no items
         let g = keys_layout_in(&pick(&[], &[]), &en[0], width, dpi, false, &measure);
         assert!(g.rows.is_empty() && keys_bands(&g, dpi).is_empty());
-        // the find box sits between the title and ✕, its edit inside it
+        // the find box sits between the title and the print button, which sits left of ✕; the edit inside the box
         let (field, edit) = keys_find_rects(width, dpi, s(130), lh);
-        let close = keys_close(width, dpi);
-        assert!(field.left >= pad + s(130) && field.right < close.left && field.right - field.left >= s(200));
+        let (close, print) = (keys_close(width, dpi), keys_print(width, dpi));
+        assert!(field.left >= pad + s(130) && field.right < print.left && field.right - field.left >= s(200));
+        assert!(print.right < close.left && print.right - print.left == close.right - close.left && print.top == close.top);
         assert!(edit.left > field.left && edit.right < field.right && edit.top >= field.top && edit.bottom <= field.bottom);
         assert!(field.bottom <= keys_head(dpi));
+    }
+
+    // The printable sheet (Ctrl+P in the shortcut window): every row and group of the list, escaped, both languages alike.
+    #[test]
+    fn keys_sheet() {
+        let rows = |t: &str| t.matches("<tr><td>").count();
+        let mut n = Vec::new();
+        for (text, ko) in [(KEYS_EN, false), (KEYS_KO, true)] {
+            let r = key_rows(text);
+            let h = keys_html(&r, ko, "9.9.9");
+            assert!(h.starts_with("<!doctype html>") && h.contains("<meta charset=\"utf-8\">") && h.contains(if ko { "lang=\"ko\"" } else { "lang=\"en\"" }));
+            assert!(h.contains("<title>") && h.contains("9.9.9</h1>"));
+            assert_eq!(rows(&h), r[0].len() + r[1].len());
+            n.push(rows(&h));
+            for g in r[0].iter().map(|r| &r.group) {
+                assert!(h.contains(&format!("<h2>{}</h2>", g.replace('&', "&amp;"))), "{g}");
+            }
+            for k in r[0].iter().flat_map(|r| &r.keys) {
+                assert!(h.contains(&format!("<kbd>{}</kbd>", k.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))), "{k}");
+            }
+            // the real rows' '>' ("View > …") and the mouse section's continued lines
+            assert!(h.contains("View &gt; ") || h.contains("보기 &gt; "));
+            assert!(!h.contains("View > ") && !h.contains("보기 > "));
+            assert!(r[1].iter().any(|r| r.desc.contains('\n')) && h.contains("<br>"));
+            assert!(h.contains(if ko { "<h2>마우스·버튼</h2>" } else { "<h2>Mouse &amp; buttons</h2>" }));
+        }
+        assert_eq!(n[0], n[1]);
+        let odd = [vec![KeyRow { keys: vec!["<b>".into()], desc: "a & \"b\"".into(), group: "x<y".into() }], vec![]];
+        let h = keys_html(&odd, false, "1");
+        assert!(h.contains("<h2>x&lt;y</h2>") && h.contains("<kbd>&lt;b&gt;</kbd>") && h.contains("a &amp; &quot;b&quot;") && !h.contains("<b>"));
     }
 
     // The shortcut window's keyboard rows under topic titles ("# Tabs" lines in KEYS_EN / KEYS_KO).
