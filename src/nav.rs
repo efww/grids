@@ -1057,6 +1057,44 @@ pub(crate) fn elevated_args(prog: &str, args: &str, dir: Option<&str>) -> String
     }
 }
 
+/// Windows Terminal's arguments for one new window (`-w new`, so tab 0 is ours whatever its "attach to" setting)
+/// with a tab per (pane, folder) of jump_list, named by the folder, the first one focused at the end. `;` escaped
+/// as in elevated_args; `--title=` keeps a name starting with '-' a value, not an option.
+pub(crate) fn wt_tabs_args(list: &[(usize, String)]) -> String {
+    let esc = |s: &str| quote_arg(&s.replace(';', "\\;"));
+    let tabs: Vec<String> = list.iter().map(|(_, d)| format!("-d {} --title={}", esc(d), esc(&short_name(d)))).collect();
+    let focus = if tabs.len() > 1 { " ; ft -t 0" } else { "" };
+    format!("-w new {}{focus}", tabs.join(" ; nt "))
+}
+
+// ⇄ menu: every pane's folder on show (file system ones, each once) as a tab of one new Windows Terminal window,
+// the menu's pane first. Read again now; none left: only the beep. wt found for real, as go_elevated does.
+pub(crate) unsafe fn open_wt_tabs(src: usize) {
+    let list = app(|a| dialog_jump::jump_list(&a.s.paths[..a.s.panes()], src));
+    let Some((_, first)) = list.first() else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    let (dirs, exts) = prog_search();
+    let Some(wt) = find_prog("wt", &dirs, &exts, prog_file) else {
+        fail(Fail::WtMissing, "");
+        return;
+    };
+    let (file, args, dir) = (HSTRING::from(wt), HSTRING::from(wt_tabs_args(&list)), HSTRING::from(first.as_str()));
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if ShellExecuteExW(&mut sei).is_err() {
+        fail(Fail::AddrCantOpen, "wt");
+    }
+}
+
 pub(crate) fn is_rel(p: &str) -> bool {
     !p.contains(':') && !p.starts_with(['\\', '/'])
 }
@@ -1451,6 +1489,8 @@ pub(crate) const M_CLIPADD: (&str, &str) = ("&Add the selected items to the clip
 // "(with the selection)" only when it goes along: something selected and folders not set to open in Grids
 pub(crate) const M_EXPLORER_SEL: (&str, &str) = ("Open in E&xplorer (with the selection)", "탐색기에서 열기(&X) (선택 그대로)");
 pub(crate) const M_EXPLORER: (&str, &str) = ("Open in E&xplorer", "탐색기에서 열기(&X)");
+// '=' as its key: every letter is taken
+pub(crate) const M_WT_TABS: (&str, &str) = ("Open every pane's folder in Windows Terminal tabs  (&=)", "모든 패널 폴더를 터미널 탭으로 열기(&=)");
 // J as its key: O is the grey title's first letter ("Open the selected folder …")
 pub(crate) const M_LINK: (&str, &str) = ("&Jump to the shortcut's original  (Ctrl+Shift+J)", "바로 가기 원본 위치로 가기(&J)  (Ctrl+Shift+J)");
 pub(crate) const M_RESTORE: (&str, &str) = ("Res&tore the earlier selection ({n})  (Num/)", "이전 선택 {n}개 되살리기(&T)  (Num/)");

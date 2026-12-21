@@ -1439,6 +1439,8 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     clipsel_menu(menu, is_fs(&here));
     diff_submenu(menu, src, others); // Shift+F2's, without WinMerge too
     explorer_menu(menu, src);
+    let any = app(|a| !dialog_jump::jump_list(&a.s.paths[..a.s.panes()], src).is_empty());
+    _ = AppendMenuW(menu, if any { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_WT_TABS, &HSTRING::from(tr2(M_WT_TABS)));
     link_menu(menu, src); // before the WinMerge lookup too
     let exe = winmerge_exe()?;
     match picked {
@@ -1467,6 +1469,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
 // ---------- open in Explorer ----------
 
 pub(crate) const ID_EXPLORER: usize = 1154; // ⇄ menu (1150–1153 are the view menu's, 1138 stays unused)
+pub(crate) const ID_WT_TABS: usize = 1174; // ⇄ menu: every pane's folder in Windows Terminal tabs (nav.rs open_wt_tabs; 1173 is the view menu's)
 pub(crate) const EXPLORER_MAX: u32 = 1000; // selected items handed over; Explorer slows down on more
 
 // "Open in Explorer": grey only when the pane has no view yet; it says "(with the selection)" when that goes along.
@@ -1683,7 +1686,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_EXPLORER || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_EXPLORER || p == ID_WT_TABS || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -1708,6 +1711,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_RESTORE, _, _) => restore_selection(src), // the menu's pane, looked up again in its folder now
         (ID_CLIPSEL, _, _) => select_from_clip(src), // the clipboard and the pane's folder, read now
         (ID_EXPLORER, _, _) => reveal_in_explorer(src), // the pane's folder and selection, read again now
+        (ID_WT_TABS, _, _) => open_wt_tabs(src), // the panes' folders, read again now
         (ID_LINK, _, _) => link_target(src), // the item read again now
         (ID_WM_PAIR, Ok(two), Some(exe)) if two.len() == 2 => run_winmerge(&exe, &two[0], &two[1]),
         (p, _, Some(exe)) if p >= ID_WM_PANE => {
@@ -1747,6 +1751,24 @@ mod tests {
             assert_eq!(one(p), [p], "{p}");
         }
         assert_eq!(split(&format!("x {}", winmerge_args(r"D:\", r"C:\a b\", true)))[1..], ["/e", "/u", "/r", r"D:\", r"C:\a b\"]);
+    }
+
+    // ⇄ "every pane's folder in Windows Terminal tabs": one new window, the menu's pane first and focused last,
+    // each path and name one argument after Windows' own split (wt reads `\;` back as `;`).
+    #[test]
+    fn wt_tabs_command_line() {
+        let args = |paths: &[&str], src: usize| {
+            let list = dialog_jump::jump_list(&paths.iter().map(|p| p.to_string()).collect::<Vec<_>>(), src);
+            split(&format!("x {}", wt_tabs_args(&list)))[1..].to_vec()
+        };
+        assert_eq!(args(&[r"D:\"], 0), ["-w", "new", "-d", r"D:\", "--title=D:"]);
+        let three = args(&[r"C:\a b", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"\\srv\share\R&D", r"C:\x;y\-z"], 2);
+        assert_eq!(
+            three,
+            ["-w", "new", "-d", r"\\srv\share\R&D", "--title=R&D", ";", "nt", "-d", r"C:\a b", "--title=a b", ";", "nt", "-d", r"C:\x\;y\-z", r"--title=-z", ";", "ft", "-t", "0"]
+        );
+        // the same folder twice opens once
+        assert_eq!(args(&[r"C:\w", r"c:\W"], 1).iter().filter(|a| *a == "nt").count(), 0);
     }
 
     #[test]

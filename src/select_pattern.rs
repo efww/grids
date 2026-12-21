@@ -167,17 +167,18 @@ pub(crate) enum Fail {
     RunSelPercent,
     RunSelNotProg,
     SameExtNone,
+    WtMissing,
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 45] = {
+pub(crate) const FAILS: [Fail; 46] = {
     use Fail::*;
     [
         AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, SortHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
-        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone,
+        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing,
     ]
 };
 
@@ -228,6 +229,7 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::RunSelPercent => ("Not run: a selected path has % in it, which the batch file '{name}' would misread", "실행 안 함: 고른 경로에 %가 있어 배치 파일 '{name}'이(가) 잘못 읽을 수 있음"),
         Fail::RunSelNotProg => ("Not run: '{name}' is not a program · Ctrl+Enter hands the files to a program or script", "실행 안 함: '{name}'은(는) 프로그램이 아님 · Ctrl+Enter는 고른 파일을 프로그램·스크립트에 넘김"),
         Fail::SameExtNone => ("No focused item to match · move to a file in the list first", "기준이 될 포커스 항목이 없음 · 먼저 목록에서 파일로 옮기세요"),
+        Fail::WtMissing => ("Windows Terminal isn't installed · get it from the Microsoft Store", "Windows 터미널이 설치돼 있지 않습니다 · Microsoft Store에서 받으세요"),
         Fail::SessionKept => ("Couldn't save the session '{name}' · the saved file is unchanged", "세션 '{name}'을(를) 저장하지 못함 · 저장돼 있던 파일은 그대로입니다"),
     }
 }
