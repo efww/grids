@@ -4948,7 +4948,7 @@ mod tests {
         let at = src.find("w!(\"Grids is not responding.").expect("no w!(\"Grids is not responding.…\") in sessions_ui.rs");
         let restart = str_lit(&src[at + 3..]).expect("the not-responding box's literal doesn't close").0;
         let restart = restart.split_whitespace().collect::<Vec<_>>().join(" ");
-        let done = |n: usize, missing: usize, first: &str, to: &str| paste::CopyDone { mv: false, n, to: to.into(), aborted: false, missing, first_missing: first.into(), took: Duration::ZERO };
+        let done = |n: usize, missing: usize, first: &str, to: &str| paste::CopyDone { mv: false, n, to: to.into(), aborted: false, missing, first_missing: first.into(), took: Duration::ZERO, ..Default::default() };
         let copied = |ko: bool, n, missing, first, to| paste::done_text(ko, &done(n, missing, first, to));
         let full = |ko: bool| toggle_note(ID_FULL, true, ko).unwrap_or_default().to_string();
         let tip = |ko: bool| key_tip(TIP_UP, 0, true, ko).unwrap_or_default();

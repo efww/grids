@@ -1069,7 +1069,8 @@ pub(crate) fn wait_text(n: usize) -> String {
 }
 
 // Copies (or, with `mv`, moves) `srcs` into `dst` on a worker thread. False = the thread didn't start.
-// Once it is done (not after an error or a cancel), the main window hears of it: WM_COPY_DONE. Sources gone
+// Once it ends, cancelled in the progress window too (not after an error or a "No" before it starts), the main
+// window hears of it: WM_COPY_DONE. Sources gone
 // since they were picked (a clipboard list from earlier) are skipped and named there, not a failure of the rest.
 // One waiting behind another copy to the same disk says so on the status line.
 pub(crate) unsafe fn start_copy(srcs: Vec<String>, dst: String, rename: bool, mv: bool) -> bool {
@@ -1110,15 +1111,26 @@ pub(crate) unsafe fn queue_copy(srcs: Vec<String>, dst: String, rename: bool, mv
             (run_copy(&srcs, &dst, rename, mv), start)
         };
         match res {
-            Ok((aborted, n, missing)) => {
+            Ok((aborted, n, missing, seen)) => {
                 let first_missing = missing.first().map_or(String::new(), |m| mid_cut(&short_name(m), 40));
-                let done = CopyDone { mv, n, to: short_name(&dst), aborted, missing: missing.len(), first_missing, took: start.elapsed() };
+                // only when the engine says something didn't go: its per-item codes differ by Windows version
+                let left = if aborted { seen.left() } else { Vec::new() };
+                // a skip before a cancel stays a skip: only a cancel code in the source it stopped in is the cancel's own
+                let fail = seen.fail.clone().filter(|_| !left.is_empty()).map(|(p, hr)| {
+                    let skip = is_cancel(hr) && seen.top(&p) != seen.cur;
+                    (p, if skip { COPYENGINE_S_USER_IGNORED } else { hr })
+                });
+                let first_left = fail.as_ref().map(|f| &f.0).or(left.first()).map_or(String::new(), |p| mid_cut(&short_name(p), 40));
+                let picked = if left.is_empty() { Vec::new() } else { seen.tops.into_iter().flatten().collect() };
+                let (why, cancelled) = (fail.map(|f| f.1), seen.cancelled);
+                let to = short_name(&dst);
+                let done = CopyDone { mv, n, to, aborted, missing: missing.len(), first_missing, took: start.elapsed(), left, first_left, why, cancelled, picked, marked: false };
                 COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(done);
                 // Grids already closing: the post just fails (JOBS are joined after the message loop)
                 _ = PostMessageW(Some(HWND(main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0));
             }
             Err(e) => {
-                if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
+                if !is_cancel(e.code()) {
                     let what = if mv { tr("Moving failed: ", "이동하지 못했습니다: ") } else { tr("Copying failed: ", "복사하지 못했습니다: ") };
                     let text = HSTRING::from(format!("{what}{}", e.message()));
                     MessageBoxW(None, &text, w!("Grids"), MB_ICONWARNING);
@@ -1135,12 +1147,155 @@ pub(crate) unsafe fn queue_copy(srcs: Vec<String>, dst: String, rename: bool, mv
 }
 
 // No owner window: the progress and conflict dialogs belong to the worker thread.
-// Ok((aborted, handed over, not found)): aborted = done, but something was skipped or cancelled on the way;
-// the count is of the sources the copy engine got, the paths of the ones no longer found apart.
-pub(crate) unsafe fn run_copy(srcs: &[String], dst: &str, rename: bool, mv: bool) -> Result<(bool, usize, Vec<String>)> {
-    let (op, n, missing) = run_op_skip(srcs, dst, rename, mv)?;
-    let aborted = op.is_some_and(|op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
-    Ok((aborted, n, missing))
+// Ok((aborted, handed over, not found, what the engine said of each)): aborted = done, but something was skipped
+// or cancelled on the way (a cancel in the progress window too); the count is of the sources the copy engine got,
+// the paths of the ones no longer found apart.
+pub(crate) unsafe fn run_copy(srcs: &[String], dst: &str, rename: bool, mv: bool) -> Result<(bool, usize, Vec<String>, Seen)> {
+    let (op, n, missing, seen) = run_op_skip(srcs, dst, rename, mv)?;
+    let aborted = seen.cancelled || op.is_some_and(|op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
+    Ok((aborted, n, missing, seen))
+}
+
+// ---------- what a copy left behind (TeraCopy's failed list, FreeFileSync's error list) ----------
+
+// What the copy engine said, folded as it goes (not every file kept: a folder can hold 100,000): per picked source,
+// by its file system path (None = it has none, never judged), whether it arrived and whether it or anything inside
+// it failed or was skipped; the first such path and its code; the source being worked on when a cancel came.
+#[derive(Default)]
+pub(crate) struct Seen {
+    pub(crate) tops: Vec<Option<String>>,
+    done: Vec<bool>,
+    bad: Vec<bool>,
+    pub(crate) fail: Option<(String, HRESULT)>,
+    cur: Option<usize>,
+    pub(crate) cancelled: bool,
+}
+
+impl Seen {
+    pub(crate) fn new(tops: Vec<Option<String>>) -> Seen {
+        let n = tops.len();
+        Seen { tops, done: vec![false; n], bad: vec![false; n], ..Default::default() }
+    }
+    // The picked source `path` is or is inside: from the one being worked on onward (the engine goes in order), so
+    // thousands of picked files aren't each looked through from the start.
+    fn top(&self, path: &str) -> Option<usize> {
+        let has = |k: usize| self.tops[k].as_deref().is_some_and(|t| crate::nav::under(path, t).is_some());
+        let (n, from) = (self.tops.len(), self.cur.unwrap_or(0));
+        (0..n).map(|i| (from + i) % n).find(|&k| has(k))
+    }
+    // Pre…Item: `path` is being worked on.
+    pub(crate) fn pre(&mut self, path: &str) {
+        if let Some(k) = self.top(path) {
+            self.cur = Some(k);
+        }
+    }
+    // Post…Item: how `path` went.
+    pub(crate) fn post(&mut self, path: &str, hr: HRESULT) {
+        let Some(k) = self.top(path) else { return };
+        if hr.is_err() || hr == COPYENGINE_S_USER_IGNORED {
+            self.bad[k] = true;
+            self.fail.get_or_insert_with(|| (path.to_string(), hr));
+        } else if self.tops[k].as_deref().and_then(|t| crate::nav::under(path, t)).is_some_and(|rest| rest.trim_matches('\\').is_empty()) {
+            self.done[k] = true;
+        }
+    }
+    // The picked sources that didn't arrive whole: never reached, failed or skipped (themselves or inside them),
+    // and after a cancel the one it stopped in.
+    pub(crate) fn left(&self) -> Vec<String> {
+        let out = |k: usize| !self.done[k] || self.bad[k] || (self.cancelled && self.cur == Some(k));
+        (0..self.tops.len()).filter(|&k| out(k)).filter_map(|k| self.tops[k].clone()).collect()
+    }
+}
+
+// Hears the copy engine on the worker's thread: notes into the Mutex only (no app()), and always says Ok (an Err
+// would stop the copy).
+#[implement(IFileOperationProgressSink)]
+struct CopySink(Arc<Mutex<Seen>>);
+
+impl CopySink {
+    fn note(&self, item: Ref<IShellItem>, hr: Option<HRESULT>) {
+        let Some(path) = item.ok().ok().and_then(|it| unsafe { it.GetDisplayName(SIGDN_FILESYSPATH) }.ok()).map(|p| unsafe { pwstr(p) }) else { return };
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match hr {
+            Some(hr) => seen.post(&path, hr),
+            None => seen.pre(&path),
+        }
+    }
+}
+
+impl IFileOperationProgressSink_Impl for CopySink_Impl {
+    fn StartOperations(&self) -> Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        self.note(item, None);
+        Ok(())
+    }
+    fn PostMoveItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        self.note(item, Some(hr));
+        Ok(())
+    }
+    fn PreCopyItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        self.note(item, None);
+        Ok(())
+    }
+    fn PostCopyItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        self.note(item, Some(hr));
+        Ok(())
+    }
+    fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+// A cancel, in the progress window or a conflict dialog.
+fn is_cancel(hr: HRESULT) -> bool {
+    hr == COPYENGINE_E_USER_CANCELLED || hr == ERROR_CANCELLED.to_hresult()
+}
+
+// Why an item didn't go: a skip or cancel said so, anything else in Windows' own words (as the failure box).
+// S_USER_IGNORED is always a skip; a cancel code is the cancel only when the copy was cancelled.
+pub(crate) fn why_text(ko: bool, hr: HRESULT, cancelled: bool) -> String {
+    if hr == COPYENGINE_S_USER_IGNORED || is_cancel(hr) {
+        return match (ko, cancelled && hr != COPYENGINE_S_USER_IGNORED) {
+            (true, true) => "취소됨",
+            (true, false) => "건너뜀",
+            (false, true) => "cancelled",
+            (false, false) => "skipped",
+        }
+        .into();
+    }
+    hr.message().trim().trim_end_matches('.').to_string()
 }
 
 // ---------- files a FAT32 drive can't hold, caught before the copy (TeraCopy, Total Commander) ----------
@@ -1340,21 +1495,28 @@ unsafe fn fat_check(srcs: Vec<String>, dst: &str, mv: bool) -> Option<Vec<String
 
 pub(crate) const WM_COPY_DONE: u32 = WM_APP + 56; // a start_copy is over; the details stay in COPY_DONE
 
+#[derive(Default)]
 pub(crate) struct CopyDone {
     pub(crate) mv: bool,
     pub(crate) n: usize,     // items handed to the copy (not the files inside folders, nor the ones not found)
     pub(crate) to: String,   // the folder's short name
-    pub(crate) aborted: bool, // some skipped, or the rest cancelled: no count is claimed then
+    pub(crate) aborted: bool, // some skipped, or the rest cancelled: no count is claimed then (unless `left` says)
     pub(crate) missing: usize, // picked, but no longer found when the copy started: skipped
     pub(crate) first_missing: String, // the first of those by its (cut) name
     pub(crate) took: Duration,
+    pub(crate) left: Vec<String>,  // of the items handed over, the ones that didn't arrive whole (only when aborted)
+    pub(crate) first_left: String, // the first failed or skipped path by its (cut) name, else the first of `left`
+    pub(crate) why: Option<HRESULT>, // that failure's code
+    pub(crate) cancelled: bool,    // cancelled in the progress window
+    pub(crate) picked: Vec<String>, // all the items handed over, when some are `left` (the source pane's check)
+    pub(crate) marked: bool,       // `left` is selected in the source pane now
 }
 
 // a list, so two copies ending together both arrive (the last one is said)
 static COPY_DONE: Mutex<Vec<CopyDone>> = Mutex::new(Vec::new());
 // ended while another app was in front, or the main window minimized / hidden: said on the status line once
-// Grids is back (WM_ACTIVATEAPP) or the main window is shown again (WM_SIZE)
-static COPY_LATER: Mutex<Option<String>> = Mutex::new(None);
+// Grids is back (WM_ACTIVATEAPP) or the main window is shown again (WM_SIZE); true = in the warning chip
+static COPY_LATER: Mutex<Option<(String, bool)>> = Mutex::new(None);
 
 // Short jobs end before anyone looks away: only these get the taskbar / Windows notification.
 pub(crate) const NOTICE_AFTER: Duration = Duration::from_secs(5);
@@ -1389,7 +1551,18 @@ pub(crate) fn done_text(ko: bool, d: &CopyDone) -> String {
             (false, true, _) => format!("Nothing moved: none of the {m} items were found ({name})"),
         };
     }
-    let done = done_head(ko, d);
+    let k = d.left.len();
+    let to = &d.to;
+    if k > 0 && k == d.n && d.cancelled && m == 0 {
+        // nothing arrived: a plain cancel, said short
+        return match (ko, d.mv) {
+            (true, false) => format!("복사 취소됨 → {to}"),
+            (true, true) => format!("이동 취소됨 → {to}"),
+            (false, false) => format!("Copy to {to} cancelled"),
+            (false, true) => format!("Move to {to} cancelled"),
+        };
+    }
+    let done = if k == 0 { done_head(ko, d) } else { left_head(ko, d) };
     match (m, ko) {
         (0, _) => done,
         (_, true) => format!("{done} · {m}개는 찾을 수 없어 건너뜀 ({name})"),
@@ -1414,6 +1587,30 @@ fn done_head(ko: bool, d: &CopyDone) -> String {
     }
 }
 
+// Some handed over didn't arrive whole: how many did, how many not, whether they are selected in the source pane,
+// and the first by name with why (the name last, as done_text).
+fn left_head(ko: bool, d: &CopyDone) -> String {
+    let (n, k, to) = (d.n, d.left.len(), &d.to);
+    let got = n - k;
+    let why = match (d.why, d.cancelled) {
+        (Some(hr), c) => format!(" ({})", why_text(ko, hr, c)),
+        (None, true) => format!(" ({})", if ko { "취소됨" } else { "cancelled" }),
+        (None, false) => String::new(),
+    };
+    let name = if d.first_left.is_empty() { String::new() } else { format!(": {}{why}", d.first_left) };
+    let marked = match (ko, d.marked) {
+        (_, false) => "",
+        (true, true) => ", 원본에 선택해 둠",
+        (false, true) => ", selected in the source",
+    };
+    match (ko, d.mv) {
+        (true, false) => format!("복사 끝: {n}개 중 {got}개 → {to} · {k}개는 복사 안 됨{marked}{name}"),
+        (true, true) => format!("이동 끝: {n}개 중 {got}개 → {to} · {k}개는 이동 안 됨{marked}{name}"),
+        (false, false) => format!("Copied {got} of {n} to {to} · {k} not copied{marked}{name}"),
+        (false, true) => format!("Moved {got} of {n} to {to} · {k} not moved{marked}{name}"),
+    }
+}
+
 // At most `cap` - 1 UTF-16 units (room for the terminating 0), never half a surrogate pair.
 pub(crate) fn utf16_cut(s: &str, cap: usize) -> Vec<u16> {
     let mut w: Vec<u16> = s.encode_utf16().take(cap.saturating_sub(1)).collect();
@@ -1425,7 +1622,7 @@ pub(crate) fn utf16_cut(s: &str, cap: usize) -> Vec<u16> {
 
 // WM_COPY_DONE on the main window.
 pub(crate) unsafe fn copy_done_msg(main: HWND) {
-    let done: Vec<CopyDone> = std::mem::take(&mut *COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut done: Vec<CopyDone> = std::mem::take(&mut *COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()));
     let unpacked = UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()).take(); // its own words (unpack.rs, pack.rs)
     if let Some((i, dir, name)) = PACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         pick_later(main, i, dir, name, Duration::from_secs(5)); // the new ZIP selected once the list has it
@@ -1433,30 +1630,44 @@ pub(crate) unsafe fn copy_done_msg(main: HWND) {
     if !done.is_empty() || unpacked.is_some() {
         ask_space(false); // the drive buttons' bars: the target filled up, a move freed its source
     }
-    // one that skipped sources not found is said over a plain "done" ending at the same time
-    let d = done.iter().rposition(|d| d.missing > 0).or(done.len().checked_sub(1)).map(|i| &done[i]);
-    let Some((text, took, warn)) = unpacked.or_else(|| d.map(|d| (done_text(KO.load(Ordering::Relaxed), d), d.took, d.missing > 0))) else { return };
-    if warn {
-        // the status chip goes in 5 s and a short copy has no notification: the beep says to look
+    // one that skipped sources not found, or left some behind, is said over a plain "done" ending at the same time
+    let pick = done.iter().rposition(|d| d.missing > 0 || !d.left.is_empty()).or(done.len().checked_sub(1));
+    if let Some(d) = pick.map(|i| &mut done[i]) {
+        // selected first, so the words say so only when it was done; all left (nothing arrived): nothing to pick out
+        if !d.left.is_empty() && d.left.len() < d.n {
+            d.marked = reselect_left(&d.picked, &d.left);
+        }
+    }
+    let d = pick.map(|i| &done[i]);
+    let said = d.map(|d| {
+        // a plain cancel (nothing arrived, as done_text says it): the user's own act, no warning colour and no flash
+        let plain = d.cancelled && d.missing == 0 && d.left.len() == d.n;
+        let took = if plain { Duration::ZERO } else { d.took };
+        (done_text(KO.load(Ordering::Relaxed), d), took, d.missing > 0 || (!d.left.is_empty() && !plain), d.missing > 0)
+    });
+    let Some((text, took, warn, beep)) = unpacked.map(|(t, took, w)| (t, took, w, w)).or(said) else { return };
+    if beep {
+        // the status chip goes in 5 s and a short copy has no notification: the beep says to look (not for a skip
+        // or cancel the user chose)
         _ = MessageBeep(MB_ICONWARNING);
     }
     let how = done_notice(took, app_in_front(), !IsWindowVisible(main).as_bool(), app(|a| a.tray_on));
     // Grids in front, but by another of its windows (a progress window, the preview) while the main one is
     // minimized or hidden: its status line is not seen, so keep the text for when it is shown again (WM_SIZE)
     if how.now && (IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool()) {
-        *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+        *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, warn));
         return;
     }
     if how.now {
         // the same way as a saved picture: the next status tick shows it
-        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+        save_note(text, warn);
         update_status();
         return;
     }
     if how.balloon {
         tray_balloon(main, &text);
     }
-    *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+    *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, warn));
     if how.flash {
         let f = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd: main, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
         _ = FlashWindowEx(&f);
@@ -1465,15 +1676,16 @@ pub(crate) unsafe fn copy_done_msg(main: HWND) {
 
 // Grids is in front again (WM_ACTIVATEAPP): a copy that ended meanwhile is said once on the status line.
 pub(crate) unsafe fn copy_done_back() {
-    if let Some(text) = COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+    let later = COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((text, warn)) = later {
+        save_note(text, warn);
     }
 }
 
 // Another finished job the main window may not show now (Grids behind, minimized or hidden): said the same way,
 // once Grids is back in front.
 pub(crate) fn say_when_back(text: String) {
-    *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+    *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, false));
 }
 
 // Splits `srcs` into what `probe` made of each and the paths it found gone (file / path not found); any
@@ -1491,15 +1703,16 @@ pub(crate) fn split_missing<T>(srcs: &[String], mut probe: impl FnMut(&str) -> R
 }
 
 // run_op, but a source no longer there is skipped (Explorer's "Skip" for an item it can't find) and handed back
-// by path with the count of the rest; none left: no operation at all (nothing to undo either).
-pub(crate) unsafe fn run_op_skip(srcs: &[String], dst: &str, rename: bool, mv: bool) -> Result<(Option<IFileOperation>, usize, Vec<String>)> {
+// by path with the count of the rest; none left: no operation at all (nothing to undo either). What the engine said
+// of each item comes back too; a cancel while it ran is not an error then, but marked in it.
+pub(crate) unsafe fn run_op_skip(srcs: &[String], dst: &str, rename: bool, mv: bool) -> Result<(Option<IFileOperation>, usize, Vec<String>, Seen)> {
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
     let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD;
     op.SetOperationFlags(if rename { flags | FOF_RENAMEONCOLLISION } else { flags })?;
     let to: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dst), None)?;
     let (items, missing) = split_missing(srcs, |s| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(s), None))?;
     if items.is_empty() {
-        return Ok((None, 0, missing));
+        return Ok((None, 0, missing, Seen::default()));
     }
     for item in &items {
         if mv {
@@ -1508,8 +1721,24 @@ pub(crate) unsafe fn run_op_skip(srcs: &[String], dst: &str, rename: bool, mv: b
             op.CopyItem(item, &to, PCWSTR::null(), None)?;
         }
     }
-    op.PerformOperations()?;
-    Ok((Some(op), items.len(), missing))
+    // keyed the way the engine names items back, not as `srcs` is spelled (short names, case, a trailing \)
+    let tops = items.iter().map(|it| it.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p))).collect();
+    let seen = Arc::new(Mutex::new(Seen::new(tops)));
+    let sink: IFileOperationProgressSink = CopySink(seen.clone()).into();
+    let cookie = op.Advise(&sink).ok(); // not heard: judged as before, by GetAnyOperationsAborted alone
+    let res = op.PerformOperations();
+    if let Some(c) = cookie {
+        _ = op.Unadvise(c);
+    }
+    let mut seen = std::mem::take(&mut *seen.lock().unwrap_or_else(|e| e.into_inner()));
+    if cookie.is_none() {
+        seen = Seen::default();
+    }
+    match res {
+        Err(e) if is_cancel(e.code()) => seen.cancelled = true,
+        r => r?,
+    }
+    Ok((Some(op), items.len(), missing, seen))
 }
 
 // run_copy, handing back the operation so the caller can ask whether anything was skipped or cancelled.
@@ -1793,7 +2022,7 @@ mod tests {
 
     #[test]
     fn done_texts() {
-        let d = |mv, n, aborted| CopyDone { mv, n, to: "Backup".into(), aborted, missing: 0, first_missing: String::new(), took: Duration::ZERO };
+        let d = |mv, n, aborted| CopyDone { mv, n, to: "Backup".into(), aborted, missing: 0, first_missing: String::new(), took: Duration::ZERO, ..Default::default() };
         assert_eq!(done_text(false, &d(false, 12, false)), "Copied 12 items to Backup");
         assert_eq!(done_text(false, &d(false, 1, false)), "Copied 1 item to Backup");
         assert_eq!(done_text(false, &d(true, 3, false)), "Moved 3 items to Backup");
@@ -1811,7 +2040,7 @@ mod tests {
     // Sources gone since they were picked: the rest are counted, the gone ones named last; none left says so.
     #[test]
     fn done_texts_not_found() {
-        let d = |mv, n, aborted, missing| CopyDone { mv, n, to: "Docs".into(), aborted, missing, first_missing: "report.docx".into(), took: Duration::ZERO };
+        let d = |mv, n, aborted, missing| CopyDone { mv, n, to: "Docs".into(), aborted, missing, first_missing: "report.docx".into(), took: Duration::ZERO, ..Default::default() };
         assert_eq!(done_text(false, &d(false, 3, false, 1)), "Copied 3 items to Docs · 1 not found, skipped (report.docx)");
         assert_eq!(done_text(true, &d(false, 3, false, 1)), "복사 끝: 3개 → Docs · 1개는 찾을 수 없어 건너뜀 (report.docx)");
         assert_eq!(done_text(false, &d(true, 1, false, 2)), "Moved 1 item to Docs · 2 not found, skipped (report.docx, …)");
@@ -1831,6 +2060,73 @@ mod tests {
                 assert!(en.ends_with("(report.docx, …)") && ko_t.ends_with("(report.docx, …)"));
             }
         }
+    }
+
+    // What the copy engine said folds into the picked sources that didn't arrive whole.
+    #[test]
+    fn seen_left() {
+        let tops = || Seen::new(vec![Some(r"C:\a\x.txt".into()), Some(r"C:\a\Dir".into()), Some(r"C:\a\y.txt".into()), None]);
+        // all arrived (a folder's own files too): nothing left
+        let mut s = tops();
+        s.post(r"C:\a\x.txt", S_OK);
+        s.post(r"C:\a\dir", S_OK); // the engine's case, not the one picked
+        s.post(r"C:\a\Dir\in.txt", S_OK);
+        s.post(r"C:\a\y.txt", S_OK);
+        assert!(s.left().is_empty() && s.fail.is_none());
+        // skipped itself, a file inside a folder failed: both named, the first failure kept
+        let used = ERROR_SHARING_VIOLATION.to_hresult();
+        let mut s = tops();
+        s.post(r"C:\a\x.txt", COPYENGINE_S_USER_IGNORED);
+        s.post(r"C:\a\Dir", S_OK);
+        s.post(r"C:\a\Dir\in.txt", used);
+        s.post(r"C:\a\y.txt", S_OK);
+        assert_eq!(s.left(), [r"C:\a\x.txt", r"C:\a\Dir"]);
+        assert_eq!(s.fail, Some((r"C:\a\x.txt".to_string(), COPYENGINE_S_USER_IGNORED)));
+        // C:\a\Dir2 is not inside C:\a\Dir; nor is another folder's file anything picked
+        let mut s = tops();
+        s.post(r"C:\a\Dir2", used);
+        s.post(r"C:\b\x.txt", used);
+        assert!(s.fail.is_none());
+        // cancelled inside the folder: it and the one never reached are left, the path-less one never judged
+        let mut s = tops();
+        s.post(r"C:\a\x.txt", S_OK);
+        s.pre(r"C:\a\Dir");
+        s.post(r"C:\a\Dir", S_OK);
+        s.pre(r"C:\a\Dir\in.txt");
+        s.cancelled = true;
+        assert_eq!(s.left(), [r"C:\a\Dir", r"C:\a\y.txt"]);
+        assert!(Seen::default().left().is_empty());
+    }
+
+    // Some left behind: how many arrived, how many not, the first by name with why last; both languages alike.
+    #[test]
+    fn done_texts_left() {
+        let d = |mv, cancelled: bool, marked, left: &[&str]| CopyDone {
+            mv,
+            n: 9,
+            to: "Backup".into(),
+            aborted: true,
+            left: left.iter().map(|s| s.to_string()).collect(),
+            first_left: "report.xlsx".into(),
+            why: (!cancelled).then_some(COPYENGINE_S_USER_IGNORED),
+            cancelled,
+            marked,
+            ..Default::default()
+        };
+        let three = [r"C:\a\1", r"C:\a\2", r"C:\a\3"];
+        assert_eq!(done_text(true, &d(false, false, true, &three)), "복사 끝: 9개 중 6개 → Backup · 3개는 복사 안 됨, 원본에 선택해 둠: report.xlsx (건너뜀)");
+        assert_eq!(done_text(false, &d(false, false, true, &three)), "Copied 6 of 9 to Backup · 3 not copied, selected in the source: report.xlsx (skipped)");
+        assert_eq!(done_text(true, &d(true, true, false, &three)), "이동 끝: 9개 중 6개 → Backup · 3개는 이동 안 됨: report.xlsx (취소됨)");
+        assert_eq!(done_text(false, &d(true, true, false, &three)), "Moved 6 of 9 to Backup · 3 not moved: report.xlsx (cancelled)");
+        // nothing arrived after a cancel: said short
+        let all = [r"C:\a\1"; 9];
+        assert_eq!(done_text(true, &d(false, true, false, &all)), "복사 취소됨 → Backup");
+        assert_eq!(done_text(false, &d(true, true, false, &all)), "Move to Backup cancelled");
+        // the engine said aborted but nothing was found left: as before, no count
+        let t = done_text(false, &d(false, false, false, &[]));
+        assert_eq!(t, "Copy to Backup ended (some skipped or cancelled)");
+        assert_eq!(why_text(true, COPYENGINE_E_USER_CANCELLED, false), "건너뜀");
+        assert_eq!(why_text(false, ERROR_CANCELLED.to_hresult(), true), "cancelled");
     }
 
     #[test]

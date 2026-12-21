@@ -1012,6 +1012,48 @@ pub(crate) unsafe fn select_from_clip(i: usize) {
     set_note(clipsel_note(ko, hits.len(), pick.want, &pick.missing, filtered));
 }
 
+// A copy / move left `left` behind of the items it was handed (`picked`): in a pane showing their folder whose
+// selection is still among `picked` (nothing else picked since), those alone are selected, ready to go again; what
+// was selected before (2 or more) is kept for Num/. Focus and the active pane stay. Over 10,000 items in the view,
+// hidden by the filter, or no such pane: nothing touched, nothing said. True = selected there.
+pub(crate) unsafe fn reselect_left(picked: &[String], left: &[String]) -> bool {
+    let Some(dir) = left.first().and_then(|p| Path::new(p).parent()).map(|d| d.to_string_lossy().into_owned()) else { return false };
+    let panes: Vec<usize> = app(|a| (0..a.s.panes()).filter(|&i| crate::session::same_dir(&a.s.paths[i], &dir)).collect());
+    // sets, as same_sel: thousands left out of thousands picked, looked up per item on the UI thread
+    let set = |list: &[String]| list.iter().map(|p| p.to_lowercase()).collect::<std::collections::HashSet<String>>();
+    let (picked, left) = (set(picked), set(left));
+    let has = |set: &std::collections::HashSet<String>, p: &str| set.contains(&p.to_lowercase());
+    for i in panes {
+        let Some(fv) = view_of::<IFolderView2>(i) else { continue };
+        let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+        let now = selected_size(&fv);
+        if n as u32 > SEND_MAX || now.partial || !now.paths.iter().all(|p| has(&picked, p)) {
+            continue;
+        }
+        let hits: Vec<(i32, String)> = (0..n)
+            .filter_map(|k| Some((k, pwstr(fv.GetItem::<IShellItem>(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?))))
+            .filter(|(_, p)| has(&left, p))
+            .collect();
+        let Some(&(first, _)) = hits.first() else { continue };
+        let paths: Vec<String> = hits.iter().map(|(_, p)| p.clone()).collect();
+        let pane_dir = app(|a| a.s.paths[i].clone());
+        app(|a| remember_sel(&mut a.sel_prev, &pane_dir, now, &paths));
+        // the first one clears the rest (SVSI_DESELECTOTHERS); no SVSI_FOCUSED: the focused item stays
+        let marked = bulk_select(&fv, |k| {
+            let flags = if k == first {
+                SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0
+            } else if hits.binary_search_by_key(&k, |h| h.0).is_ok() {
+                SVSI_SELECT.0
+            } else {
+                return false;
+            };
+            fv.SelectItem(k, flags as u32).is_ok()
+        });
+        return marked.is_some_and(|c| c > 0);
+    }
+    false
+}
+
 // Insert, as in Total Commander: (the focused item's flags, the next item's). The focused item flips and keeps
 // the focus (so the last item stays focused); the next one takes the focus without losing its own selection,
 // since SelectItem without SVSI_SELECT deselects (SVSI_DESELECT is 0).
