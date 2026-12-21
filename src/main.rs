@@ -645,6 +645,7 @@ fn main() -> Result<()> {
         }
         repair_default_open(); // folders set to open in Grids, and Grids moved: they follow this exe
         repair_assoc(); // the same for .grids session files
+        repair_wine(); // and for Win+E
         // no taskbar yet at sign-in: s.tray stays on, a few timed retries and TaskbarCreated try again
         tray_init(main);
         if app(|a| a.s.tray) {
@@ -4394,7 +4395,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_TOUR, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC];
+        let quiet = [ID_GATHER, ID_TOUR, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -4963,7 +4964,7 @@ mod tests {
         }
     }
 
-    // The "Removing Grids" sections name, as the code has them, the five view menu items that leave something
+    // The "Removing Grids" sections name, as the code has them, the six view menu items that leave something
     // outside the folder, every key and value those write (whole paths in backticks, so one that is the start of
     // another can't pass on the other's account), the Start menu shortcut and every file Grids leaves beside the
     // exe or in %TEMP%.
@@ -4984,6 +4985,7 @@ mod tests {
         both.extend([format!("`{}`", shellx::CTX_MARK), format!("`{}`", shellx::DEF_PREV)]);
         both.extend([classes(shellx::ASSOC_PROGID), classes(shellx::ASSOC_EXT), classes(&format!("{}\\OpenWithProgids", shellx::ASSOC_EXT))]);
         both.push(format!("`{}`", shellx::ASSOC_PROGID));
+        both.push(classes(shellx::WINE_KEY));
         both.extend(update::OLD_EXES.iter().chain(&[update::NEW_EXE]).map(|n| format!("`{n}`")));
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
         both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR)]);
@@ -4994,7 +4996,7 @@ mod tests {
         both.extend([format!("`{}`", autostart::APP_MARK), format!("`{}`", autostart::LNK_MARK)]);
         // all in the Windows integration submenu
         let item = |id: usize| VIEW_WIN.iter().find(|v| v.0 == id).copied().unwrap_or_else(|| panic!("view item {id} not found"));
-        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC, ID_STARTMENU].map(item);
+        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_STARTMENU].map(item);
         let (view_en, view_ko) = (format!("View > {} > ", menu_shown(VIEW_WIN_ITEM.0)), format!("보기 > {} > ", menu_shown(VIEW_WIN_ITEM.1)));
         let mut missing = Vec::new();
         for (file, sec, view, ko_side) in [("README.md", &en, &view_en, false), ("README.ko.md", &ko, &view_ko, true)] {

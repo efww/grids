@@ -1614,6 +1614,116 @@ pub(crate) unsafe fn toggle_default_open(owner: HWND) {
     update_status();
 }
 
+// ---------- Win+E opens Grids ----------
+// (Directory Opus', XYplorer's, Total Commander's "Win+E opens …", Files' "set as default file explorer")
+// Win+E and the taskbar's / Start's File Explorer run this shell object's opennewwindow verb. A per-user command of
+// Grids' own (no arguments: the running Grids just comes forward), with an empty DelegateExecute so HKLM's, which
+// opens Explorer, is not used. The key carries CTX_MARK; one without it is another program's and is left alone.
+
+pub(crate) const WINE_KEY: &str = r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow";
+
+// on = the mark is there: the same test off uses, so a ticked item can always be turned off
+unsafe fn wine_on_at(base: &str) -> bool {
+    reg_text(&format!(r"{base}\{WINE_KEY}"), Some(CTX_MARK)).is_some()
+}
+
+unsafe fn wine_write(base: &str, exe: &str) -> bool {
+    let (key, cmd) = (format!(r"{base}\{WINE_KEY}"), format!(r"{base}\{WINE_KEY}\command"));
+    // the mark first, so a half-written key is still Grids' to clean up
+    reg_put(&key, Some(CTX_MARK), "1") && reg_put(&cmd, None, &format!(r#""{exe}""#)) && reg_put(&cmd, Some("DelegateExecute"), "")
+}
+
+// On: another program's key there: nothing touched; a half write is removed again. Off: only Grids' marked key.
+// True = done as asked.
+unsafe fn set_wine_at(base: &str, exe: &str, on: bool) -> bool {
+    let key = format!(r"{base}\{WINE_KEY}");
+    let remove = || !wine_on_at(base) || RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key.as_str())).is_ok();
+    if !on {
+        return remove();
+    }
+    if !ctx_free(&key) {
+        return false;
+    }
+    if wine_write(base, exe) {
+        return true;
+    }
+    remove();
+    false
+}
+
+// None: nothing to fix. Some(true): the command runs this exe now. Some(false): could not, so the key went and
+// Win+E opens Explorer again rather than a program that is gone.
+unsafe fn repair_wine_at(base: &str, exe: &str, exists: impl Fn(&str) -> bool) -> Option<bool> {
+    let cmd = reg_text(&format!(r"{base}\{WINE_KEY}\command"), None);
+    if !wine_on_at(base) || cmd.as_deref().and_then(command_exe).is_some_and(exists) {
+        return None;
+    }
+    if wine_write(base, exe) {
+        return Some(true);
+    }
+    set_wine_at(base, exe, false);
+    Some(false)
+}
+
+/// Checked in the View menu: read from the registry, not a setting.
+pub(crate) unsafe fn wine_on() -> bool {
+    wine_on_at(CTX_BASE)
+}
+
+/// Once at start: Win+E set to open a grids.exe that was moved or deleted gets this exe; failing that, Explorer again.
+pub(crate) unsafe fn repair_wine() {
+    let Some(exe) = this_exe() else { return };
+    let Some(ok) = repair_wine_at(CTX_BASE, &exe, |p| Path::new(p).is_file()) else { return };
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    if !ok {
+        _ = MessageBeep(MB_ICONWARNING);
+        let text = tr("Grids was moved and could not take Win+E over again: Win+E opens Explorer now", "Grids 위치가 바뀌어 Win+E를 다시 맡지 못함: 지금은 Win+E가 탐색기를 엶");
+        app(|a| put_warn(a, text.into(), 5));
+    }
+}
+
+// View menu click: on asks first (what else changes, how to get Explorer, what to delete if grids.exe goes first).
+pub(crate) unsafe fn toggle_wine(owner: HWND) {
+    let on = !wine_on();
+    if on {
+        let exe = this_exe().unwrap_or_default();
+        let key = format!(r"HKEY_CURRENT_USER\{CTX_BASE}\{WINE_KEY}");
+        let title = HSTRING::from(tr("Make Win+E open Grids instead of Explorer?", "Win+E로 탐색기 대신 Grids를 열까요?"));
+        let body = HSTRING::from(
+            [
+                tr(
+                    "Win+E and the File Explorer icon on the taskbar and in Start open Grids (or bring it to the front), as do apps that start Explorer without a folder. For an Explorer window: right-click any folder > Open in new window. On some Windows builds this has no effect: then turn it off again.",
+                    "Win+E와 작업 표시줄·시작 메뉴의 파일 탐색기 아이콘, 폴더 없이 탐색기를 실행하는 앱도 Grids를 켜거나 앞으로 부릅니다. 탐색기 창이 필요하면 아무 폴더에서 오른쪽 클릭 > 새 창에서 열기. Windows 빌드에 따라 듣지 않을 수 있고, 그때는 다시 끄면 원래대로입니다.",
+                ),
+                tr("It runs:", "실행할 파일:"),
+                &exe,
+                tr(
+                    "Turn this off before you delete or move grids.exe: otherwise Win+E and the taskbar icon show an error (with \"Open folders in Grids\" on, double-clicking a folder too) until Grids runs again from anywhere, or until you delete this key in Registry Editor:",
+                    "grids.exe를 지우거나 옮기기 전에 이 항목을 끄세요. 끄지 않으면 Grids를 아무 위치에서나 다시 실행하거나 레지스트리 편집기에서 아래 키를 지울 때까지 Win+E와 작업 표시줄 아이콘이 오류를 냅니다('폴더를 탐색기 대신 Grids로 열기'도 켜져 있으면 폴더 더블클릭도):",
+                ),
+                &key,
+            ]
+            .join("\n\n"),
+        );
+        if !ask(owner, &title, &body, tr("Turn on", "켜기"), tr("Cancel", "취소")) {
+            return;
+        }
+    }
+    let ok = this_exe().is_some_and(|exe| set_wine_at(CTX_BASE, &exe, on));
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    if !ok {
+        _ = MessageBeep(MB_ICONWARNING);
+    }
+    let text = match (ok, on) {
+        (true, true) => tr("Win+E now opens Grids · for an Explorer window: right-click a folder > Open in new window", "이제 Win+E로 Grids가 열립니다 · 탐색기 창은 폴더 오른쪽 클릭 > 새 창에서 열기"),
+        (true, false) => tr("Win+E opens Explorer again", "Win+E가 다시 탐색기를 엽니다"),
+        (false, true) => tr("Could not make Win+E open Grids (another file manager may have it already)", "Win+E를 Grids로 바꾸지 못함 (다른 파일 관리자가 이미 맡고 있을 수 있음)"),
+        (false, false) => tr("Could not give Win+E back to Explorer", "Win+E를 탐색기로 되돌리지 못함"),
+    };
+    app(|a| a.note = Some((text.into(), Instant::now() + Duration::from_secs(5))));
+    update_status();
+}
+
 // ---------- .grids session files open with Grids ----------
 // (VS Code's .code-workspace, Directory Opus' layout files) Per user, like "Open in Grids": a ProgID of Grids' own
 // carrying CTX_MARK, and .grids pointed at it only where no other program has it (else just listed in OpenWithProgids).
@@ -2529,6 +2639,43 @@ mod tests {
             assert!(set_default_at(base, moved, "x", false));
             assert_eq!(repair_default_at(base, exe, "Open in Grids", |_| false), None);
             assert!(ctx_on_at(base, moved));
+            fresh();
+        }
+    }
+
+    #[test]
+    fn win_e_round_trip() {
+        // a scratch branch of HKCU, never the real Software\Classes
+        let (root, base) = (r"Software\GridsTestWinE", r"Software\GridsTestWinE\Classes");
+        let (exe, moved) = (r"C:\Tools Dir\grids.exe", r"D:\new\grids.exe");
+        let (key, cmd) = (format!(r"{base}\{WINE_KEY}"), format!(r"{base}\{WINE_KEY}\command"));
+        unsafe {
+            let fresh = || _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(root));
+            fresh();
+            assert!(!wine_on_at(base));
+            assert!(set_wine_at(base, exe, true));
+            assert!(wine_on_at(base));
+            assert_eq!(reg_text(&cmd, None).as_deref(), Some(r#""C:\Tools Dir\grids.exe""#)); // no %1: Grids just comes forward
+            assert_eq!(reg_text(&cmd, Some("DelegateExecute")).as_deref(), Some("")); // HKLM's (Explorer) not used
+            assert!(set_wine_at(base, exe, false));
+            assert!(!wine_on_at(base) && !reg_has(&key));
+            assert!(set_wine_at(base, exe, false)); // off twice: nothing of Grids' left, fine
+            // Grids moved: the start points it at the new exe; a copy that still works is left alone; not on: nothing
+            assert!(set_wine_at(base, exe, true));
+            assert_eq!(repair_wine_at(base, moved, |p| p == exe), None);
+            assert_eq!(repair_wine_at(base, moved, |p| p == moved), Some(true));
+            assert_eq!(command_exe(&reg_text(&cmd, None).unwrap()), Some(moved));
+            // ticked after the move while the old exe is still there: still turned off (the mark decides)
+            assert!(set_wine_at(base, exe, false) && !reg_has(&key));
+            assert_eq!(repair_wine_at(base, moved, |_| false), None);
+            // another file manager's command: on refuses, off keeps it, repair leaves it
+            fresh();
+            assert!(reg_put(&cmd, None, r#""C:\Opus\dopus.exe""#));
+            assert!(!set_wine_at(base, exe, true));
+            assert!(set_wine_at(base, exe, false));
+            assert_eq!(repair_wine_at(base, exe, |_| false), None);
+            assert_eq!(reg_text(&cmd, None).as_deref(), Some(r#""C:\Opus\dopus.exe""#));
+            assert!(!wine_on_at(base));
             fresh();
         }
     }
