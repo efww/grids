@@ -787,7 +787,7 @@ mod tests {
         main.extend((0..MAX_DEVICE).map(|k| ID_DEVICE as usize + k));
         main.extend((0..MAX_WSL).map(|k| ID_WSL as usize + k));
         main.extend((0..MAX_NET).map(|k| ID_NET as usize + k));
-        main.extend(VIEW_TOP.iter().chain(&VIEW_END).map(|v| v.0));
+        main.extend(VIEW_TOP.iter().chain(&VIEW_WIN).chain(&VIEW_END).map(|v| v.0));
         main.push(ID_LANG);
         main.extend((0..LIGHT.accents.len()).map(|k| ID_ACCENT + k));
         main.extend([ID_ACCENT_PICK, ID_ACCENT_SYS]);
@@ -4216,11 +4216,13 @@ mod tests {
         let skip = [ID_HELP, ID_ABOUT];
         let mut names: Vec<(&str, &str)> = VIEW_TOP.iter().chain(&VIEW_END).chain(&VIEW_BUTTONS).filter(|v| !skip.contains(&v.0)).map(|v| (v.1, v.2)).collect();
         names.push(VIEW_COLOUR);
+        // the Windows integration submenu's items by their path: "View > Windows integration > <name>"
+        let names = names.into_iter().map(|n| ("", n)).chain(VIEW_WIN.iter().map(|v| (" > ", (v.1, v.2))));
         let missing: Vec<String> = names
-            .iter()
-            .flat_map(|&(en, ko)| {
-                let en = format!("View > {}", menu_shown(en));
-                let ko = format!("보기 > {}", menu_shown(ko));
+            .flat_map(|(sub, (en, ko))| {
+                let (sub_en, sub_ko) = if sub.is_empty() { (String::new(), String::new()) } else { (menu_shown(VIEW_WIN_ITEM.0) + sub, menu_shown(VIEW_WIN_ITEM.1) + sub) };
+                let en = format!("View > {sub_en}{}", menu_shown(en));
+                let ko = format!("보기 > {sub_ko}{}", menu_shown(ko));
                 [(md, en, "README.md"), (md_ko, ko, "README.ko.md")]
             })
             .filter(|(doc, want, _)| !doc.contains(want.as_str()))
@@ -4244,11 +4246,11 @@ mod tests {
             assert!(ko == en || ko.split('\t').next().unwrap().contains(&format!("(&{c})")), "{ko}");
             c
         };
-        // the top level as make_menus puts it up (Selection colour's heading as 0)
+        // the top level as make_menus puts it up (Selection colour's heading as 0, Windows integration's as 1)
         let mut top = vec![VIEW_BUTTONS[0]];
         for v in VIEW_TOP {
             if v.0 == ID_FOLLOW {
-                top.push(VIEW_BUTTONS[1]);
+                top.extend([(1, VIEW_WIN_ITEM.0, VIEW_WIN_ITEM.1), VIEW_BUTTONS[1]]);
             }
             top.push(v);
         }
@@ -4260,9 +4262,15 @@ mod tests {
         for (id, en, _) in &top {
             assert!(users(of[id]) <= 2, "{} is shared by three or more ({en})", of[id]);
         }
-        for id in [ID_TB_LAYOUT as usize, ID_HIDDEN, ID_EXT, ID_TB_THEME as usize, ID_LANG, ID_TOUR, ID_KEYS, ID_TABS, ID_TRAY, ID_AUTOSTART] {
+        for id in [ID_TB_LAYOUT as usize, ID_HIDDEN, ID_EXT, ID_TB_THEME as usize, ID_LANG, ID_TOUR, ID_KEYS, ID_TABS, 1] {
             assert_eq!(users(of[&id]), 1, "{id}: its letter {} is shared", of[&id]);
         }
+        // the Windows integration submenu: its own letters (Alt, N, then S starts with Windows, N the notification area)
+        let mut win: Vec<char> = VIEW_WIN.iter().map(|&(_, en, ko)| letter(en, ko)).collect();
+        let n = win.len();
+        win.sort();
+        win.dedup();
+        assert_eq!(win.len(), n, "a Windows integration letter is used twice");
         // the letters the READMEs name (X, K, L) and H
         assert_eq!((of[&ID_EXT], of[&ID_HIDDEN], of[&ID_LANG], of[&(ID_TB_LAYOUT as usize)]), ('X', 'H', 'K', 'L'));
         assert_eq!(menu_shown(VIEW_LANG), "한국어 (Korean)");
@@ -4311,7 +4319,7 @@ mod tests {
             }
         };
         // the view menu, as make_menus puts it up, and the Selection colour heading (its first item)
-        let mut view: Vec<(usize, &str, &str)> = VIEW_TOP.iter().chain(&VIEW_END).chain(&VIEW_BUTTONS).copied().collect();
+        let mut view: Vec<(usize, &str, &str)> = VIEW_TOP.iter().chain(&VIEW_WIN).chain(&VIEW_END).chain(&VIEW_BUTTONS).copied().collect();
         view.push((ID_LANG, "", ""));
         view.extend([(ID_ACCENT_SYS, "", ""), (ID_ACCENT_PICK, "", "")]);
         view.extend((0..LIGHT.accents.len()).map(|k| (ID_ACCENT + k, "", "")));
@@ -4319,6 +4327,7 @@ mod tests {
             check(format!("view {id}"), (en, ko), &|ko| view_help(id, false, ko));
         }
         check("view: Selection colour".into(), ("", ""), &|ko| view_help(ID_ACCENT_SYS, true, ko));
+        check("view: Windows integration".into(), ("", ""), &|ko| view_help(VIEW_WIN[0].0, true, ko));
         assert_eq!(view_help(0, false, false), None);
         // the ⇄ menu: pane rows, other folders, the shell helpers; (number, label, also a submenu's first item)
         let mut open: Vec<(usize, (&str, &str), bool)> = vec![];
@@ -4387,7 +4396,7 @@ mod tests {
         };
         let (listed_en, listed_ko) = (listed(KEYS_EN), listed(KEYS_KO));
         let mut said = 0;
-        for &(id, en_label, ko_label) in VIEW_TOP.iter().chain(&VIEW_END) {
+        for &(id, en_label, ko_label) in VIEW_TOP.iter().chain(&VIEW_WIN).chain(&VIEW_END) {
             if quiet.contains(&id) {
                 for (on, ko) in [(true, false), (true, true), (false, false), (false, true)] {
                     assert_eq!(toggle_note(id, on, ko), None, "{en_label}: on the quiet list but has a note");
@@ -4424,7 +4433,7 @@ mod tests {
             assert!(lines[0] != lines[2] && lines[1] != lines[3], "{en_label}: on and off say the same");
             said += 1;
         }
-        assert_eq!(said + quiet.len(), VIEW_TOP.len() + VIEW_END.len());
+        assert_eq!(said + quiet.len(), VIEW_TOP.len() + VIEW_WIN.len() + VIEW_END.len());
         // the examples the READMEs give, word for word
         assert_eq!(toggle_note(ID_TREE, false, true), Some("폴더 트리 숨김 · Ctrl+Shift+E로 다시 보이기"));
         assert_eq!(toggle_note(ID_TREE, false, false), Some("Folder tree hidden · Ctrl+Shift+E to show it again"));
@@ -4959,10 +4968,12 @@ mod tests {
         // the Programs folder comes from SHGetKnownFolderPath, so only the shortcut's name ends a backticked path
         both.extend([hkcu(&format!("{}\\{}", autostart::APP_PATHS, autostart::APP_KEY)), format!("\\{}`", autostart::LNK_NAME)]);
         both.extend([format!("`{}`", autostart::APP_MARK), format!("`{}`", autostart::LNK_MARK)]);
-        let item = |id: usize| VIEW_TOP.iter().chain(&VIEW_END).find(|v| v.0 == id).copied().unwrap_or_else(|| panic!("view item {id} not found"));
+        // all in the Windows integration submenu
+        let item = |id: usize| VIEW_WIN.iter().find(|v| v.0 == id).copied().unwrap_or_else(|| panic!("view item {id} not found"));
         let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC, ID_STARTMENU].map(item);
+        let (view_en, view_ko) = (format!("View > {} > ", menu_shown(VIEW_WIN_ITEM.0)), format!("보기 > {} > ", menu_shown(VIEW_WIN_ITEM.1)));
         let mut missing = Vec::new();
-        for (file, sec, view, ko_side) in [("README.md", &en, "View > ", false), ("README.ko.md", &ko, "보기 > ", true)] {
+        for (file, sec, view, ko_side) in [("README.md", &en, &view_en, false), ("README.ko.md", &ko, &view_ko, true)] {
             let menu = items.iter().map(|&(_, e, k)| format!("{view}{}", menu_shown(if ko_side { k } else { e })));
             for want in both.iter().cloned().chain(menu) {
                 if !sec.contains(want.as_str()) {

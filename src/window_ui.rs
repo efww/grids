@@ -3741,11 +3741,11 @@ pub(crate) unsafe fn set_language(ko: bool) {
 }
 
 // The view menu's plain items, in menu order: (command, English, Korean). VIEW_TOP comes before the
-// Selection colour submenu, VIEW_END after the language item. The README test (view_menu_names_in_readmes)
+// Selection colour submenu (with VIEW_WIN's submenu before the theme item), VIEW_END after the language item. The README test (view_menu_names_in_readmes)
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 26] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 14] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -3759,19 +3759,24 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 26] = [
     (ID_SPOT, "Re&visited folders: select the last item", "돌아온 폴더에서 마지막 항목 고르기(&V)"),
     (ID_NET_REFRESH, "Auto-&refresh network folders", "네트워크 폴더 자동 새로 고침(&R)"),
     (ID_QUEUE, "Copy and mo&ve one at a time per disk", "같은 디스크 복사·이동은 차례로(&V)"),
+    (ID_FOLLOW, "Follow &Windows light/dark", "Windows 라이트·다크 따르기(&W)"),
+];
+// Settings that work with Windows rather than in Grids (calling it up, starting, the notification area, Explorer),
+// set once and seldom touched again: the Windows integration submenu, just above the theme item. Its letters are all its own.
+pub(crate) const VIEW_WIN_ITEM: (&str, &str) = ("Wi&ndows integration", "Windows 연동(&N)");
+pub(crate) const VIEW_WIN: [(usize, &str, &str); 12] = [
     (ID_HOTKEY, "Bring Grids to &front from anywhere\tWin+Alt+E", "어디서나 Grids 불러오기(&F)\tWin+Alt+E"),
     (ID_BRING_HERE, "&Bring Grids to the desktop I'm using", "Grids를 지금 쓰는 데스크톱으로 불러오기(&B)"),
     (ID_TO_MOUSE, "Win+Alt+E brings Grids to the &monitor with the mouse", "Win+Alt+E로 부르면 마우스가 있는 모니터로(&M)"),
     (ID_AUTOSTART, "&Start with Windows (minimized)", "Windows 시작 시 실행 (최소화)(&S)"),
-    (ID_STARTMENU, "Find Grids from the Start &menu and Run box", "시작 메뉴·실행 창에서 Grids 찾기(&M)"),
+    (ID_STARTMENU, "Find Grids from the Start menu and &Run box", "시작 메뉴·실행 창에서 Grids 찾기(&R)"),
     (ID_TRAY, "Minimize to the &notification area", "최소화하면 알림 영역으로(&N)"),
     (ID_DLGJUMP, "&Jump to Grids folders from file dialogs\tCtrl+Alt+G", "파일 대화 상자에서 Grids 폴더로 이동(&J)\tCtrl+Alt+G"),
     (ID_EXPLORER_GRAB, "Move the Explorer &window in front to Grids\tCtrl+Alt+G", "앞에 있는 탐색기 창을 Grids로 옮기기(&W)\tCtrl+Alt+G"),
     (ID_CTXMENU, "&Add \"Open in Grids\" to Explorer's right-click menu", "탐색기 오른쪽 클릭 메뉴에 \"Grids에서 열기\" 추가(&A)"),
     (ID_DEFOPEN, "Open folders in Grids &instead of Explorer", "폴더를 탐색기 대신 Grids로 열기(&I)"),
-    (ID_EXT_TAB, "Open folders from other apps in a new ta&b", "다른 앱에서 연 폴더는 새 탭으로(&B)"),
-    (ID_ASSOC, "Open session &files (.grids) with Grids", "세션 파일(.grids)을 Grids로 열기(&F)"),
-    (ID_FOLLOW, "Follow &Windows light/dark", "Windows 라이트·다크 따르기(&W)"),
+    (ID_EXT_TAB, "Open folders from other a&pps in a new tab", "다른 앱에서 연 폴더는 새 탭으로(&P)"),
+    (ID_ASSOC, "&Open session files (.grids) with Grids", "세션 파일(.grids)을 Grids로 열기(&O)"),
 ];
 // Toolbar buttons also on the view menu, so the keyboard (Alt / F10) reaches them: the buttons' own commands.
 // Change layout comes first, the theme just above Follow Windows light/dark.
@@ -3829,6 +3834,11 @@ pub(crate) unsafe fn make_menus() -> Result<HMENU> {
     AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null())?;
     for (id, en, ko) in VIEW_TOP {
         if id == ID_FOLLOW {
+            let win = CreatePopupMenu()?;
+            for (id, en, ko) in VIEW_WIN {
+                item(win, MF_STRING, id, tr(en, ko))?;
+            }
+            item(view, MF_POPUP, win.0 as usize, tr(VIEW_WIN_ITEM.0, VIEW_WIN_ITEM.1))?;
             item(view, MF_STRING, theme.0, tr(theme.1, theme.2))?;
         }
         item(view, MF_STRING, id, tr(en, ko))?;

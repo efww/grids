@@ -1671,6 +1671,10 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         _ if head && (id == ID_ACCENT_SYS || (ID_ACCENT..ID_ACCENT + LIGHT.accents.len()).contains(&id) || id == ID_ACCENT_PICK) => {
             ("The colour of selected items and the active pane's outline", "선택한 항목과 지금 패널 테두리의 색")
         }
+        _ if head && VIEW_WIN.iter().any(|v| v.0 == id) => (
+            "Working with Windows: calling Grids up, starting, notification area, Explorer",
+            "Windows와 함께 쓰는 설정: 불러오기·시작 시 실행·알림 영역·탐색기 연결",
+        ),
         id if id == ID_TB_LAYOUT as usize => ("Pick how many panes there are and how they're laid out", "패널 개수와 배치를 고릅니다"),
         id if id == ID_TB_THEME as usize => ("Switches between light and dark colours", "밝은 색과 어두운 색을 오갑니다"),
         ID_TREE => ("The folder tree on the left; pick again to hide it", "왼쪽 폴더 트리를 켜고 끕니다"),
