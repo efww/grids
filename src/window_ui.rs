@@ -431,6 +431,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     _ = PostMessageW(Some(h), WM_DRIVES, WPARAM(0), LPARAM(0));
                     ask_space(true); // the drive bars: space freed or filled from another app (WM_DRIVES asks only on a change)
                     update_nudge(); // and a release check an hour or more old is due again
+                    user_keys_load(true); // grids-keys.txt saved in its editor meanwhile (only when in use)
                     if !IsIconic(h).as_bool() {
                         tick_wake(h); // a taskbar restore comes here still minimized: WM_SIZE wakes it then
                     }

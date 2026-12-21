@@ -145,11 +145,15 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         let main = app(|x| x.main);
         m.hwnd == main || IsChild(main, m.hwnd).as_bool()
     };
-    // the name box of an item being renamed in the active pane's list (an Edit inside its shell view)
-    let renaming = || {
+    // the key is typed into an Edit box (a rename box in the list or the tree, …)
+    let in_edit = || {
         let mut c = [0u16; 16];
         let n = GetClassNameW(m.hwnd, &mut c) as usize;
         String::from_utf16_lossy(&c[..n]).eq_ignore_ascii_case("Edit")
+    };
+    // the name box of an item being renamed in the active pane's list (an Edit inside its shell view)
+    let renaming = || {
+        in_edit()
             && view_of::<IShellView>(a).and_then(|v| v.GetWindow().ok()).is_some_and(|v| !v.0.is_null() && IsChild(v, m.hwnd).as_bool())
     };
     // the key Windows calls VK_OEM_2 types '/' on this layout (a German one's is '#': typing, as before)
@@ -539,9 +543,226 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 link_target(a);
             }
         }
-        KeyRoute::Shell => return shell(),
+        // a key of the user's own (grids-keys.txt): in the list or the tree only, never an Edit box (renaming in
+        // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once
+        KeyRoute::Shell => match user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()) {
+            Some(u) if !repeat => go_text(a, &u.what, false, &u.cap),
+            Some(_) => {}
+            None => return shell(),
+        },
     }
     true
+}
+
+// ---------- the user's own shortcuts: grids-keys.txt next to grids.exe, "key = what to do" a line ----------
+
+pub(crate) const USER_KEYS_FILE: &str = "grids-keys.txt";
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UserKey {
+    pub(crate) vk: u16,
+    pub(crate) ctrl: bool,
+    pub(crate) shift: bool,
+    pub(crate) alt: bool,
+    pub(crate) cap: String,  // as the shortcut list writes it: "Ctrl+Shift+F12"
+    pub(crate) what: String, // as typed in the address bar: a folder, `..`, a file, a command
+}
+
+// Why a line of grids-keys.txt is left out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum KeySkip {
+    Bad,   // not "key = what", or no such key name
+    Plain, // no Ctrl or Alt, and not an F key: typing in the list
+    AltGr, // Ctrl+Alt with a letter or digit: a character on many layouts (key_route's Typing)
+    Taken, // one of Grids' own keys
+    Twice, // the same key on a line above
+}
+
+// Ctrl / Shift / Alt (any order and case) + a letter, a digit or F1–F24, as (vk, ctrl, shift, alt).
+pub(crate) fn user_key_cap(s: &str) -> Option<(u16, bool, bool, bool)> {
+    let parts: Vec<String> = s.split('+').map(|p| p.trim().to_ascii_uppercase()).collect();
+    let (key, mods) = parts.split_last()?;
+    let (mut ctrl, mut shift, mut alt) = (false, false, false);
+    for m in mods {
+        match m.as_str() {
+            "CTRL" => ctrl = true,
+            "SHIFT" => shift = true,
+            "ALT" => alt = true,
+            _ => return None,
+        }
+    }
+    let vk = match key.as_bytes() {
+        [b] if b.is_ascii_alphanumeric() => *b as u16,
+        [b'F', n @ ..] => match std::str::from_utf8(n).ok()?.parse::<u16>().ok()? {
+            n @ 1..=24 => VK_F1.0 + n - 1,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((vk, ctrl, shift, alt))
+}
+
+// Why a key can't be a user's (None: it can): asked with the context where the most keys are Grids' own (the list,
+// tabs on, 16 panes), so Ctrl+5, Alt+3 or Ctrl+E are never taken over in some other one.
+pub(crate) fn user_key_skip(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<KeySkip> {
+    let k = VIRTUAL_KEY(vk);
+    if !ctrl && !alt && !(VK_F1.0..=VK_F24.0).contains(&vk) {
+        return Some(KeySkip::Plain);
+    }
+    if ctrl && alt && types_char(k) {
+        return Some(KeySkip::AltGr);
+    }
+    // never key()'s to route: F10 / Shift+F10 (the view menu, the context menu) and Alt+F4 (close)
+    if (k == VK_F10 && !ctrl && !alt) || (k == VK_F4 && alt) {
+        return Some(KeySkip::Taken);
+    }
+    let (yes, no) = (|| true, || false);
+    let c = KeyCtx { addr: false, filt: false, tabs: true, panes: 16, typed_ago: None, slash: true, list: &yes, in_main: &yes, renaming: &no };
+    (key_route(k, ctrl, shift, alt, &c) != KeyRoute::Shell).then_some(KeySkip::Taken)
+}
+
+// The file's keys, and the lines left out as (line number, the key or line, why). A UTF-8 BOM, blank lines and
+// '#' lines are passed over; of a key given twice the first line counts.
+pub(crate) fn parse_user_keys(text: &str) -> (Vec<UserKey>, Vec<(usize, String, KeySkip)>) {
+    let (mut keys, mut skipped): (Vec<UserKey>, Vec<_>) = (Vec::new(), Vec::new());
+    for (n, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, what) = line.split_once('=').map_or((line, ""), |(k, w)| (k.trim(), w.trim()));
+        let Some((vk, ctrl, shift, alt)) = user_key_cap(k).filter(|_| !what.is_empty()) else {
+            skipped.push((n + 1, k.chars().take(30).collect(), KeySkip::Bad));
+            continue;
+        };
+        let name = if (VK_F1.0..=VK_F24.0).contains(&vk) { format!("F{}", vk - VK_F1.0 + 1) } else { (vk as u8 as char).to_string() };
+        let cap = [(ctrl, "Ctrl+"), (alt, "Alt+"), (shift, "Shift+")].iter().filter(|m| m.0).map(|m| m.1).collect::<String>() + &name;
+        let twice = keys.iter().any(|u| (u.vk, u.ctrl, u.shift, u.alt) == (vk, ctrl, shift, alt));
+        match user_key_skip(vk, ctrl, shift, alt).or(twice.then_some(KeySkip::Twice)) {
+            Some(why) => skipped.push((n + 1, cap, why)),
+            None => keys.push(UserKey { vk, ctrl, shift, alt, cap, what: what.to_string() }),
+        }
+    }
+    (keys, skipped)
+}
+
+// The status line once the file is read: how many keys apply, and the first line left out with why.
+pub(crate) fn user_keys_note(n: usize, skipped: &[(usize, String, KeySkip)], ko: bool) -> String {
+    let mut t = if ko { format!("사용자 단축키 {n}개 적용") } else { format!("{n} user shortcut{} applied", if n == 1 { "" } else { "s" }) };
+    if let Some((line, key, why)) = skipped.first() {
+        let why = match (why, ko) {
+            (KeySkip::Bad, false) => "not a 'key = action' line, skipped",
+            (KeySkip::Plain, false) => "needs Ctrl or Alt (or an F key), skipped",
+            (KeySkip::AltGr, false) => "Ctrl+Alt with a letter or digit types a character (AltGr), so it can't be used",
+            (KeySkip::Taken, false) => "a key Grids already uses, skipped",
+            (KeySkip::Twice, false) => "already on a line above, skipped",
+            (KeySkip::Bad, true) => "'키 = 할 일' 줄이 아니라 건너뜀",
+            (KeySkip::Plain, true) => "Ctrl·Alt가 없고 F 키도 아니라 건너뜀",
+            (KeySkip::AltGr, true) => "Ctrl+Alt+글자·숫자는 AltGr 글자 입력이라 쓸 수 없음",
+            (KeySkip::Taken, true) => "Grids가 이미 쓰는 키라 건너뜀",
+            (KeySkip::Twice, true) => "위 줄에 이미 있는 키라 건너뜀",
+        };
+        t += &if ko { format!(" · {key}: {why}({line}번째 줄)") } else { format!(" · {key}: {why} (line {line})") };
+        if skipped.len() > 1 {
+            let m = skipped.len() - 1;
+            t += &if ko { format!(" · 그 밖에 {m}줄 건너뜀") } else { format!(" · {m} more line{} skipped", if m == 1 { "" } else { "s" }) };
+        }
+    }
+    t
+}
+
+// What a new grids-keys.txt says (made by Ctrl+E in the shortcut list, never over a file that is there).
+const USER_KEYS_TEMPLATE: &str = "\u{feff}# Grids: your own shortcuts / 내 단축키\r\n\
+# One per line: key = what to do, as you would type it in the address bar (Ctrl+L).\r\n\
+# 한 줄에 하나씩: 키 = 할 일. 할 일은 주소창(Ctrl+L)에 치는 그대로 씁니다.\r\n\
+#   a folder / 폴더: D:\\Projects   a relative one / 상대 경로: ..\\..\r\n\
+#   a file to open / 열 파일: D:\\Notes\\todo.txt   a command run in the pane's folder / 패널 폴더에서 실행할 명령: wt, cmd, code .\r\n\
+#   a word without \\ or : goes to the recent or favourite folder with it in its name / \\나 : 없는 낱말은 그 이름이 든 최근·즐겨찾기 폴더로 갑니다\r\n\
+# Keys: Ctrl / Alt / Shift + a letter, a digit or F1-F24, with Ctrl or Alt (an F key alone too).\r\n\
+# 키: Ctrl / Alt / Shift + 글자, 숫자, F1~F24. Ctrl이나 Alt가 있어야 합니다(F 키는 혼자도 됨).\r\n\
+# Grids' own keys are skipped and the status line says why; Ctrl+Alt+letter types a character (AltGr), so it can't be used.\r\n\
+# Grids가 쓰는 키는 건너뛰고 상태줄이 이유를 알립니다. Ctrl+Alt+글자는 AltGr 글자 입력이라 쓸 수 없습니다.\r\n\
+# Careful: a key Explorer's list uses (Ctrl+C, Ctrl+Z, F2 …) does this instead there.\r\n\
+# 주의: 탐색기 목록이 쓰는 키(Ctrl+C, Ctrl+Z, F2 …)를 적으면 목록에서 그 대신 이 일을 합니다.\r\n\
+# They work in the file list and the folder tree; saved, they apply when you come back to Grids.\r\n\
+# 파일 목록과 폴더 트리에서 동작하고, 저장한 뒤 Grids로 돌아오면 바로 적용됩니다.\r\n\
+#\r\n\
+# Ctrl+Shift+F12 = D:\\Projects\r\n\
+# Alt+F12 = wt\r\n\
+# Ctrl+F9 = ..\\..\r\n";
+
+thread_local! {
+    static USER_KEYS: RefCell<Vec<UserKey>> = const { RefCell::new(Vec::new()) };
+    // looked at again when Grids comes to the front: only once the file was there at start or opened from the list
+    static USER_KEYS_WATCH: Cell<bool> = const { Cell::new(false) };
+    static USER_KEYS_AT: Cell<Option<std::time::SystemTime>> = const { Cell::new(None) };
+}
+
+pub(crate) fn user_keys_path() -> PathBuf {
+    ini_path().with_file_name(USER_KEYS_FILE)
+}
+
+// The action of the user's key pressed, if it is one.
+fn user_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<UserKey> {
+    USER_KEYS.with_borrow(|v| v.iter().find(|u| (u.vk, u.ctrl, u.shift, u.alt) == (vk.0, ctrl, shift, alt)).cloned())
+}
+
+// The user's keys, for the shortcut list.
+pub(crate) fn user_keys() -> Vec<UserKey> {
+    USER_KEYS.with_borrow(|v| v.clone())
+}
+
+// At start (again false: no file, nothing more is ever looked at) and when Grids comes to the front (again true:
+// read only if it changed, then the count said). Lines left out are said with a beep either way.
+pub(crate) unsafe fn user_keys_load(again: bool) {
+    if again && !USER_KEYS_WATCH.get() {
+        return;
+    }
+    let path = user_keys_path();
+    let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if (again && at == USER_KEYS_AT.get()) || (!again && at.is_none()) {
+        return;
+    }
+    USER_KEYS_WATCH.set(true);
+    USER_KEYS_AT.set(at);
+    let text = std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let (keys, skipped) = parse_user_keys(&text);
+    let n = keys.len();
+    USER_KEYS.set(keys);
+    let note = user_keys_note(n, &skipped, KO.load(Ordering::Relaxed));
+    if !skipped.is_empty() {
+        warn(note);
+    } else if again {
+        set_note(note);
+    }
+}
+
+// Ctrl+E in the shortcut list: grids-keys.txt in its editor, made first from USER_KEYS_TEMPLATE when it isn't there.
+pub(crate) unsafe fn edit_user_keys() {
+    use std::io::Write;
+    let path = user_keys_path();
+    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+    match made {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(USER_KEYS_TEMPLATE.as_bytes()) {
+                return warn(user_keys_cant(&e.to_string()));
+            }
+            drop(f);
+            // a file deleted since it was read: its old keys go with it
+            USER_KEYS.set(Vec::new());
+            // the bare template is no change to say when Grids comes back
+            USER_KEYS_AT.set(std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        // a read-only folder (Program Files …)
+        Err(e) => return warn(user_keys_cant(&e.to_string())),
+    }
+    USER_KEYS_WATCH.set(true);
+    edit_path(path.to_string_lossy().into_owned());
+}
+
+fn user_keys_cant(why: &str) -> String {
+    if KO.load(Ordering::Relaxed) { format!("grids.exe 폴더에 {USER_KEYS_FILE}를 만들 수 없음: {why}") } else { format!("Can't make {USER_KEYS_FILE} in grids.exe's folder: {why}") }
 }
 
 // Where a key goes (Grids' own action, a box's, or the shell view's), as key() then does it. The arms' order is the
@@ -1419,4 +1640,81 @@ unsafe fn rename_cycle_key(i: usize, edit: HWND) {
     let (a, b) = rename_cycle(&name, !shows_ext().unwrap_or(false), (s as usize, e as usize));
     SendMessageW(edit, EM_SETSEL, Some(WPARAM(a)), Some(LPARAM(b as isize)));
     SendMessageW(edit, EM_SCROLLCARET, None, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // grids-keys.txt: what is read, and each line left out with its reason, in the context where most keys are Grids'.
+    #[test]
+    fn user_keys_file() {
+        let lines = [
+            "\u{feff}# mine", "", "Ctrl+Shift+F12 = D:\\Projects", " alt + f12=wt ", "Ctrl+0 = ..\\..", "Ctrl+Alt+F9 = code .", "F12 = Docs",
+            "Ctrl+F = x", "Ctrl+Alt+P = x", "Shift+A = x", "A = x", "Ctrl+5 = x", "Alt+3 = x", "Ctrl+E = x", "F10 = x", "Shift+F10 = x", "Alt+F4 = x",
+            "Alt+F12 = cmd", "nonsense", "Ctrl+F25 = x", "Ctrl+F9 =", "Win+Q = x", "Ctrl+Shift+V = x",
+        ];
+        let (keys, skipped) = parse_user_keys(&lines.join("\r\n"));
+        let got: Vec<(&str, &str)> = keys.iter().map(|u| (u.cap.as_str(), u.what.as_str())).collect();
+        assert_eq!(got, [("Ctrl+Shift+F12", "D:\\Projects"), ("Alt+F12", "wt"), ("Ctrl+0", "..\\.."), ("Ctrl+Alt+F9", "code ."), ("F12", "Docs")]);
+        assert_eq!((keys[0].vk, keys[0].ctrl, keys[0].shift, keys[0].alt), (VK_F12.0, true, true, false));
+        use KeySkip::*;
+        let why: Vec<(usize, &str, KeySkip)> = skipped.iter().map(|(n, k, w)| (*n, k.as_str(), *w)).collect();
+        assert_eq!(
+            why,
+            [
+                (8, "Ctrl+F", Taken),
+                (9, "Ctrl+Alt+P", AltGr),
+                (10, "Shift+A", Plain),
+                (11, "A", Plain),
+                (12, "Ctrl+5", Taken),
+                (13, "Alt+3", Taken),
+                (14, "Ctrl+E", Taken),
+                (15, "F10", Taken),
+                (16, "Shift+F10", Taken),
+                (17, "Alt+F4", Taken),
+                (18, "Alt+F12", Twice),
+                (19, "nonsense", Bad),
+                (20, "Ctrl+F25", Bad),
+                (21, "Ctrl+F9", Bad),
+                (22, "Win+Q", Bad),
+                (23, "Ctrl+Shift+V", Taken),
+            ]
+        );
+        // the file made for the user reads as nothing at all, its examples included
+        assert_eq!(parse_user_keys(USER_KEYS_TEMPLATE), (vec![], vec![]));
+        // and each example in it (and in the shortcut list's row) is a key that works
+        for ex in ["Ctrl+Shift+F12 = D:\\Projects", "Alt+F12 = wt", "Ctrl+F9 = ..\\.."] {
+            assert!(USER_KEYS_TEMPLATE.contains(&format!("# {ex}")), "{ex}");
+            assert_eq!(parse_user_keys(ex).0.len(), 1, "{ex}");
+        }
+        assert_eq!(parse_user_keys("").0, vec![]);
+    }
+
+    #[test]
+    fn user_keys_notes() {
+        let one = [(3, "Ctrl+F".to_string(), KeySkip::Taken)];
+        assert_eq!(user_keys_note(2, &one, true), "사용자 단축키 2개 적용 · Ctrl+F: Grids가 이미 쓰는 키라 건너뜀(3번째 줄)");
+        assert_eq!(user_keys_note(1, &one, false), "1 user shortcut applied · Ctrl+F: a key Grids already uses, skipped (line 3)");
+        let two = [(3, "Ctrl+F".to_string(), KeySkip::Taken), (5, "A".to_string(), KeySkip::Plain)];
+        assert!(user_keys_note(0, &two, false).ends_with("(line 3) · 1 more line skipped"));
+        assert!(user_keys_note(0, &two, true).ends_with("(3번째 줄) · 그 밖에 1줄 건너뜀"));
+        assert_eq!(user_keys_note(4, &[], true), "사용자 단축키 4개 적용");
+    }
+
+    // The shortcut list with the user's keys: both languages row for row, the keys and the edit row last in the
+    // keyboard section, the mouse section as it was.
+    #[test]
+    fn user_keys_in_list() {
+        let (users, _) = parse_user_keys("Alt+F12 = wt\nCtrl+Shift+F12 = D:\\Projects");
+        let (en, ko) = (key_rows(&keys_text(KEYS_EN, &users, false)), key_rows(&keys_text(KEYS_KO, &users, true)));
+        let (base_en, base_ko) = (key_rows(KEYS_EN), key_rows(KEYS_KO));
+        assert_eq!((en[0].len(), ko[0].len()), (base_en[0].len() + 3, base_ko[0].len() + 3));
+        assert_eq!((en[1].len(), ko[1].len()), (base_en[1].len(), base_ko[1].len()));
+        let tail: Vec<(&str, &str)> = en[0][base_en[0].len()..].iter().map(|r| (r.keys[0].as_str(), r.group.as_str())).collect();
+        assert_eq!(tail, [("Alt+F12", "Your shortcuts"), ("Ctrl+Shift+F12", "Your shortcuts"), ("Ctrl+E", "Your shortcuts")]);
+        assert_eq!((ko[0][base_ko[0].len()].desc.as_str(), ko[0].last().unwrap().group.as_str()), ("wt", "내 단축키"));
+        // no file: the edit row alone
+        assert_eq!(key_rows(&keys_text(KEYS_EN, &[], false))[0].len(), base_en[0].len() + 1);
+    }
 }

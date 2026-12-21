@@ -904,6 +904,23 @@ pub(crate) unsafe fn edit_files(i: usize) {
     }
 }
 
+// One file by its path (grids-keys.txt) in its editor, as Ctrl+E opens one; a beep when no editor took it.
+pub(crate) unsafe fn edit_path(path: String) {
+    let job = std::thread::Builder::new().spawn(move || {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        if edit_one(&path).is_none() {
+            _ = MessageBeep(MB_ICONWARNING);
+        }
+        if com {
+            CoUninitialize();
+        }
+    });
+    match job {
+        Ok(job) => keep_job(job),
+        Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
 // Worker thread: one file in its editor. Some(how it went: Verb / Text opened, Binary / Online left alone),
 // None when no editor took it. Order: its "edit" verb, then as a .txt, then Notepad; each step only after the
 // one before failed, and never the file's own "open".

@@ -622,6 +622,7 @@ fn main() -> Result<()> {
                 _ = PostMessageW(Some(main), WM_TOUR, WPARAM(0), LPARAM(0)); // after the first paint
             }
         }
+        user_keys_load(false); // grids-keys.txt, if there: its lines left out said (the notes below come over it)
         let file = app(|a| a.s.file.clone());
         let saved = std::fs::read_to_string(&file).ok();
         app(|a| a.base = Some(startup_base(&a.s, saved.as_deref())));
@@ -4951,6 +4952,7 @@ mod tests {
             ("run_sel_note", addr, "Handed 3 items to code", nav::run_sel_note("code", 3, 0, false), addr, "code에 3개 넘김", nav::run_sel_note("code", 3, 0, true), START),
             ("toggle_note", "| F11 |", "Full screen · F11 to return", full(false), "| F11 |", "전체 화면 · F11로 돌아가기", full(true), START),
             ("key_tip", "Shortcut tips:", "Tip: Alt+↑ does this too", tip(false), "단축키 팁:", "팁: Alt+↑ 로도 할 수 있어요", tip(true), START),
+            ("user_keys_note", "Your own shortcuts", "2 user shortcuts applied", user_keys_note(2, &[], false), "내 단축키(", "사용자 단축키 2개 적용", user_keys_note(2, &[], true), START),
             ("start_tip_text", "Start tips:", "Tip: Alt+F7 finds text inside the files of this folder and its subfolders (all shortcuts: Ctrl+/)", start_tip_text(0, false),
                 "시작 팁:", "팁: Alt+F7 — 이 폴더와 하위 폴더의 파일 내용에서 글자 찾기 (모든 단축키: Ctrl+/)", start_tip_text(0, true), START),
             ("undel_done_text", undel_en, "Restored 3 items · report.docx…", undelete::undel_done_text(3, "report.docx", false),
@@ -5056,6 +5058,7 @@ mod tests {
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
         both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR)]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
+        both.push(format!("`{USER_KEYS_FILE}`"));
         both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));
         // the Programs folder comes from SHGetKnownFolderPath, so only the shortcut's name ends a backticked path
         both.extend([hkcu(&format!("{}\\{}", autostart::APP_PATHS, autostart::APP_KEY)), format!("\\{}`", autostart::LNK_NAME)]);

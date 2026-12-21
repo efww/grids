@@ -40,6 +40,39 @@ pub(crate) fn key_rows(text: &str) -> [Vec<KeyRow>; 2] {
     [kb, ms]
 }
 
+// KEYS_EN / KEYS_KO with "Your shortcuts" last in the keyboard section: the keys grids-keys.txt gives, then the
+// list's own Ctrl+E that edits it, always there so the file can be found from here. Both languages row for row.
+pub(crate) fn keys_text(base: &str, users: &[UserKey], ko: bool) -> String {
+    let (keys, mouse) = base.split_once("\n\n").unwrap_or((base, ""));
+    let mut t = format!("{keys}\n# {}\n", if ko { USER_KEYS_GROUP.1 } else { USER_KEYS_GROUP.0 });
+    for u in users {
+        t += &format!("{}\t{}\n", u.cap, u.what);
+    }
+    t += if ko {
+        "Ctrl+E\t이 목록에서: 내 단축키 파일(grids.exe 옆 grids-keys.txt)을 편집기로 열기. 한 줄에 하나씩 'Ctrl+Shift+F12 = D:\\Projects', 'Alt+F12 = wt'처럼 적고 저장하면 Grids로 돌아올 때 적용 (파일 목록·폴더 트리에서 동작; 더블클릭이나 Enter도)"
+    } else {
+        "Ctrl+E\tIn this list: open your own shortcuts (grids-keys.txt next to grids.exe) in an editor. Write one per line, such as 'Ctrl+Shift+F12 = D:\\Projects' or 'Alt+F12 = wt', save, and they apply when you come back to Grids (in the file list and the folder tree; double-click or Enter here too)"
+    };
+    format!("{t}\n\n{mouse}")
+}
+
+pub(crate) const USER_KEYS_GROUP: (&str, &str) = ("Your shortcuts", "내 단축키");
+
+// The list's row that edits grids-keys.txt is the chosen one.
+unsafe fn keys_on_edit(h: HWND) -> bool {
+    let cur = SendMessageW(keys_list(h), LB_GETCURSEL, None, None).0;
+    KEYS_LIST.with_borrow(|kl| {
+        let r = kl.as_ref().filter(|kl| kl.none.is_none()).and_then(|kl| kl.rows.get(usize::try_from(cur).ok()?));
+        r.is_some_and(|r| r.keys == ["Ctrl+E"] && r.group == tr(USER_KEYS_GROUP.0, USER_KEYS_GROUP.1))
+    })
+}
+
+// Ctrl+E, or Enter / a double-click on its row: the window closes and the file opens.
+unsafe fn keys_edit() {
+    close_keys();
+    edit_user_keys();
+}
+
 pub(crate) struct KeyGeoRow {
     pub(crate) sec: usize,
     pub(crate) row: RECT,
@@ -324,7 +357,9 @@ pub(crate) unsafe fn open_keys() {
     let work = mi.rcWork;
     let max_w = (work.right - work.left) * 9 / 10;
     let mut w = (760 * dpi / 96).min(max_w);
-    let all = key_rows(tr(KEYS_EN, KEYS_KO));
+    let (users, ko) = (user_keys(), KO.load(Ordering::Relaxed));
+    let (shown, other) = (keys_text(tr(KEYS_EN, KEYS_KO), &users, ko), keys_text(tr(KEYS_KO, KEYS_EN), &users, !ko));
+    let all = key_rows(&shown);
     let mut g = keys_geo(&all, &all[0], keys_list_w(w, dpi), dpi, false);
     // on a very high DPI the longest rows outgrow a list item: wider, they wrap into fewer lines
     while w < max_w && keys_tallest(&g, dpi) > KEYS_ITEM_MAX {
@@ -351,7 +386,7 @@ pub(crate) unsafe fn open_keys() {
     let title = tr("Keyboard shortcuts", "단축키");
     let (field, edit) = keys_find_rects(w, dpi, ui_text_size(title).cx, ui_text_size("Ag").cy);
     let rows: Vec<KeyRow> = all.iter().flatten().cloned().collect();
-    let (other, texts) = (key_rows(tr(KEYS_KO, KEYS_EN)), key_texts(tr(KEYS_EN, KEYS_KO)));
+    let (other, texts) = (key_rows(&other), key_texts(&shown));
     let found = rows.len();
     let width = keys_list_w(w, dpi);
     KEYS_LIST.set(Some(KeysList { g, rows, bands, all, other, texts, width, stacked, field, none: None, found }));
@@ -370,7 +405,7 @@ pub(crate) unsafe fn open_keys() {
         _ = SetWindowTheme(lb, w!("DarkMode_Explorer"), PCWSTR::null()); // dark scrollbar
     }
     a11y_name(lb, Some(tr("Shortcut list", "단축키 목록")));
-    for t in key_items(tr(KEYS_EN, KEYS_KO), [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")]) {
+    for t in key_items(&shown, [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")]) {
         let t = HSTRING::from(t);
         SendMessageW(lb, LB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
     }
@@ -551,6 +586,16 @@ pub(crate) unsafe fn keys_key(m: &MSG, keys: HWND, ctrl: bool, shift: bool, alt:
         }
         VK_ESCAPE => close_keys(),
         VK_RETURN | VK_DOWN if in_find && !ctrl && !shift && !alt => keys_to_list(keys),
+        // Ctrl+E anywhere, Enter on its row: grids-keys.txt in an editor (held, once)
+        VK_E if ctrl && !shift && !alt => {
+            if m.lParam.0 & (1 << 30) == 0 {
+                keys_edit();
+            }
+        }
+        VK_RETURN if in_list && !ctrl && !shift && !alt && keys_on_edit(keys) => {
+            app(|x| x.held = Some(VK_RETURN.0)); // held down, its repeats don't reach the list behind and open an item
+            keys_edit();
+        }
         VK_TAB if !ctrl && !alt => {
             if in_find {
                 keys_to_list(keys)
@@ -706,6 +751,7 @@ pub(crate) extern "system" fn keys_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             WM_COMMAND if (wp.0 & 0xffff) as i32 == ID_KEYS_FIND && (wp.0 >> 16) as u32 == EN_CHANGE => keys_refilter(h),
+            WM_COMMAND if (wp.0 & 0xffff) as i32 == ID_KEYS_LIST && (wp.0 >> 16) as u32 == LBN_DBLCLK && keys_on_edit(h) => keys_edit(),
             WM_CTLCOLOREDIT => return edit_colors(wp),
             // Esc, Ctrl+/, Tab, Ctrl+F ... are taken in keys_key (from key() in keyboard.rs)
             WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),

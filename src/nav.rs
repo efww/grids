@@ -1193,7 +1193,17 @@ pub(crate) unsafe fn go_edit(i: usize, elevated: bool, tab: bool) {
         go_elevated(i, e);
         return;
     }
-    let raw = text_of(e);
+    go_text(i, &text_of(e), tab, "");
+}
+
+// go_edit's Enter on `raw`: the address bar's words, or a user shortcut's action (grids-keys.txt, tab false;
+// `key` its name, put before a failure's note).
+pub(crate) unsafe fn go_text(i: usize, raw: &str, tab: bool, key: &str) {
+    let Some(e) = pane_ctl(i, ID_EDIT) else { return };
+    let fail = |kind, arg: &str| match key {
+        "" => fail(kind, arg),
+        k => warn(format!("{k}: {}", fail_text(kind, arg, KO.load(Ordering::Relaxed)))),
+    };
     let Some((path, cmd)) = addr_parts(raw.trim()) else {
         fail(Fail::AddrQuotes, "");
         return;
@@ -1259,7 +1269,7 @@ pub(crate) unsafe fn go_edit(i: usize, elevated: bool, tab: bool) {
             None => focus_view(i),
         },
         Some(false) => addr_reset(i, e),
-        None if addr_jumps(done, resolved) => match app(|a| jump_pick(&raw, &a.s.recent, &a.s.favs, &a.s.paths[i]).map(str::to_string)) {
+        None if addr_jumps(done, resolved) => match app(|a| jump_pick(raw, &a.s.recent, &a.s.favs, &a.s.paths[i]).map(str::to_string)) {
             // as the recent menu and favourites open a folder
             Some(p) => {
                 let ok = open_folder_as(i, &p, new_tab, false);
