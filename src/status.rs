@@ -1944,6 +1944,9 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_ORG_KIND => ("Moves the selected files into Pictures, Documents … folders by extension", "선택한 파일을 확장명에 따라 사진·문서 등 종류별 폴더로 옮깁니다"),
             p if is_org_pick(p) => ("Moves the selected files, not folders, into year, month, day or kind folders", "선택한 파일을 연·월·일 또는 종류별 폴더로 옮깁니다 (파일만, 폴더 제외)"),
             p if is_photo_pick(p) => ("Smaller copies of the selected photos beside them; originals stay", "선택한 사진의 작은 사본을 옆에 만듭니다 (원본은 그대로)"),
+            ID_SPLIT_STOP => ("Stops it; the pieces or file it was making are removed", "멈추고 만들던 조각·파일은 지웁니다"),
+            ID_JOIN if !head => ("Joins .001, .002 … back into one file beside them; pieces stay", "조각 .001, .002 …를 옆에 원래 파일 하나로 합칩니다 (조각은 그대로)"),
+            p if is_split_pick(p) => ("One file into .001, .002 … pieces of that size, or a .001 joined back", "파일 하나를 그 크기의 .001, .002 … 조각으로 나누거나 .001을 합칩니다"),
             p if is_touch_pick(p) => ("Date modified to the date taken or to now, or back; asks first", "수정한 날짜를 찍은 날짜나 지금으로 바꾸거나 되돌립니다 (먼저 물어봄)"),
             p if is_unpack_pick(p) && head => ("Each selected ZIP, 7z or RAR into a folder of its name; Ctrl+Z", "고른 ZIP·7z·RAR를 각각 이름이 같은 폴더에 풉니다 (Ctrl+Z로 되돌림)"),
             p if is_unpack_pick(p) => ("Unpacks the selected archives into that folder (grey: can't go there)", "고른 압축 파일을 그 폴더에 풉니다 (회색: 풀 수 없는 곳)"),
@@ -2083,7 +2086,7 @@ pub(crate) unsafe fn taskbar_button_created() {
 
 /// The status line's updates and every TIMER_STATUS tick (minimized too): the jobs' progress onto the button.
 pub(crate) unsafe fn taskbar_progress() {
-    let now = combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress()]);
+    let now = combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress()]);
     let main = app(|a| a.main);
     let (tb, try_it) = TASKBAR.with(|t| {
         let t = t.borrow();

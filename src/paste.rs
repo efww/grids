@@ -1240,7 +1240,7 @@ pub(crate) fn fat_look<'a>(srcs: &'a [String], dst: &str, root: &str) -> Vec<&'a
 
 // The volume `dst` is on, when Grids checks it: (its root, its file system name, the cap). None = not checked:
 // a share or mapped network drive, a shell place, a file system with no cap here, or Windows couldn't say.
-unsafe fn fat_volume(dst: &str) -> Option<(String, String, u64)> {
+pub(crate) unsafe fn fat_volume(dst: &str) -> Option<(String, String, u64)> {
     use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
     if dst.get(1..3) != Some(":\\") || GetDriveTypeW(&HSTRING::from(&dst[..3])) == 4 {
         return None; // DRIVE_REMOTE

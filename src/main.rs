@@ -97,6 +97,7 @@ mod unpack;
 mod pack;
 mod quickfind;
 mod undelete;
+mod split;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -148,6 +149,7 @@ use unpack::*;
 use pack::*;
 use quickfind::*;
 use undelete::*;
+use split::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -683,6 +685,7 @@ fn main() -> Result<()> {
         // moving, in case a shell extension calls back into this apartment.
         PHOTOS_STOP.store(true, Ordering::Relaxed); // smaller photo copies: the one being made is the last
         PACK_STOP.store(true, Ordering::Relaxed); // a ZIP being written: stopped and removed
+        SPLIT_STOP.store(true, Ordering::Relaxed); // a file being split or joined: stopped, its new files removed
         for job in JOBS.take() {
             if !job.is_finished() {
                 let h = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&job));
@@ -757,7 +760,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_PACK_TO + k), OpenPick::Shell);
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -4368,10 +4371,12 @@ mod tests {
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
             (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE),
+            (ID_SPLIT_STOP, M_SPLIT_STOP),
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
         open.extend((0..3).flat_map(|k| [(ID_ORG + k, M_ORG, true), (ID_PHOTO + k, M_PHOTO, true), (ID_TOUCH + k, M_TOUCH, true)]));
         open.push((ID_ORG_KIND, M_ORG, true));
+        open.extend((ID_SPLIT..=ID_JOIN).map(|id| (id, M_SPLIT, true)));
         for (id, label, sub) in open {
             check(format!("⇄ {id}"), label, &|ko| open_in_help(id, false, ko));
             if sub {
@@ -4546,7 +4551,7 @@ mod tests {
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
         let mut open_in = vec![M_CHOOSE];
         for slot in menu_slots() {
-            let plain: Vec<_> = slot.iter().filter(|t| **t != M_HASH_STOP && **t != M_DUPES_STOP && !t.0.contains("{n}")).copied().collect();
+            let plain: Vec<_> = slot.iter().filter(|t| **t != M_HASH_STOP && **t != M_DUPES_STOP && **t != M_SPLIT_STOP && !t.0.contains("{n}")).copied().collect();
             open_in.extend(if plain.is_empty() { slot.to_vec() } else { plain });
         }
         let groups = [
@@ -5028,7 +5033,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 52] = [
+    const SOURCES: [(&str, &str); 53] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5074,6 +5079,7 @@ mod tests {
         ("unpack.rs", include_str!("unpack.rs")),
         ("pack.rs", include_str!("pack.rs")),
         ("undelete.rs", include_str!("undelete.rs")),
+        ("split.rs", include_str!("split.rs")),
         ("tour.rs", include_str!("tour.rs")),
         ("tray.rs", include_str!("tray.rs")),
         ("tree.rs", include_str!("tree.rs")),
@@ -5595,8 +5601,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 32] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 33] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it

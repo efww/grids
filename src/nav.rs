@@ -1550,6 +1550,9 @@ pub(crate) const M_UNBLOCK: (&str, &str) = ("Unblock files downloaded from the i
 pub(crate) const M_UNPACK: (&str, &str) = ("Unpack the selected archives  (&;)", "선택한 압축 파일 풀기(&;)");
 // '[' in a tail: ';' and '.' are taken too, P by the pane rows ("Pane 10"). Its submenu: the pane digits, then O.
 pub(crate) const M_SKEL: (&str, &str) = ("Copy only the selected folders' structure (no files) to  (&[)", "선택한 폴더의 구조만 복사(&[) (파일 없이)");
+// ']' in a tail: every letter and '[' ';' '-' '=' ',' '+' are taken
+pub(crate) const M_SPLIT: (&str, &str) = ("Split a file into pieces, or join them back  (&])", "파일 나누기·합치기(&])");
+pub(crate) const M_SPLIT_STOP: (&str, &str) = ("Stop splitting or joining ({p}%)  (&])", "나누기·합치기 중지(&]) ({p}%)");
 pub(crate) const M_UNPACK_HERE: (&str, &str) = ("&Here, into this folder  (Alt+F9)", "여기에(&H)  (Alt+F9)");
 // The apostrophe in a tail: every letter and most signs are taken. Its submenu: H here, then the pane digits.
 pub(crate) const M_PACK: (&str, &str) = ("Pack the selected items into a ZIP  (&')", "선택한 항목을 ZIP으로 묶기(&')");
@@ -1687,6 +1690,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_org_pick(p) => MI_ORG,
             p if is_photo_pick(p) => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
+            p if is_split_pick(p) => MI_SPLIT,
             _ => MI_WINMERGE, // ID_WM_PAIR and ID_WM_PANE's rows: is_shell_pick's last
         },
         OpenPick::Open(_) | OpenPick::Nothing | OpenPick::Unknown => return None,
