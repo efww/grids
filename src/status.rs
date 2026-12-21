@@ -1718,6 +1718,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_TO_MOUSE => ("Win+Alt+E moves Grids to the monitor the mouse is on", "Win+Alt+E로 부르면 마우스가 있는 모니터로 옮깁니다"),
         ID_AUTOSTART => ("Grids starts minimized when you sign in to Windows", "Windows에 로그인하면 Grids가 최소화된 채 켜집니다"),
         ID_STARTMENU => ("Type grids in Start search or the Run box to open Grids", "시작 메뉴 검색이나 실행 창에 grids를 치면 Grids가 켜집니다"),
+        ID_SENDTO => ("Explorer's Send to menu gets Grids: copies to the active pane's folder", "파일 오른쪽 클릭 '보내기'에 Grids를 넣어 지금 패널 폴더로 복사합니다"),
         ID_TRAY => ("Minimized, Grids goes by the clock instead of the taskbar", "최소화하면 작업 표시줄 대신 시계 옆 아이콘으로 갑니다"),
         ID_DLGJUMP => ("Other apps' Open and Save dialogs jump to a folder open in Grids", "다른 앱의 열기·저장 창에서 Grids의 폴더로 바로 갑니다"),
         ID_EXPLORER_GRAB => ("An Explorer window's folder opens in the active pane, and it closes", "탐색기 창의 폴더를 지금 패널에 열고 그 창을 닫습니다"),
@@ -1789,6 +1790,8 @@ pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str>
         (ID_AUTOSTART, false) => ("Grids no longer starts with Windows · View menu (Alt) to undo", "Windows 시작 시 Grids를 켜지 않음 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_STARTMENU, true) => ("Type grids in Start or the Run box to open Grids · View menu (Alt) to undo", "시작 메뉴·실행 창에서 grids로 켬 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_STARTMENU, false) => ("Grids' own Start and Run box entries removed · View menu (Alt) to undo", "Grids가 넣은 시작 메뉴·실행 창 등록을 뺌 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_SENDTO, true) => ("Send to > Grids copies to the active pane's folder · View menu (Alt) to undo", "보내기 > Grids로 지금 패널 폴더에 복사 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_SENDTO, false) => ("Grids' own Send to shortcut removed · View menu (Alt) to undo", "Grids가 넣은 보내기 바로 가기를 뺌 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_TRAY, true) => ("Minimized, Grids goes to the notification area · View menu (Alt) to undo", "최소화하면 알림 영역으로 감 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_TRAY, false) => ("Minimized, Grids stays on the taskbar · View menu (Alt) to undo", "최소화하면 작업 표시줄에 남음 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_DLGJUMP, true) => ("Ctrl+Alt+G in file dialogs: Grids folders, on · View menu (Alt) to undo", "파일 대화 상자 Ctrl+Alt+G 켬 · 보기 메뉴(Alt)에서 되돌리기"),
@@ -1816,6 +1819,7 @@ pub(crate) unsafe fn toggle_state(id: usize) -> Option<bool> {
         ID_EXT => extensions(),
         ID_AUTOSTART => autostart_on(),
         ID_STARTMENU => startmenu_on(),
+        ID_SENDTO => sendto_on(),
         ID_TABS => TABS_ON.load(Ordering::Relaxed),
         _ => {
             return app(|a| {

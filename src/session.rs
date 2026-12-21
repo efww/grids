@@ -1020,11 +1020,12 @@ pub(crate) fn strip_ci<'a>(s: &'a str, pre: &str) -> Option<&'a str> {
 /// `/select,X` and `/select, X`, drops its `/n,` and `/e,`; a plain file path is shown selected too (a file dropped
 /// on a Grids shortcut, a launcher's "open containing folder"), except a session file (loads, alone) and a file
 /// the shell browses like a folder (OPENS_AS_FOLDER: archives, saved searches, libraries). A `/select,` path that isn't there is handed on plain: its nearest folder above opens.
-/// Files in one folder share one pane. Folder-link arguments (FOLDER_FLAG) are folders only, as before.
+/// Files in one folder share one pane. Folder-link arguments (FOLDER_FLAG) are folders only, as before; Send to's
+/// (SEND_FLAG) are only made full paths too, no `/select,` (they are copied, not shown).
 /// look(path) = (full path, Some(is folder) or None when not there).
 pub(crate) fn file_args(args: Vec<String>, look: impl Fn(&str) -> (String, Option<bool>)) -> Vec<String> {
-    if args.first().is_some_and(|a| a == FOLDER_FLAG) {
-        return args.into_iter().map(|a| if a == FOLDER_FLAG { a } else { look(&a).0 }).collect();
+    if args.first().is_some_and(|a| a == FOLDER_FLAG || a == SEND_FLAG) {
+        return args.into_iter().map(|a| if a == FOLDER_FLAG || a == SEND_FLAG { a } else { look(&a).0 }).collect();
     }
     let mut out: Vec<String> = Vec::new();
     let mut it = args.into_iter();
@@ -2280,6 +2281,10 @@ mod tests {
         assert_eq!(run(&[r"C:\d", r"C:\d\a.txt", r"C:\D\b.txt", r"C:\d e\c.txt"]), [r"C:\d", r"/select,C:\d\a.txt", r"/select,C:\d e\c.txt"]);
         // a folder link: folders only, as before
         assert_eq!(file_args(strs(&[FOLDER_FLAG, r"C:\d\a.txt"]), look), [FOLDER_FLAG, r"C:\d\a.txt"]);
+        // Send to: files and folders to copy, kept as they are (no /select,), a lone session file not loaded
+        let sent = file_args(strs(&[SEND_FLAG, r"C:\d\a.txt", r"C:\d", r"C:\d\s.grids", "b.txt"]), look);
+        assert_eq!(sent, [SEND_FLAG, r"C:\d\a.txt", r"C:\d", r"C:\d\s.grids", r"C:\w\b.txt"]);
+        assert_eq!(session_arg(&file_args(strs(&[SEND_FLAG, r"C:\d\s.grids"]), look)), None);
 
         // the window: folders to open, the first argument's file to pick
         let mut a = strs(&[r"/select,C:\d e\b c.txt", r"C:\x", r"/select,C:\a.txt"]);

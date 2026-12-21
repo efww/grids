@@ -581,7 +581,10 @@ pub(crate) unsafe fn handed_by_grids(main: HWND) -> bool {
 pub(crate) unsafe fn open_queued(posted: bool) {
     let main = app(|a| a.main);
     let mut front = app(|a| std::mem::take(&mut a.open_front));
-    let wait = tr("Opens once the dialog or menu is closed", "대화 상자나 메뉴를 닫으면 엽니다");
+    let opens = tr("Opens once the dialog or menu is closed", "대화 상자나 메뉴를 닫으면 엽니다");
+    let copies = tr("Copies once the dialog or menu is closed", "대화 상자나 메뉴를 닫으면 복사합니다");
+    let send = app(|a| a.open_queue.first().is_some_and(|(q, _)| q.first().is_some_and(|f| f == SEND_FLAG)));
+    let wait = if send { copies } else { opens };
     while app(|a| !a.open_queue.is_empty()) {
         let (enabled, menu, busy) = hold_state(main);
         if defer_args(enabled, menu, busy) {
@@ -602,7 +605,7 @@ pub(crate) unsafe fn open_queued(posted: bool) {
         }
         let Some((args, own)) = app(|a| (!a.open_queue.is_empty()).then(|| a.open_queue.remove(0))) else { break };
         app(|a| {
-            if a.note.as_ref().is_some_and(|n| n.0 == wait) {
+            if a.note.as_ref().is_some_and(|n| n.0 == opens || n.0 == copies) {
                 a.note = None;
             }
         });
@@ -610,9 +613,40 @@ pub(crate) unsafe fn open_queued(posted: bool) {
     }
 }
 
+pub(crate) const SEND_LOST: (&str, &str) = (
+    "Send to Grids: Grids wasn't running, so nothing was copied. Send it again",
+    "Grids 보내기: Grids가 꺼져 있어 복사하지 않았습니다. 다시 보내 주세요",
+);
+
+// Explorer's Send to > Grids (current folder): copies (never moves) the items into the active pane's folder, as the
+// ⇄ menu's Copy to does. Not to a shell place, a pane still on the last session's folder (paths[] is not what it
+// shows), the folder they are in (a "- Copy" beside each) or a folder among them. Panes, selection and focus stay.
+unsafe fn send_here(srcs: Vec<String>) {
+    let a = app(|x| x.s.active);
+    let dst = app(|x| x.s.paths[a].clone());
+    if !is_fs(&dst) || stale(a) {
+        return warn(tr("Not copied: the active pane shows no folder to copy into", "복사하지 않음: 지금 패널에 복사할 폴더가 열려 있지 않음").into());
+    }
+    if srcs.is_empty() {
+        return warn(tr("Not copied: nothing was sent", "복사하지 않음: 보낼 항목이 없음").into());
+    }
+    match send_check(&srcs, &src_keys(&srcs), &dst, false) {
+        Some(false) => {}
+        Some(true) => return warn(tr("Not copied: the items are already in this folder", "복사하지 않음: 이미 이 폴더에 있음").into()),
+        // mixed folders (some already here) or a folder sent into itself
+        None => return warn(tr("Not copied: some items are already in this folder, or it is inside them", "복사하지 않음: 일부가 이미 이 폴더에 있거나 이 폴더가 그 안에 있음").into()),
+    }
+    if !send_elsewhere(srcs, &dst, false) {
+        warn(tr("Could not start the copy", "복사를 시작하지 못함").into());
+    }
+}
+
 // Paths from the command line or a second instance: a session file loads, folders fill panes from the active one on
 // (from another app, with pane tabs and View > Open folders from other apps in a new tab on: ext_open).
 pub(crate) unsafe fn open_args(mut args: Vec<String>, own: bool) {
+    if args.first().is_some_and(|a| a == SEND_FLAG) {
+        return send_here(args.split_off(1));
+    }
     let folders = take_folder_flag(&mut args); // a jump-list folder link or Explorer's "Open in Grids"
     if let Some(f) = session_arg(&args).filter(|_| !folders) {
         if load_session_file(Path::new(f)) {

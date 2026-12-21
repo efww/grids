@@ -244,24 +244,31 @@ unsafe fn programs_link() -> Option<PathBuf> {
 
 // The program a shortcut starts: None = no file there, "" = a file that isn't a readable shortcut.
 unsafe fn link_target(file: &Path) -> Option<String> {
+    link_read(file).map(|(t, _)| t)
+}
+
+// A shortcut's (program, arguments): None = no file there, ("", "") = a file that isn't a readable shortcut.
+unsafe fn link_read(file: &Path) -> Option<(String, String)> {
     match std::fs::symlink_metadata(file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(String::new()),
+        Err(_) => return Some(Default::default()),
         Ok(_) => {}
     }
-    let read = || -> Result<String> {
+    let text = |buf: &[u16]| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]);
+    let read = || -> Result<(String, String)> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.cast::<IPersistFile>()?.Load(&HSTRING::from(file.as_os_str()), STGM_READ)?;
-        let mut buf = [0u16; 2048];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
-        Ok(String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]))
+        let (mut path, mut args) = ([0u16; 2048], [0u16; 2048]);
+        link.GetPath(&mut path, std::ptr::null_mut(), 0)?;
+        _ = link.GetArguments(&mut args);
+        Ok((text(&path), text(&args)))
     };
     Some(read().unwrap_or_default())
 }
 
 // Make: a new shortcut. Fix: Grids' own loaded and only its target, folder and icon changed, so a Shortcut key or
-// Run setting given to it stays.
-unsafe fn write_link(file: &Path, exe: &str, fix: bool) -> Result<()> {
+// Run setting given to it stays. `args` empty: the shortcut's arguments are left as they are.
+unsafe fn write_link(file: &Path, exe: &str, fix: bool, args: &str) -> Result<()> {
     let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
     let pf = link.cast::<IPersistFile>()?;
     let at = HSTRING::from(file.as_os_str());
@@ -274,6 +281,9 @@ unsafe fn write_link(file: &Path, exe: &str, fix: bool) -> Result<()> {
         link.SetWorkingDirectory(&HSTRING::from(if dir.ends_with(':') { format!(r"{dir}\") } else { dir.to_string() }))?;
     }
     link.SetIconLocation(&exe_w, 0)?;
+    if !args.is_empty() {
+        link.SetArguments(&HSTRING::from(args))?;
+    }
     if !fix {
         _ = link.SetDescription(&HSTRING::from(tr("Grids file manager", "Grids 파일 관리자")));
     }
@@ -326,7 +336,7 @@ pub(crate) unsafe fn set_startmenu(on: bool) -> std::result::Result<(), StartFai
         return Err(StartFail::Os);
     }
     if plan != LinkPlan::Keep {
-        if write_link(&file, &exe, plan == LinkPlan::Fix).is_err() {
+        if write_link(&file, &exe, plan == LinkPlan::Fix, "").is_err() {
             app_restore_at(APP_PATHS, &was);
             return Err(StartFail::Os);
         }
@@ -345,7 +355,7 @@ pub(crate) unsafe fn set_startmenu(on: bool) -> std::result::Result<(), StartFai
         }
         LinkPlan::Fix => {
             if let Some((old, _)) = &was {
-                if write_link(&file, old, true).is_ok() {
+                if write_link(&file, old, true, "").is_ok() {
                     link_notify(SHCNE_UPDATEITEM, &file);
                 }
             }
@@ -387,6 +397,85 @@ pub(crate) unsafe fn toggle_startmenu() -> Option<(StartFail, bool)> {
 pub(crate) unsafe fn startmenu_warn(why: StartFail, on: bool) {
     _ = MessageBeep(MB_ICONWARNING);
     warn_note(startmenu_fail_note(why, on, KO.load(Ordering::Relaxed)).into(), 5);
+}
+
+// ---------- View > Add Grids to Explorer's 'Send to' menu ----------
+// Directory Opus' and XYplorer's Send to item: SendTo\Grids (current folder).lnk starts this exe with SEND_FLAG and
+// the picked items, which the running Grids copies into its active pane's folder (sessions_ui.rs send_here).
+// The shortcut is the only record. Its name follows the UI language, so both names are looked at.
+
+pub(crate) const SENDTO_NAMES: [&str; 2] = ["Grids (current folder).lnk", "Grids (지금 패널 폴더).lnk"];
+
+unsafe fn sendto_dir() -> Option<PathBuf> {
+    let p = SHGetKnownFolderPath(&FOLDERID_SendTo, KF_FLAG_DEFAULT, None).ok()?;
+    let dir = p.to_string();
+    CoTaskMemFree(Some(p.0 as _));
+    Some(PathBuf::from(dir.ok()?))
+}
+
+/// A Send to shortcut (program, arguments) is Grids' when it passes SEND_FLAG, whichever exe it starts: one left by
+/// a Grids since moved is still fixed or removed. Another program's of the same name is never changed or deleted.
+pub(crate) fn sendto_ours(link: Option<&(String, String)>) -> bool {
+    link.is_some_and(|(_, args)| args.trim() == SEND_FLAG)
+}
+
+/// Checked in the View menu only when one of Grids' Send to shortcuts starts this exe (not a setting).
+pub(crate) unsafe fn sendto_on() -> bool {
+    let (Some(exe), Some(dir)) = (this_exe(), sendto_dir()) else { return false };
+    SENDTO_NAMES.iter().any(|n| link_read(&dir.join(n)).is_some_and(|l| sendto_ours(Some(&l)) && app_path_owned(&l.0, &exe)))
+}
+
+/// On: the shortcut under the UI language's name, for this exe; Grids' one under the other name goes. Off: Grids' go.
+pub(crate) unsafe fn set_sendto(on: bool) -> std::result::Result<(), StartFail> {
+    let dir = sendto_dir().ok_or(StartFail::Os)?;
+    let want = SENDTO_NAMES[KO.load(Ordering::Relaxed) as usize];
+    if on {
+        let exe = this_exe().ok_or(StartFail::Os)?;
+        if exe_in_temp() {
+            return Err(StartFail::Temp);
+        }
+        if !exe_lasting(&exe) {
+            return Err(StartFail::OldExe);
+        }
+        let file = dir.join(want);
+        let fix = match link_read(&file) {
+            None => false,
+            Some(l) if sendto_ours(Some(&l)) => true,
+            Some(_) => return Err(StartFail::Link),
+        };
+        write_link(&file, &exe, fix, SEND_FLAG).map_err(|_| StartFail::Os)?;
+        link_notify(if fix { SHCNE_UPDATEITEM } else { SHCNE_CREATE }, &file);
+    }
+    for name in SENDTO_NAMES.into_iter().filter(|&n| !on || n != want) {
+        let file = dir.join(name);
+        if sendto_ours(link_read(&file).as_ref()) {
+            match std::fs::remove_file(&file) {
+                Ok(()) => link_notify(SHCNE_DELETE, &file),
+                // switching on, the new shortcut is in: an old other-language one left over is no failure
+                Err(_) if on => {}
+                Err(_) => return Err(StartFail::Os),
+            }
+        }
+    }
+    Ok(())
+}
+
+// View menu click: flips what is really there; a failure comes back (why, switching on) for sendto_warn.
+pub(crate) unsafe fn toggle_sendto() -> Option<(StartFail, bool)> {
+    let on = !sendto_on();
+    set_sendto(on).err().map(|why| (why, on))
+}
+
+pub(crate) unsafe fn sendto_warn(why: StartFail, on: bool) {
+    let (en, ko) = match (why, on) {
+        (StartFail::Temp, _) => ("Not added to Send to: Grids runs from inside a ZIP (a temp folder), unzip it first", "보내기에 넣지 않음: ZIP 안(임시 폴더)에서 실행 중이라 먼저 압축을 풀어야 함"),
+        (StartFail::OldExe, _) => ("Not added to Send to: this is the old copy the updater left", "보내기에 넣지 않음: 업데이트가 남긴 예전 exe임"),
+        (StartFail::Link, _) => ("Not added: Send to has another program's shortcut of that name, left alone", "넣지 않음: 보내기에 같은 이름의 다른 프로그램 바로 가기가 있어 그대로 둠"),
+        (_, true) => ("Could not add Grids to Explorer's Send to menu", "탐색기 보내기 메뉴에 Grids를 넣지 못함"),
+        (_, false) => ("Could not remove Grids from Explorer's Send to menu", "탐색기 보내기 메뉴에서 Grids를 빼지 못함"),
+    };
+    _ = MessageBeep(MB_ICONWARNING);
+    warn_note(tr(en, ko).into(), 5);
 }
 
 // ---------- Windows' app restart (update reboot, "restartable apps" sign-in option) ----------
@@ -920,6 +1009,31 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), all.len() + 1); // Os says on and off apart
+    }
+
+    // Send to: Grids' shortcut is the one passing SEND_FLAG (whichever exe), and its arguments survive a write and read
+    #[test]
+    fn sendto_ownership() {
+        let (exe, old) = (r"C:\Tools\grids.exe", r"D:\Old\grids.exe");
+        let l = |t: &str, a: &str| (t.to_string(), a.to_string());
+        assert!(sendto_ours(Some(&l(exe, SEND_FLAG))) && sendto_ours(Some(&l(old, &format!(" {SEND_FLAG} ")))));
+        assert!(!sendto_ours(Some(&l(exe, ""))) && !sendto_ours(Some(&l(r"E:\app.exe", "--other"))));
+        assert!(!sendto_ours(Some(&l("", ""))) && !sendto_ours(None)); // unreadable, or none there
+        let file = std::env::temp_dir().join(format!("grids-sendto-test-{}.lnk", std::process::id()));
+        // programs that are there, so the shell resolves nothing differently
+        let (old, me) = (r"C:\Windows\notepad.exe", std::env::current_exe().unwrap());
+        let exe = me.to_str().unwrap();
+        unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            assert_eq!(link_read(&file), None);
+            write_link(&file, old, false, SEND_FLAG).unwrap();
+            write_link(&file, exe, true, SEND_FLAG).unwrap(); // a moved Grids fixes its own
+            let got = link_read(&file).unwrap();
+            assert!(sendto_ours(Some(&got)) && app_path_owned(&got.0, exe), "{got:?}");
+            write_link(&file, old, true, "").unwrap(); // the Start menu's way: arguments left as they were
+            assert_eq!(link_read(&file).map(|(_, a)| a).as_deref(), Some(SEND_FLAG));
+        }
+        _ = std::fs::remove_file(&file);
     }
 
     #[test]

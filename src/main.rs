@@ -229,11 +229,18 @@ fn main() -> Result<()> {
                 let sent = SendMessageTimeoutW(prev, WM_COPYDATA, WPARAM(0), lp, SMTO_ABORTIFHUNG, 5000, Some(&mut reply));
                 // the window answers 1 once it has the paths; a hung or busy Grids must not lose them silently
                 if sent.0 == 0 || reply != 1 {
-                    let shown = args.iter().filter(|a| *a != FOLDER_FLAG).map(|a| strip_ci(a, SELECT).unwrap_or(a)).collect::<Vec<_>>().join("\n");
-                    let text = HSTRING::from(format!(
-                        "Grids is running but answered late, so this may not have opened:\n{shown}\n\n\
-                         Grids가 실행 중이지만 응답이 늦어 다음이 열리지 않았을 수 있습니다:\n{shown}"
-                    ));
+                    let shown = args.iter().filter(|a| *a != FOLDER_FLAG && *a != SEND_FLAG).map(|a| strip_ci(a, SELECT).unwrap_or(a)).collect::<Vec<_>>().join("\n");
+                    let text = HSTRING::from(if args[0] == SEND_FLAG {
+                        format!(
+                            "Grids is running but answered late, so this may not have been copied:\n{shown}\n\n\
+                             Grids가 실행 중이지만 응답이 늦어 다음이 복사되지 않았을 수 있습니다:\n{shown}"
+                        )
+                    } else {
+                        format!(
+                            "Grids is running but answered late, so this may not have opened:\n{shown}\n\n\
+                             Grids가 실행 중이지만 응답이 늦어 다음이 열리지 않았을 수 있습니다:\n{shown}"
+                        )
+                    });
                     MessageBoxW(None, &text, w!("Grids"), MB_OK | MB_ICONWARNING);
                 }
             }
@@ -244,6 +251,10 @@ fn main() -> Result<()> {
             _ = SetForegroundWindow(prev);
             return Ok(());
         }
+        // Send to > Grids with no Grids running: no pane shows a folder the user chose, so nothing is copied; Grids
+        // starts as saved and says so (below). Its files are never folders to open or a session to load.
+        let send_lost = args.first().is_some_and(|a| a == SEND_FLAG);
+        let args = if send_lost { Vec::new() } else { args };
 
         // This is the Grids that stays: leave the folder it was started in (often the drive it was opened on), so
         // that drive can be ejected once no pane is on it. The arguments are full paths already (resolve above);
@@ -617,6 +628,7 @@ fn main() -> Result<()> {
         refresh_save_button();
         // not there, locked, or there but not a Grids session (startup_args left grids.ini's state for it)
         let unread = unread.map(|path| session_unopened_note(KO.load(Ordering::Relaxed), &path));
+        let unread = unread.or_else(|| send_lost.then(|| tr(SEND_LOST.0, SEND_LOST.1).to_string()));
         // one start tip (start_tip_tick) once the window is in front; not on a new install (the tour has the stage),
         // a safe start, a crash last time or a session file that didn't open (their notes matter more, a minimized one's comes later)
         app(|a| a.start_tip_due = !fresh && !safe && crashed.is_none() && unread.is_none());
@@ -5048,9 +5060,10 @@ mod tests {
         // the Programs folder comes from SHGetKnownFolderPath, so only the shortcut's name ends a backticked path
         both.extend([hkcu(&format!("{}\\{}", autostart::APP_PATHS, autostart::APP_KEY)), format!("\\{}`", autostart::LNK_NAME)]);
         both.extend([format!("`{}`", autostart::APP_MARK), format!("`{}`", autostart::LNK_MARK)]);
+        both.extend(autostart::SENDTO_NAMES.iter().map(|n| format!("\\SendTo\\{n}`")).chain([format!("`{SEND_FLAG}`")]));
         // all in the Windows integration submenu
         let item = |id: usize| VIEW_WIN.iter().find(|v| v.0 == id).copied().unwrap_or_else(|| panic!("view item {id} not found"));
-        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_STARTMENU].map(item);
+        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_STARTMENU, ID_SENDTO].map(item);
         let (view_en, view_ko) = (format!("View > {} > ", menu_shown(VIEW_WIN_ITEM.0)), format!("보기 > {} > ", menu_shown(VIEW_WIN_ITEM.1)));
         let mut missing = Vec::new();
         for (file, sec, view, ko_side) in [("README.md", &en, &view_en, false), ("README.ko.md", &ko, &view_ko, true)] {

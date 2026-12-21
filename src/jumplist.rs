@@ -10,6 +10,9 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
 /// First argument of a jump-list folder link: the rest are folders, even one named like a session file.
 pub(crate) const FOLDER_FLAG: &str = "--folder";
+/// First argument of Explorer's "Send to > Grids (current folder)" shortcut: the rest are files to copy into the
+/// active pane's folder (sessions_ui.rs send_here), never folders to open or a session to load.
+pub(crate) const SEND_FLAG: &str = "--send-here";
 pub(crate) const SESSIONS_MAX: usize = 5;
 // recent folders reorder on every move: the list is written at most this often (saving a session is not held back)
 const THROTTLE: Duration = Duration::from_secs(3);

@@ -767,6 +767,13 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         startmenu_warn(why, on);
                     }
                 }
+                ID_SENDTO => {
+                    let mut failed = None;
+                    toggle_said(ID_SENDTO, false, || failed = toggle_sendto());
+                    if let Some((why, on)) = failed {
+                        sendto_warn(why, on);
+                    }
+                }
                 ID_TRAY => toggle_said(ID_TRAY, false, || toggle_tray(h)),
                 ID_LANG => set_language(!KO.load(Ordering::Relaxed)),
                 ID_HELP => open_help(),
@@ -804,6 +811,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_TO_MOUSE, app(|a| a.s.to_mouse));
                 check(ID_AUTOSTART, autostart_on()); // the Run value and Task Manager's switch, not a setting
                 check(ID_STARTMENU, startmenu_on()); // the App Paths key and the Start menu shortcut, not a setting
+                check(ID_SENDTO, sendto_on()); // the Send to shortcut, not a setting
                 check(ID_TRAY, app(|a| a.tray_on)); // the icon really there, as Win+Alt+E above
                 check(ID_DLGJUMP, jump);
                 check(ID_EXPLORER_GRAB, app(|a| a.s.explorer_grab));
@@ -3768,7 +3776,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 14] = [
 // Settings that work with Windows rather than in Grids (calling it up, starting, the notification area, Explorer),
 // set once and seldom touched again: the Windows integration submenu, just above the theme item. Its letters are all its own.
 pub(crate) const VIEW_WIN_ITEM: (&str, &str) = ("Wi&ndows integration", "Windows 연동(&N)");
-pub(crate) const VIEW_WIN: [(usize, &str, &str); 13] = [
+pub(crate) const VIEW_WIN: [(usize, &str, &str); 14] = [
     (ID_HOTKEY, "Bring Grids to &front from anywhere\tWin+Alt+E", "어디서나 Grids 불러오기(&F)\tWin+Alt+E"),
     (ID_BRING_HERE, "&Bring Grids to the desktop I'm using", "Grids를 지금 쓰는 데스크톱으로 불러오기(&B)"),
     (ID_TO_MOUSE, "Win+Alt+E brings Grids to the &monitor with the mouse", "Win+Alt+E로 부르면 마우스가 있는 모니터로(&M)"),
@@ -3778,6 +3786,7 @@ pub(crate) const VIEW_WIN: [(usize, &str, &str); 13] = [
     (ID_DLGJUMP, "&Jump to Grids folders from file dialogs\tCtrl+Alt+G", "파일 대화 상자에서 Grids 폴더로 이동(&J)\tCtrl+Alt+G"),
     (ID_EXPLORER_GRAB, "Move the Explorer &window in front to Grids\tCtrl+Alt+G", "앞에 있는 탐색기 창을 Grids로 옮기기(&W)\tCtrl+Alt+G"),
     (ID_CTXMENU, "&Add \"Open in Grids\" to Explorer's right-click menu", "탐색기 오른쪽 클릭 메뉴에 \"Grids에서 열기\" 추가(&A)"),
+    (ID_SENDTO, "Add Grids to Explorer's 'Send &to' menu", "탐색기 '보내기' 메뉴에 Grids 추가(&T)"),
     (ID_DEFOPEN, "Open folders in Grids &instead of Explorer", "폴더를 탐색기 대신 Grids로 열기(&I)"),
     (ID_WINE, "Win+E opens Grids instead of &Explorer", "Win+E로 탐색기 대신 Grids 열기(&E)"),
     (ID_EXT_TAB, "Open folders from other a&pps in a new tab", "다른 앱에서 연 폴더는 새 탭으로(&P)"),
