@@ -51,7 +51,7 @@ struct Rn {
     rows: Vec<(String, Status)>,    // new name, status, per item
     err: Option<String>,            // regular expression that doesn't compile
     note: String,                   // last result
-    undo: Vec<(String, String, String)>, // last batch: folder, old name, new name
+    undo: Vec<Undone>,              // last batch: folder, old name, new name, created then
     loading: bool,                  // fields being filled from a rule: their EN_CHANGE is not an edit
     focus: HWND,
     running: Option<Run>,           // a batch (or its undo) on the worker thread: the window is locked
@@ -925,7 +925,7 @@ unsafe fn update_preview() {
         // both stay off while a batch runs, whoever calls this, and while dates taken are read (the names wait for
         // them; a file renamed meanwhile would lose its date taken)
         let idle = r.running.is_none() && r.reading.is_none();
-        (r.h, r.rows.len(), ok && idle, !r.undo.is_empty() && idle)
+        (r.h, r.rows.len(), ok && idle, undo_here(&r.undo, &r.dirs) && idle)
     });
     let lv = item(h, ID_LIST);
     SendMessageW(lv, LVM_SETITEMCOUNT, Some(WPARAM(n)), Some(LPARAM(2))); // LVSICF_NOSCROLL
@@ -1433,13 +1433,33 @@ unsafe fn do_rename(h: HWND) {
 
 // Last batch back to the old names (what is skipped and why: run_job).
 unsafe fn do_undo(h: HWND) {
-    // not while dates taken are read: a file renamed meanwhile would lose its date taken
-    let undo = rn(|r| if r.reading.is_some() { Vec::new() } else { std::mem::take(&mut r.undo) });
+    // not while dates taken are read (a file renamed meanwhile would lose its date taken), nor from a window opened
+    // on other folders (the batch's files aren't the ones shown); the list stays for when it is opened there again
+    let undo = rn(|r| if r.reading.is_some() || !undo_here(&r.undo, &r.dirs) { Vec::new() } else { std::mem::take(&mut r.undo) });
     if undo.is_empty() {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
     start(h, Job::Undo(undo.clone()), undo.len(), undo);
+}
+
+// One undo entry: folder, old name, new name, the file's creation time right after the batch (0: not known).
+type Undone = (String, String, String, u64);
+
+// Undo only puts back a batch made in this window's folders.
+fn undo_here(undo: &[Undone], dirs: &[String]) -> bool {
+    !undo.is_empty() && undo.iter().all(|(d, ..)| dirs.iter().any(|x| same_dir(x, d)))
+}
+
+// An item's creation time, None when it isn't there. The batch records it and undo reads it the same way.
+fn created(dir: &str, name: &str) -> Option<u64> {
+    std::fs::symlink_metadata(api_path(dir, name)).ok().map(|m| m.creation_time())
+}
+
+// Still the file the batch renamed: a file deleted and made again under that name since has another creation time.
+// A time not known (0) is not held against it.
+fn same_file(then: u64, now: u64) -> bool {
+    then == 0 || now == 0 || then == now
 }
 
 // ---------- a batch runs on a worker thread: thousands of files on a share or a slow USB stick don't freeze Grids ----------
@@ -1460,12 +1480,12 @@ struct Run {
     id: usize,
     undo: bool,
     prog: Arc<Prog>,
-    back: Vec<(String, String, String)>, // an undo's list: r.undo again when nothing was put back
+    back: Vec<Undone>, // an undo's list: r.undo again when nothing was put back
 }
 
 enum Job {
     Rename { dirs: Vec<String>, moves: Vec<Move>, steps: Vec<Move>, nonce: u128 },
-    Undo(Vec<(String, String, String)>),
+    Undo(Vec<Undone>),
 }
 
 enum Outcome {
@@ -1473,7 +1493,8 @@ enum Outcome {
     // a step failed (name, why): the ones done were put back, but for this many files; true: those are under
     // temporary names a journal tidies later, false: no journal, they stay under their new or temporary name
     Failed(String, String, usize, bool),
-    Done { dirs: Vec<String>, moves: Vec<Move>, skipped: Vec<String>, existing: Vec<HashSet<String>> },
+    // keep: r.undo from now on (a batch's undo list; after an undo, what it left as maybe another file)
+    Done { dirs: Vec<String>, moves: Vec<Move>, skipped: Vec<String>, existing: Vec<HashSet<String>>, keep: Vec<Undone> },
 }
 
 // The worker's outcome, tagged with its run.
@@ -1536,7 +1557,8 @@ unsafe fn run_job(job: Job, items: &[(usize, Src)], wdirs: &[String], p: &Prog) 
         p.done.fetch_add(1, Ordering::Relaxed);
     };
     let busy = |dirs: &[String], (d, o, _): &Move| in_use(&api_path(&dirs[*d], o)).map(|e| format!("{o}: {}", e.trim()));
-    let (dirs, moves, steps, skipped, nonce) = match job {
+    let undoing = matches!(job, Job::Undo(_));
+    let (dirs, moves, steps, skipped, kept, nonce) = match job {
         Job::Rename { dirs, moves, steps, nonce } => {
             let held: Vec<String> = moves
                 .iter()
@@ -1548,17 +1570,26 @@ unsafe fn run_job(job: Job, items: &[(usize, Src)], wdirs: &[String], p: &Prog) 
             if !held.is_empty() {
                 return Outcome::InUse(held);
             }
-            (dirs, moves, steps, Vec::new(), nonce)
+            (dirs, moves, steps, Vec::new(), Vec::new(), nonce)
         }
         // Items renamed or removed since are skipped and listed, as are old names another file has taken.
+        // One made again under the new name since (another creation time) is left alone, and kept in r.undo:
+        // a share whose creation times drift can be tried again.
         Job::Undo(undo) => {
             let mut dirs: Vec<String> = Vec::new();
             let mut moves: Vec<Move> = Vec::new();
             let mut skipped: Vec<String> = Vec::new();
-            for (dir, old, new) in &undo {
+            let mut kept: Vec<Undone> = Vec::new();
+            for e in &undo {
+                let (dir, old, new, born) = e;
                 tick();
-                if std::fs::symlink_metadata(join_path(dir, new)).is_err() {
+                let Some(now) = created(dir, new) else {
                     skipped.push(format!("{new}: {}", tr("no longer there", "더 이상 없음")));
+                    continue;
+                };
+                if !same_file(*born, now) {
+                    skipped.push(format!("{new}: {}", tr("may be a different file", "다른 파일일 수 있음")));
+                    kept.push(e.clone());
                     continue;
                 }
                 let d = dirs.iter().position(|x| x == dir).unwrap_or_else(|| {
@@ -1586,7 +1617,7 @@ unsafe fn run_job(job: Job, items: &[(usize, Src)], wdirs: &[String], p: &Prog) 
                     return Outcome::InUse(vec![b]);
                 }
             }
-            (dirs, ok, steps, skipped, nonce)
+            (dirs, ok, steps, skipped, kept, nonce)
         }
     };
     // only a batch with temporary names (steps beyond one per file) can leave odd names behind
@@ -1614,7 +1645,9 @@ unsafe fn run_job(job: Job, items: &[(usize, Src)], wdirs: &[String], p: &Prog) 
         return Outcome::Failed(name, e, odd.max(0) as usize, true);
     }
     notify(&dirs, &moves, items);
-    Outcome::Done { existing: wdirs.iter().map(|d| folder_names(d)).collect(), dirs, moves, skipped }
+    // read once every step is over: a swap passes names through temporary ones, and a creation time can move with them
+    let keep = if undoing { kept } else { moves.iter().map(|(d, o, n)| (dirs[*d].clone(), o.clone(), n.clone(), created(&dirs[*d], n).unwrap_or(0))).collect() };
+    Outcome::Done { existing: wdirs.iter().map(|d| folder_names(d)).collect(), dirs, moves, skipped, keep }
 }
 
 // Everything that would change the batch goes off while it runs; the preview list and Close stay (Close only beeps).
@@ -1634,7 +1667,7 @@ unsafe fn lock(h: HWND, on: bool) {
 }
 
 // Locks the window and hands the job to a worker thread; with no thread, it runs right here as it always did.
-unsafe fn start(h: HWND, job: Job, total: usize, back: Vec<(String, String, String)>) {
+unsafe fn start(h: HWND, job: Job, total: usize, back: Vec<Undone>) {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let id = RUNS.fetch_add(1, Ordering::Relaxed) + 1;
     let prog = Arc::new(Prog { done: AtomicUsize::new(0), total: AtomicUsize::new(total) });
@@ -1717,7 +1750,7 @@ unsafe fn finished(h: HWND, id: usize) {
                 recover(app(|a| a.main)); // the folder may still be there (a file held a while): tidied now
             }
         }
-        Some(Outcome::Done { dirs, moves, skipped, existing }) => {
+        Some(Outcome::Done { dirs, moves, skipped, existing, keep }) => {
             // the window's files follow: each looked up once, by the name it had when the batch started
             let to: HashMap<(&str, &str), &str> = moves.iter().map(|(d, from, new)| ((dirs[*d].as_str(), from.as_str()), new.as_str())).collect();
             rn(|r| {
@@ -1728,8 +1761,8 @@ unsafe fn finished(h: HWND, id: usize) {
                         s.name = new;
                     }
                 }
+                r.undo = keep;
                 if !run.undo {
-                    r.undo = moves.iter().map(|(d, o, n)| (dirs[*d].clone(), o.clone(), n.clone())).collect();
                     clear_lists(r); // done with: the files now have those names
                 }
                 r.existing = existing;
@@ -2451,6 +2484,51 @@ mod tests {
         assert!(take_outcome(&mut done, 3).is_none() && done.is_none());
         let mut done = Some((3, Outcome::Failed("a".into(), "x".into(), 0, false)));
         assert!(matches!(take_outcome(&mut done, 3), Some(Outcome::Failed(..))) && done.is_none());
+    }
+
+    #[test]
+    fn rename_undo_here_and_same_file() {
+        let u = |d: &str| (d.to_string(), "a".to_string(), "b".to_string(), 0u64);
+        let dirs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(undo_here(&[u(r"C:\Photos")], &dirs(&[r"C:\Photos"])));
+        assert!(undo_here(&[u(r"c:\photos\")], &dirs(&[r"C:\Photos"]))); // case and a trailing '\'
+        assert!(!undo_here(&[u(r"C:\Photos")], &dirs(&[r"C:\Music"]))); // another folder
+        assert!(!undo_here(&[u(r"C:\A"), u(r"C:\B")], &dirs(&[r"C:\A"]))); // only some of its folders here
+        assert!(undo_here(&[u(r"C:\A"), u(r"C:\B")], &dirs(&[r"C:\B", r"C:\X", r"C:\A"])));
+        assert!(!undo_here(&[], &dirs(&[r"C:\A"])));
+        assert!(same_file(5, 5) && same_file(0, 5) && same_file(5, 0) && !same_file(5, 6));
+        // the skip reason, in both languages
+        assert_eq!(lang(false, "may be a different file", "다른 파일일 수 있음"), "may be a different file");
+        assert_eq!(lang(true, "may be a different file", "다른 파일일 수 있음"), "다른 파일일 수 있음");
+    }
+
+    // Undo leaves alone a file made again under the new name since, and keeps it in the list; the rest goes back.
+    #[test]
+    fn rename_undo_skips_a_file_made_again() {
+        use std::os::windows::fs::FileTimesExt;
+        let d = std::env::temp_dir().join(format!("grids-undo-born-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let dir = d.to_string_lossy().into_owned();
+        for n in ["a2.txt", "b2.txt"] {
+            std::fs::write(d.join(n), "old").unwrap();
+        }
+        let undo: Vec<Undone> = [("a.txt", "a2.txt"), ("b.txt", "b2.txt")].iter().map(|(o, n)| (dir.clone(), o.to_string(), n.to_string(), created(&dir, n).unwrap())).collect();
+        assert!(undo.iter().all(|e| e.3 != 0));
+        // b2.txt deleted and made again; its creation time set by hand, as tunnelling would hand the old one on
+        std::fs::remove_file(d.join("b2.txt")).unwrap();
+        std::fs::write(d.join("b2.txt"), "new").unwrap();
+        let f = std::fs::File::options().write(true).open(d.join("b2.txt")).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_created(std::time::UNIX_EPOCH + Duration::from_secs(86_400 * 400))).unwrap();
+        drop(f);
+        let out = unsafe { run_job(Job::Undo(undo.clone()), &[], &[], &Prog::default()) };
+        let Outcome::Done { moves, skipped, keep, .. } = out else { panic!("undo didn't finish") };
+        assert_eq!((moves.len(), skipped.len()), (1, 1));
+        assert_eq!(keep, vec![undo[1].clone()]);
+        assert!(d.join("a.txt").exists() && !d.join("a2.txt").exists());
+        assert_eq!(std::fs::read_to_string(d.join("b2.txt")).unwrap(), "new");
+        assert!(!d.join("b.txt").exists());
+        _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
