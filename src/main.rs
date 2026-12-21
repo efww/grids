@@ -742,9 +742,10 @@ mod tests {
             assert_eq!(open_in_pick(ID_DIFF_TO + k), OpenPick::Diff(k));
             assert_eq!(open_in_pick(ID_LOCK_TO + k), OpenPick::Lock(k));
             assert_eq!(open_in_pick(ID_UNPACK_TO + k), OpenPick::Shell);
-            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k]);
+            assert_eq!(open_in_pick(ID_SKEL_TO + k), OpenPick::Shell);
+            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -764,7 +765,7 @@ mod tests {
         distinct("⇄ menu", &menu);
         assert_eq!(open_in_pick(0), OpenPick::Nothing);
         // just past each range: never an open in, or a copy / move to, a pane
-        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 800, 817, 1129, 1138, 3116, 5000] {
+        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 800, 817, 900, 917, 949, 951, 1129, 1138, 3116, 5000] {
             assert_eq!(open_in_pick(p), OpenPick::Unknown, "{p}");
         }
         for p in 0..5000 {
@@ -4285,7 +4286,9 @@ mod tests {
         for k in [0, MAXP - 1] {
             open.extend([(ID_OPEN_TO + k, ("", ""), false), (ID_SWAP_TO + k, M_SWAP, true), (ID_COPY_TO + k, M_COPY, true), (ID_MOVE_TO + k, M_MOVE, true)]);
             open.extend([(ID_DIFF_TO + k, M_DIFF, true), (ID_LOCK_TO + k, M_LOCK, true), (ID_WM_PANE + k, M_WM_PANE, true), (ID_UNPACK_TO + k, M_UNPACK, true)]);
+            open.push((ID_SKEL_TO + k, M_SKEL, true));
         }
+        open.push((ID_SKEL_CHOOSE, M_SKEL, true)); // the submenu's first row with no other pane
         for n in [0, SEND_SLOTS - 1] {
             open.extend([(ID_SEND_COPY + n, M_COPY, true), (ID_SEND_MOVE + n, M_MOVE, true)]);
         }
@@ -5467,8 +5470,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 28] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 29] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_SKEL], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it

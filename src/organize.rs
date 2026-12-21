@@ -581,6 +581,216 @@ unsafe fn delete_dirs(dirs: &[(PathBuf, usize)]) -> Result<IFileOperation> {
     Ok(op)
 }
 
+// ---------- ⇄ menu: the selected folders' structure only, no files, made in another folder ----------
+// Directory Opus' "Copy folder structure", XYplorer's "Paste Folder Structure": each selected folder by its own
+// name in the target, and every folder under it, empty. Walked as remove_empty walks (keep_dir's folders and .git
+// are left out and counted), planned to the end before anything is made; a folder already there is used as it is.
+// Nothing is copied, so no Ctrl+Z: what is made is empty, and "Remove empty folders" clears it.
+
+pub(crate) const ID_SKEL_TO: usize = 901; // ⇄ menu: + pane index (901–916; 801–816 are ID_UNPACK_TO's)
+pub(crate) const ID_SKEL_CHOOSE: usize = 950; // ⇄ menu: "Choose another folder…" of the same submenu
+pub(crate) const SKEL_CAP: usize = 20_000; // folders planned, at most
+
+pub(crate) fn is_skel_pick(p: usize) -> bool {
+    (ID_SKEL_TO..ID_SKEL_TO + MAXP).contains(&p) || p == ID_SKEL_CHOOSE
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SkelPlan {
+    pub(crate) dirs: Vec<PathBuf>, // relative to the target, each parent before what is in it
+    pub(crate) skipped: usize,     // hidden, system, link, cloud-only folders and .git: left out with all under them
+    pub(crate) partial: bool,      // stopped at the cap or EMPTY_DEPTH
+}
+
+// The folders to make for `tops` (the selection: files in it are passed over, a ZIP too).
+pub(crate) fn tree_plan(tops: &[PathBuf], cap: usize) -> SkelPlan {
+    let mut plan = SkelPlan::default();
+    for top in tops {
+        let Ok(m) = std::fs::symlink_metadata(top) else { continue };
+        if m.file_attributes() & 0x10 == 0 {
+            continue;
+        }
+        // its own handle: 0x4_0000 is FILE_ATTRIBUTE_EA here (still_empty); a drive root has no name to give
+        let Some(name) = top.file_name().filter(|_| !keep_dir(m.file_attributes() & !0x4_0000)) else {
+            plan.skipped += 1;
+            continue;
+        };
+        if plan.dirs.len() >= cap {
+            plan.partial = true;
+            break;
+        }
+        plan.dirs.push(PathBuf::from(name));
+        walk_tree(top, Path::new(name), 0, cap, &mut plan);
+    }
+    plan
+}
+
+fn walk_tree(dir: &Path, rel: &Path, depth: usize, cap: usize, plan: &mut SkelPlan) {
+    let Ok(list) = std::fs::read_dir(dir) else { return };
+    for e in list.flatten() {
+        if plan.partial {
+            return;
+        }
+        // the listing's own attributes: a link is never followed to read them
+        let Ok(attr) = e.metadata().map(|m| m.file_attributes()) else { continue };
+        if attr & 0x10 == 0 {
+            continue;
+        }
+        let name = e.file_name();
+        if keep_dir(attr) || name.eq_ignore_ascii_case(".git") {
+            plan.skipped += 1;
+            continue;
+        }
+        if depth >= EMPTY_DEPTH || plan.dirs.len() >= cap {
+            plan.partial = true;
+            return;
+        }
+        let sub = rel.join(&name);
+        plan.dirs.push(sub.clone());
+        walk_tree(&e.path(), &sub, depth + 1, cap, plan);
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct SkelMade {
+    pub(crate) made: usize,   // new folders
+    pub(crate) there: usize,  // already there: used as they are
+    pub(crate) clash: usize,  // a file by that name: that branch left out
+    pub(crate) failed: usize, // couldn't be made (access, path length …): that branch left out
+}
+
+// Makes `dirs` (tree_plan's, parents first) under `dst`; never a file, never anything removed or replaced.
+pub(crate) fn make_tree(dst: &Path, dirs: &[PathBuf]) -> SkelMade {
+    let mut out = SkelMade::default();
+    let mut cut: Vec<&Path> = Vec::new();
+    for rel in dirs {
+        if cut.iter().any(|c| rel.starts_with(c)) {
+            continue;
+        }
+        let at = dst.join(rel);
+        match std::fs::create_dir(&at) {
+            Ok(()) => out.made += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && at.is_dir() => out.there += 1,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    out.clash += 1;
+                } else {
+                    out.failed += 1;
+                }
+                cut.push(rel);
+            }
+        }
+    }
+    out
+}
+
+// The status line's words when it is over: (text, warn).
+pub(crate) fn skel_text(ko: bool, to: &str, m: &SkelMade, plan: &SkelPlan) -> (String, bool) {
+    let mut s = match (ko, m.made) {
+        (true, n) => format!("{to}에 빈 폴더 {n}개를 만듦"),
+        (false, 1) => format!("Made 1 empty folder in {to}"),
+        (false, n) => format!("Made {n} empty folders in {to}"),
+    };
+    let parts: [(usize, &str, &str); 4] = [
+        (m.there, "{k} already there, left as they were", "이미 있던 {k}개는 그대로"),
+        (plan.skipped, "{k} hidden, system or link folders skipped", "숨김·시스템·링크 폴더 {k}개는 건너뜀"),
+        (m.clash, "{k} not made: a file has that name", "같은 이름의 파일이 있어 {k}개 못 만듦"),
+        (m.failed, "{k} couldn't be made", "{k}개는 만들지 못함"),
+    ];
+    for (k, en, kr) in parts {
+        if k > 0 {
+            s += " · ";
+            s += &if ko { kr } else { en }.replace("{k}", &k.to_string());
+        }
+    }
+    s += if ko { " · 파일은 복사하지 않음" } else { " · no files copied" };
+    if plan.partial {
+        s += if ko { " · 폴더가 2만 개를 넘거나 너무 깊어 일부만" } else { " · only part: over 20,000 folders or too deep" };
+    }
+    if m.made > 0 {
+        s += if ko { " · 되돌리기: ⇄ 빈 폴더 지우기" } else { " · to undo: ⇄ Remove empty folders" };
+    }
+    (s, m.made + m.there == 0 || m.clash > 0 || m.failed > 0 || plan.partial)
+}
+
+// The ⇄ menu's entry: live with a folder among the selection, judged from the attributes the view holds (no_dirs),
+// so nothing is read from disk while the menu comes up. Rows: the other panes' folders, then any other.
+pub(crate) unsafe fn skel_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, no_dirs: bool, others: &[(usize, HSTRING, String)]) {
+    let Ok(sub) = CreatePopupMenu() else { return };
+    let ok = picked.is_ok() && !no_dirs && !ORGANIZING.load(Ordering::SeqCst);
+    let here = app(|a| a.s.paths[src].clone());
+    let keys = picked.as_ref().map(|p| src_keys(p)).unwrap_or_default();
+    for (k, label, path) in others {
+        let live = ok && is_fs(path) && !same_dir(path, &here) && !into_itself(&keys, path);
+        _ = AppendMenuW(sub, if live { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_SKEL_TO + k, label);
+    }
+    if !others.is_empty() {
+        _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+    _ = AppendMenuW(sub, if ok { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_SKEL_CHOOSE, &HSTRING::from(tr2(M_CHOOSE)));
+    _ = AppendMenuW(menu, if ok { MF_POPUP } else { MF_POPUP | MF_GRAYED }, sub.0 as usize, &HSTRING::from(tr2(M_SKEL)));
+}
+
+// Picked from the ⇄ menu: pane k's folder as the menu showed it, or one chosen now; checked again here, then the
+// walk and the making on a worker thread (one at a time with the date sort and remove_empty).
+pub(crate) unsafe fn skel_pick(src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    let beep = || _ = MessageBeep(MB_ICONWARNING);
+    let say = |text: &str| {
+        beep();
+        set_note(text.to_string());
+    };
+    let here = app(|a| a.s.paths[src].clone());
+    let dst = if p == ID_SKEL_CHOOSE {
+        let got = choose_folder(app(|a| a.main), &here, false);
+        focus_view(src);
+        match got {
+            Ok(Some(d)) => d,
+            Ok(None) => return, // cancelled
+            Err(_) => return beep(),
+        }
+    } else {
+        let k = p - ID_SKEL_TO;
+        let now = app(|a| a.s.paths.get(k).cloned().unwrap_or_default());
+        if stale(k) || !others.iter().any(|(i, _, shown)| *i == k && *shown == now) {
+            return fail(Fail::SendChanged, "");
+        }
+        now
+    };
+    let Ok(srcs) = picked else { return beep() };
+    // the picker opens at this folder: confirming it at once would only find every folder already there
+    if same_dir(&dst, &here) {
+        return say(tr("That is the folder they are in: pick another one", "고른 폴더가 있는 바로 그 폴더임: 다른 곳을 고르세요"));
+    }
+    if !is_fs(&dst) {
+        return say(tr("Folder structures are made only in a folder on disk", "폴더 구조는 디스크 폴더에만 만들 수 있음"));
+    }
+    if into_itself(&src_keys(&srcs), &dst) {
+        return say(tr("A folder's structure can't go inside that folder itself", "폴더 구조를 그 폴더 자신의 안에 만들 수는 없음"));
+    }
+    if ORGANIZING.swap(true, Ordering::SeqCst) {
+        return beep();
+    }
+    let done = OrganizingDone; // released when the worker ends, or right away if it can't start
+    set_note(tr("Copying the folder structure…", "폴더 구조 복사 중…").to_string());
+    let (ko, to) = (KO.load(Ordering::Relaxed), short_name(&dst));
+    let busy = Busy::new();
+    let job = std::thread::Builder::new().spawn(move || {
+        let (_busy, _done) = (busy, done);
+        let tops: Vec<PathBuf> = srcs.iter().map(PathBuf::from).collect();
+        let plan = tree_plan(&tops, SKEL_CAP);
+        if plan.dirs.is_empty() && plan.skipped == 0 {
+            return save_note(if ko { "고른 항목 가운데 폴더가 없음" } else { "None of the selected items is a folder" }.to_string(), true);
+        }
+        let made = make_tree(Path::new(&dst), &plan.dirs);
+        let (text, warn) = skel_text(ko, &to, &made, &plan);
+        save_note(text, warn);
+    });
+    match job {
+        Ok(job) => keep_job(job),
+        Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
 // The photo's date taken (EXIF), as a local date; None when it has none. COM must be on in the calling thread
 // (also batch rename's date rule, rename.rs read_taken).
 pub(crate) unsafe fn date_taken(path: &str) -> Option<[u16; 6]> {
@@ -699,6 +909,56 @@ mod tests {
         let short = empty_plan(&root, 4);
         assert!(short.partial && short.tops.iter().all(|(p, _)| still_empty(p)));
         _ = unsafe { SetFileAttributesW(&HSTRING::from(root.join(".git").as_os_str()), FILE_ATTRIBUTE_NORMAL) };
+        _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ⇄ "Copy only the selected folders' structure": folders only, parents first, keep_dir's and .git left out and
+    // counted, files passed over, a folder already there merged, a file by that name cutting only its branch.
+    #[test]
+    fn folder_structure_copy() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL};
+        let root = std::env::temp_dir().join(format!("grids-skel-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let mk = |p: &str| std::fs::create_dir_all(root.join(p)).unwrap();
+        let file = |p: &str| std::fs::write(root.join(p), b"x").unwrap();
+        mk(r"src\2026\01\raw");
+        mk(r"src\2026\02");
+        file(r"src\2026\01\a.jpg");
+        file(r"src\note.txt");
+        mk(r"src\hid\inner");
+        unsafe { SetFileAttributesW(&HSTRING::from(root.join(r"src\hid").as_os_str()), FILE_ATTRIBUTE_HIDDEN).unwrap() };
+        mk(r"src\.git\refs");
+        mk(r"dst\src\2026"); // already there: used as it is
+        file(r"dst\src\2026\02"); // a file by a folder's name: that branch only is left out
+        file("loose.zip");
+        let tops = [root.join("src"), root.join("loose.zip")];
+        let plan = tree_plan(&tops, SKEL_CAP);
+        let rel: Vec<String> = plan.dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let at = |s: &str| rel.iter().position(|r| r == s).unwrap_or_else(|| panic!("{s} not in {rel:?}"));
+        assert_eq!(rel.len(), 5, "{rel:?}");
+        assert!(at("src") < at(r"src\2026") && at(r"src\2026") < at(r"src\2026\01") && at(r"src\2026\01") < at(r"src\2026\01\raw"));
+        assert!(at(r"src\2026") < at(r"src\2026\02"));
+        assert_eq!((plan.skipped, plan.partial), (2, false)); // hid and .git
+        let made = make_tree(&root.join("dst"), &plan.dirs);
+        assert_eq!(made, SkelMade { made: 2, there: 2, clash: 1, failed: 0 });
+        assert!(root.join(r"dst\src\2026\01\raw").is_dir() && root.join(r"dst\src\2026\02").is_file());
+        assert!(!root.join(r"dst\src\2026\01\a.jpg").exists() && !root.join(r"dst\src\note.txt").exists() && !root.join(r"dst\src\hid").exists());
+        assert!(!root.join(r"dst\loose.zip").exists() && !root.join(r"dst\src\.git").exists());
+        // again: everything there already, nothing new
+        assert_eq!(make_tree(&root.join("dst"), &plan.dirs), SkelMade { made: 0, there: 4, clash: 1, failed: 0 });
+        let (text, warn) = skel_text(false, "dst", &made, &plan);
+        assert_eq!(text, "Made 2 empty folders in dst · 2 already there, left as they were · 2 hidden, system or link folders skipped · 1 not made: a file has that name · no files copied · to undo: ⇄ Remove empty folders");
+        assert!(warn);
+        let (ko, _) = skel_text(true, "dst", &SkelMade { made: 3, ..Default::default() }, &SkelPlan::default());
+        assert_eq!(ko, "dst에 빈 폴더 3개를 만듦 · 파일은 복사하지 않음 · 되돌리기: ⇄ 빈 폴더 지우기");
+        // the cap: only part
+        let short = tree_plan(&tops[..1], 3);
+        assert_eq!((short.dirs.len(), short.partial), (3, true));
+        assert!(skel_text(false, "x", &SkelMade::default(), &short).0.contains("only part"));
+        // a folder's structure into itself is refused before anything is walked (skel_pick)
+        let keys = src_keys(&[root.join("src").to_string_lossy().into_owned()]);
+        assert!(into_itself(&keys, &root.join(r"src\2026").to_string_lossy()) && !into_itself(&keys, &root.join("dst").to_string_lossy()));
+        _ = unsafe { SetFileAttributesW(&HSTRING::from(root.join(r"src\hid").as_os_str()), FILE_ATTRIBUTE_NORMAL) };
         _ = std::fs::remove_dir_all(&root);
     }
 
