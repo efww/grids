@@ -83,9 +83,7 @@ pub(crate) fn unpack_text(ko: bool, c: &Unpacked) -> (String, bool) {
 
 // Alt+F9 in a file list: the pane's whole selection into its own folder.
 pub(crate) unsafe fn unpack_key(i: usize) {
-    let arr = view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok());
-    let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
-    let picked = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) });
+    let picked = pane_picked(i);
     let dir = app(|a| a.s.paths[i].clone());
     unpack_start(i, dir, picked);
 }

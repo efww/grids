@@ -256,6 +256,17 @@ pub(crate) fn collect_all(n: u32, mut get: impl FnMut(u32) -> Option<String>) ->
     }
 }
 
+// A selection read as file paths, whole or not at all; no array (no view, failed read) counts as empty.
+pub(crate) fn sel_paths(arr: Option<&IShellItemArray>) -> std::result::Result<Vec<String>, Pick> {
+    let count = arr.and_then(|a| unsafe { a.GetCount() }.ok()).unwrap_or(0);
+    collect_all(count, |k| unsafe { arr?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) })
+}
+
+// Pane i's whole selection, the one way every selection command (⇄ menu, Alt+F5/F9, Ctrl(+Shift)+F7, Shift+F5) reads it.
+pub(crate) unsafe fn pane_picked(i: usize) -> std::result::Result<Vec<String>, Pick> {
+    sel_paths(view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok()).as_ref())
+}
+
 // ---------- the clipboard, opened with a few short retries ----------
 
 // Clipboard history (Win+V), clipboard managers, rdpclip, Office and password managers open the clipboard for a

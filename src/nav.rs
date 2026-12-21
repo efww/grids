@@ -1743,7 +1743,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     let label = |k: usize, t: u8, disp: &str| HSTRING::from(pane_label(tr("Pane", "패널"), k, if t == 0 { "" } else { tint_name(t) }, disp));
     let arr = view_of::<IFolderView2>(src).and_then(|fv| fv.GetSelection(false).ok());
     let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
-    let picked = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) });
+    let picked = sel_paths(arr.as_ref());
     // checksum (up to HASH_MAX, checked in shell_menu) and date folders: only a selection of files (ZIPs count
     // as files), judged from the attributes the view already holds
     let no_dirs = picked.is_ok()

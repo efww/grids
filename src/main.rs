@@ -5186,8 +5186,7 @@ mod tests {
     // without Hangul then, after a comma, one with (one("…", "…"), the ⇄ menu's ("…", "…") consts).
     // A line that opens a string it doesn't close (KEYS_EN, a raw string) is left alone.
     fn ui_pairs(src: &str) -> Vec<(usize, String, String)> {
-        let cut = src.match_indices("\n#[cfg(test)]").map(|(i, _)| i).find(|&i| src[i + 13..].trim_start().starts_with("mod "));
-        let code = &src[..cut.unwrap_or(src.len())];
+        let code = app_code(src);
         let lit = |s: &str| s.strip_prefix('"').and_then(|_| str_lit(s)).map(|(t, rest)| (t, rest.len()));
         let mut out = Vec::new();
         for (at, _) in code.match_indices("tr(") {
@@ -5390,10 +5389,7 @@ mod tests { tr("in", "안") }
         // app code only: a file's tests (and this one) are cut off as in ui_pairs, and // comments are skipped
         let code: Vec<(&str, &str)> = SOURCES
             .iter()
-            .map(|&(file, src)| {
-                let cut = src.match_indices("\n#[cfg(test)]").map(|(i, _)| i).find(|&i| src[i + 13..].trim_start().starts_with("mod "));
-                (file, &src[..cut.unwrap_or(src.len())])
-            })
+            .map(|&(file, src)| (file, app_code(src)))
             .collect();
         let called = |call: &str| code.iter().any(|(_, src)| src.lines().any(|l| l.split("//").next().unwrap().contains(call)));
         let tip_line = |md: &'static str, start: &str, eg: &str| {
@@ -5428,14 +5424,35 @@ mod tests { tr("in", "안") }
     fn clipboard_opened_once() {
         let mut at = Vec::new();
         for (file, src) in SOURCES {
-            let cut = src.match_indices("\n#[cfg(test)]").map(|(i, _)| i).find(|&i| src[i + 13..].trim_start().starts_with("mod "));
-            for (k, l) in src[..cut.unwrap_or(src.len())].lines().enumerate() {
+            for (k, l) in app_code(src).lines().enumerate() {
                 if l.split("//").next().unwrap().contains("OpenClipboard(") {
                     at.push(format!("src/{file}:{}", k + 1));
                 }
             }
         }
         assert!(at.len() == 1 && at[0].starts_with("src/paste.rs:"), "OpenClipboard( outside clip_open_with: use clip_open instead\n{}", at.join("\n"));
+    }
+
+    // A pane's selection is read as paths in one place, sel_paths (paste.rs, under pane_picked): a command that
+    // copied the read could change GetSelection's flag or the display name and act on a different list.
+    // `collect_all(` in the app code: its definition and sel_paths' one call, both in paste.rs.
+    #[test]
+    fn selection_read_once() {
+        let mut at = Vec::new();
+        for (file, src) in SOURCES {
+            for (k, l) in app_code(src).lines().enumerate() {
+                if l.split("//").next().unwrap().contains("collect_all(") {
+                    at.push(format!("src/{file}:{}", k + 1));
+                }
+            }
+        }
+        assert!(at.len() == 2 && at.iter().all(|a| a.starts_with("src/paste.rs:")), "collect_all( outside sel_paths: use pane_picked / sel_paths instead\n{}", at.join("\n"));
+    }
+
+    // A file's app code: everything before its `#[cfg(test)] mod`, so tests (and their sample strings) aren't seen.
+    fn app_code(src: &str) -> &str {
+        let cut = src.match_indices("\n#[cfg(test)]").map(|(i, _)| i).find(|&i| src[i + 13..].trim_start().starts_with("mod "));
+        &src[..cut.unwrap_or(src.len())]
     }
 
     // Every reason a beep now comes with: both languages, one status line, the name in both, and seen by the

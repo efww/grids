@@ -165,9 +165,7 @@ unsafe fn rename_ok(i: usize, dir: &str) -> bool {
 
 // Ctrl+F7 in a file list: the pane's whole selection, as the ⇄ menu counts it.
 pub(crate) unsafe fn group_key(i: usize) {
-    let arr = view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok());
-    let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
-    let picked = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) });
+    let picked = pane_picked(i);
     group_into_folder(i, picked);
 }
 
@@ -308,9 +306,7 @@ impl Drop for UngroupingDone {
 static UNGROUPED: Mutex<Option<(usize, usize, usize, String)>> = Mutex::new(None);
 
 pub(crate) unsafe fn ungroup_key(i: usize) {
-    let arr = view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok());
-    let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
-    let picked = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) });
+    let picked = pane_picked(i);
     ungroup_folders(i, picked);
 }
 
@@ -688,9 +684,7 @@ static STAMPED: Mutex<Option<(usize, String, bool)>> = Mutex::new(None);
 
 // Shift+F5 in a file list: the pane's whole selection, as the ⇄ menu counts it.
 pub(crate) unsafe fn stamp_key(i: usize) {
-    let arr = view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok());
-    let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
-    let picked = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) });
+    let picked = pane_picked(i);
     start_stamp_copy(i, picked);
 }
 

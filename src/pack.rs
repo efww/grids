@@ -314,9 +314,7 @@ fn pack_fail_text(ko: bool, f: &PackFail) -> String {
 
 // Alt+F5 in a file list: the pane's whole selection into a ZIP in its own folder.
 pub(crate) unsafe fn pack_key(i: usize) {
-    let arr = view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok());
-    let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
-    let picked = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) });
+    let picked = pane_picked(i);
     let dir = app(|a| a.s.paths[i].clone());
     pack_start(i, dir, picked);
 }
