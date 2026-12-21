@@ -56,14 +56,20 @@ pub(crate) fn bucket_name(d: [u16; 6], level: usize) -> Option<String> {
 // The kind folder a file goes to by its extension, in the UI's language ("Pictures" / "사진"), from
 // FILE_KINDS; camera raw files (photo_ext) count as pictures too. None: no listed kind, the file stays.
 pub(crate) fn kind_bucket(path: &str, ko: bool) -> Option<String> {
+    let kind = &FILE_KINDS[kind_index(path)?];
+    Some(if ko { kind.1 } else { kind.0 }.to_string())
+}
+
+// The FILE_KINDS entry a file belongs to by its extension (camera raw counts as pictures); also the list's
+// name colour (KIND_INK). None: no listed kind.
+pub(crate) fn kind_index(path: &str) -> Option<usize> {
     let name = path.rsplit('\\').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty())?;
     let listed = |spec: &str| spec.split(';').any(|p| p.strip_prefix("*.").is_some_and(|x| x.eq_ignore_ascii_case(ext)));
-    let kind = match photo_ext(name) {
-        true => &FILE_KINDS[0],
-        false => FILE_KINDS.iter().find(|k| listed(k.2))?,
-    };
-    Some(if ko { kind.1 } else { kind.0 }.to_string())
+    match photo_ext(name) {
+        true => Some(0),
+        false => FILE_KINDS.iter().position(|k| listed(k.2)),
+    }
 }
 
 // The same kind folder's name in the other language: a "Pictures" made under the English UI is used by the
@@ -780,6 +786,10 @@ mod tests {
         assert_eq!(k("README", false), None);
         assert_eq!(k("trailing.", false), None);
         assert_eq!(k("data.xyz", true), None);
+        // the list's name colours go by the same kinds (a ".zip" folder is left out by its attributes, not here)
+        let ix: Vec<Option<usize>> = ["A.PNG", "x.NEF", "m.Mp4", "s.mp3", "r.PDF", "a.tar.gz", ".zip", "run.EXE", "noext", "z."].map(kind_index).into();
+        assert_eq!(ix, [Some(0), Some(0), Some(1), Some(2), Some(3), Some(4), Some(4), Some(5), None, None]);
+        assert!(FILE_KINDS.len() == KIND_INK[0].len() && FILE_KINDS.len() == KIND_INK[1].len());
         // each kind's two names lead to each other
         for (en, ko, _) in FILE_KINDS {
             assert_eq!((kind_other_name(en), kind_other_name(ko)), (Some(ko), Some(en)));

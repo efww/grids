@@ -165,6 +165,7 @@ pub(crate) unsafe fn destroy_pane(i: usize) {
             a11y_clear(GetDlgItem(Some(p.hwnd), id).unwrap_or_default()); // name and description
         }
         _ = DestroyWindow(p.hwnd);
+        drop_dead_lists();
         let waiting = unqueue(&mut icon_q(), p.hwnd.0 as isize);
         if let Some(pidl) = waiting {
             ILFree(Some(pidl as *const ITEMIDLIST));
@@ -1258,13 +1259,27 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
     }
     if stage == CDDS_PREPAINT.0 {
         let lv = cd.nmcd.hdr.hwndFrom;
-        let tinting = cd.dwItemType != LVCDI_GROUP && !HC_ON.load(Ordering::Relaxed) && GetFocus() == lv;
-        return if dark || tinting { LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize) } else { r };
+        let plain = cd.dwItemType != LVCDI_GROUP && !HC_ON.load(Ordering::Relaxed);
+        let (tinting, inking) = (plain && GetFocus() == lv, plain && KIND_ON.load(Ordering::Relaxed));
+        return if dark || tinting || inking { LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize) } else { r };
     }
     if stage & CDDS_ITEMPREPAINT.0 == CDDS_ITEMPREPAINT.0 {
         let sub = stage & CDDS_SUBITEM.0 != 0;
         if dark {
             (cd.clrText, cd.clrTextBk) = (cref(pal().text), cref(pal().card));
+        }
+        // the kind's colour on the name only: the other cells get back the colour they had (looked up once a row)
+        let (lv, n) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.dwItemSpec);
+        let ink = match sub {
+            false => {
+                let ink = kind_ink(cd).map(|c| (c, cd.clrText));
+                INKED.set(ink.map(|(c, was)| (lv, n, c, was)));
+                ink
+            }
+            true => INKED.get().filter(|&(h, k, ..)| h == lv && k == n).map(|(.., c, was)| (c, was)),
+        };
+        if let Some((c, was)) = ink {
+            cd.clrText = if !sub || cd.iSubItem == 0 { c } else { was };
         }
         let sel = list_sel(cd);
         if let Some((accent, focused)) = sel {
@@ -1288,7 +1303,7 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
             }
         }
         // a colour set for the item would carry on into its size and date cells without these
-        if !sub && (dark || sel.is_some()) {
+        if !sub && (dark || sel.is_some() || ink.is_some()) {
             return LRESULT(r.0 | CDRF_NOTIFYSUBITEMDRAW as isize);
         }
     }
@@ -1298,6 +1313,57 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
         }
     }
     r
+}
+
+thread_local! {
+    // each pane's classic list and the view it shows (keep_view_list): what a row is, read while it is drawn
+    // without borrowing App (the list paints while Grids may hold it)
+    static VIEW_LISTS: RefCell<Vec<(HWND, IFolderView2)>> = const { RefCell::new(Vec::new()) };
+    // the row last coloured: (list, row, colour, the colour it had), for its other cells
+    static INKED: Cell<Option<(HWND, usize, COLORREF, COLORREF)>> = const { Cell::new(None) };
+}
+
+// Pairs a pane's new list with its view (on_nav, each folder). Lists gone with an old folder or a closed pane
+// go, and their views with them.
+pub(crate) unsafe fn keep_view_list(lv: HWND, fv: &IFolderView2) {
+    VIEW_LISTS.with_borrow_mut(|v| {
+        v.retain(|(h, _)| *h != lv && IsWindow(Some(*h)).as_bool());
+        if !lv.0.is_null() {
+            v.push((lv, fv.clone()));
+        }
+    });
+}
+
+// A closed pane's list is gone with it: let its view go now, not at thread exit. Released outside the
+// borrow, as a view's release may run code that draws a list.
+pub(crate) unsafe fn drop_dead_lists() {
+    let gone: Vec<(HWND, IFolderView2)> = VIEW_LISTS.with_borrow_mut(|v| {
+        let (live, dead) = std::mem::take(v).into_iter().partition(|(h, _)| IsWindow(Some(*h)).as_bool());
+        *v = live;
+        dead
+    });
+    drop(gone);
+}
+
+// The name colour of an unselected file row by its kind (KIND_INK); None for a folder (a .zip is a file
+// here), a selected or drop-target row (the name being edited is selected), an unlisted kind, high contrast,
+// the setting off, or a row the view can't name. The real name is read, so hidden extensions don't matter.
+unsafe fn kind_ink(cd: &NMLVCUSTOMDRAW) -> Option<COLORREF> {
+    if !KIND_ON.load(Ordering::Relaxed) || HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM {
+        return None;
+    }
+    let lv = cd.nmcd.hdr.hwndFrom;
+    let mask = LVIS_SELECTED.0 | LVIS_DROPHILITED.0;
+    if SendMessageW(lv, LVM_GETITEMSTATE, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(mask as isize))).0 as u32 & mask != 0 {
+        return None;
+    }
+    let fv = VIEW_LISTS.with_borrow(|v| v.iter().find(|(h, _)| *h == lv).map(|(_, f)| f.clone()))?;
+    let it = fv.GetItem::<IShellItem>(i32::try_from(cd.nmcd.dwItemSpec).ok()?).ok()?;
+    if real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).ok()?.0) {
+        return None;
+    }
+    let k = kind_index(&pwstr(it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()?))?;
+    Some(cref(KIND_INK[DARK_ON.load(Ordering::Relaxed) as usize][k]))
 }
 
 // A list item's background left to what is drawn under it (custom draw's CLR_NONE).
@@ -2309,6 +2375,17 @@ pub(crate) unsafe fn toggle_compact() {
     for h in app(|a| a.panes.iter().flatten().map(|p| p.hwnd).collect::<Vec<_>>()) {
         layout_pane(h);
     }
+    redraw_all();
+}
+
+// View menu > Colorize file names by type (as Total Commander's colours by file type or ls --color): the
+// classic list's names take KIND_INK (dark_view_proc); the lists repaint now.
+pub(crate) unsafe fn toggle_kind_ink() {
+    let on = app(|a| {
+        a.s.kind_ink ^= true;
+        a.s.kind_ink
+    });
+    KIND_ON.store(on, Ordering::Relaxed);
     redraw_all();
 }
 

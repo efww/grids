@@ -2958,6 +2958,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         }
         let lv = view_list(&fv);
         free_min_widths(lv);
+        keep_view_list(lv, &fv); // the names' kind colours (dark_view_proc)
         if let Some(cols) = cols {
             apply_cols(&fv, &cols, lv);
             app(|a| {

@@ -689,6 +689,22 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_CTRL_HINTS => toggle_said(ID_CTRL_HINTS, false, || app(|a| a.s.ctrl_hints ^= true)),
                 ID_TABS => toggle_said(ID_TABS, false, || toggle_tabs()),
                 ID_COMPACT => toggle_said(ID_COMPACT, false, || toggle_compact()),
+                ID_KIND_INK => {
+                    toggle_said(ID_KIND_INK, false, || toggle_kind_ink());
+                    // Windows 11's newer list (dui_list) can't be recoloured: say so rather than seem to do nothing
+                    let ko = KO.load(Ordering::Relaxed);
+                    if app(|a| a.s.kind_ink) && HC_ON.load(Ordering::Relaxed) {
+                        set_note(match ko {
+                            true => "고대비 테마에서는 종류별 색 없이 Windows 색을 그대로 씁니다".into(),
+                            false => "High contrast keeps Windows' colours; type colours return with a normal theme".into(),
+                        });
+                    } else if app(|a| a.s.kind_ink) && !(0..MAXP).any(|i| view_of::<IShellView>(i).is_some() && !dui_list(i)) {
+                        set_note(match ko {
+                            true => "종류별 색은 고전 파일 목록에서만 보입니다 (Windows 11 새 목록은 자체 색 유지)".into(),
+                            false => "Type colours show in the classic file list only; Windows 11's newer list keeps its own".into(),
+                        });
+                    }
+                }
                 // the note says the setting, not the theme: WM_THEME_SYNC comes after (and high contrast keeps it)
                 ID_FOLLOW => toggle_said(ID_FOLLOW, false, || {
                     if app(|a| {
@@ -772,6 +788,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_QUEUE, app(|a| a.s.queue_copies));
                 check(ID_TABS, TABS_ON.load(Ordering::Relaxed));
                 check(ID_COMPACT, app(|a| a.s.compact));
+                check(ID_KIND_INK, app(|a| a.s.kind_ink));
                 check(ID_HOTKEY, hot);
                 check(ID_BRING_HERE, app(|a| a.s.bring_here));
                 check(ID_TO_MOUSE, app(|a| a.s.to_mouse));
@@ -3503,7 +3520,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 25] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 26] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -3512,6 +3529,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 25] = [
     (ID_HIDDEN, "Show &hidden files\tCtrl+H", "숨김 파일 표시(&H)\tCtrl+H"),
     (ID_GATHER, "&Open folders from Explorer windows\tCtrl+Shift+O", "탐색기 창의 폴더 가져오기(&O)\tCtrl+Shift+O"),
     (ID_EXT, "Show file name e&xtensions", "파일 확장명 표시(&X)"),
+    (ID_KIND_INK, "Colori&ze file names by type", "파일 이름 종류별 색(&Z)"),
     (ID_DBLUP, "Double-click &empty space: parent folder", "빈 곳 더블클릭: 위 폴더로(&E)"),
     (ID_SPOT, "Re&visited folders: select the last item", "돌아온 폴더에서 마지막 항목 고르기(&V)"),
     (ID_NET_REFRESH, "Auto-&refresh network folders", "네트워크 폴더 자동 새로 고침(&R)"),

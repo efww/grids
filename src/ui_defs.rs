@@ -64,6 +64,7 @@ pub(crate) const ID_NET_REFRESH: usize = 1119; // view menu: network folders cha
 pub(crate) const ID_STARTMENU: usize = 1128; // view menu: Grids in Start search and the Run box (autostart.rs)
 pub(crate) const ID_QUEUE: usize = 1167; // view menu: copies to one disk go one at a time (paste.rs; 1164–1166 are ID_TOUCH's)
 pub(crate) const ID_COMPACT: usize = 1168; // view menu: thinner gaps between panes and tab strips (geometry.rs geo, tab_strip_h_at)
+pub(crate) const ID_KIND_INK: usize = 1175; // view menu: file names coloured by kind (panes.rs dark_view_proc, KIND_INK)
 pub(crate) const ID_FULL: usize = 1121; // view menu: full screen, F11 (window_ui.rs toggle_full)
 pub(crate) const ID_DLGJUMP: usize = 1140;
 pub(crate) const ID_EXPLORER_GRAB: usize = 1173; // view menu: Ctrl+Alt+G in an Explorer window moves it to Grids (dialog_jump.rs)
@@ -162,6 +163,7 @@ pub(crate) static DARK_ON: AtomicBool = AtomicBool::new(false);
 pub(crate) static KO: AtomicBool = AtomicBool::new(false);
 pub(crate) static TABS_ON: AtomicBool = AtomicBool::new(true); // copy of Session::tabs_on for pane_geo
 pub(crate) static DENSE_ON: AtomicBool = AtomicBool::new(false); // copy of Session::compact for pane_geo (the tab strip)
+pub(crate) static KIND_ON: AtomicBool = AtomicBool::new(true); // copy of Session::kind_ink for the list's custom draw
 // px the UI font is taller than Windows' default at this DPI (Settings > Accessibility > Text size): the toolbar,
 // pane bar, tab strip and status line grow by it so bigger text still fits. 0 at the default size. Set by apply_font.
 pub(crate) static TEXT_GROW: AtomicI32 = AtomicI32::new(0);
@@ -429,6 +431,14 @@ pub(crate) const FILE_KINDS: [(&str, &str, &str); 6] = [
     ("Documents", "문서", "*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.hwp;*.hwpx;*.txt;*.md;*.csv;*.rtf;*.odt"),
     ("Archives", "압축", "*.zip;*.7z;*.rar;*.tar;*.gz;*.iso"),
     ("Programs", "프로그램", "*.exe;*.msi;*.bat;*.cmd;*.ps1"),
+];
+
+// A file name's colour by its kind (FILE_KINDS order: teal, purple, pink, blue, orange, green), light theme
+// then dark. Toned down near the body text so a list doesn't turn loud; each reads at 4.5:1 or better on its
+// list (kind_ink_reads).
+pub(crate) const KIND_INK: [[u32; 6]; 2] = [
+    [0x087070, 0x784098, 0xB03068, 0x3060B0, 0xA05000, 0x307030],
+    [0x70C8C0, 0xC0A0E8, 0xE890B8, 0x90B8F0, 0xE8A060, 0x90C890],
 ];
 
 pub(crate) const KEYS_EN: &str = "# Panes and layout\n\

@@ -52,6 +52,7 @@ pub(crate) struct Session {
     pub(crate) net_refresh: bool,      // a network folder changed elsewhere is read again on its own (View menu), app-wide
     pub(crate) queue_copies: bool,     // copies and moves to one drive or share go one at a time (View menu, paste.rs), app-wide
     pub(crate) compact: bool,          // Compact spacing: thinner gaps between panes and tab strips (View menu, geometry.rs), app-wide
+    pub(crate) kind_ink: bool,         // file names coloured by kind in the classic list (View menu, panes.rs dark_view_proc), app-wide
     pub(crate) ext_tab: bool,          // folders handed over by other apps open in a new tab or go to the pane showing them (View menu, sessions_ui.rs ext_open), app-wide
 }
 
@@ -106,6 +107,7 @@ impl Default for Session {
             net_refresh: true,
             queue_copies: true,
             compact: false,
+            kind_ink: true,
             ext_tab: true,
         }
     }
@@ -379,6 +381,7 @@ impl Session {
                 "queue_copies" => s.queue_copies = v.trim() != "0",
                 "ext_tab" => s.ext_tab = v.trim() != "0",
                 "compact" => s.compact = v.trim() == "1",
+                "kind_ink" => s.kind_ink = v.trim() != "0",
                 "lang" => s.ko = v.trim() == "ko",
                 "session" => s.file = v.trim().to_string(),
                 "fav" if !v.trim().is_empty() => s.favs.push(v.trim().to_string()),
@@ -475,6 +478,9 @@ impl Session {
         o += &format!("ext_tab={}\n", self.ext_tab as u8); // the same
         if self.compact {
             o += "compact=1\n"; // only when on: off (the default) leaves grids.ini as it was; older Grids skip the key
+        }
+        if !self.kind_ink {
+            o += "kind_ink=0\n"; // only when off, the same way round
         }
         o += &format!("lang={}\n", if self.ko { "ko" } else { "en" });
         if !self.file.is_empty() && one(&self.file) {
@@ -1533,6 +1539,7 @@ mod tests {
             net_refresh: false,
             queue_copies: false,
             compact: true,
+            kind_ink: false,
             ext_tab: false,
         }
     }
@@ -1590,6 +1597,7 @@ mod tests {
             "queue_copies=0",
             "ext_tab=0",
             "compact=1",
+            "kind_ink=0",
             "lang=ko",
             r"session=C:\Grids\sessions\일.grids",
             "order=15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0",
@@ -1897,6 +1905,12 @@ mod tests {
             assert!(!Session::parse(v).compact, "{v:?}");
         }
         assert!(!Session::default().to_ini().contains("compact=")); // off: not written at all
+        // name colours: on unless turned off, and written only then
+        assert!(Session::default().kind_ink && Session::parse("").kind_ink && Session::parse("kind_ink=1\n").kind_ink);
+        assert!(!Session::parse("kind_ink=0\n").kind_ink);
+        assert!(!Session::default().to_ini().contains("kind_ink="));
+        let off = Session { kind_ink: false, ..Session::default() };
+        assert_eq!(Session::parse(&off.to_ini()), off);
         let s = Session { key_tips_seen: [0, 0, 0, 0, 0, 0, 0, 2, 0], ..Session::default() };
         assert!(s.to_ini().contains("key_tips_seen=000000020\n"));
         assert_eq!(Session::parse(&s.to_ini()), s);
@@ -2019,6 +2033,7 @@ mod tests {
             net_refresh: true,
             queue_copies: true,
             compact: false,
+            kind_ink: true,
             ext_tab: true,
         };
         let snap = b.snapshot();

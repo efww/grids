@@ -470,6 +470,7 @@ fn main() -> Result<()> {
         TABS_ON.store(s.tabs_on, Ordering::Relaxed);
         DENSE_ON.store(s.compact, Ordering::Relaxed); // with the gaps geo() reads from s, before any pane is laid out
         QUEUE_ON.store(s.queue_copies, Ordering::Relaxed);
+        KIND_ON.store(s.kind_ink, Ordering::Relaxed);
         refresh_hc(); // a contrast theme already on: its colours from the first paint
         let view_menu = make_menus()?;
         let main = CreateWindowExW(
@@ -3625,6 +3626,17 @@ mod tests {
             }
             let sky = sel_tint(p.accents[0].1, p.card, p.text, dark);
             assert!((sky & 0xFF) > (sky >> 16 & 0xFF), "{theme}: sky stays blue {sky:06X}");
+        }
+    }
+
+    // The kinds' name colours read on their list: white in the light theme (the system window colour the list
+    // keeps), the dark card in the dark one. Kept apart from palette_contrast's fixed table.
+    #[test]
+    fn kind_ink_reads() {
+        for (inks, bg) in KIND_INK.iter().zip([0xFFFFFF, DARK.card]) {
+            for c in inks {
+                assert!(contrast(*c, bg) >= 4.5, "{c:06X} on {bg:06X}: {:.2}", contrast(*c, bg));
+            }
         }
     }
 
