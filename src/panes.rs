@@ -1285,7 +1285,55 @@ pub(crate) unsafe extern "system" fn dark_list_proc(h: HWND, msg: u32, wp: WPARA
             }
         }
     }
-    DefSubclassProc(h, msg, wp, lp)
+    name_box(msg, wp, lp).unwrap_or_else(|| DefSubclassProc(h, msg, wp, lp))
+}
+
+// The box a name is edited in (F2, a new folder), in a list or the folder tree: whether it takes the field
+// colours (dark only; light keeps Windows' own) and its outline, None for Windows' border.
+fn name_box_look(dark: bool, hc: bool, accent: Option<u32>) -> (bool, Option<u32>) {
+    (dark && !hc, accent.filter(|_| !hc))
+}
+
+// The accent is the one last painted, not read from App: the list may paint while Grids holds it.
+fn name_box_now() -> (bool, Option<u32>) {
+    name_box_look(DARK_ON.load(Ordering::Relaxed), HC_ON.load(Ordering::Relaxed), sel_accent())
+}
+
+// A list's or the tree's name box asking its parent for colours: Some is the answer, None leaves it to Windows.
+unsafe fn name_box(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if msg != WM_CTLCOLOREDIT {
+        return None;
+    }
+    let edit = HWND(lp.0 as _);
+    _ = SetWindowSubclass(edit, Some(name_box_proc), 1, 0);
+    name_box_ring(edit); // its first border may have been drawn before it was hooked
+    name_box_now().0.then(|| edit_colors(wp))
+}
+
+unsafe extern "system" fn name_box_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        _ = RemoveWindowSubclass(h, Some(name_box_proc), 1);
+    }
+    let r = DefSubclassProc(h, msg, wp, lp);
+    if msg == WM_NCPAINT {
+        name_box_ring(h);
+    }
+    r
+}
+
+// The selection colour over the name box's own 1px border.
+unsafe fn name_box_ring(edit: HWND) {
+    let Some(c) = name_box_now().1 else { return };
+    let mut rc = RECT::default();
+    _ = GetWindowRect(edit, &mut rc);
+    let dc = GetWindowDC(Some(edit));
+    frame(dc, RECT { left: 0, top: 0, right: rc.right - rc.left, bottom: rc.bottom - rc.top }, 1, c);
+    ReleaseDC(Some(edit), dc);
+}
+
+// The folder tree itself (tree_host_proc is on its host window): only its name box.
+unsafe extern "system" fn tree_name_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    name_box(msg, wp, lp).unwrap_or_else(|| DefSubclassProc(h, msg, wp, lp))
 }
 
 // The column header's theme draws its labels in the light theme's dark grey whatever colour it is
@@ -1327,10 +1375,14 @@ pub(crate) unsafe fn draw_header_item(cd: &NMCUSTOMDRAW) {
     }
 }
 
-// A pane's Explorer view(s) (new with each folder): hooked in either theme for the selection colour on the list.
+// A pane's Explorer view(s) (new with each folder): hooked in either theme for the selection colour on the list
+// and round its name box.
 pub(crate) unsafe fn hook_view(pane: HWND) {
     for v in children_of(pane, "SHELLDLL_DefView") {
         _ = SetWindowSubclass(v, Some(dark_view_proc), 1, 0);
+    }
+    for lv in children_of(pane, "SysListView32") {
+        _ = SetWindowSubclass(lv, Some(dark_list_proc), 2, 0);
     }
 }
 
@@ -1656,7 +1708,7 @@ pub(crate) unsafe fn uxtheme(ordinal: usize) -> FARPROC {
 }
 
 // Undoes dark_list on a pane's current list: what a list made in the light theme has. Its subclasses
-// stay on but check DARK_ON, so they do nothing now (the view's still paints the selection colour).
+// stay on but check DARK_ON, so they do nothing now (but still paint the selection colour: rows, the name box's outline).
 pub(crate) unsafe fn light_list(pane: HWND) {
     let lists = children_of(pane, "SysListView32");
     let (bg, text) = (GetSysColor(COLOR_WINDOW) as isize, GetSysColor(COLOR_WINDOWTEXT) as isize);
@@ -2040,6 +2092,7 @@ pub(crate) unsafe fn theme_chrome() {
         SendMessageW(tv, TVM_SETBKCOLOR, None, Some(colour(pal().card)));
         SendMessageW(tv, TVM_SETTEXTCOLOR, None, Some(colour(pal().text)));
         tip_theme(HWND(SendMessageW(tv, TVM_GETTOOLTIPS, None, None).0 as _));
+        _ = SetWindowSubclass(tv, Some(tree_name_proc), 1, 0);
     }
     paint_accent(accent);
     rename_theme();
@@ -2727,6 +2780,21 @@ pub(crate) unsafe fn toggle_extensions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The name box: field colours in dark only, the selection colour round it in both, all Windows' in high contrast
+    #[test]
+    fn name_box_look_by_theme() {
+        let c = Some(0x4CC2FF);
+        for (dark, hc, accent, want) in [
+            (true, false, c, (true, c)),
+            (false, false, c, (false, c)),
+            (true, true, c, (false, None)),
+            (false, true, c, (false, None)),
+            (true, false, None, (true, None)), // no accent painted yet: Windows' border
+        ] {
+            assert_eq!(name_box_look(dark, hc, accent), want, "dark {dark} hc {hc}");
+        }
+    }
 
     // What a screen reader calls each header button, by state and language (ui_text_pairs_match checks the pairs)
     #[test]
