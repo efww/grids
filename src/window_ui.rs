@@ -488,6 +488,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_DUPES => dupes_msg(wp.0, lp.0 != 0),
             WM_GROUPED => grouped_msg(),
             WM_STAMPED => stamped_msg(),
+            WM_UNGROUPED => ungrouped_msg(),
             WM_EDITED => edited_msg(lp),
             WM_COPY_DONE => copy_done_msg(h),
             WM_USAGE => usage_msg(),

@@ -136,6 +136,9 @@ pub(crate) enum Fail {
     GroupTooMany,
     GroupCant,
     GroupBusy,
+    UngroupEmpty,
+    UngroupCant,
+    UngroupBusy,
     NewFileHere,
     NewFolder,
     SendChanged,
@@ -171,11 +174,11 @@ pub(crate) enum Fail {
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 46] = {
+pub(crate) const FAILS: [Fail; 49] = {
     use Fail::*;
     [
         AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, SortHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
-        GroupCant, GroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
+        GroupCant, GroupBusy, UngroupEmpty, UngroupCant, UngroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
         RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing,
@@ -200,6 +203,9 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::GroupTooMany => ("Too many items to group (over 10,000)", "묶을 항목이 너무 많음 (1만 개 초과)"),
         Fail::GroupCant => ("These items can't be grouped into a folder here", "이 항목들은 여기서 폴더로 묶을 수 없음"),
         Fail::GroupBusy => ("Already grouping · wait until it's done", "이미 묶는 중 · 끝날 때까지 기다리세요"),
+        Fail::UngroupEmpty => ("Select the folders to take apart first", "풀 폴더를 먼저 고르세요"),
+        Fail::UngroupCant => ("Only folders right in this folder can be taken apart · no files, links or junctions", "이 폴더 바로 아래의 폴더만 풀 수 있음 · 파일·링크·정션 제외"),
+        Fail::UngroupBusy => ("Already taking folders apart · wait until it's done", "이미 폴더를 푸는 중 · 끝날 때까지 기다리세요"),
         Fail::NewFileHere => ("Can't make a file in this place", "이 위치에는 파일을 만들 수 없음"),
         Fail::NewFolder => ("Couldn't make a new folder", "새 폴더를 만들지 못함"),
         Fail::SendChanged => ("Not sent · that pane now shows another folder", "보내지 않음 · 그 패널이 다른 폴더로 바뀌었음"),

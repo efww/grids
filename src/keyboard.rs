@@ -496,6 +496,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 group_key(a);
             }
         }
+        KeyRoute::Ungroup => {
+            if !repeat {
+                ungroup_key(a);
+            }
+        }
         // held, it copies once
         KeyRoute::Stamp => {
             if !repeat {
@@ -607,6 +612,7 @@ pub(crate) enum KeyRoute {
     NewFolder,
     NewText,
     Group,
+    Ungroup,
     Stamp,
     Unpack,
     Paste,
@@ -793,6 +799,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_F7 if !ctrl && !shift && !alt && list() => NewFolder,
         VK_F7 if !ctrl && shift && !alt && list() => NewText,
         VK_F7 if ctrl && !shift && !alt && list() => Group,
+        // Ctrl+Shift+F7: Ctrl+F7's way back, the selected folders' contents out here (Directory Opus' Flatten)
+        VK_F7 if ctrl && shift && !alt && list() => Ungroup,
         // Shift+F5: dated copies next to the selected items (Total Commander's copy-in-place); plain F5 is Refresh above
         VK_F5 if !ctrl && shift && !alt && list() => Stamp,
         // Alt+F9: the selected archives unpacked into folders named after them (Total Commander's)

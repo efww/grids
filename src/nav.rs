@@ -1553,6 +1553,9 @@ pub(crate) const M_SKEL: (&str, &str) = ("Copy only the selected folders' struct
 pub(crate) const M_UNPACK_HERE: (&str, &str) = ("&Here, into this folder  (Alt+F9)", "여기에(&H)  (Alt+F9)");
 pub(crate) const M_GROUP_N: (&str, &str) = ("Move {n} selected items into a &new folder  (Ctrl+F7)", "선택한 {n}개를 새 폴더로 묶기(&N)  (Ctrl+F7)");
 pub(crate) const M_GROUP: (&str, &str) = ("Move the selected items into a &new folder  (Ctrl+F7)", "선택한 항목을 새 폴더로 묶기(&N)  (Ctrl+F7)");
+// ',' in a tail: every letter, ';', '[', '-' and '=' are taken
+pub(crate) const M_UNGROUP_N: (&str, &str) = ("Take out what's in the {n} selected folders, here  (&,)  (Ctrl+Shift+F7)", "선택한 폴더 {n}개 풀기(&,) (여기로 꺼내기)  (Ctrl+Shift+F7)");
+pub(crate) const M_UNGROUP: (&str, &str) = ("Take out what's in the selected folders, here  (&,)  (Ctrl+Shift+F7)", "선택한 폴더 풀기(&,) (여기로 꺼내기)  (Ctrl+Shift+F7)");
 pub(crate) const M_STAMP_N: (&str, &str) = ("Make a dated &backup copy of {n} selected items  (Shift+F5)", "선택한 {n}개의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
 pub(crate) const M_STAMP: (&str, &str) = ("Make a dated &backup copy of the selected items  (Shift+F5)", "선택한 항목의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
 pub(crate) const M_EMPTY: (&str, &str) = ("Remove &empty folders in this folder…", "이 폴더 안의 빈 폴더 지우기…(&E)");
@@ -1659,6 +1662,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_UNBLOCK => MI_UNBLOCK,
             ID_HASH => MI_HASH,
             ID_GROUP => MI_GROUP,
+            ID_UNGROUP => MI_UNGROUP,
             ID_STAMP => MI_STAMP,
             ID_EMPTY => MI_EMPTY,
             ID_UNDELETE => MI_UNDELETE,
@@ -3011,6 +3015,7 @@ pub(crate) const WM_PEEK_HOSTED: u32 = WM_APP + 49; // wParam = preview generati
 pub(crate) const WM_PEEK_LOST: u32 = WM_APP + 48; // the preview went inactive: close it unless it is active again
 pub(crate) const WM_GROUPED: u32 = WM_APP + 52; // Ctrl+F7 moved everything in; the details stay in GROUPED
 pub(crate) const WM_STAMPED: u32 = WM_APP + 61; // Shift+F5's dated copies are done; the details stay in STAMPED
+pub(crate) const WM_UNGROUPED: u32 = WM_APP + 80; // Ctrl+Shift+F7's folders are taken apart; the details stay in UNGROUPED
 pub(crate) const WM_EDITED: u32 = WM_APP + 64; // Ctrl+E's files were handed to their editors; lParam = Box<Edited>
 pub(crate) const WM_FONT_SYNC: u32 = WM_APP + 58; // Windows' text size may have changed: refont if the UI font did
 pub(crate) static NARROWING: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1); // column << 32 | width

@@ -268,6 +268,167 @@ pub(crate) unsafe fn grouped_msg() {
     }
 }
 
+// ---------- Ctrl+Shift+F7: the selected folders' contents out here, the emptied folders removed ----------
+// (Directory Opus' Flatten, XYplorer's "dissolve folder"; Ctrl+F7's way back)
+
+pub(crate) const ID_UNGROUP: usize = 1177; // ⇄ menu (1176 is the view menu's ID_WHATS)
+
+// Only folders, all right in the pane's own folder; links and junctions are not (they would pull in what
+// they point at). `kinds`: each item's (is a folder, is a link) as the disk says.
+pub(crate) fn ungroup_ok(srcs: &[String], dir: &str, kinds: &[(bool, bool)]) -> bool {
+    group_ok(srcs, dir) && kinds.len() == srcs.len() && kinds.iter().all(|&(d, l)| d && !l)
+}
+
+// symlink_metadata: a link or junction is never followed (a cloud placeholder is a folder, not a link);
+// one that can't be read is left out, so ungroup_ok's count no longer matches
+fn disk_kinds(s: &[String]) -> Vec<(bool, bool)> {
+    s.iter().filter_map(|p| std::fs::symlink_metadata(p).ok()).map(|m| (m.is_dir(), m.file_type().is_symlink())).collect()
+}
+
+// A folder holding an item of its own name ("Data\Data") is renamed out of the way first: the first
+// "name (~grids)", "name (~grids 2)" … not taken in the folder above. None: none free, or no clash.
+pub(crate) fn ungroup_temp(name: &str, inside: &[String], taken: impl Fn(&str) -> bool) -> Option<String> {
+    if !inside.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    (1..100).map(|k| if k < 2 { format!("{name} (~grids)") } else { format!("{name} (~grids {k})") }).find(|n| !taken(n))
+}
+
+static UNGROUPING: AtomicBool = AtomicBool::new(false);
+
+struct UngroupingDone;
+impl Drop for UngroupingDone {
+    fn drop(&mut self) {
+        UNGROUPING.store(false, Ordering::SeqCst);
+    }
+}
+
+// a finished run for the UI thread (WM_UNGROUPED): folders asked, items taken out, folders left behind,
+// the first folder's name
+static UNGROUPED: Mutex<Option<(usize, usize, usize, String)>> = Mutex::new(None);
+
+pub(crate) unsafe fn ungroup_key(i: usize) {
+    let arr = view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok());
+    let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
+    let picked = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) });
+    ungroup_folders(i, picked);
+}
+
+// Ctrl+Shift+F7 and the ⇄ menu: each selected folder's items moved up into this folder on a worker thread
+// (one undoable shell move each, never replacing anything), then the folder removed if it is empty.
+pub(crate) unsafe fn ungroup_folders(i: usize, picked: std::result::Result<Vec<String>, Pick>) {
+    let (dir, main) = app(|a| (a.s.paths[i].clone(), a.main.0 as usize));
+    let srcs = match picked {
+        _ if stale(i) => return fail(Fail::UngroupCant, ""),
+        Ok(s) if ungroup_ok(&s, &dir, &disk_kinds(&s)) => s,
+        Err(Pick::Empty) => return fail(Fail::UngroupEmpty, ""),
+        _ => return fail(Fail::UngroupCant, ""),
+    };
+    if UNGROUPING.swap(true, Ordering::SeqCst) {
+        return fail(Fail::UngroupBusy, "");
+    }
+    let done = UngroupingDone;
+    let busy = Busy::new();
+    let job = std::thread::Builder::new().spawn(move || {
+        let _busy = busy;
+        let _done = done;
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let (mut out, mut left) = (0, 0);
+        for s in &srcs {
+            match ungroup_work(s, &dir) {
+                Ok((n, kept, cancelled)) => {
+                    out += n;
+                    left += kept as usize;
+                    if cancelled {
+                        break; // the user stopped the move: the other folders are left alone
+                    }
+                }
+                Err(text) => {
+                    _ = MessageBoxW(None, &HSTRING::from(text), w!("Grids"), MB_ICONWARNING);
+                    left += 1;
+                }
+            }
+        }
+        *UNGROUPED.lock().unwrap_or_else(|e| e.into_inner()) = Some((srcs.len(), out, left, base_of(&srcs[0]).to_string()));
+        _ = PostMessageW(Some(HWND(main as _)), WM_UNGROUPED, WPARAM(0), LPARAM(0));
+        if com {
+            CoUninitialize();
+        }
+    });
+    match job {
+        Ok(job) => keep_job(job),
+        Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
+// Worker thread, one folder: Ok((items taken out, the folder is still there, the user cancelled the move)); Err
+// with the reason when nothing was moved.
+unsafe fn ungroup_work(src: &str, dir: &str) -> std::result::Result<(usize, bool, bool), String> {
+    let name = base_of(src).to_string();
+    let read = |p: &str| std::fs::read_dir(p).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>());
+    let inside = read(src).map_err(|e| format!("{name}: {e}"))?;
+    if inside.is_empty() {
+        let gone = std::fs::remove_dir(src).is_ok();
+        if gone {
+            SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, Some(HSTRING::from(src).as_ptr() as _), None);
+        }
+        return Ok((0, !gone, false));
+    }
+    let taken = |n: &str| std::fs::symlink_metadata(Path::new(dir).join(n)).is_ok();
+    let mut from = src.to_string();
+    let temp = match ungroup_temp(&name, &inside, taken) {
+        Some(t) => {
+            let to = Path::new(dir).join(&t).to_string_lossy().into_owned();
+            std::fs::rename(src, &to).map_err(|e| format!("{}{name}: {e}", tr("Couldn't rename it out of the way first: ", "먼저 이름을 비켜 두지 못했습니다: ")))?;
+            from = to;
+            true
+        }
+        None if inside.iter().any(|c| c.eq_ignore_ascii_case(&name)) => return Err(format!("{name}: {}", tr("no free temporary name", "임시 이름을 정하지 못했습니다"))),
+        None => false,
+    };
+    let srcs: Vec<String> = inside.iter().map(|c| Path::new(&from).join(c).to_string_lossy().into_owned()).collect();
+    // FOF_RENAMEONCOLLISION: an item next door of the same name is never replaced, the newcomer gets " (2)"
+    let op = run_op(&srcs, dir, true, true);
+    let cancelled = op.as_ref().is_err_and(|e| e.code() == COPYENGINE_E_USER_CANCELLED || e.code() == ERROR_CANCELLED.to_hresult());
+    if let Err(e) = &op {
+        if !cancelled {
+            _ = MessageBoxW(None, &HSTRING::from(format!("{}{}", tr("Moving failed: ", "이동하지 못했습니다: "), e.message())), w!("Grids"), MB_ICONWARNING);
+        }
+    }
+    let still = read(&from).map_or(inside.len(), |v| v.len());
+    let out = inside.len().saturating_sub(still);
+    if std::fs::remove_dir(&from).is_ok() {
+        SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, Some(HSTRING::from(from.as_str()).as_ptr() as _), None);
+        return Ok((out, false, cancelled));
+    }
+    // something stayed: the folder keeps its own name back, unless an item taken out has it now
+    if temp && std::fs::symlink_metadata(src).is_err() {
+        _ = std::fs::rename(&from, src);
+    }
+    Ok((out, true, cancelled))
+}
+
+// WM_UNGROUPED on the main window: said on the status line. No Ctrl+Z promise: the removed folder coming
+// back is up to Windows' undo.
+pub(crate) unsafe fn ungrouped_msg() {
+    let Some((n, out, left, first)) = UNGROUPED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    set_note(ungrouped_note(KO.load(Ordering::Relaxed), n, out, left, &first));
+}
+
+pub(crate) fn ungrouped_note(ko: bool, n: usize, out: usize, left: usize, first: &str) -> String {
+    let what = match (ko, n) {
+        (true, 1) => format!("‘{first}’ 폴더를 풀어 {out}개를 꺼냄"),
+        (false, 1) => format!("Took {out} items out of “{first}”"),
+        (true, _) => format!("폴더 {n}개를 풀어 {out}개를 꺼냄"),
+        (false, _) => format!("Took {out} items out of {n} folders"),
+    };
+    match (ko, left) {
+        (_, 0) => what,
+        (true, l) => format!("{what} · 폴더 {l}개는 남음 (건너뛴 항목이 있거나 지울 수 없음)"),
+        (false, l) => format!("{what} · {l} folders stay (something was skipped, or it can't be removed)"),
+    }
+}
+
 // ---------- Shift+F5: dated copies of the selected items, next to them ----------
 // (Total Commander's Shift+F5 copy under a new name in the same folder, XYplorer's "duplicate with date stamp")
 
@@ -1421,6 +1582,13 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
         _ => (MF_STRING | MF_GRAYED, tr2(M_GROUP).to_string()),
     };
     _ = AppendMenuW(menu, label.0, ID_GROUP, &HSTRING::from(label.1));
+    // folders only, as the disk says: a link or junction is not taken apart. A big selection isn't asked of the
+    // disk on the UI thread here, only on the pick.
+    let label = match picked {
+        Ok(p) if group_ok(p, &here) && (!on_local_drive(&here) || p.len() > 100 || ungroup_ok(p, &here, &disk_kinds(p))) => (MF_STRING, tr2(M_UNGROUP_N).replace("{n}", &p.len().to_string())),
+        _ => (MF_STRING | MF_GRAYED, tr2(M_UNGROUP).to_string()),
+    };
+    _ = AppendMenuW(menu, label.0, ID_UNGROUP, &HSTRING::from(label.1));
     let label = match picked {
         Ok(p) if group_ok(p, &here) => (MF_STRING, tr2(M_STAMP_N).replace("{n}", &p.len().to_string())),
         _ => (MF_STRING | MF_GRAYED, tr2(M_STAMP).to_string()),
@@ -1692,7 +1860,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_skel_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_skel_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -1704,6 +1872,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_HASH, picked, _) => hash_pick(picked),
         // the selection the menu counted, checked again against the folder the pane shows now
         (ID_GROUP, picked, _) => group_into_folder(src, picked),
+        (ID_UNGROUP, picked, _) => ungroup_folders(src, picked),
         (ID_STAMP, picked, _) => start_stamp_copy(src, picked),
         (p, picked, _) if is_org_pick(p) => organize(src, org_level(p), picked),
         (p, picked, _) if is_photo_pick(p) => shrink_photos(src, p - ID_PHOTO, picked),
@@ -1823,6 +1992,32 @@ mod tests {
         assert!(group_ok(&srcs, r"C:\w") && group_ok(&srcs, r"c:\W\"));
         assert!(!group_ok(&srcs, r"C:\x") && !group_ok(&[r"C:\w\a.txt".into(), r"C:\x\b.txt".into()], r"C:\w") && !group_ok(&[], r"C:\w"));
         assert!(is_shell_pick(ID_GROUP));
+    }
+
+    #[test]
+    fn ungroup_checks() {
+        let srcs = [r"C:\w\a".to_string(), r"C:\w\b".into()];
+        let (dir, link, file) = ((true, false), (false, true), (false, false));
+        for (kinds, here, want) in [
+            (vec![dir, dir], r"C:\w", true),
+            (vec![dir, dir], r"c:\W\", true),
+            (vec![dir, file], r"C:\w", false), // a file among them
+            (vec![dir, link], r"C:\w", false), // a link or junction
+            (vec![dir], r"C:\w", false),       // one couldn't be read
+            (vec![dir, dir], r"C:\x", false),  // not right in the pane's folder
+        ] {
+            assert_eq!(ungroup_ok(&srcs, here, &kinds), want, "{kinds:?} {here}");
+        }
+        assert!(!ungroup_ok(&[], r"C:\w", &[]));
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let none = |_: &str| false;
+        assert_eq!(ungroup_temp("Data", &s(&["a.txt", "Sub"]), none), None);
+        assert_eq!(ungroup_temp("Data", &s(&["a.txt", "data"]), none).as_deref(), Some("Data (~grids)"));
+        assert_eq!(ungroup_temp("Data", &s(&["Data"]), |n| n == "Data (~grids)").as_deref(), Some("Data (~grids 2)"));
+        assert_eq!(ungroup_temp("Data", &s(&["Data"]), |_| true), None);
+        assert_eq!(ungrouped_note(false, 1, 12, 0, "Data"), "Took 12 items out of “Data”");
+        assert_eq!(ungrouped_note(true, 2, 5, 1, "Data"), "폴더 2개를 풀어 5개를 꺼냄 · 폴더 1개는 남음 (건너뛴 항목이 있거나 지울 수 없음)");
+        assert!(is_shell_pick(ID_UNGROUP) && open_in_pick(ID_UNGROUP) == OpenPick::Shell);
     }
 
     #[test]
