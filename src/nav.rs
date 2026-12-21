@@ -2007,11 +2007,12 @@ pub(crate) enum GoTarget {
     Temp,
     RecentFiles, // not a folder: a second menu of the files other apps opened lately
     RunningApps, // not a folder: a second menu of the apps open on the taskbar, each shown in its program's folder
+    WinFolders,  // not a folder: a second menu of Windows' own hidden folders (WIN_FOLDERS)
 }
 
 pub(crate) fn go_targets(ko: bool) -> Vec<Option<(&'static str, GoTarget)>> {
     use GoTarget::*;
-    let rows: [Option<(&str, &str, GoTarget)>; 16] = [
+    let rows: [Option<(&str, &str, GoTarget)>; 17] = [
         Some(("&Home", "홈(&H)", Known(&FOLDERID_Profile))),
         Some(("&Desktop", "바탕 화면(&D)", Known(&FOLDERID_Desktop))),
         Some(("D&ocuments", "문서(&O)", Known(&FOLDERID_Documents))),
@@ -2028,9 +2029,24 @@ pub(crate) fn go_targets(ko: bool) -> Vec<Option<(&'static str, GoTarget)>> {
         None,
         Some(("Recent &files", "최근 파일(&F)", RecentFiles)),
         Some(("Running app&s", "실행 중인 앱(&S)", RunningApps)),
+        Some(("&Windows folders", "Windows 폴더(&W)", WinFolders)),
     ];
     rows.into_iter().map(|r| r.map(|(en, k, t)| (if ko { k } else { en }, t))).collect()
 }
+
+// Ctrl+G, W: folders Windows keeps out of sight (shell:startup, shell:sendto …), as Directory Opus' Go > Windows
+// folders; (English, Korean, known folder), row k underlined by the digit k + 1.
+pub(crate) static WIN_FOLDERS: [(&str, &str, &GUID); 9] = [
+    ("Startup", "시작 프로그램", &FOLDERID_Startup),
+    ("All users' startup", "모든 사용자 시작 프로그램", &FOLDERID_CommonStartup),
+    ("Start menu programs", "시작 메뉴 프로그램", &FOLDERID_Programs),
+    ("All users' Start menu", "모든 사용자 시작 메뉴", &FOLDERID_CommonPrograms),
+    ("Send to", "보내기", &FOLDERID_SendTo),
+    ("Local AppData", "로컬 AppData", &FOLDERID_LocalAppData),
+    ("ProgramData", "ProgramData", &FOLDERID_ProgramData),
+    ("Program Files", "Program Files", &FOLDERID_ProgramFiles),
+    ("Windows", "Windows", &FOLDERID_Windows),
+];
 
 // A label's underlined letter, upper case ("Down&loads" → L).
 pub(crate) fn go_letter(label: &str) -> Option<char> {
@@ -2062,7 +2078,7 @@ unsafe fn go_path(t: GoTarget) -> Option<String> {
     match t {
         GoTarget::Place(p) => Some(p.to_string()),
         GoTarget::Temp => Some(go_trim(&std::env::temp_dir().to_string_lossy())).filter(|p| !p.is_empty()),
-        GoTarget::RecentFiles | GoTarget::RunningApps => None,
+        GoTarget::RecentFiles | GoTarget::RunningApps | GoTarget::WinFolders => None,
         // DONT_VERIFY: a folder moved to a share or OneDrive is not probed (no wait); a missing one beeps when picked
         GoTarget::Known(id) => {
             let p = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
@@ -2162,7 +2178,7 @@ pub(crate) fn expand_vars(file: &str, var: impl Fn(&str) -> Option<String>) -> S
 // Set while the Ctrl+G menu is open, for its WM_MENUCHAR (Ctrl still held while the letter is typed).
 static GO_OPEN: AtomicBool = AtomicBool::new(false);
 // Set while one of its second menus is open, to the control code of the letter that opened it (recent files,
-// Ctrl+G, F: 0x06; running apps, S: 0x13): that Ctrl+letter still held repeats there; 0 when none is open.
+// Ctrl+G, F: 0x06; running apps, S: 0x13; Windows folders, W: 0x17): that Ctrl+letter still held repeats there; 0 when none is open.
 static SUB_OPEN: AtomicU32 = AtomicU32::new(0);
 
 // The pane window's WM_MENUCHAR while the Ctrl+G menu is open: Ctrl+letter picks as the letter alone would.
@@ -2205,6 +2221,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
         .map(|r| match r {
             Some((_, GoTarget::Known(id))) => known_icon(id),
             Some((_, GoTarget::RecentFiles)) => known_icon(&FOLDERID_Recent), // Explorer's Recent Items clock
+            Some((_, GoTarget::WinFolders)) => known_icon(&FOLDERID_Windows),
             _ => -1,
         })
         .collect();
@@ -2217,7 +2234,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
             continue;
         };
         let here_too = paths[k].as_ref().is_some_and(|p| same_dir(p, &here));
-        let recent = matches!(r, Some((_, GoTarget::RecentFiles | GoTarget::RunningApps)));
+        let recent = matches!(r, Some((_, GoTarget::RecentFiles | GoTarget::RunningApps | GoTarget::WinFolders)));
         let flags = match &paths[k] {
             None if recent => MF_STRING,
             None => MF_STRING | MF_GRAYED,
@@ -2247,11 +2264,46 @@ pub(crate) unsafe fn go_menu(i: usize) {
     match rows.get((pick as usize).wrapping_sub(1)) {
         Some(Some((_, GoTarget::RecentFiles))) => return recent_files_menu(i, h, rc.left, rc.bottom),
         Some(Some((_, GoTarget::RunningApps))) => return running_apps_menu(i, h, rc.left, rc.bottom),
+        Some(Some((_, GoTarget::WinFolders))) => return win_folders_menu(i, h, rc.left, rc.bottom),
         _ => {}
     }
     if pick > 0 {
         let to = paths.get(pick as usize - 1).cloned().flatten();
         if !to.is_some_and(|p| go_near(i, &p)) {
+            _ = MessageBeep(MB_ICONWARNING); // missing, or unreachable
+        }
+    }
+    focus_view(i);
+}
+
+// Ctrl+G, W: WIN_FOLDERS by digit, each with its icon; the picked one opens in pane i as a Ctrl+G row does.
+unsafe fn win_folders_menu(i: usize, h: HWND, x: i32, y: i32) {
+    let ko = KO.load(Ordering::Relaxed);
+    let here = app(|a| a.s.paths[i].clone());
+    let paths: Vec<Option<String>> = WIN_FOLDERS.iter().map(|f| go_path(GoTarget::Known(f.2))).collect();
+    let known: Vec<i32> = WIN_FOLDERS.iter().map(|f| known_icon(f.2)).collect(); // most have none: the folder icon
+    let (ix, dpi) = app(|a| (paths.iter().zip(&known).map(|(p, &kn)| p.as_ref().map_or(-1, |p| menu_icon_of(a, p, kn))).collect::<Vec<i32>>(), a.dpi));
+    let mut icons = MenuIcons::new(dpi); // dropped after DestroyMenu
+    let Ok(menu) = CreatePopupMenu() else { return };
+    for (k, f) in WIN_FOLDERS.iter().enumerate() {
+        let here_too = paths[k].as_ref().is_some_and(|p| same_dir(p, &here));
+        let flags = match &paths[k] {
+            None => MF_STRING | MF_GRAYED,
+            Some(_) if here_too => MF_STRING | MF_CHECKED,
+            _ => MF_STRING,
+        };
+        _ = AppendMenuW(menu, flags, RECENT_ID + k, &HSTRING::from(format!("&{} {}", k + 1, if ko { f.1 } else { f.0 })));
+        icons.put(menu, RECENT_ID + k, ix[k]);
+        if here_too {
+            _ = SetMenuDefaultItem(menu, (RECENT_ID + k) as u32, 0); // bold too, as in the Ctrl+G menu
+        }
+    }
+    SUB_OPEN.store(0x17, Ordering::Relaxed); // Ctrl+W held: its repeats stay here, not closing a tab afterwards
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, None, h, None).0 as usize;
+    SUB_OPEN.store(0, Ordering::Relaxed);
+    _ = DestroyMenu(menu);
+    if let Some(to) = pick.checked_sub(RECENT_ID).and_then(|k| paths.get(k)) {
+        if !to.as_ref().is_some_and(|p| go_near(i, p)) {
             _ = MessageBeep(MB_ICONWARNING); // missing, or unreachable
         }
     }

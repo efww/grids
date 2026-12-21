@@ -4056,6 +4056,9 @@ mod tests {
             // S (Ctrl+S) is the running apps row, a second menu too
             assert!(go_pick_char(rows, 0x13, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RunningApps)));
             assert!(go_pick_char(rows, 's' as u16, false).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RunningApps)));
+            // W (Ctrl+W) is the Windows folders row, a second menu too
+            assert!(go_pick_char(rows, 0x17, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::WinFolders)));
+            assert!(go_pick_char(rows, 'w' as u16, false).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::WinFolders)));
         }
     }
 
@@ -4660,7 +4663,8 @@ mod tests {
         };
         let pair = |r: Option<(&'static str, GoTarget)>, k: Option<(&'static str, GoTarget)>| Some((r?.0, k?.0));
         let go: Vec<(&str, &str)> = go_targets(false).into_iter().zip(go_targets(true)).filter_map(|(e, k)| pair(e, k)).collect();
-        assert_eq!(go.len(), 13);
+        assert_eq!(go.len(), 14);
+        let go: Vec<(&str, &str)> = go.into_iter().chain(WIN_FOLDERS.iter().map(|f| (f.0, f.1))).collect(); // Ctrl+G, W's rows too
         let mut kinds: Vec<(&str, &str)> = FILE_KINDS.iter().map(|k| (k.0, k.1)).collect();
         kinds.extend([SAME_TYPE_ITEM, SEARCH_ITEM, CLEAR_FILTER_ITEM]);
         let toolbar = (line(md, "- **Per-pane toolbar**"), line(md_ko, "- **패널별 도구줄**"));
