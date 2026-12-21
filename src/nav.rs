@@ -1,5 +1,6 @@
 use crate::*;
 use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 
 // ---------- navigation ----------
 
@@ -912,6 +913,14 @@ fn tab_list(ts: &[TabTarget], hidden: bool) -> Option<(usize, Vec<(String, bool)
     })
 }
 
+// The address bar `e` gets `t`, the caret after it (no selection). Outside app(): SetWindowText sends messages.
+unsafe fn addr_fill(e: HWND, t: &str) {
+    let t = HSTRING::from(t);
+    _ = SetWindowTextW(e, &t);
+    SendMessageW(e, EM_SETSEL, Some(WPARAM(t.len())), Some(LPARAM(t.len() as isize)));
+    SendMessageW(e, EM_SCROLLCARET, None, None);
+}
+
 // Tab / Shift+Tab (`back`) in pane i's address bar `e`: the name being typed is filled in from its folder, and Tab
 // again steps through the other matches. Only with the caret (or a selection, Ctrl+L's) at the end; false: not
 // done, the box keeps the key. The folder is read off the UI thread and waited for a second at most.
@@ -926,13 +935,6 @@ pub(crate) unsafe fn addr_complete(i: usize, e: HWND, back: bool) -> bool {
         return false;
     }
     let ko = KO.load(Ordering::Relaxed);
-    // the box gets `t`, the caret after it (no selection); outside app(): SetWindowText sends messages
-    let show = |t: &str| {
-        let t = HSTRING::from(t);
-        _ = SetWindowTextW(e, &t);
-        SendMessageW(e, EM_SETSEL, Some(WPARAM(t.len())), Some(LPARAM(t.len() as isize)));
-        SendMessageW(e, EM_SCROLLCARET, None, None);
-    };
     // Tab again on the text it put there: only the shown fill moves on, the list stays where it is
     let again = app(|a| {
         let f = a.tab_fill.as_mut().filter(|f| f.edit == e && f.text == text)?;
@@ -941,7 +943,7 @@ pub(crate) unsafe fn addr_complete(i: usize, e: HWND, back: bool) -> bool {
         Some((f.text.clone(), tab_note(f.n, f.fills.len(), &f.fills[f.n].1, ko)))
     });
     if let Some((t, note)) = again {
-        show(&t);
+        addr_fill(e, &t);
         set_note(note);
         return true;
     }
@@ -970,10 +972,87 @@ pub(crate) unsafe fn addr_complete(i: usize, e: HWND, back: bool) -> bool {
         Ok(Some((k, found))) => {
             let n = if back { found.len() - 1 } else { 0 };
             let fills: Vec<(String, String)> = found.into_iter().map(|(name, d)| (complete_fill(&ts[k], &name, d), name)).collect();
-            show(&fills[n].0);
+            addr_fill(e, &fills[n].0);
             let note = tab_note(n, fills.len(), &fills[n].1, ko);
             app(|a| a.tab_fill = Some(TabFill { edit: e, text: fills[n].0.clone(), fills, n }));
             set_note(note);
+        }
+    }
+    true
+}
+
+// The commands ↑ steps through from `typed` ("": all): those starting with it, any case, but not that very text.
+pub(crate) fn cmd_match(hist: &[String], typed: &str) -> Vec<String> {
+    let low = typed.to_lowercase();
+    hist.iter().filter(|c| *c != typed && c.to_lowercase().starts_with(&low)).cloned().collect()
+}
+
+// ↑ (`older`) / ↓ on command `n` of `len`: the one to show, the oldest staying; None: back to the text typed.
+pub(crate) fn cmd_step(n: usize, len: usize, older: bool) -> Option<usize> {
+    if older { Some((n + 1).min(len - 1)) } else { n.checked_sub(1) }
+}
+
+// The status line after ↑ / ↓: which of how many (1 the newest).
+pub(crate) fn cmd_note(n: usize, len: usize, ko: bool) -> String {
+    let n = n + 1;
+    if ko { format!("명령 기록 {n}/{len} · ↑ 이전, ↓ 다음, Enter 실행") } else { format!("Command history {n}/{len} · ↑ older, ↓ newer, Enter runs it") }
+}
+
+// An address bar's autocomplete list (SHAutoComplete's own top-level window) is open: ↑ / ↓ pick from it.
+unsafe fn suggest_open() -> bool {
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == GetCurrentProcessId() && IsWindowVisible(h).as_bool() {
+            let mut c = [0u16; 32];
+            let n = GetClassNameW(h, &mut c) as usize;
+            *(lp.0 as *mut bool) |= String::from_utf16_lossy(&c[..n]) == "Auto-Suggest Dropdown";
+        }
+        true.into()
+    }
+    let mut open = false;
+    _ = EnumWindows(Some(each), LPARAM(&mut open as *mut bool as isize));
+    open
+}
+
+// ↑ (`older`) / ↓ in pane i's address bar `e`: the commands run before, newest first; from a text typed there, only
+// those starting with it. ↓ past the newest brings that text back. false: not done, the box keeps the key.
+pub(crate) unsafe fn addr_hist(i: usize, e: HWND, older: bool) -> bool {
+    if suggest_open() {
+        return false;
+    }
+    if ime_finish(e) {
+        return true; // a Korean syllable still being composed: this key only finishes it
+    }
+    let text = text_of(e);
+    let (r, to) = match app(|a| a.recall.take()).filter(|r| r.edit == e && r.list[r.n] == text) {
+        Some(r) => {
+            let to = cmd_step(r.n, r.list.len(), older);
+            (r, to)
+        }
+        None if !older => return false,
+        None => {
+            let list = app(|a| {
+                let shown = a.panes[i].as_ref().is_some_and(|p| p.disp.trim() == text.trim());
+                cmd_match(&a.s.cmd_hist, if shown { "" } else { text.trim() })
+            });
+            if list.is_empty() {
+                set_note(tr("No earlier command", "이전 명령 없음").into());
+                return true;
+            }
+            (CmdRecall { edit: e, typed: text, list, n: 0 }, Some(0))
+        }
+    };
+    match to {
+        Some(n) => {
+            addr_fill(e, &r.list[n]);
+            set_note(cmd_note(n, r.list.len(), KO.load(Ordering::Relaxed)));
+            app(|a| a.recall = Some(CmdRecall { n, ..r }));
+        }
+        None => {
+            addr_fill(e, &r.typed);
+            app(|a| a.note = None); // "1/12" no longer holds
+            update_status();
         }
     }
     true
@@ -1101,6 +1180,7 @@ pub(crate) fn is_rel(p: &str) -> bool {
 }
 
 pub(crate) unsafe fn addr_reset(i: usize, e: HWND) {
+    app(|x| x.recall = None); // the same text typed again starts a new ↑ search
     let disp = app(|x| x.panes[i].as_ref().map(|p| p.disp.clone())).unwrap_or_default();
     _ = SetWindowTextW(e, &HSTRING::from(disp.as_str()));
     focus_view(i);
@@ -1145,7 +1225,8 @@ unsafe fn go_elevated(i: usize, e: HWND) {
         _ => (!is_rel(p)).then(|| p.into()),
     });
     let meta = target.as_ref().and_then(|t| std::fs::metadata(t).ok());
-    let r = if unchanged || meta.as_ref().is_some_and(|m| m.is_dir()) {
+    let on_folder = unchanged || meta.as_ref().is_some_and(|m| m.is_dir());
+    let r = if on_folder {
         let Some(folder) = (if unchanged { cur.clone() } else { target.map(|t| t.to_string_lossy().into_owned()) }) else {
             // ZIP contents, This PC …: no folder for a terminal to start in
             fail(Fail::AddrCantOpen, &name);
@@ -1173,7 +1254,12 @@ unsafe fn go_elevated(i: usize, e: HWND) {
         Err(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0))
     };
     match r {
-        Ok(()) => addr_reset(i, e),
+        Ok(()) => {
+            if !on_folder {
+                app(|a| remember_cmd(&mut a.s.cmd_hist, &raw));
+            }
+            addr_reset(i, e);
+        }
         Err(c) if c == ERROR_CANCELLED.to_hresult() => {
             addr_reset(i, e);
             // the user's own No: said, no warning beep
@@ -1269,7 +1355,13 @@ pub(crate) unsafe fn go_text(i: usize, raw: &str, tab: bool, key: &str) {
             }
             None => focus_view(i),
         },
-        Some(false) => addr_reset(i, e),
+        Some(false) => {
+            // a user shortcut's action (`key`) wasn't typed here
+            if key.is_empty() {
+                app(|a| remember_cmd(&mut a.s.cmd_hist, raw));
+            }
+            addr_reset(i, e);
+        }
         None if addr_jumps(done, resolved) => match app(|a| jump_pick(raw, &a.s.recent, &a.s.favs, &a.s.paths[i]).map(str::to_string)) {
             // as the recent menu and favourites open a folder
             Some(p) => {
@@ -1432,6 +1524,7 @@ pub(crate) unsafe fn go_edit_sel(i: usize) {
     };
     match ShellExecuteExW(&mut sei) {
         Ok(()) => {
+            app(|a| remember_cmd(&mut a.s.cmd_hist, &raw));
             addr_reset(i, e);
             set_note(run_sel_note(&shown, paths.len(), n.saturating_sub(paths.len()), KO.load(Ordering::Relaxed)));
         }

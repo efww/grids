@@ -190,6 +190,15 @@ pub(crate) struct TabFill {
     pub(crate) n: usize,
 }
 
+// ↑ / ↓ in an address bar (`edit`): the commands it steps through, newest first, `n` the one shown, and the text
+// that was there before. Anything typed meanwhile makes the next ↑ start afresh, as with TabFill.
+pub(crate) struct CmdRecall {
+    pub(crate) edit: HWND,
+    pub(crate) typed: String,
+    pub(crate) list: Vec<String>,
+    pub(crate) n: usize,
+}
+
 // The drive menu's Eject picked while panes showed that drive: run with the same menu and id (TIMER_EJECT) once
 // the panes moved off have reached This PC.
 pub(crate) struct EjectWait {
@@ -296,6 +305,7 @@ pub(crate) struct App {
     pub(crate) menu_help: Option<&'static str>, // the lit view / ⇄ menu item's help, in the note's place while it's up
     pub(crate) field_help: Option<(HWND, i32)>, // the address / filter edit (and its ID) being typed in: its hint after the note
     pub(crate) tab_fill: Option<TabFill>,        // the address bar's last Tab completion: Tab again on its text steps on
+    pub(crate) recall: Option<CmdRecall>,       // the command ↑ brought back to the address bar: ↑ / ↓ on it step on
     pub(crate) ini_nag: IniNag,                 // "settings won't be kept" warnings waiting / shown (runtime only)
     pub(crate) status_hwnd: HWND,               // the status line control (screen readers); null = the main window paints it
     pub(crate) note_hwnd: HWND,                 // the note's live region (zero size, nothing drawn); null = no announcements
@@ -455,6 +465,7 @@ thread_local! {
         menu_help: None,
         field_help: None,
         tab_fill: None,
+        recall: None,
         ini_nag: IniNag::default(),
         status_hwnd: HWND::default(),
         note_hwnd: HWND::default(),

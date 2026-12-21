@@ -4578,7 +4578,7 @@ mod tests {
         let kinds = ("| Alt+↓ (in the filter) |", "| Alt+↓ (필터 칸에서) |");
         let search = ("| Shift+Enter (in the filter) |", "| Shift+Enter (필터 칸에서) |");
         let fields = [
-            (ID_EDIT, vec![("Enter", go), ("Esc", go), ("Ctrl+Shift+Enter", addr), ("Ctrl+Enter", addr), ("cmd", addr), ("wt", addr), ("powershell", addr)]),
+            (ID_EDIT, vec![("Enter", go), ("Esc", go), ("Ctrl+Shift+Enter", addr), ("Ctrl+Enter", addr), ("↑", addr), ("cmd", addr), ("wt", addr), ("powershell", addr)]),
             (ID_FILTER, vec![("Enter", go), ("Esc", go), ("Alt+↓", kinds), ("Shift+Enter", search)]),
         ];
         for (id, keys) in fields {
@@ -4870,6 +4870,7 @@ mod tests {
             (format!("PDF_MAX={PDF_MAX}"), peek_en, format!("only the first {PDF_MAX} are previewed"), peek_ko, format!("'앞 {PDF_MAX}쪽만 미리보기'")),
             (format!("HEAVY_MAX={HEAVY_MAX}"), peek_en, format!("Documents over {heavy_mb} MB are skipped"), peek_ko, format!("{heavy_mb} MB가 넘는 문서")),
             (format!("HEAVY_MAX={HEAVY_MAX}"), "| F3 / Space |", format!("(files up to {heavy_mb} MB)"), "| F3 / Space |", format!("메일({heavy_mb} MB까지)")),
+            (format!("CMD_HIST={CMD_HIST}"), "| Ctrl+L, Alt+D, F4 |", format!("the last {CMD_HIST} commands"), "| Ctrl+L, Alt+D, F4 |", format!("최근 명령 {CMD_HIST}개를")),
             (format!("CLOSED_TABS_MAX={CLOSED_TABS_MAX}"), "- **Tabs**", format!("(up to {CLOSED_TABS_MAX} closed in this run"), "- **탭**", format!("(이번 실행에서 닫은 {CLOSED_TABS_MAX}개까지")),
             (format!("CLOSED_TABS_MAX={CLOSED_TABS_MAX}"), "| Ctrl+Shift+T |", format!("(up to {CLOSED_TABS_MAX} this run"), "| Ctrl+Shift+T |", format!("(이번 실행에서 {CLOSED_TABS_MAX}개까지")),
             (format!("OPEN_TABS_MAX={OPEN_TABS_MAX}"), "| Ctrl+Enter / Ctrl+Shift+Enter |", format!("up to {OPEN_TABS_MAX} at a time"), "| Ctrl+Enter / Ctrl+Shift+Enter |", format!("(한 번에 {OPEN_TABS_MAX}개까지)")),
@@ -8559,6 +8560,10 @@ mod tests { tr("in", "안") }
         // Tab / Shift+Tab in the address bar: its name completion; the filter's Tab and Ctrl+Tab (the panes) as before
         assert_eq!((route("addr", "Tab"), route("addr", "Shift+Tab"), route("filter", "Tab"), l("Tab")), (AddrComplete(false), AddrComplete(true), BoxKey, Shell));
         assert_eq!((route("addr", "Ctrl+Tab"), route("addr", "Alt+Tab"), route("rename", "Tab")), (CyclePane(1), BoxKey, Shell));
+        // ↑ / ↓ in the address bar: its command history; with Alt the folders' as before, with Ctrl or Shift the box's;
+        // the filter's and a rename box's stay their own
+        assert_eq!((route("addr", "↑"), route("addr", "↓"), route("filter", "↑"), route("rename", "↑"), l("↑")), (AddrHist(true), AddrHist(false), BoxKey, Shell, Shell));
+        assert_eq!((route("addr", "Alt+↑"), route("addr", "Shift+↑"), route("addr", "Ctrl+↓")), (Up, BoxKey, BoxKey));
         let (no, yes) = (|| false, || true);
         let away = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &no, in_main: &no, renaming: &no };
         assert_eq!(key_route(VK_F11, false, false, false, &away), Shell);
@@ -8639,6 +8644,35 @@ mod tests { tr("in", "안") }
         assert_eq!(tab_note(2, 12, "Documents", false), "Tab 3/12 · Documents · Tab next, Shift+Tab back");
         assert!(tab_note(2, 12, "문서", true).starts_with("Tab 3/12 · 문서 · ") && tab_note(0, 1, "a", true).contains("하나"));
         assert!(!tab_note(0, 1, "a", false).contains('/'));
+    }
+
+    // The address bar's ↑ / ↓: what is remembered (newest first, once, a leading space keeps it out, CMD_HIST at most),
+    // kept in grids.ini but never in a session file, and the stepping from what was typed and back to it.
+    #[test]
+    fn command_history() {
+        let mut h = Vec::new();
+        for c in ["wt", "code .", "", "  ", " net use X: /user:me pw", "git status ", "wt", "Code README.md"] {
+            remember_cmd(&mut h, c);
+        }
+        assert_eq!(h, ["Code README.md", "wt", "git status", "code ."]);
+        let mut many = h.clone();
+        (0..40).for_each(|k| remember_cmd(&mut many, &format!("cmd /k echo {k}")));
+        assert_eq!((many.len(), many[0].as_str()), (CMD_HIST, "cmd /k echo 39"));
+        // a line break can't turn into a key of its own; a hand-made long list is cut
+        let s = Session { cmd_hist: vec!["set A=b=c".into(), "x\np0=C:\\evil".into()], ..Default::default() };
+        let back = Session::parse(&s.to_ini());
+        assert_eq!((back.cmd_hist, back.paths[0].as_str()), (vec!["set A=b=c".to_string()], ""));
+        assert!(!s.snapshot().contains("A=b=c"));
+        assert_eq!(Session::parse(&"addr_cmd=wt\n".repeat(40)).cmd_hist.len(), CMD_HIST);
+        // nothing typed: all; else those starting with it, any case, not the text itself
+        assert_eq!(cmd_match(&h, ""), h);
+        assert_eq!(cmd_match(&h, "co"), ["Code README.md", "code ."]);
+        assert_eq!(cmd_match(&h, "code ."), Vec::<String>::new());
+        assert_eq!(cmd_match(&h, "zip"), Vec::<String>::new());
+        // ↑ older, staying on the oldest; ↓ newer, past the newest back to what was typed
+        assert_eq!((cmd_step(0, 3, true), cmd_step(2, 3, true), cmd_step(0, 1, true)), (Some(1), Some(2), Some(0)));
+        assert_eq!((cmd_step(2, 3, false), cmd_step(0, 3, false)), (Some(1), None));
+        assert!(cmd_note(2, 12, false).starts_with("Command history 3/12 ") && cmd_note(2, 12, true).starts_with("명령 기록 3/12 "));
     }
 
     // F11's full screen saves the window from before it (win_to_save): its restore rect and maximized flag, or the

@@ -341,6 +341,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         }
         // held, it steps through the matches as pressed again
         KeyRoute::AddrComplete(back) => return addr_complete(a, m.hwnd, back),
+        KeyRoute::AddrHist(older) => return addr_hist(a, m.hwnd, older),
         KeyRoute::FilterApply => {
             apply_filter(a);
             focus_view(a);
@@ -825,6 +826,7 @@ pub(crate) enum KeyRoute {
     AddrTab,
     AddrRunSel,
     AddrComplete(bool),
+    AddrHist(bool),
     FilterApply,
     FilterSearch,
     AddrCancel,
@@ -1000,6 +1002,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // Tab / Shift+Tab in the address bar: fill in the folder or file name being typed, again the next / previous
         // match (cmd.exe's, PowerShell's); the filter's Tab stays its own
         VK_TAB if addr && !ctrl && !alt => AddrComplete(shift),
+        // ↑ / ↓ in the address bar: the commands run before (a shell's); addr_hist leaves the keys to an open
+        // autocomplete list
+        k @ (VK_UP | VK_DOWN) if addr && !ctrl && !shift && !alt => AddrHist(k == VK_UP),
         _ if addr || filt => BoxKey,
         // Ctrl+Q: quick view, the focused folder shown in another pane (Total Commander's); the list's only. AltGr+Q
         // (Ctrl+Alt) stays a character

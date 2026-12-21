@@ -2435,7 +2435,7 @@ mod tests {
         };
         // (a) rename, (b) undo
         let (a_done, undo) = match batch(vec![mv("a.txt", "b.txt"), mv("b.txt", "a.txt"), mv("keep.", "kept.txt"), mv("CON.log", "con-log.txt")], 9_001) {
-            Outcome::Done { dirs, moves, .. } => (true, moves.iter().map(|(d, o, n)| (dirs[*d].clone(), o.clone(), n.clone())).collect()),
+            Outcome::Done { keep, .. } => (true, keep),
             _ => (false, Vec::new()),
         };
         let (a_names, a_swapped, a_journals) = (names(), std::fs::read_to_string(api_path(&dir, "a.txt")).unwrap_or_default(), journals());
