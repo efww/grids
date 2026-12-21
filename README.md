@@ -338,6 +338,16 @@ Batch rename, the preview's Del / F2 / zoom, Shift+F7 new text file, "which prog
 
 HWP / HWPX pages in the preview are laid out and drawn by [rhwp](https://github.com/edwardkim/rhwp) by Edward Kim (MIT License, Copyright (c) 2025-2026 Edward Kim).
 
+Libraries built into grids.exe besides rhwp, the direct dependencies in Cargo.toml, with the license each crate's own Cargo.toml gives:
+
+- [`windows`](https://crates.io/crates/windows) and [`windows-core`](https://crates.io/crates/windows-core): the Windows API, by Microsoft. MIT OR Apache-2.0
+- [`regex-lite`](https://crates.io/crates/regex-lite): regular expressions in batch rename. MIT OR Apache-2.0
+- [`miniz_oxide`](https://crates.io/crates/miniz_oxide): unzipping docx, xlsx, pptx, hwpx and odt files for the preview. MIT OR Zlib OR Apache-2.0
+- [`fontdb`](https://crates.io/crates/fontdb): the system font list rhwp picks fonts from. MIT
+- [`ttf-parser`](https://crates.io/crates/ttf-parser): checking that a font rhwp picked can really be drawn. MIT OR Apache-2.0
+
+The crates these pull in, with their versions, are in Cargo.lock. That file also lists crates the Windows build doesn't use.
+
 ## License
 
 [MIT](LICENSE)

@@ -338,6 +338,16 @@ Jun([@Samek86](https://github.com/Samek86))님께 감사드립니다. 일부 PC�
 
 미리보기의 HWP·HWPX 쪽은 Edward Kim의 [rhwp](https://github.com/edwardkim/rhwp)(MIT License, Copyright (c) 2025-2026 Edward Kim)로 배치하고 그립니다.
 
+rhwp 말고도 grids.exe에 함께 들어간 라이브러리는 Cargo.toml의 직접 의존성이며, 라이선스는 각 크레이트의 Cargo.toml에 적힌 그대로입니다.
+
+- [`windows`](https://crates.io/crates/windows)·[`windows-core`](https://crates.io/crates/windows-core): Windows API, Microsoft. MIT OR Apache-2.0
+- [`regex-lite`](https://crates.io/crates/regex-lite): 일괄 이름 바꾸기의 정규식. MIT OR Apache-2.0
+- [`miniz_oxide`](https://crates.io/crates/miniz_oxide): 미리보기에서 docx·xlsx·pptx·hwpx·odt 파일 압축 풀기. MIT OR Zlib OR Apache-2.0
+- [`fontdb`](https://crates.io/crates/fontdb): rhwp가 글꼴을 고르는 시스템 글꼴 목록. MIT
+- [`ttf-parser`](https://crates.io/crates/ttf-parser): rhwp가 고른 글꼴을 실제로 그릴 수 있는지 확인. MIT OR Apache-2.0
+
+이들이 끌어오는 하위 크레이트와 버전은 Cargo.lock에 있습니다. 그 파일에는 Windows 빌드에 쓰이지 않는 크레이트도 함께 적혀 있습니다.
+
 ## 라이선스
 
 [MIT](LICENSE)

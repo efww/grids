@@ -4939,6 +4939,24 @@ mod tests {
         assert_eq!(be, bk, "the build sections' code blocks differ between README.md and README.ko.md");
     }
 
+    // The Credits sections name every crate built into the exe (each [dependencies.NAME] in Cargo.toml) as
+    // `NAME` or [NAME], and their `- ` lines name, in backticks, only crates Cargo.toml has.
+    #[test]
+    fn readme_credits_name_every_dependency() {
+        let deps: Vec<&str> = include_str!("../Cargo.toml").lines().filter_map(|l| l.strip_prefix("[dependencies.")?.strip_suffix(']')).collect();
+        assert!(deps.len() >= 7, "only {} [dependencies.NAME] tables in Cargo.toml: {deps:?}", deps.len());
+        for (file, md, heading) in [("README.md", include_str!("../README.md"), "\n## Credits\n"), ("README.ko.md", include_str!("../README.ko.md"), "\n## 감사\n")] {
+            let md = md.replace("\r\n", "\n");
+            let sec = md.split_once(heading).unwrap_or_else(|| panic!("no {heading:?} heading in {file}")).1.split("\n## ").next().unwrap();
+            let missing: Vec<&&str> = deps.iter().filter(|d| !sec.contains(&format!("`{d}`")) && !sec.contains(&format!("[{d}]"))).collect();
+            assert!(missing.is_empty(), "{file}'s credits don't name {missing:?}");
+            let listed: Vec<&str> = sec.lines().filter(|l| l.starts_with("- ")).flat_map(|l| l.split('`').skip(1).step_by(2)).collect();
+            assert!(!listed.is_empty(), "no `- ` crate lines in {file}'s credits");
+            let unknown: Vec<&&str> = listed.iter().filter(|n| !deps.contains(n)).collect();
+            assert!(unknown.is_empty(), "{file}'s credits list {unknown:?}, not in Cargo.toml");
+        }
+    }
+
     // The "Removing Grids" sections name, as the code has them, the five view menu items that leave something
     // outside the folder, every key and value those write (whole paths in backticks, so one that is the start of
     // another can't pass on the other's account), the Start menu shortcut and every file Grids leaves beside the
