@@ -7,7 +7,49 @@ pub(crate) unsafe fn child(parent: HWND, class: PCWSTR, text: PCWSTR, style: u32
     let menu = HMENU(id as isize as _);
     let h = CreateWindowExW(ex, class, text, style, 0, 0, 0, 0, Some(parent), Some(menu), None, None).unwrap_or_default();
     SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+    // the address bar's autocomplete already deletes a word on Ctrl+Backspace; as_wide: PCWSTR's == compares pointers
+    if id != ID_EDIT && class.as_wide() == w!("EDIT").as_wide() {
+        _ = SetWindowSubclass(h, Some(word_back_proc), 5, 0);
+    }
     h
+}
+
+// Where Ctrl+Backspace's delete starts: the separators before the caret, then the word before them, so a path
+// loses one folder at a time. UTF-16 units as EM_GETSEL gives them; surrogates count as word.
+pub(crate) fn word_back(text: &[u16], caret: usize) -> usize {
+    let sep = |u: u16| char::from_u32(u as u32).is_some_and(|c| c.is_whitespace() || r"\/.,;:-_".contains(c));
+    let mut i = caret.min(text.len());
+    while i > 0 && sep(text[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && !sep(text[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+// Ctrl+Backspace in a plain EDIT: delete the selection or the word before the caret (undoable) instead of typing
+// DEL (U+007F). Done on the key, never passed on, and the DEL char always swallowed, so it deletes once either way.
+unsafe extern "system" fn word_back_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_CHAR && wp.0 == 0x7F {
+        return LRESULT(0);
+    }
+    if msg == WM_KEYDOWN && wp.0 == VK_BACK.0 as usize && GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0 {
+        let (mut s, mut e) = (0u32, 0u32);
+        SendMessageW(h, EM_GETSEL, Some(WPARAM(&mut s as *mut u32 as usize)), Some(LPARAM(&mut e as *mut u32 as isize)));
+        if s == e {
+            let mut text = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+            let n = GetWindowTextW(h, &mut text) as usize;
+            let from = word_back(&text[..n], e as usize);
+            if from == e as usize {
+                return LRESULT(0); // at the start: nothing to delete
+            }
+            SendMessageW(h, EM_SETSEL, Some(WPARAM(from)), Some(LPARAM(e as isize)));
+        }
+        SendMessageW(h, windows::Win32::UI::Controls::EM_REPLACESEL,Some(WPARAM(1)), Some(LPARAM(w!("").as_ptr() as isize)));
+        return LRESULT(0);
+    }
+    DefSubclassProc(h, msg, wp, lp)
 }
 
 // A pane header's buttons, left to right: (id, name, tooltip), English and Korean. The Ctrl hints (keyboard.rs) take

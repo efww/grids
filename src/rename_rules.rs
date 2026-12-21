@@ -408,7 +408,7 @@ pub(crate) fn invalid(name: &str) -> Option<Status> {
     if name.is_empty() {
         return Some(Status::Empty);
     }
-    if name.chars().any(|c| (c as u32) < 32 || "<>:\"/\\|?*".contains(c)) {
+    if name.chars().any(|c| (c as u32) < 32 || c == '\u{7F}' || "<>:\"/\\|?*".contains(c)) {
         return Some(Status::BadChar);
     }
     if name.ends_with([' ', '.']) {
@@ -822,7 +822,7 @@ mod tests {
 
     #[test]
     fn checks() {
-        for (n, s) in [("", Status::Empty), ("a?b", Status::BadChar), ("a\tb", Status::BadChar), ("a.", Status::TrailingDot), ("a ", Status::TrailingDot)] {
+        for (n, s) in [("", Status::Empty), ("a?b", Status::BadChar), ("a\tb", Status::BadChar), ("a\u{7F}b", Status::BadChar),("a.", Status::TrailingDot), ("a ", Status::TrailingDot)] {
             assert_eq!(invalid(n), Some(s), "{n}");
         }
         for n in ["con", "CON.txt", "Lpt3.log", "nul .x", "com9", "conin$", "CONOUT$.txt", "com¹", "LPT³.log"] {

@@ -6188,6 +6188,30 @@ mod tests { tr("in", "안") }
                 assert_eq!(name_problem(name), device_msg, "{name:?}");
             }
         }
+        // DEL, what a plain edit types on Ctrl+Backspace, is no name character either
+        assert!(rename_rules::invalid("a\u{7F}b").is_some() && name_problem("a\u{7F}b").is_some());
+    }
+
+    // Ctrl+Backspace in an edit: the word before the caret, a path's last folder, separators first
+    #[test]
+    fn word_back_table() {
+        for (text, caret, want) in [
+            ("", 0, 0),
+            ("abc", 0, 0),
+            ("   ", 3, 0),
+            (r"C:\Users\Public\", 16, 9),
+            (r"C:\Users\Public", 15, 9),
+            ("*.pdf", 5, 2),
+            ("report final", 12, 7),
+            ("report final", 6, 0),
+            ("보고서 최종", 6, 4),
+            ("a.-_ ;b", 6, 0),
+            ("x..\\", 4, 0),
+            ("a 😀😀", 6, 2),
+        ] {
+            let t: Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(panes::word_back(&t, caret), want, "{text:?} at {caret}");
+        }
     }
 
     #[test]
@@ -8004,7 +8028,7 @@ mod tests { tr("in", "안") }
         // not key()'s to route: Alt / F10 (pre_translate opens the view menu when let go), Windows-wide hotkeys
         // (Win+Alt+E, Ctrl+Alt+G), and Explorer's own keys handed to the view (of that row F5 is ours: Refresh);
         // Ctrl held alone is pre_translate's too (the keycaps); the preview's rows are its own (peek_key)
-        let skip = [":Alt", ":F10", ":Ctrl", ":Win+Alt+E", ":Ctrl+Alt+G", ":F2", ":Del", ":Ctrl+C/X/V"];
+        let skip = [":Alt", ":F10", ":Ctrl", ":Win+Alt+E", ":Ctrl+Alt+G", ":F2", ":Del", ":Ctrl+C/X/V", ":Ctrl+Backspace"];
         let caps: Vec<String> = app_key_rows(KEYS_EN).into_iter().flatten().collect();
         for s in skip {
             assert!(caps.iter().any(|c| c == s), "{s} is no longer listed: take it out of skip");

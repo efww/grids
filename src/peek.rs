@@ -637,7 +637,7 @@ pub(crate) fn name_problem(name: &str) -> Option<&'static str> {
     let device = crate::rename_rules::reserved_name(name);
     match () {
         _ if name.trim().is_empty() => Some(tr("Type a name", "이름을 입력하세요")),
-        _ if name.chars().any(|c| c < ' ' || r#"\/:*?"<>|"#.contains(c)) => Some(tr(r#"A name can't contain \ / : * ? " < > |"#, r#"이름에 \ / : * ? " < > | 는 쓸 수 없습니다"#)),
+        _ if name.chars().any(|c| c < ' ' || c == '\u{7F}' || r#"\/:*?"<>|"#.contains(c)) => Some(tr(r#"A name can't contain \ / : * ? " < > |"#, r#"이름에 \ / : * ? " < > | 는 쓸 수 없습니다"#)),
         _ if name.ends_with(['.', ' ']) => Some(tr("A name can't end with a dot or a space", "이름은 점이나 공백으로 끝날 수 없습니다")),
         _ if device => Some(tr("Windows keeps this name for itself", "Windows가 예약한 이름입니다")),
         _ if name.encode_utf16().count() > 255 => Some(tr("The name is too long", "이름이 너무 깁니다")),
