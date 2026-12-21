@@ -4315,6 +4315,24 @@ mod tests {
         }
     }
 
+    // Shift+F1's explanations: every part has an English and a Korean line naming the same keys, each key in the
+    // shortcut window's list.
+    #[test]
+    fn help_texts() {
+        use HelpArea::*;
+        let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
+        let listed: std::collections::BTreeSet<String> = app_key_rows(KEYS_EN).iter().flatten().flat_map(|k| key_words(&k[k.find(':').unwrap() + 1..])).collect();
+        for a in [Header, Address, Edit, Filter, Tabs, List, Tree, Status, Border, Toolbar] {
+            let (en, ko) = (help_text(a, false), help_text(a, true));
+            assert!(!en.is_empty() && !en.chars().any(hangul) && ko.chars().any(hangul), "{a:?}: {en} / {ko}");
+            assert_eq!(keys(en), keys(ko), "{a:?}: {en} / {ko}");
+            // the boxes' lines are field_desc's, checked with their hints
+            for k in keys(en).into_iter().filter(|_| !matches!(a, Edit | Filter)) {
+                assert!(listed.contains(&k), "{a:?}: {k} is not in the shortcut list");
+            }
+        }
+    }
+
     // A view menu switch flipped by hand says what it is now and how to undo it (toggle_note): every view menu item
     // has an English and a Korean line for on and for off, or is on the list of ones left out on purpose (so a new
     // item can't be missed). Each line keeps the menu help's rules (chip width, no '&', '{' or tab), names the menu
@@ -4322,7 +4340,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_TOUR, ID_NOTES, ID_KEYS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC];
+        let quiet = [ID_GATHER, ID_TOUR, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_ASSOC];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -8118,9 +8136,10 @@ mod tests { tr("in", "안") }
         assert_eq!(l("Ctrl+F"), FocusFilter);
         assert_eq!(route("filter", "Alt+↓"), KindMenu);
         assert_eq!(l("Alt+↓"), Recent);
-        // Alt+F1: the drives and places menu from the list and the boxes; F1 / Shift+F1 stay Help
+        // Alt+F1: the drives and places menu from the list and the boxes; F1 stays Help, Shift+F1 is "What's this?"
         assert_eq!((l("Alt+F1"), route("addr", "Alt+F1"), route("filter", "Alt+F1")), (DriveMenu, DriveMenu, DriveMenu));
-        assert_eq!((l("F1"), l("Shift+F1"), route("addr", "F1")), (Help, Help, Help));
+        assert_eq!((l("F1"), route("addr", "F1"), l("Ctrl+Shift+F1")), (Help, Help, Help));
+        assert_eq!((l("Shift+F1"), route("addr", "Shift+F1"), route("filter", "Shift+F1")), (WhatsThis, WhatsThis, WhatsThis));
         assert_eq!((l("F5"), route("addr", "F5")), (Refresh, Refresh));
         assert_eq!((l("Shift+F5"), route("addr", "Shift+F5"), l("Ctrl+Shift+F5")), (Stamp, BoxKey, Shell));
         // Alt+F9: the list's unpack; the boxes and other F9s stay as they were
@@ -8215,6 +8234,8 @@ mod tests { tr("in", "안") }
         assert_eq!(key_route(VK_F11, false, false, false, &away), Shell);
         let main_only = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &no, in_main: &yes, renaming: &no };
         assert_eq!(key_route(VK_F11, false, false, false, &main_only), FullScreen);
+        // Shift+F1 from a popup of Grids' (no main window to point at): Help as before
+        assert_eq!((key_route(VK_F1, false, true, false, &away), key_route(VK_F1, false, true, false, &main_only)), (Help, WhatsThis));
         // '/': quick find in the list only; the boxes and a rename box type it, Ctrl+/ and Num/ stay as they were
         assert_eq!((l("/"), route("addr", "/"), route("filter", "/"), route("rename", "/")), (QuickFind, BoxKey, BoxKey, Shell));
         assert_eq!((l("Ctrl+/"), l("Num/"), l("Shift+/"), l("Alt+/")), (Keys, RestoreSel, Shell, Shell));

@@ -413,6 +413,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let away = wp.0 == 0;
                 if away {
                     pane_fx_off(); // an owned popup would show over the app now in front
+                    help_pick_end(); // no click in the other app taken for Shift+F1's
                 }
                 let (pane, changed) = app(|a| {
                     let was = std::mem::replace(&mut a.app_away, away);
@@ -614,7 +615,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 _ = ReleaseCapture();
                 end_drag();
             }
-            WM_CAPTURECHANGED => end_drag(),
+            WM_CAPTURECHANGED => {
+                end_drag();
+                app(|a| a.help_pick = false); // Shift+F1's picking ends with the capture, however it went
+            }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = xy(lp);
                 let d = app(|a| hit(&geo(a), x, y));
@@ -761,6 +765,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_TRAY => toggle_said(ID_TRAY, false, || toggle_tray(h)),
                 ID_LANG => set_language(!KO.load(Ordering::Relaxed)),
                 ID_HELP => open_help(),
+                ID_WHATS => help_pick_start(),
                 ID_ABOUT => about(h),
                 ID_STAR => star_clicked(h),
                 id @ ID_ACCENT..=1405 => set_accent(theme_pal(app(|a| a.s.dark)).accents[id - ID_ACCENT].1),
@@ -1728,26 +1733,41 @@ pub(crate) fn kbd_tip_place(btn: RECT, size: (i32, i32), work: RECT, gap: i32) -
 // The tooltip under toolbar button `b`, saying what the mouse's tooltip says on it now (session name, unsaved,
 // drive kind, bin contents, update): nothing is shown when that says nothing.
 pub(crate) unsafe fn kbd_tip_show(b: HWND) {
-    let (main, tips, kt, dpi) = app(|a| (a.main, a.tip, a.kbd_tip, a.dpi));
-    if kt.0.is_null() || tips.0.is_null() {
-        return;
+    let mut rc = RECT::default();
+    _ = GetWindowRect(b, &mut rc);
+    match mouse_tip_of(b) {
+        Some(mut buf) => kbd_tip_text(b, rc, &mut buf),
+        None => kbd_tip_hide(),
+    }
+}
+
+// What the mouse's tooltip says on control `b` (as tip_text put it there: its tool is under b's parent), with the
+// closing nul; None when it says nothing.
+unsafe fn mouse_tip_of(b: HWND) -> Option<Vec<u16>> {
+    let tips = app(|a| a.tip);
+    if tips.0.is_null() {
+        return None;
     }
     let mut buf = vec![0u16; 1024];
     let mut q = TTTOOLINFOW {
         cbSize: size_of::<TTTOOLINFOW>() as u32,
         uFlags: TTF_IDISHWND,
-        hwnd: main,
+        hwnd: GetParent(b).unwrap_or_default(),
         uId: b.0 as usize,
         lpszText: PWSTR(buf.as_mut_ptr()),
         ..Default::default()
     };
     SendMessageW(tips, TTM_GETTEXTW, Some(WPARAM(buf.len())), Some(LPARAM(&mut q as *mut _ as isize)));
-    if buf[0] == 0 {
-        kbd_tip_hide();
+    (buf[0] != 0).then_some(buf)
+}
+
+// The keyboard tooltip saying `buf` (nul-ended) under screen rect `rc`, until the next key or click; `at` is what
+// kbd_tip_key keeps it for (a toolbar button: ←/→ move it on).
+unsafe fn kbd_tip_text(at: HWND, rc: RECT, buf: &mut [u16]) {
+    let (main, kt, dpi) = app(|a| (a.main, a.kbd_tip, a.dpi));
+    if kt.0.is_null() {
         return;
     }
-    let mut rc = RECT::default();
-    _ = GetWindowRect(b, &mut rc);
     // the work area of the monitor the button is on, not the primary one
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let work = if GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && mi.rcWork.right > mi.rcWork.left {
@@ -1771,7 +1791,7 @@ pub(crate) unsafe fn kbd_tip_show(b: HWND) {
     let size = ((bubble & 0xffff) as i32, (bubble >> 16 & 0xffff) as i32);
     track(size);
     SendMessageW(kt, TTM_TRACKACTIVATE, Some(WPARAM(1)), tl);
-    KBD_TIP_AT.set(Some(b));
+    KBD_TIP_AT.set(Some(at));
     // no size before it was shown: measured on screen, then put in its place
     if size.0 == 0 || size.1 == 0 {
         let mut tr = RECT::default();
@@ -1799,6 +1819,208 @@ pub(crate) unsafe fn kbd_tip_hide() {
 pub(crate) unsafe fn kbd_tip_key(m: &MSG, vk: VIRTUAL_KEY, no_mods: bool) {
     if KBD_TIP_AT.get().is_some() && !(no_mods && matches!(vk, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) && is_toolbar_button(m.hwnd)) {
         kbd_tip_hide();
+    }
+}
+
+// ---------- Shift+F1: "What's this?" (Windows' ? button, Office's and Visual Studio's Shift+F1) ----------
+
+// A part of the window with no tooltip of its own to say what it does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HelpArea {
+    Header,
+    Address,
+    Edit,
+    Filter,
+    Tabs,
+    List,
+    Tree,
+    Status,
+    Border,
+    Toolbar,
+}
+
+/// What `area` does with the mouse and which keys do the same, one line, English or Korean.
+pub(crate) fn help_text(area: HelpArea, ko: bool) -> &'static str {
+    use HelpArea::*;
+    let (en, k) = match area {
+        Edit => return field_desc(ID_EDIT, ko),
+        Filter => return field_desc(ID_FILTER, ko),
+        Header => (
+            "Pane header: double-click to maximize or restore this pane (Ctrl+Shift+M) · right-click: colour label · its number: Ctrl+1 … 9",
+            "패널 머리줄: 더블클릭하면 이 패널 크게 보기·되돌리기 (Ctrl+Shift+M) · 오른쪽 클릭: 색 표시 · 왼쪽 번호: Ctrl+1 … 9",
+        ),
+        Address => (
+            "Address bar: click a folder name to go there, the empty part to type a path (Ctrl+L) · right-click: the folder's menu · drag the icon: the folder out",
+            "주소 칸: 폴더 이름을 누르면 그곳으로, 빈 곳을 누르면 경로 입력 (Ctrl+L) · 오른쪽 클릭: 그 폴더 메뉴 · 아이콘 끌기: 폴더를 밖으로",
+        ),
+        Tabs => (
+            "Tabs: click to switch · double-click the empty part: new tab (Ctrl+T) · middle click: close (Ctrl+W) · right-click: the tab's menu",
+            "탭: 누르면 전환 · 빈 곳 더블클릭: 새 탭 (Ctrl+T) · 가운데 클릭: 닫기 (Ctrl+W) · 오른쪽 클릭: 탭 메뉴",
+        ),
+        List => (
+            "File list: Space or F3: preview · /: quick find · Insert: select and move on · Ctrl+M: copy or move to another pane",
+            "파일 목록: Space나 F3: 미리보기 · /: 빠른 찾기 · Insert: 선택하고 다음으로 · Ctrl+M: 다른 패널로 복사·이동",
+        ),
+        Tree => (
+            "Folder tree: click a folder to open it in the active pane · drag its right edge to widen it · Ctrl+Shift+E: hide or show",
+            "폴더 트리: 폴더를 누르면 지금 패널에서 열기 · 오른쪽 가장자리를 끌어 너비 조절 · Ctrl+Shift+E: 숨기기·보이기",
+        ),
+        Status => (
+            "Status line: what just happened · click it for the recent notifications (Ctrl+Shift+I)",
+            "상태줄: 방금 일어난 일 · 누르면 최근 알림 (Ctrl+Shift+I)",
+        ),
+        Border => (
+            "Border between panes: drag to resize · double-click: back to even sizes · Ctrl+Alt+← / → / ↑ / ↓: move it from the keys",
+            "패널 사이 경계: 끌어서 크기 조절 · 더블클릭: 같은 크기로 · Ctrl+Alt+← / → / ↑ / ↓: 키보드로 옮기기",
+        ),
+        Toolbar => (
+            "Top toolbar: layout, sessions, favourites, drives and places · F6: reach it from the keys · Alt+F1: drives menu",
+            "상단 도구줄: 레이아웃·세션·즐겨찾기·드라이브·장소 · F6: 키보드로 가기 · Alt+F1: 드라이브 메뉴",
+        ),
+    };
+    if ko {
+        k
+    } else {
+        en
+    }
+}
+
+// Which part of Grids window `w` (under screen point `pt`) is; None off the main window's client area.
+unsafe fn help_area(w: HWND, pt: POINT) -> Option<HelpArea> {
+    use HelpArea::*;
+    let (main, tree, dpi) = app(|a| (a.main, a.tree_hwnd, a.dpi));
+    if !tree.0.is_null() && (w == tree || IsChild(tree, w).as_bool()) {
+        return Some(Tree);
+    }
+    if let Some(p) = pane_of(w).and_then(|i| app(|a| a.panes[i].as_ref().map(|p| p.hwnd))) {
+        if w != p {
+            let own = GetParent(w).ok() == Some(p);
+            return Some(match GetDlgCtrlID(w) {
+                ID_EDIT if own => Edit,
+                ID_FILTER if own => Filter,
+                _ => List,
+            });
+        }
+        let mut c = pt;
+        _ = ScreenToClient(p, &mut c);
+        let pg = pane_geo_of(p, dpi);
+        let on = |r: RECT| inside(r, c.x, c.y);
+        return Some(if on(pg.tabs) {
+            Tabs
+        } else if on(pg.addr) {
+            Address
+        } else if on(pg.filt) {
+            Filter
+        } else if c.y < pg.view.top {
+            Header
+        } else {
+            List
+        });
+    }
+    let (mut c, mut cr) = (pt, RECT::default());
+    _ = ScreenToClient(main, &mut c);
+    _ = GetClientRect(main, &mut cr);
+    if !inside(cr, c.x, c.y) {
+        return None;
+    }
+    Some(app(|a| {
+        let g = geo(a);
+        if inside(status_rect(&g), c.x, c.y) {
+            Status
+        } else if c.y < g.top && hit(&g, c.x, c.y).is_none() {
+            Toolbar
+        } else {
+            Border // a splitter, or the gaps around the plates
+        }
+    }))
+}
+
+// Shift+F1 or View > What's this?: the cursor turns to a question mark and the next click says what is there.
+// Not mid splitter drag or Ctrl+Alt+arrow, nor while a dialog or another window of Grids is in front.
+pub(crate) unsafe fn help_pick_start() {
+    let (main, busy) = app(|a| (a.main, a.drag.is_some() || a.nudge.is_some() || a.sizing || a.help_pick));
+    if busy || !IsWindowEnabled(main).as_bool() || GetActiveWindow() != main || !GetCapture().is_invalid() {
+        return;
+    }
+    kbd_tip_hide();
+    SetCapture(main); // every click of this thread's windows comes to main (another app's ends it: WM_ACTIVATEAPP)
+    app(|a| a.help_pick = true);
+    SetCursor(LoadCursorW(None, IDC_HELP).ok());
+    set_note(tr("Click what you want explained · Enter: the focused one · Esc: cancel", "설명을 볼 곳을 누르세요 · Enter: 지금 포커스 · Esc: 취소").into());
+}
+
+// The mode off and the mouse let go, if it was on.
+pub(crate) unsafe fn help_pick_end() {
+    if app(|a| std::mem::take(&mut a.help_pick)) && GetCapture() == app(|a| a.main) {
+        _ = ReleaseCapture();
+    }
+}
+
+// What `w` is, said under screen rect `rc` (its top middle is the point looked at) and on the status line, so a
+// screen reader reads it and Recent notifications keeps it: the mouse tooltip's words where it has one (toolbar
+// and pane buttons), else help_text. Another window of Grids (shortcut window, preview): nothing.
+unsafe fn help_explain(w: HWND, rc: RECT) {
+    let main = app(|a| a.main);
+    if w.0.is_null() || GetAncestor(w, GA_ROOT) != main {
+        return;
+    }
+    let area = help_area(w, POINT { x: (rc.left + rc.right) / 2, y: rc.top });
+    let ko = KO.load(Ordering::Relaxed);
+    let text = match (area, mouse_tip_of(w)) {
+        (Some(a @ (HelpArea::Edit | HelpArea::Filter)), _) | (Some(a), None) => help_text(a, ko).to_string(),
+        (_, Some(t)) => String::from_utf16_lossy(&t[..t.iter().position(|&c| c == 0).unwrap_or(0)]),
+        (None, None) => return,
+    };
+    let mut buf: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    kbd_tip_text(main, rc, &mut buf);
+    set_note(text);
+}
+
+// pre_translate's first look at each message: while picking, a left click is explained (the capture goes with its
+// release, main's WM_LBUTTONUP, so nothing under it gets that), a right or middle click or Esc cancels, Enter
+// explains the focused control; any other key ends the mode and goes on as ever. True: swallowed.
+pub(crate) unsafe fn help_pick_input(m: &MSG) -> bool {
+    if !app(|a| a.help_pick) {
+        return false;
+    }
+    match m.message {
+        WM_MOUSEMOVE => {
+            SetCursor(LoadCursorW(None, IDC_HELP).ok()); // no WM_SETCURSOR while captured
+            true
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            app(|a| a.help_pick = false);
+            kbd_tip_hide();
+            let s = app(|a| a.dpi) / 6; // under the arrow's tip, not over it
+            help_explain(WindowFromPoint(m.pt), RECT { left: m.pt.x, top: m.pt.y, right: m.pt.x, bottom: m.pt.y + s });
+            true
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => true,
+        WM_RBUTTONUP | WM_MBUTTONUP => {
+            help_pick_end();
+            true
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = VIRTUAL_KEY(m.wParam.0 as u16);
+            // Shift+F1's own keys held (and their repeats), or Alt on its way to the view menu: still picking
+            if m.lParam.0 & (1 << 30) != 0 || matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU) {
+                return false;
+            }
+            help_pick_end();
+            match vk {
+                VK_ESCAPE => true,
+                VK_RETURN => {
+                    let w = GetFocus();
+                    let mut rc = RECT::default();
+                    _ = GetWindowRect(w, &mut rc);
+                    rc.bottom = rc.bottom.min(rc.top + app(|a| a.dpi) / 3); // a list's tip near its top, not under it
+                    help_explain(w, rc);
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -3554,11 +3776,12 @@ pub(crate) const VIEW_BUTTONS: [(usize, &str, &str); 2] = [
     (ID_TB_LAYOUT as usize, "Change &layout…", "레이아웃 바꾸기(&L)…"),
     (ID_TB_THEME as usize, "Light / &dark theme", "라이트/다크 테마(&D)"),
 ];
-pub(crate) const VIEW_END: [(usize, &str, &str); 9] = [
+pub(crate) const VIEW_END: [(usize, &str, &str); 10] = [
     (ID_TOUR, "&Getting started tour", "처음 사용 안내(&G)"),
     (ID_NOTES, "R&ecent notifications…\tCtrl+Shift+I", "최근 알림(&E)…\tCtrl+Shift+I"),
     (ID_KEY_TIPS, "Show shortcut &tips on the status line", "상태줄에 단축키 팁 표시(&T)"),
     (ID_CTRL_HINTS, "Hold &Ctrl to show shortcut hints", "Ctrl을 길게 눌러 단축키 보기(&C)"),
+    (ID_WHATS, "&Quick help: what's this?\tShift+F1", "이건 무엇인가요?(&Q)\tShift+F1"),
     (ID_KEYS, "Ke&yboard shortcuts\tCtrl+/", "단축키(&Y)\tCtrl+/"),
     (ID_HELP, "Help (&online)\tF1", "도움말 (온라인)(&O)\tF1"),
     (ID_UPDATES, "Check for &updates", "업데이트 확인(&U)"),

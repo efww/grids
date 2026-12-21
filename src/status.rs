@@ -1708,6 +1708,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_KEYS => ("Every keyboard shortcut in one window", "모든 단축키를 한 창에 보여 줍니다"),
         ID_NOTES => ("The status line's last notes again, newest first; pick one to copy it", "지나간 상태줄 알림을 최근 순으로 다시 봅니다 (고르면 복사)"),
         ID_HELP => ("Grids' help page in your web browser", "웹 브라우저에서 Grids 도움말을 엽니다"),
+        ID_WHATS => ("Click any part of Grids to see what it does and its keys", "Grids의 아무 곳이나 누르면 그곳의 기능과 단축키를 알려 줍니다"),
         ID_UPDATES => ("Looks for a newer Grids on GitHub; off, Grids uses no network", "GitHub에서 새 버전을 찾습니다 (끄면 네트워크를 안 씀)"),
         ID_ABOUT => ("Grids' version and license", "Grids 버전과 라이선스"),
         ID_STAR => ("Stars Grids on GitHub, or opens its page to do it", "GitHub에서 Grids에 별을 주거나 그 페이지를 엽니다"),

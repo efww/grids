@@ -295,6 +295,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             }
         }
         KeyRoute::Help => open_help(),
+        KeyRoute::WhatsThis => {
+            if !repeat {
+                help_pick_start();
+            }
+        }
         // held, Ctrl+Shift+Enter runs once: after it the address is this folder again, and a repeat would ask again
         KeyRoute::AddrGo(up) => {
             if !(up && repeat) {
@@ -565,6 +570,7 @@ pub(crate) enum KeyRoute {
     Gather,
     Rename,
     Help,
+    WhatsThis,
     AddrGo(bool),
     AddrTab,
     AddrRunSel,
@@ -707,6 +713,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_R if ctrl && shift && !alt => Rename,
         // Alt+F1: the top toolbar's drives and places, one letter away (Total Commander's drive list), from anywhere
         VK_F1 if alt && !ctrl && !shift => DriveMenu,
+        // Shift+F1: click a place to have it explained (Office's, Windows' "What's this?"); never from a popup of its own
+        VK_F1 if shift && !ctrl && !alt && (c.in_main)() => WhatsThis,
         VK_F1 => Help,
         // Alt+Enter: a folder in a new tab, gone to (a browser's address bar), with tabs on (off: as typed)
         VK_RETURN if addr && alt && !ctrl && !shift && tabs => AddrTab,
@@ -1085,6 +1093,9 @@ unsafe fn show_ctrl_hints(main: HWND) -> bool {
 }
 
 pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
+    if help_pick_input(m) {
+        return true; // Shift+F1's click, Enter or Esc
+    }
     let in_tree = || app(|a| a.tree_hwnd == m.hwnd || IsChild(a.tree_hwnd, m.hwnd).as_bool());
     // a click, Alt+drag or Alt+wheel: that Alt was not let go alone
     if matches!(
