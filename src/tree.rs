@@ -373,7 +373,11 @@ pub(crate) unsafe extern "system" fn tree_host_proc(h: HWND, msg: u32, wp: WPARA
     let stage = cd.dwDrawStage.0;
     if stage == CDDS_PREPAINT.0 {
         let x = GetScrollPos(tv, SB_HORZ);
-        if TREE_HSCROLL.swap(x, Ordering::Relaxed) != x {
+        let caret = SendMessageW(tv, TVM_GETNEXTITEM, Some(WPARAM(TVGN_CARET)), None).0;
+        let parent = if caret == 0 { 0 } else { SendMessageW(tv, TVM_GETNEXTITEM, Some(WPARAM(TVGN_PARENT)), Some(LPARAM(caret))).0 as usize };
+        // a selection change repaints only the two rows; the darker branch spans all of the new one's siblings
+        let moved = TREE_CARET_PARENT.swap(parent, Ordering::Relaxed) != parent;
+        if TREE_HSCROLL.swap(x, Ordering::Relaxed) != x || moved {
             _ = InvalidateRect(Some(tv), None, false);
         }
         return LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize);
@@ -382,9 +386,68 @@ pub(crate) unsafe extern "system" fn tree_host_proc(h: HWND, msg: u32, wp: WPARA
         return LRESULT(r.0 | CDRF_NOTIFYPOSTPAINT as isize);
     }
     if stage == CDDS_ITEMPOSTPAINT.0 {
+        draw_tree_guides(cd); // first, so the bar stays on top
         draw_tree_pill(cd);
     }
     r
+}
+
+// ---------- indent guides: a faint line down each ancestor's expand arrow, the selected folder's branch darker ----------
+
+// The selected row's parent at the last paint (0: none): its guide is the darker one.
+static TREE_CARET_PARENT: AtomicUsize = AtomicUsize::new(0);
+
+/// The guide lines on a row `depth` levels down: for each ancestor level k (0 = the root) a line
+/// max(1, dpi/96) wide, the row's full height, under that ancestor's expand arrow (one indent per level left of
+/// the row's own arrow, as tree_pill places it). Lines off the row (scrolled sideways) or on the bar's spot are left out.
+pub(crate) fn tree_guides(row: RECT, label_left: i32, indent: i32, depth: usize, dpi: i32) -> Vec<(usize, RECT)> {
+    let s = |v: i32| v * dpi / 96;
+    let w = (dpi / 96).max(1);
+    let own = label_left - s(22) - indent / 2; // the middle of this row's own arrow
+    (0..depth)
+        .filter_map(|k| {
+            let x = own - (depth - k) as i32 * indent;
+            let on_bar = x < s(5) + s(2) && x + w > s(2);
+            (x >= row.left && x + w <= row.right && !on_bar).then_some((k, RECT { left: x, top: row.top, right: x + w, bottom: row.bottom }))
+        })
+        .collect()
+}
+
+unsafe fn draw_tree_guides(cd: &NMCUSTOMDRAW) {
+    let tv = cd.hdr.hwndFrom;
+    let item = cd.dwItemSpec;
+    if item == 0 || hc_colors().is_some() {
+        return; // high contrast: the system's own drawing only
+    }
+    // the ancestors, nearest first
+    let mut up = Vec::new();
+    let mut at = item as isize;
+    while up.len() < 256 {
+        at = SendMessageW(tv, TVM_GETNEXTITEM, Some(WPARAM(TVGN_PARENT)), Some(LPARAM(at))).0;
+        if at == 0 {
+            break;
+        }
+        up.push(at as usize);
+    }
+    if up.is_empty() {
+        return;
+    }
+    let mut label = RECT::default();
+    *(&mut label as *mut RECT as *mut isize) = item as isize; // TVM_GETITEMRECT takes the item in the RECT
+    if SendMessageW(tv, TVM_GETITEMRECT, Some(WPARAM(1)), Some(LPARAM(&mut label as *mut _ as isize))).0 == 0 {
+        return;
+    }
+    let indent = SendMessageW(tv, TVM_GETINDENT, None, None).0 as i32;
+    let dpi = (GetDpiForWindow(tv) as i32).max(96);
+    let branch = TREE_CARET_PARENT.load(Ordering::Relaxed);
+    let depth = up.len();
+    for (k, r) in tree_guides(cd.rc, label.left, indent, depth, dpi) {
+        // on whatever is under it (the tree's own background, the hover or selection band)
+        let px = GetPixel(cd.hdc, r.left, (r.top + r.bottom) / 2);
+        let under = if px.0 == 0xFFFF_FFFF { pal().card } else { cref(px.0).0 }; // CLR_INVALID; cref swaps BGR back to RGB
+        let t = if branch != 0 && up[depth - 1 - k] == branch { 0.38 } else { 0.16 };
+        fill(cd.hdc, r, blend(under, pal().text, t));
+    }
 }
 
 unsafe fn draw_tree_pill(cd: &NMCUSTOMDRAW) {
@@ -475,6 +538,37 @@ mod tests {
             assert_eq!(tree_pill(row(10, 0), 200, indent, dpi), None);
             // a tree narrower than the bar
             assert_eq!(tree_pill(RECT { right: s(3), ..r }, 200, indent, dpi), None);
+        }
+    }
+
+    #[test]
+    fn tree_guides_sit_under_the_ancestors_arrows() {
+        for dpi in [96, 144, 192] {
+            let s = |v: i32| v * dpi / 96;
+            let (indent, h) = (s(19), s(24));
+            let r = RECT { left: 0, top: s(48), right: 400, bottom: s(48) + h };
+            // a root row: no lines
+            assert!(tree_guides(r, indent + s(20), indent, 0, dpi).is_empty(), "{dpi}");
+            // three levels down: one line per level, in order, each in the middle of its ancestor's arrow
+            let label = 4 * indent + s(20);
+            let g = tree_guides(r, label, indent, 3, dpi);
+            assert_eq!(g.iter().map(|g| g.0).collect::<Vec<_>>(), [0, 1, 2], "{dpi}");
+            for (k, l) in &g {
+                assert_eq!((l.top, l.bottom), (r.top, r.bottom), "full row at {dpi}");
+                assert_eq!(l.right - l.left, (dpi / 96).max(1));
+                // the ancestor at level k has its name at label - (3-k) indents; its arrow is the indent before its icon
+                let arrow_right = label - (3 - *k as i32) * indent - s(22);
+                let mid = arrow_right - indent / 2;
+                assert!((l.left - mid).abs() <= 1 && l.left > arrow_right - indent && l.right <= arrow_right, "level {k} at {dpi}");
+                // clear of this row's own arrow, icon and name, and of the bar
+                assert!(l.right <= label - s(22) - indent, "{dpi}");
+                let pill = tree_pill(r, label, indent, dpi).expect("bar");
+                assert!(l.left >= pill.right + s(2) || l.right <= pill.left, "{dpi}");
+            }
+            // scrolled sideways: the lines left of the tree drop out, the rest stay put
+            let shifted = tree_guides(r, label - 2 * indent, indent, 3, dpi);
+            assert!(shifted.iter().all(|(_, l)| l.left >= 0) && shifted.len() < 3, "{dpi}");
+            assert!(shifted.iter().any(|(k, _)| *k == 2), "{dpi}");
         }
     }
 
