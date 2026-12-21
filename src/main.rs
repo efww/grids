@@ -3714,6 +3714,30 @@ mod tests {
         }
     }
 
+    // The row under the mouse: its text and kind colours read at 4.5:1, paler than a selection yet off the
+    // plate; a selected row under the mouse reads too and differs from a plain selected one (the six colours).
+    #[test]
+    fn hover_tint_reads() {
+        for (theme, p, dark) in [("light", &LIGHT, false), ("dark", &DARK, true)] {
+            let palette: Vec<_> = p.accents.iter().map(|a| a.1).collect();
+            for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
+                let (h, s, hot) = (hover_tint(c, p.card, p.text, dark), sel_tint(c, p.card, p.text, dark), sel_hot_tint(c, p.card, p.text, dark));
+                for ink in KIND_INK[dark as usize].iter().chain([&p.text]) {
+                    assert!(contrast(*ink, h) >= 4.5, "{theme} {name}: {ink:06X} on hover {:.2}", contrast(*ink, h));
+                }
+                assert!(contrast(p.text, hot) >= 4.5, "{theme} {name}: text on hot {:.2}", contrast(p.text, hot));
+                assert!(contrast(h, p.card) <= contrast(s, p.card), "{theme} {name}: hover not paler than selection");
+                if name != "white" || dark {
+                    assert!(contrast(h, p.card) > 1.0, "{theme} {name}: hover {h:06X} is the plate");
+                }
+                if palette.contains(&c) {
+                    assert_ne!(hot, s, "{theme} {name}");
+                    assert!(contrast(h, s) > 1.0, "{theme} {name}: hover {h:06X} = selection");
+                }
+            }
+        }
+    }
+
     // The kinds' name colours read on their list: white in the light theme (the system window colour the list
     // keeps), the dark card in the dark one. Kept apart from palette_contrast's fixed table.
     #[test]

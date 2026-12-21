@@ -1353,7 +1353,8 @@ pub(crate) unsafe fn children_of(pane: HWND, class: &str) -> Vec<HWND> {
 // The view paints its list (custom draw), so its drawing is adjusted on the way back. In dark mode the
 // name column is recoloured. In both themes the selected names of the list that has the keyboard take the
 // selection colour (sel_tint) instead of Windows' blue; a list without the keyboard (another pane, Grids
-// behind) keeps Windows' own grey selection, as does high contrast. Only the classic list (SysListView32)
+// behind) keeps Windows' own grey selection, as does high contrast. The unselected row under the mouse takes
+// a paler shade (hover_tint) in every pane, a selected one a deeper one (sel_hot_tint). Only the classic list (SysListView32)
 // sends these; Windows 11's newer one keeps its own colours.
 pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     let r = DefSubclassProc(h, msg, wp, lp);
@@ -1368,10 +1369,9 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
         return LRESULT(CDRF_SKIPDEFAULT as isize);
     }
     if stage == CDDS_PREPAINT.0 {
-        let lv = cd.nmcd.hdr.hwndFrom;
+        // every pane's list, the keyboard's or not: the row under the mouse takes hover_tint
         let plain = cd.dwItemType != LVCDI_GROUP && !HC_ON.load(Ordering::Relaxed);
-        let (tinting, inking) = (plain && GetFocus() == lv, plain && KIND_ON.load(Ordering::Relaxed));
-        return if dark || tinting || inking { LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize) } else { r };
+        return if dark || plain { LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize) } else { r };
     }
     if stage & CDDS_ITEMPREPAINT.0 == CDDS_ITEMPREPAINT.0 {
         let sub = stage & CDDS_SUBITEM.0 != 0;
@@ -1392,8 +1392,14 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
             cd.clrText = if !sub || cd.iSubItem == 0 { c } else { was };
         }
         let sel = list_sel(cd);
-        if let Some((accent, focused)) = sel {
-            let tint = sel_tint(accent, pal().card, pal().text, dark);
+        let hot = list_hot(cd);
+        let fill = match sel {
+            Some((accent, _)) => Some(row_tint(accent, hot, dark)),
+            None if hot && unmarked(cd) => cur_accent().map(|a| hover_tint(a, pal().card, pal().text, dark)),
+            None => None,
+        };
+        if let Some(tint) = fill {
+            let focused = sel.is_some_and(|(_, f)| f);
             if !sub {
                 paint_sel(cd, tint);
             }
@@ -1413,13 +1419,13 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
             }
         }
         // a colour set for the item would carry on into its size and date cells without these
-        if !sub && (dark || sel.is_some() || ink.is_some()) {
+        if !sub && (dark || fill.is_some() || ink.is_some()) {
             return LRESULT(r.0 | CDRF_NOTIFYSUBITEMDRAW as isize);
         }
     }
     if stage == CDDS_ITEMPOSTPAINT.0 {
         if let Some((accent, true)) = list_sel(cd) {
-            sel_outline(cd, accent, sel_tint(accent, pal().card, pal().text, dark));
+            sel_outline(cd, accent, row_tint(accent, list_hot(cd), dark));
         }
     }
     r
@@ -1496,14 +1502,43 @@ unsafe fn list_sel(cd: &NMLVCUSTOMDRAW) -> Option<(u32, bool)> {
     if st & LVIS_FOCUSED.0 != 0 && SendMessageW(lv, LVM_GETEDITCONTROL, None, None).0 != 0 {
         return None;
     }
-    let accent = match APP.with(|a| a.try_borrow().ok().map(|a| a.s.accent_now())) {
+    Some((cur_accent()?, st & LVIS_FOCUSED.0 != 0))
+}
+
+// The selection colour on screen, read without a second borrow of App (the list paints while Grids may hold
+// it): the one last painted (paint_accent) when it is held.
+unsafe fn cur_accent() -> Option<u32> {
+    match APP.with(|a| a.try_borrow().ok().map(|a| a.s.accent_now())) {
         Some(c) => {
             set_sel_accent(c);
-            c
+            Some(c)
         }
-        None => sel_accent()?,
-    };
-    Some((accent, st & LVIS_FOCUSED.0 != 0))
+        None => sel_accent(),
+    }
+}
+
+// A selected row's fill in the list that has the keyboard: a shade deeper under the mouse.
+fn row_tint(accent: u32, hot: bool, dark: bool) -> u32 {
+    let f = if hot { sel_hot_tint } else { sel_tint };
+    f(accent, pal().card, pal().text, dark)
+}
+
+const LVM_GETHOTITEM: u32 = 0x103D;
+
+// Whether the row being drawn is the list's hot item (under the mouse), in any pane. Asked of the list, not
+// the draw state: the item stage clears CDIS_HOT before the cell stages come.
+unsafe fn list_hot(cd: &NMLVCUSTOMDRAW) -> bool {
+    !HC_ON.load(Ordering::Relaxed)
+        && cd.dwItemType == LVCDI_ITEM
+        && SendMessageW(cd.nmcd.hdr.hwndFrom, LVM_GETHOTITEM, None, None).0 == cd.nmcd.dwItemSpec as isize
+}
+
+// Neither selected (a name being edited is selected) nor a drop target's highlight: a row hover_tint may
+// fill. A selection in a list without the keyboard keeps Windows' own drawing, under the mouse or not.
+unsafe fn unmarked(cd: &NMLVCUSTOMDRAW) -> bool {
+    let mask = LVIS_SELECTED.0 | LVIS_DROPHILITED.0;
+    cd.nmcd.uItemState.0 & CDIS_DROPHILITED.0 == 0
+        && SendMessageW(cd.nmcd.hdr.hwndFrom, LVM_GETITEMSTATE, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(mask as isize))).0 as u32 & mask == 0
 }
 
 // The focused selected item's 1px accent outline round its icon and name, over the list's drawing.

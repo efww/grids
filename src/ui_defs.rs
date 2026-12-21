@@ -362,11 +362,39 @@ pub(crate) fn quiet_accent(accent: u32, card: u32) -> u32 {
 // A selected file in the list that has the keyboard: the selection colour mixed into the plate (light 40 %,
 // dark 55 %), less where the text would read under 4.5:1 on it (a deep Windows accent).
 pub(crate) fn sel_tint(accent: u32, card: u32, text: u32, dark: bool) -> u32 {
+    blend(card, accent, sel_mix(accent, card, text, dark))
+}
+
+fn sel_mix(accent: u32, card: u32, text: u32, dark: bool) -> f32 {
     let mut t: f32 = if dark { 0.55 } else { 0.4 };
     while t > 0.0 && contrast(text, blend(card, accent, t)) < 4.5 {
         t -= 0.05;
     }
+    t.max(0.0)
+}
+
+// An unselected file under the mouse, in any pane's list: 40 % of sel_tint's mix, so always paler than a
+// selection; paler still where the text or a kind's name colour (KIND_INK) would read under 4.5:1 on it.
+pub(crate) fn hover_tint(accent: u32, card: u32, text: u32, dark: bool) -> u32 {
+    let inks = KIND_INK[dark as usize];
+    let reads = |c: u32| contrast(text, c) >= 4.5 && inks.iter().all(|&k| contrast(k, c) >= 4.5);
+    let mut t = sel_mix(accent, card, text, dark) * 0.4;
+    while t > 0.0 && !reads(blend(card, accent, t)) {
+        t -= 0.02;
+    }
     blend(card, accent, t.max(0.0))
+}
+
+// A selected file under the mouse in the list that has the keyboard: sel_tint 6 % toward the text, or where
+// that would read under 4.5:1 (sel_tint already paled to the limit), 30 % back toward the plate instead.
+pub(crate) fn sel_hot_tint(accent: u32, card: u32, text: u32, dark: bool) -> u32 {
+    let t = sel_tint(accent, card, text, dark);
+    let hot = blend(t, text, 0.06);
+    if contrast(text, hot) >= 4.5 {
+        hot
+    } else {
+        blend(t, card, 0.3)
+    }
 }
 
 // The selection colour on screen (accent_now) as last painted, for the file lists: they paint while Grids
