@@ -109,6 +109,40 @@ unsafe fn add_quick(t: &INameSpaceTreeControl) -> Option<IShellItem> {
     Some(q)
 }
 
+// The favourites list's import (favourites.rs): the drive-path folders Quick access lists, enumerated as the tree
+// does (folders only, so no recent files; no ZIPs). Only parsing names and attributes are asked, as device_scan
+// does: no display name or icon of a share that may not answer.
+pub(crate) unsafe fn quick_folders() -> Vec<String> {
+    let Ok(q) = SHCreateItemFromParsingName::<_, _, IShellItem>(QUICK_ACCESS, None) else { return Vec::new() };
+    let Ok(sf) = q.BindToHandler::<_, IShellFolder>(None, &BHID_SFObject) else { return Vec::new() };
+    let mut en = None;
+    let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NAVIGATION_ENUM.0) as u32;
+    if sf.EnumObjects(HWND::default(), flags, &mut en).is_err() {
+        return Vec::new();
+    }
+    let Some(en) = en else { return Vec::new() }; // S_FALSE: nothing there
+    let mut out = Vec::new();
+    for _ in 0..256 {
+        let mut one = [std::ptr::null_mut()];
+        if en.Next(&mut one, None) != S_OK || one[0].is_null() {
+            break;
+        }
+        let child = one[0] as *const ITEMIDLIST;
+        let mut attr = SFGAO_FOLDER.0 | SFGAO_STREAM.0;
+        let (mut sr, mut name) = (STRRET::default(), PWSTR::null());
+        if sf.GetAttributesOf(&[child], &mut attr).is_ok()
+            && real_folder(attr)
+            && sf.GetDisplayNameOf(child, SHGDN_FORPARSING, &mut sr).is_ok()
+            && StrRetToStrW(&mut sr, Some(child), &mut name).is_ok()
+        {
+            out.push(pwstr(name));
+        }
+        CoTaskMemFree(Some(child as _));
+    }
+    out.retain(|p| drive_path(p));
+    out
+}
+
 // View > Show Explorer Quick access in the folder tree: only that root goes in or out, the rest of the tree
 // (what is expanded, the selection) stays. With no tree only the setting changes.
 pub(crate) unsafe fn toggle_tree_quick() {

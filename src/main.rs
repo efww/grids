@@ -1108,11 +1108,18 @@ mod tests {
 
     #[test]
     fn fav_speech_names() {
-        // the whole list: count and keys, or the empty list's note exactly as drawn
+        // the whole list: count and keys, or the empty list's note as drawn and what its Enter does
         assert_eq!(fav_list_speech(5, false), "Favourites, 5 folders · ↑/↓ to pick, Enter opens, 1 … 9 opens that one, Del removes");
         assert_eq!(fav_list_speech(1, false), "Favourites, 1 folder · ↑/↓ to pick, Enter opens, 1 … 9 opens that one, Del removes");
         assert_eq!(fav_list_speech(5, true), "즐겨찾기, 5개 · ↑/↓로 고르기, Enter 열기, 1~9 바로 열기, Del 빼기");
-        assert_eq!((fav_list_speech(0, false).as_str(), fav_list_speech(0, true).as_str()), FAV_EMPTY);
+        assert_eq!(fav_list_speech(0, false), format!("{} · Enter imports the folders in Explorer's Quick access", FAV_EMPTY.0));
+        assert_eq!(fav_list_speech(0, true), format!("{} · Enter로 탐색기 빠른 액세스의 폴더 가져오기", FAV_EMPTY.1));
+        // importing: in order, trailing \ off (a root keeps it), no line breaks, nothing already there by same_dir
+        let mut f = vec!["C:\\Work".to_string()];
+        let found = ["c:\\work\\", "D:\\", "C:\\Users\\me\\Desktop\\", "C:\\a\nb", "", "C:\\Users\\me\\Desktop", "E:\\Photos"];
+        assert_eq!(add_favs(&mut f, found.map(String::from).to_vec()), 3);
+        assert_eq!(f, ["C:\\Work", "D:\\", "C:\\Users\\me\\Desktop", "E:\\Photos"]);
+        assert_eq!(add_favs(&mut f, vec!["d:\\".into(), "e:\\photos".into()]), 0);
         // one row: folder name, whole path, place in the list; a shell place by its name, not "::{GUID}"
         let docs = "C:\\Users\\me\\Documents";
         assert_eq!(fav_speech(docs, 1, 5, false), "Documents, C:\\Users\\me\\Documents, 2/5");
@@ -6235,8 +6242,13 @@ mod tests { tr("in", "안") }
             for n in [0, 1, 5] {
                 let g = fav_geo(n, 0, i32::MAX, dpi);
                 assert_eq!((g.rows.len(), g.first, g.n, g.bar), (n, 0, n, None));
+                // empty: the "no favourites" line and the import row under it, inside the frame; else no import row
                 if n == 0 {
-                    assert_eq!(g.h, fav_geo(1, 0, i32::MAX, dpi).h); // room for the "no favourites" line
+                    let r = g.import.unwrap();
+                    assert_eq!(g.h, fav_geo(2, 0, i32::MAX, dpi).h);
+                    assert_eq!((r, fav_hit(&g, r.left + 1, r.top + 1)), (fav_geo(2, 0, i32::MAX, dpi).rows[1].0, None));
+                } else {
+                    assert_eq!(g.import, None);
                 }
                 // a limit the list fits in changes nothing
                 let fit = fav_geo(n, 0, g.h, dpi);

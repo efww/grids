@@ -72,6 +72,7 @@ pub(crate) struct FavGeo {
     pub(crate) first: usize,            // favourite in rows[0]
     pub(crate) n: usize,                // all favourites
     pub(crate) bar: Option<RECT>,       // scroll thumb in the right margin, only when some rows are hidden
+    pub(crate) import: Option<RECT>,    // the empty list's "Import from Explorer's Quick access" row, under its note
 }
 
 // At most max_h tall (at least one row); rows[j] is favourite first + j, first = top kept so no row is left empty.
@@ -86,14 +87,16 @@ pub(crate) fn fav_geo(n: usize, top: usize, max_h: i32, dpi: i32) -> FavGeo {
             (row, RECT { left: row.right - s(32), ..row })
         })
         .collect();
-    let h = 2 * pad + vis.max(1) as i32 * rh;
+    // empty: the note, then the import row
+    let h = 2 * pad + if n == 0 { 2 } else { vis } as i32 * rh;
+    let import = (n == 0).then(|| RECT { left: pad, top: pad + rh, right: w - pad, bottom: pad + 2 * rh });
     let bar = (vis < n).then(|| {
         let (t, b) = (pad, h - pad);
         let th = ((b - t) * vis as i32 / n as i32).max(s(16));
         let y = t + (b - t - th) * first as i32 / (n - vis) as i32;
         RECT { left: w - s(5), top: y, right: w - s(2), bottom: y + th }
     });
-    FavGeo { w, h, rows, first, n, bar }
+    FavGeo { w, h, rows, first, n, bar, import }
 }
 
 pub(crate) fn fav_geo_now() -> FavGeo {
@@ -164,11 +167,28 @@ pub(crate) fn fav_step(vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> O
 }
 
 pub(crate) const FAV_EMPTY: (&str, &str) = ("No favourites yet · add one with ☆+ or Ctrl+Shift+B", "즐겨찾기가 없습니다 · ☆+ 또는 Ctrl+Shift+B로 추가");
+// the empty list's action row (Enter or a click), as a browser's first-run "Import bookmarks from another browser"
+pub(crate) const FAV_IMPORT: (&str, &str) = ("Import from Explorer's Quick access · Enter", "탐색기 빠른 액세스에서 가져오기 · Enter");
+pub(crate) const FAV_IMPORT_SUB: (&str, &str) = ("Folders pinned there, and frequent ones if shown", "고정한 폴더(켜 두었다면 자주 사용하는 폴더도)");
+
+// Folders found elsewhere onto the end of favs, in their order: a trailing \ dropped (not a root's) so ☆ and is_fav
+// match the pane's path, line breaks (the saved list's separator) and ones already there left out. How many went in.
+pub(crate) fn add_favs(favs: &mut Vec<String>, found: Vec<String>) -> usize {
+    let n0 = favs.len();
+    for p in found {
+        let p = if p.len() > 3 { p.trim_end_matches('\\') } else { p.as_str() }.to_string();
+        if !p.is_empty() && !p.contains(['\r', '\n']) && !favs.iter().any(|f| same_dir(f, &p)) {
+            favs.push(p);
+        }
+    }
+    favs.len() - n0
+}
 
 // What a screen reader hears for the whole list: the count and the keys, or the empty list's note as drawn.
 pub(crate) fn fav_list_speech(n: usize, ko: bool) -> String {
     match (n, ko) {
-        (0, ko) => if ko { FAV_EMPTY.1 } else { FAV_EMPTY.0 }.to_string(),
+        (0, true) => format!("{} · Enter로 탐색기 빠른 액세스의 폴더 가져오기", FAV_EMPTY.1),
+        (0, false) => format!("{} · Enter imports the folders in Explorer's Quick access", FAV_EMPTY.0),
         (n, true) => format!("즐겨찾기, {n}개 · ↑/↓로 고르기, Enter 열기, 1~9 바로 열기, Del 빼기"),
         (1, false) => "Favourites, 1 folder · ↑/↓ to pick, Enter opens, 1 … 9 opens that one, Del removes".to_string(),
         (n, false) => format!("Favourites, {n} folders · ↑/↓ to pick, Enter opens, 1 … 9 opens that one, Del removes"),
@@ -215,6 +235,50 @@ thread_local! {
     static FAV_CTRL: Cell<bool> = const { Cell::new(false) };
     // a middle button pressed on a row: opens it behind (fav_release) when let go on the same row
     static FAV_MID: Cell<Option<FavPress>> = const { Cell::new(None) };
+    // when this popup imported Quick access: a held Enter's repeats and a double-click's second click then open nothing
+    static FAV_IMPORTED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+// The popup sized to the list in place, redrawn, and the ☆ buttons with it.
+unsafe fn fav_refit(h: HWND) {
+    let g = fav_geo_now();
+    let mut wr = RECT::default();
+    _ = GetWindowRect(h, &mut wr);
+    // opened above ★: grow or shrink toward the top so the bottom stays by the button
+    let y = app(|a| a.fav_above).map_or(wr.top, |b| b - g.h);
+    _ = SetWindowPos(h, None, wr.left, y, g.w, g.h, SWP_NOZORDER | SWP_NOACTIVATE);
+    _ = InvalidateRect(Some(h), None, false);
+    repaint_fav_buttons();
+}
+
+// The empty list's import row: Explorer's Quick access folders become favourites, none opened or checked (an
+// offline drive can't stall it); nothing is lit afterwards, so Enter has to be pressed again to open one.
+unsafe fn import_quick(h: HWND) {
+    let old = SetCursor(LoadCursorW(None, IDC_WAIT).ok());
+    let found = quick_folders();
+    SetCursor(Some(old));
+    let ko = KO.load(Ordering::Relaxed);
+    let n = app(|a| {
+        (a.fav_hot, a.fav_top) = (None, 0);
+        add_favs(&mut a.s.favs, found)
+    });
+    if n == 0 {
+        warn(if ko { "탐색기 빠른 액세스에 고정·자주 사용하는 폴더가 없음" } else { "No pinned or frequent folders in Explorer's Quick access" }.into());
+        return;
+    }
+    FAV_IMPORTED.set(Some(Instant::now()));
+    let note = match (ko, n) {
+        (true, _) => format!("즐겨찾기 {n}개를 가져옴 · Del로 빼기"),
+        (false, 1) => "Imported 1 favourite · Del removes it".to_string(),
+        (false, _) => format!("Imported {n} favourites · Del removes one"),
+    };
+    app(|x| {
+        x.note = Some((note, Instant::now() + Duration::from_secs(5)));
+        x.lost = 0;
+    });
+    update_status();
+    fav_refit(h);
+    fav_tell(h, true);
 }
 
 pub(crate) unsafe fn open_favs() {
@@ -246,6 +310,7 @@ pub(crate) unsafe fn open_favs() {
     let prev = GetFocus();
     FAV_CTRL.set(GetKeyState(VK_CONTROL.0 as i32) < 0);
     FAV_MID.set(None);
+    FAV_IMPORTED.set(None);
     app(|a| {
         (a.fav_hot, a.fav_prev, a.fav_top, a.fav_wheel) = (None, prev, 0, 0);
         (a.fav_max_h, a.fav_above) = (max_h, up.then_some(y + g.h));
@@ -278,8 +343,15 @@ pub(crate) unsafe fn paint_favs(h: HWND) {
     buffered(h, |dc, rc| {
         fill(dc, rc, pal().card);
         frame(dc, rc, 1, pal().line);
-        if favs.is_empty() {
-            text(dc, rc, tr2(FAV_EMPTY), font, pal().sub, DT_CENTER);
+        // empty: the note, then the import row, always lit as Enter's target, its icon in the selection colour
+        if let Some(row) = g.import {
+            text(dc, RECT { bottom: row.top, ..rc }, tr2(FAV_EMPTY), font, pal().sub, DT_CENTER);
+            fill(dc, row, pal().pill);
+            let icon = RECT { left: row.left + s(15), right: row.left + s(37), ..row };
+            text(dc, icon, "\u{E896}", icon_font, accent, DT_CENTER);
+            let line = |top: i32, hgt: i32| RECT { left: icon.right + s(6), right: row.right - s(8), top, bottom: top + hgt };
+            text(dc, line(row.top + s(3), s(19)), tr2(FAV_IMPORT), font, pal().text, DT_LEFT);
+            text(dc, line(row.top + s(21), s(16)), tr2(FAV_IMPORT_SUB), small, pal().sub, DT_LEFT);
         }
         if let Some(bar) = g.bar {
             fill(dc, bar, pal().line);
@@ -398,6 +470,8 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             WM_ERASEBKGND => return LRESULT(1),
+            // the import click's double-click partner would open the row that just appeared under it
+            WM_LBUTTONDOWN if FAV_IMPORTED.get().is_some_and(|t| t.elapsed().as_millis() < GetDoubleClickTime() as u128) => {}
             WM_LBUTTONDOWN => {
                 let (x, y) = xy(lp);
                 if let Some((k, on_x)) = fav_hit(&g, x, y) {
@@ -474,14 +548,7 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let hot = (keys && n > 0).then(|| k.min(n - 1));
                     let top = hot.map_or(g0.first, |k| fav_scroll_to(g0.first, k, g0.rows.len(), n));
                     app(|a| (a.fav_hot, a.fav_top) = (hot.map(|k| (k, false)), top));
-                    let g = fav_geo_now();
-                    let mut wr = RECT::default();
-                    _ = GetWindowRect(h, &mut wr);
-                    // opened above ★: shrink toward the top so the bottom stays by the button
-                    let y = app(|a| a.fav_above).map_or(wr.top, |b| b - g.h);
-                    _ = SetWindowPos(h, None, wr.left, y, g.w, g.h, SWP_NOZORDER | SWP_NOACTIVATE);
-                    _ = InvalidateRect(Some(h), None, false);
-                    repaint_fav_buttons();
+                    fav_refit(h);
                     fav_tell(h, keys); // the row that took its place, or the empty list's note
                 };
                 let open = |k: usize| open_as(k, (Open::Here, false));
@@ -491,6 +558,10 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         _ = ReleaseCapture();
                     }
                     let (x, y) = xy(lp);
+                    if g.import.is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                        import_quick(h);
+                        return LRESULT(0);
+                    }
                     match fav_release(p, inside(x, y), fav_hit(&g, x, y), fav_slot(&g, y)) {
                         Release::Move(from, slot) => {
                             moved(app(|a| move_fav(&mut a.s.favs, from, slot)));
@@ -518,6 +589,8 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             focus_view(active);
                         }
                     }
+                    // the empty list's import row (a held Enter that opened the list doesn't run it)
+                    VK_RETURN if n == 0 && lp.0 & (1 << 30) == 0 => import_quick(h),
                     _ if n == 0 || pressing => {}
                     // 1 … 9: that row at once, as the ⇄ menu's digits; held, the repeats stay out of the pane's type-to-find
                     k if is_digit_key(k) => {
@@ -546,7 +619,8 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     VK_RETURN => {
                         let how = mods(down(VK_CONTROL), down(VK_SHIFT));
                         let repeat = lp.0 & (1 << 30) != 0;
-                        if let Some(k) = cur.filter(|_| !(repeat && how.0 == Open::Behind)) {
+                        // just imported: the Enter that did it, still held, opens nothing
+                        if let Some(k) = cur.filter(|_| !(repeat && (how.0 == Open::Behind || FAV_IMPORTED.get().is_some()))) {
                             // in front: the list closes, so a held Enter's repeats stay out of the new tab's list
                             if how.0 == Open::Front {
                                 app(|x| x.held = Some(VK_RETURN.0));
