@@ -272,7 +272,7 @@ grids.exe 옆에 생기는 파일은 모두 폴더와 함께 사라집니다. �
 | `tree_quick` | 보기 > 폴더 트리에 탐색기 빠른 액세스 표시 | 0 또는 1 (1) |
 | `hotkey` | 보기 > Windows 연동 > 어디서나 Grids 불러오기 | 0 또는 1 (1) |
 | `dialog_jump` | 보기 > Windows 연동 > 파일 대화 상자에서 Grids 폴더로 이동 | 0 또는 1 (1) |
-| `explorer_grab` | 보기 > Ctrl+Alt+G로 현재 탐색기 폴더를 Grids로 옮기기 | 0 또는 1 (1) |
+| `explorer_grab` | 보기 > Windows 연동 > 앞에 있는 탐색기 창을 Grids로 옮기기 | 0 또는 1 (1) |
 | `follow_desktop` | 보기 > Windows 연동 > Grids를 지금 쓰는 데스크톱으로 불러오기 | 0 또는 1 (1) |
 | `follow_monitor` | 보기 > Windows 연동 > Win+Alt+E로 부르면 마우스가 있는 모니터로 | 0 또는 1 (1) |
 | `tray` | 보기 > Windows 연동 > 최소화하면 알림 영역으로 | 0 또는 1 (0) |

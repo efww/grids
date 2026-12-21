@@ -4254,6 +4254,41 @@ mod tests {
         assert!(missing.is_empty(), "view menu items the READMEs don't name as on the menu:\n{}", missing.join("\n"));
     }
 
+    // The other way round: every "View > …" / "보기 > …" in the READMEs starts with a real view menu item, and a
+    // submenu followed by " > " goes on with one of that submenu's items. Explorer's own View menu is skipped.
+    // shortcut: only the start of the name is checked, so "보기 > 폴더 트리<stray tail>" still passes.
+    #[test]
+    fn readme_view_paths_exist() {
+        let pick = |ko: bool| move |v: &(&str, &str)| menu_shown(if ko { v.1 } else { v.0 });
+        let mut bad = Vec::new();
+        for (file, doc, ko, head, skip) in [("README.md", include_str!("../README.md"), false, "View > ", "Explorer's "), ("README.ko.md", include_str!("../README.ko.md"), true, "보기 > ", "탐색기 '")] {
+            let p = pick(ko);
+            let subs = [
+                (p(&VIEW_WIN_ITEM), VIEW_WIN.iter().map(|v| p(&(v.1, v.2))).collect::<Vec<_>>()),
+                (p(&VIEW_COLOUR), [ACCENT_SYS_ITEM, ACCENT_PICK_ITEM].iter().chain(&ACCENT_ITEMS).map(&p).collect()),
+            ];
+            let mut top: Vec<String> = VIEW_TOP.iter().chain(&VIEW_BUTTONS).chain(&VIEW_END).map(|v| p(&(v.1, v.2))).collect();
+            top.extend(subs.iter().map(|s| s.0.clone()));
+            top.push(menu_shown(VIEW_LANG));
+            for (n, line) in doc.lines().enumerate() {
+                for (i, _) in line.match_indices(head) {
+                    if line[..i].ends_with(skip) {
+                        continue;
+                    }
+                    let rest = &line[i + head.len()..];
+                    let ok = match subs.iter().find(|(s, _)| rest.starts_with(&format!("{s} > "))) {
+                        Some((s, items)) => items.iter().any(|it| rest[s.len() + 3..].starts_with(it.as_str())),
+                        None => top.iter().any(|t| rest.starts_with(t.as_str())),
+                    };
+                    if !ok {
+                        bad.push(format!("{file}:{}: {}{rest}", n + 1, head));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "README view menu paths not on the menu:\n{}", bad.join("\n"));
+    }
+
     // The view menu's underlined letters (Alt or F10, let go, then the letter): one '&' per item, the same letter
     // in English and Korean (Korean in a "(&X)" tail before the key). Windows picks an item whose letter is its own
     // at once and only steps between items sharing one (Enter picks), so no letter is shared by three and the

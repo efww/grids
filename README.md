@@ -272,7 +272,7 @@ Each line of `grids.ini` is `key=value`, in the order below. To edit it by hand,
 | `tree_quick` | View > Show Explorer Quick access in the folder tree | 0 or 1 (1) |
 | `hotkey` | View > Windows integration > Bring Grids to front from anywhere | 0 or 1 (1) |
 | `dialog_jump` | View > Windows integration > Jump to Grids folders from file dialogs | 0 or 1 (1) |
-| `explorer_grab` | View > Move the current Explorer folder to Grids with Ctrl+Alt+G | 0 or 1 (1) |
+| `explorer_grab` | View > Windows integration > Move the Explorer window in front to Grids | 0 or 1 (1) |
 | `follow_desktop` | View > Windows integration > Bring Grids to the desktop I'm using | 0 or 1 (1) |
 | `follow_monitor` | View > Windows integration > Win+Alt+E brings Grids to the monitor with the mouse | 0 or 1 (1) |
 | `tray` | View > Windows integration > Minimize to the notification area | 0 or 1 (0) |
