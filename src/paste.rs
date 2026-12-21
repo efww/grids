@@ -350,7 +350,47 @@ pub(crate) unsafe fn clip_failed(e: ClipFail) {
     }
 }
 
+// How long Ctrl+Shift+C's note shows, and so how long pressing it again switches the format.
+const COPY_AGAIN: Duration = Duration::from_secs(3);
+
+thread_local! {
+    // the last Ctrl+Shift+C: pane, paths, format (0 quoted path, 1 name, 2 path without quotes), when
+    static LAST_COPY: RefCell<Option<(usize, Vec<String>, u8, Instant)>> = const { RefCell::new(None) };
+}
+
+// A path's last part ("C:\a\b.txt" → "b.txt"); a drive root stays whole ("C:\").
+pub(crate) fn name_of(p: &str) -> &str {
+    match p.trim_end_matches('\\').rsplit_once('\\') {
+        Some((_, n)) if !n.is_empty() => n,
+        _ => p,
+    }
+}
+
+/// Ctrl+Shift+C's clipboard text in format `fmt`, one line per path.
+pub(crate) fn copy_text(fmt: u8, paths: &[String]) -> String {
+    let line = |p: &String| match fmt {
+        1 => name_of(p).to_string(),
+        2 => p.clone(),
+        _ => format!("\"{p}\""),
+    };
+    paths.iter().map(line).collect::<Vec<_>>().join("\r\n")
+}
+
+// The status note: what was copied and what pressing again gives.
+fn copy_note(fmt: u8, n: usize) -> String {
+    let t = match (fmt, n == 1) {
+        (1, true) => tr("Copied name · again: path without quotes", "이름 복사함 · 다시 누르면 따옴표 없는 경로"),
+        (1, false) => tr("Copied {n} names · again: paths without quotes", "이름 {n}개 복사함 · 다시 누르면 따옴표 없는 경로"),
+        (2, true) => tr("Copied path without quotes · again: quoted path", "따옴표 없는 경로 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        (2, false) => tr("Copied {n} paths without quotes · again: quoted paths", "따옴표 없는 경로 {n}개 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        (_, true) => tr("Copied path · again: name only", "경로 복사함 · 다시 누르면 이름만"),
+        (_, false) => tr("Copied {n} paths · again: names only", "경로 {n}개 복사함 · 다시 누르면 이름만"),
+    };
+    t.replace("{n}", &n.to_string())
+}
+
 // Ctrl+Shift+C in a file list: the selected items' paths (or the folder's), quoted, one per line.
+// Pressed again while its note shows, on the same pane and items: names only, then paths without quotes.
 // Virtual items without a file path are skipped. The clipboard is only touched once the text is ready.
 // A held key's repeats try the clipboard once: no wait at every repeat while another program holds it.
 pub(crate) unsafe fn copy_paths(a: usize, repeat: bool) {
@@ -367,19 +407,19 @@ pub(crate) unsafe fn copy_paths(a: usize, repeat: bool) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
-    let text = paths.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join("\r\n");
-    if let Err(e) = put_clip(&text, if repeat { 1 } else { CLIP_TRIES }) {
+    // a held key's repeats keep the format; a new press on the same items while the note shows moves on
+    let fmt = LAST_COPY.with_borrow(|l| match l {
+        Some((p, ps, f, t)) if *p == a && *ps == paths && t.elapsed() < COPY_AGAIN => if repeat { *f } else { (f + 1) % 3 },
+        _ => 0,
+    });
+    if let Err(e) = put_clip(&copy_text(fmt, &paths), if repeat { 1 } else { CLIP_TRIES }) {
         return clip_failed(e);
     }
-    let n = paths.len();
-    let note = match (KO.load(Ordering::Relaxed), n) {
-        (true, 1) => "경로 복사함".into(),
-        (true, n) => format!("경로 {n}개 복사함"),
-        (false, 1) => "Copied path".into(),
-        (false, n) => format!("Copied {n} paths"),
-    };
+    let note = copy_note(fmt, paths.len());
+    // every copy restarts the window, repeats too, so it stays in step with the note's deadline
+    LAST_COPY.set(Some((a, paths, fmt, Instant::now())));
     app(|x| {
-        x.note = Some((note, Instant::now() + Duration::from_secs(3)));
+        x.note = Some((note, Instant::now() + COPY_AGAIN));
         x.lost = 0;
     });
     update_status();
@@ -1633,6 +1673,21 @@ mod tests {
         let (mut opens, mut sleeps) = (0, 0);
         assert!(!retry_open(|| { opens += 1; false }, || sleeps += 1, 1));
         assert_eq!((opens, sleeps), (1, 0));
+    }
+
+    #[test]
+    fn copy_path_formats() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ps = v(&[r"C:\My Files\a b.txt", r"C:\", r"D:\x\folder\", r"\\srv\share"]);
+        for (fmt, want) in [
+            (0, "\"C:\\My Files\\a b.txt\"\r\n\"C:\\\"\r\n\"D:\\x\\folder\\\"\r\n\"\\\\srv\\share\""),
+            (1, "a b.txt\r\nC:\\\r\nfolder\r\nshare"),
+            (2, "C:\\My Files\\a b.txt\r\nC:\\\r\nD:\\x\\folder\\\r\n\\\\srv\\share"),
+        ] {
+            assert_eq!(copy_text(fmt, &ps), want, "format {fmt}");
+        }
+        assert_eq!(name_of("D:"), "D:");
+        assert_eq!(copy_text(1, &v(&[r"C:\a.txt"])), "a.txt");
     }
 
     #[test]
