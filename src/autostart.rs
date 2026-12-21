@@ -610,10 +610,15 @@ pub(crate) fn safe_tabs(path: &str, tabs: &[String], tab: usize) -> (Vec<String>
 /// a folder a tab can't hold (tab_path_ok) goes to the front of the recent folders instead. Hidden slots are
 /// left alone. The panes changed.
 pub(crate) fn safe_start(s: &mut Session) -> usize {
+    safe_start_where(s, |_| true)
+}
+
+/// safe_start for the panes whose folder `keep` picks (a restart after a hang: the network ones); the rest stay.
+pub(crate) fn safe_start_where(s: &mut Session, keep: impl Fn(&str) -> bool) -> usize {
     let mut n = 0;
     for i in 0..s.panes().min(MAXP) {
         let path = s.paths[i].clone();
-        if path.is_empty() || path == THIS_PC {
+        if path.is_empty() || path == THIS_PC || !keep(&path) {
             continue;
         }
         if tab_path_ok(&path) {
@@ -647,6 +652,18 @@ pub(crate) fn safe_note(ko: bool, tabs_on: bool) -> String {
     let mut t = if ko { kr } else { en }.to_string();
     if !tabs_on {
         t += if ko { kr_off } else { en_off };
+    }
+    t
+}
+
+/// Grids ended after it stopped responding (likely a share that didn't answer): its `n` network folders wait as tabs.
+pub(crate) fn hang_note(ko: bool, n: usize, tabs_on: bool) -> String {
+    let mut t = match ko {
+        true => format!("Grids가 응답하지 않아 다시 열었습니다 — 네트워크 폴더 {n}개는 바로 열지 않고 각 패널 탭에 남겼습니다. 공유가 응답하면 탭에서 여세요"),
+        false => format!("Grids was restarted after it stopped responding — {n} network folder(s) were not opened again and wait in their panes' tabs; open them once the share answers"),
+    };
+    if !tabs_on {
+        t += if ko { " (탭이 안 보이면 보기 > 패널 탭을 켜세요)" } else { " (turn on View > Tabs in panes to see them)" };
     }
     t
 }
@@ -898,6 +915,43 @@ mod tests {
         let mut again = back.clone();
         assert_eq!(safe_start(&mut again), 0);
         assert_eq!(again, back);
+    }
+
+    #[test]
+    fn safe_start_some() {
+        let net = |p: &str| p.starts_with(r"\\");
+        let mut s = Session::default(); // 2 × 2: panes 0..4 on show
+        s.paths[0] = r"\\nas\a".into();
+        s.paths[1] = r"C:\local".into();
+        s.paths[2] = r"\\nas\a|b".into(); // a tab can't hold it: kept in the recent folders
+        s.paths[3] = r"\\nas\now".into();
+        s.tabs[3] = v(&[r"C:\t0", r"C:\t1"]);
+        s.tab[3] = 1;
+        s.paths[5] = r"\\nas\hidden".into(); // a hidden slot: left alone
+        s.recent = v(&[r"C:\r"]);
+        assert_eq!(safe_start_where(&mut s, net), 3);
+        assert_eq!(s.paths[..4], v(&[THIS_PC, r"C:\local", THIS_PC, THIS_PC])[..]);
+        assert_eq!((s.tabs[0].clone(), s.tab[0]), (v(&[r"\\nas\a", THIS_PC]), 1));
+        assert!(s.tabs[1].is_empty() && s.tabs[2].is_empty());
+        assert_eq!(s.recent, v(&[r"\\nas\a|b", r"C:\r"]));
+        assert_eq!((s.tabs[3].clone(), s.tab[3]), (v(&[r"C:\t0", r"\\nas\now", THIS_PC]), 2));
+        assert_eq!(s.paths[5], r"\\nas\hidden");
+        // all local: nothing changes
+        let mut l = Session::default();
+        l.paths[0] = r"C:\a".into();
+        let before = l.clone();
+        assert_eq!(safe_start_where(&mut l, net), 0);
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn hang_note_text() {
+        for n in [1, 3, 12] {
+            let (en, ko) = (hang_note(false, n, true), hang_note(true, n, true));
+            assert!(en.contains(&format!(" {n} network folder")) && ko.contains(&format!("네트워크 폴더 {n}개")));
+            assert!(hang_note(false, n, false).starts_with(&en) && hang_note(false, n, false).ends_with("(turn on View > Tabs in panes to see them)"));
+            assert!(hang_note(true, n, false).starts_with(&ko) && hang_note(true, n, false).contains("보기 > 패널 탭"));
+        }
     }
 
     #[test]

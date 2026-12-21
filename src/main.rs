@@ -200,6 +200,7 @@ fn main() -> Result<()> {
         // Single instance: hand the arguments to the running window and leave. A running Grids that no longer
         // answers is asked about first (end it and start afresh?); the start lock stays held while asking.
         let quiet = startup && args.is_empty();
+        let mut hang_restart = false; // the Grids before was ended here: its network panes don't open again at once (below)
         let prev = match running_instance() {
             None => None,
             Some(found) => match hang_plan(quiet, || probe_hung(found)) {
@@ -207,7 +208,10 @@ fn main() -> Result<()> {
                 Handoff::Send => Some(found),
                 Handoff::AskRestart => match ask_restart(found) {
                     Restart::HandOver(w) => Some(w),
-                    Restart::Ended => None, // gone: this start goes on as the Grids that stays, its arguments opened below
+                    Restart::Ended => {
+                        hang_restart = true;
+                        None // gone: this start goes on as the Grids that stays, its arguments opened below
+                    }
                     Restart::Quit => return Ok(()),
                 },
             },
@@ -299,6 +303,18 @@ fn main() -> Result<()> {
         // a session file becomes the save target; one that can't be read or isn't a session is named on the status line once the window is up
         let named = session_arg(&args).map(PathBuf::from);
         let saved_layout = bare || named.is_some(); // the panes' folders are the saved ones, none given
+        // the last starts closed before getting all the way (a folder whose shell extension takes Grids down):
+        // the panes open This PC, their folders kept as tabs to open one at a time (below, after the arguments)
+        let safe_due = saved_layout && !fresh && failed.is_some_and(safe_start_due);
+        // Grids ended as it hung (a NAS or share not answering, most likely): the saved panes on a network folder open
+        // This PC, that folder kept as a tab, so the new window doesn't hang on it again (Firefox / Chrome restoring
+        // tabs on demand after a crash). Before the arguments: a folder given this time opens even if on the network.
+        // shortcut: more folders given than panes grow the grid (apply_args), and a hidden slot's saved network folder
+        // then opens; rare, would need this pass again on the slots the arguments didn't fill.
+        let mut hung = match hang_restart && !fresh && !safe_due {
+            true => safe_start_where(&mut s, |p| remote_path(p) && !wsl_share(p)),
+            false => 0,
+        };
         // folders from "Open in Grids" fill panes 1.. (apply_args); more selected folders, each its own start, go on after them.
         // With pane tabs and View > Open folders from other apps in a new tab on, the saved panes stay and they are
         // new tabs of the active pane (startup_tabs); the next starts' folders go on behind them (ext_open_plan).
@@ -313,6 +329,9 @@ fn main() -> Result<()> {
             Some(_) => (true, None),
             None => startup_args(&mut s, args, |f| std::fs::read_to_string(f).ok()),
         };
+        if named.is_some() && opened {
+            hung = 0; // the session file's panes took the place of the saved ones changed above
+        }
         let unread = named.filter(|_| !opened);
         // a new install started by hand with nothing to open: its panes on Documents, Downloads, Desktop, This PC
         // instead of This PC four times (an existing grids.ini, folders or a session given, the sign-in start: as saved)
@@ -324,9 +343,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        // the last starts closed before getting all the way (a folder whose shell extension takes Grids down):
-        // the panes open This PC, their folders kept as tabs to open one at a time
-        let safe = saved_layout && !fresh && failed.is_some_and(safe_start_due) && safe_start(&mut s) > 0;
+        let safe = safe_due && safe_start(&mut s) > 0;
         // Grids closed after an error last time: told once the window is up
         let crashed = crash_take(ini_path().parent().unwrap_or(Path::new(".")), s.ko);
 
@@ -632,14 +649,12 @@ fn main() -> Result<()> {
         let unread = unread.or_else(|| send_lost.then(|| tr(SEND_LOST.0, SEND_LOST.1).to_string()));
         // one start tip (start_tip_tick) once the window is in front; not on a new install (the tour has the stage),
         // a safe start, a crash last time or a session file that didn't open (their notes matter more, a minimized one's comes later)
-        app(|a| a.start_tip_due = !fresh && !safe && crashed.is_none() && unread.is_none());
-        if safe || crashed.is_some() {
+        app(|a| a.start_tip_due = !fresh && !safe && hung == 0 && crashed.is_none() && unread.is_none());
+        if safe || hung > 0 || crashed.is_some() {
             // one note for all, so the last one doesn't hide the others (the crash, the session file that didn't
-            // open, the safe start); a sign-in start still minimized: once it is first shown
-            let first = match (crashed, unread) {
-                (Some(c), Some(u)) => Some(safe_note_after(Some(&c), u)),
-                (c, u) => c.or(u),
-            };
+            // open, the network folders left as tabs, the safe start); a sign-in start still minimized: once it is first shown
+            let hang = (hung > 0).then(|| app(|a| hang_note(a.s.ko, hung, a.s.tabs_on)));
+            let first = [crashed, unread, hang].into_iter().flatten().reduce(|c, u| safe_note_after(Some(&c), u));
             start_note(app(|a| a.quiet != Quiet::No), safe, first);
         } else if let Some(text) = unread {
             app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(5))));
