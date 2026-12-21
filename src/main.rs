@@ -3035,6 +3035,47 @@ mod tests {
         assert_eq!((r.len(), r[0].as_str(), r[1].as_str()), (RECENT, r"C:\n29", r"C:\b"));
     }
 
+    // One rule for "the same folder": same_dir and its key form dir_key agree on every pair, and so do ★, the
+    // favourites list's mark and the recent list, however the folder was written.
+    #[test]
+    fn same_folder_one_rule() {
+        let pairs = [
+            (r"C:\x\", r"c:\X", true),
+            (r"E:\", "e:", true),
+            (r"C:\a", r"C:\ab", false),
+            (r"C:\x", r"C:\x2", false),
+            (r"C:\Música", r"c:\MÚSICA", true),
+            (r"C:\ΟΔΟΣ", r"c:\οδοσ", true),
+            (r"\\nas\Share\", r"\\NAS\share", true),
+            ("", "", true),
+        ];
+        for (a, b, same) in pairs {
+            assert_eq!(same_dir(a, b), same, "{a} / {b}");
+        }
+        let all: Vec<&str> = pairs.iter().flat_map(|p| [p.0, p.1]).collect();
+        for a in &all {
+            for b in &all {
+                assert_eq!(same_dir(a, b), dir_key(a) == dir_key(b), "{a} / {b}");
+            }
+        }
+        // favourites saved with a trailing \ or as a bare drive: ★ and the list's "current folder" say the same
+        let s = Session { favs: vec![r"D:\Work\".into(), "D:".into()], ..Default::default() };
+        for (here, fav) in [(r"d:\work", true), (r"D:\Work\", true), (r"D:\", true), ("D:", true), (r"D:\Work\Old", false), (r"E:\", false), ("", false)] {
+            assert_eq!((s.is_fav(here), fav_here(&s.favs, here).is_some()), (fav, fav), "{here}");
+        }
+        // toggle_fav's retain: a folder listed twice, written two ways, goes in one press
+        let mut favs = vec![r"C:\Work".to_string(), r"c:\work\".into(), r"C:\Work2".into()];
+        favs.retain(|f| !same_dir(f, r"C:\Work"));
+        assert_eq!(favs, [r"C:\Work2"]);
+        // recent folders: no visit to where the pane already is, no second entry
+        let mut r = vec![r"C:\Música".to_string()];
+        visit(&mut r, r"C:\a", r"C:\a\");
+        assert_eq!(r, [r"C:\Música"]);
+        visit(&mut r, r"C:\a", r"c:\MÚSICA\");
+        assert_eq!(r, [r"c:\MÚSICA\", r"C:\a"]);
+        assert_eq!(recent_items(&r, r"C:\Música"), [r"C:\a"]);
+    }
+
     #[test]
     fn recent_survives_restore() {
         let full: Vec<String> = (0..RECENT).map(|k| format!(r"C:\f{k}")).collect();
@@ -5487,6 +5528,21 @@ mod tests { tr("in", "안") }
             }
         }
         assert!(at.len() == 2 && at.iter().all(|a| a.starts_with("src/paste.rs:")), "collect_all( outside sel_paths: use pane_picked / sel_paths instead\n{}", at.join("\n"));
+    }
+
+    // "The same folder" is decided in one place, same_dir (session.rs). Limit: only a second `fn same_dir(` is
+    // seen, not a path compared directly with eq_ignore_ascii_case.
+    #[test]
+    fn same_dir_defined_once() {
+        let mut at = Vec::new();
+        for (file, src) in SOURCES {
+            for (k, l) in app_code(src).lines().enumerate() {
+                if l.split("//").next().unwrap().contains("fn same_dir(") {
+                    at.push(format!("src/{file}:{}", k + 1));
+                }
+            }
+        }
+        assert!(at.len() == 1 && at[0].starts_with("src/session.rs:"), "fn same_dir( outside session.rs: use session::same_dir instead\n{}", at.join("\n"));
     }
 
     // A file's app code: everything before its `#[cfg(test)] mod`, so tests (and their sample strings) aren't seen.

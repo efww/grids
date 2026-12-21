@@ -556,10 +556,6 @@ pub(crate) fn sub_sel(a: &[String], b: &[String]) -> bool {
     a.iter().all(|p| set.contains(&p.to_lowercase()))
 }
 
-fn same_dir(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.to_lowercase() == b.to_lowercase()
-}
-
 // A selection the status line lets go of (deselected, replaced, its pane or folder left) is kept, newest first:
 // not one item (the click that entered a folder must not push out a real choice), not a partial one (over 10k items,
 // items with no path), not the same items as `now` (the selection taking its place), each only once per folder.

@@ -28,7 +28,7 @@ pub(crate) unsafe fn toggle_fav(i: usize) {
     app(|a| {
         let path = a.s.paths[i].clone();
         if a.s.is_fav(&path) {
-            a.s.favs.retain(|f| !f.eq_ignore_ascii_case(&path));
+            a.s.favs.retain(|f| !same_dir(f, &path));
         } else if !path.is_empty() {
             a.s.favs.push(path);
         }

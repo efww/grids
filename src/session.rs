@@ -552,7 +552,7 @@ impl Session {
     }
 
     pub(crate) fn is_fav(&self, path: &str) -> bool {
-        !path.is_empty() && self.favs.iter().any(|f| f.eq_ignore_ascii_case(path))
+        !path.is_empty() && self.favs.iter().any(|f| same_dir(f, path))
     }
 
     /// What goes into a named session file: no window position, no pointer to itself, no favourites, recent folders or commands.
@@ -721,7 +721,7 @@ impl Session {
         let k = at.filter(|&k| k <= t.len()).unwrap_or(cur + 1);
         t.insert(k, path.to_string());
         (self.tabs[i], self.tab[i]) = (t, k);
-        (!path.eq_ignore_ascii_case(&self.paths[i])).then(|| path.to_string())
+        (!same_dir(path, &self.paths[i])).then(|| path.to_string())
     }
 }
 
@@ -903,11 +903,11 @@ pub(crate) const RECENT: usize = 20;
 // A pane moving from `old` to `new` puts both at the front of the recent list. Coming back to the folder it
 // already holds (session restore, theme/language rebuild, refresh) is no visit; neither is a fresh pane or a shell place.
 pub(crate) fn visit(list: &mut Vec<String>, old: &str, new: &str) {
-    if old.is_empty() || old.eq_ignore_ascii_case(new) || !is_fs(new) {
+    if old.is_empty() || same_dir(old, new) || !is_fs(new) {
         return;
     }
     for p in [old, new].into_iter().filter(|p| is_fs(p)) {
-        list.retain(|x| !x.eq_ignore_ascii_case(p));
+        list.retain(|x| !same_dir(x, p));
         list.insert(0, p.to_string());
     }
     list.truncate(RECENT);
@@ -929,7 +929,7 @@ pub(crate) fn remember_cmd(list: &mut Vec<String>, raw: &str) {
 
 // The recent menu of a pane: everything but the folder it shows.
 pub(crate) fn recent_items(list: &[String], cur: &str) -> Vec<String> {
-    list.iter().filter(|p| !p.eq_ignore_ascii_case(cur)).cloned().collect()
+    list.iter().filter(|p| !same_dir(p, cur)).cloned().collect()
 }
 
 // Address bar text that names no path and runs nothing: the recent (newest first), then favourite folder whose
@@ -943,7 +943,7 @@ pub(crate) fn jump_pick<'a>(q: &str, recent: &'a [String], favs: &'a [String], c
         let n = short_name(p).to_lowercase();
         if n == q { Some(0) } else if n.starts_with(&q) { Some(1) } else { n.contains(&q).then_some(2) }
     };
-    let all = recent.iter().chain(favs).filter(|p| is_fs(p) && !p.eq_ignore_ascii_case(cur));
+    let all = recent.iter().chain(favs).filter(|p| is_fs(p) && !same_dir(p, cur));
     all.filter_map(|p| Some((score(p)?, p.as_str()))).min_by_key(|(s, _)| *s).map(|(_, p)| p)
 }
 
@@ -1022,9 +1022,11 @@ pub(crate) fn this_exe() -> Option<String> {
     std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Same folder, ignoring case and a trailing backslash (C:\x vs c:\X\).
+/// Same folder, ignoring case (any script's letters) and a trailing backslash (C:\x vs c:\X\).
+/// dir_key (paste.rs) is the same rule as a key; this one doesn't allocate.
 pub(crate) fn same_dir(a: &str, b: &str) -> bool {
-    a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
+    let (a, b) = (a.trim_end_matches('\\'), b.trim_end_matches('\\'));
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// Where folder p is already open: panes[i] = (tab list, current tab) of each live pane, from `active` on.

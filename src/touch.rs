@@ -39,10 +39,6 @@ pub(crate) struct Stamp {
 // The last run's files and their folder, until Grids closes.
 static LAST: Mutex<Option<(String, Vec<Stamp>)>> = Mutex::new(None);
 
-fn same_dir(a: &str, b: &str) -> bool {
-    a.trim_end_matches('\\').to_lowercase() == b.trim_end_matches('\\').to_lowercase()
-}
-
 // How many files the last run changed in `here` (0: nothing to undo there).
 fn undo_count(here: &str) -> usize {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(d, _)| same_dir(d, here)).map_or(0, |(_, s)| s.len())

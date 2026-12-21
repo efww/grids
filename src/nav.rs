@@ -44,7 +44,7 @@ pub(crate) enum Nav {
 // A pane's recovery (missing folder, parent being opened) through its navigation events. Returns the missing
 // folder once the parent has opened; another navigation starting, or the parent failing, drops it quietly.
 pub(crate) fn rec_step(rec: &mut Option<(String, String)>, ev: Nav, path: &str) -> Option<String> {
-    let hit = rec.as_ref().is_some_and(|(_, t)| t.eq_ignore_ascii_case(path));
+    let hit = rec.as_ref().is_some_and(|(_, t)| same_dir(t, path));
     match ev {
         Nav::Pending if !hit => *rec = None,
         Nav::Failed if hit => *rec = None,
@@ -64,8 +64,8 @@ pub(crate) unsafe fn go_near(i: usize, path: &str) -> bool {
     }
     // a confirmed missing folder leaves the recent list, and the pane's move away doesn't put it back (visit)
     app(|a| {
-        a.s.recent.retain(|r| !r.eq_ignore_ascii_case(path));
-        if a.s.paths[i].eq_ignore_ascii_case(path) {
+        a.s.recent.retain(|r| !same_dir(r, path));
+        if same_dir(&a.s.paths[i], path) {
             a.s.paths[i].clear();
         }
     });

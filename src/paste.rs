@@ -1789,8 +1789,9 @@ pub(crate) fn send_pick(p: usize) -> Option<SendPick> {
     }
 }
 
+// same_dir's rule as a key. Letter by letter: str::to_lowercase makes a word's last Σ a ς, so ΟΔΟΣ wouldn't match οδοσ.
 pub(crate) fn dir_key(p: &str) -> String {
-    p.trim_end_matches('\\').to_lowercase()
+    p.trim_end_matches('\\').chars().flat_map(char::to_lowercase).collect()
 }
 
 // (favourite, folder): favourites then recent folders, file system paths only, none a pane shows now
