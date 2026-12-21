@@ -1919,11 +1919,12 @@ pub(crate) enum GoTarget {
     Place(&'static str), // a parsing name, as on_nav records it (a.s.paths)
     Temp,
     RecentFiles, // not a folder: a second menu of the files other apps opened lately
+    RunningApps, // not a folder: a second menu of the apps open on the taskbar, each shown in its program's folder
 }
 
 pub(crate) fn go_targets(ko: bool) -> Vec<Option<(&'static str, GoTarget)>> {
     use GoTarget::*;
-    let rows: [Option<(&str, &str, GoTarget)>; 15] = [
+    let rows: [Option<(&str, &str, GoTarget)>; 16] = [
         Some(("&Home", "홈(&H)", Known(&FOLDERID_Profile))),
         Some(("&Desktop", "바탕 화면(&D)", Known(&FOLDERID_Desktop))),
         Some(("D&ocuments", "문서(&O)", Known(&FOLDERID_Documents))),
@@ -1939,6 +1940,7 @@ pub(crate) fn go_targets(ko: bool) -> Vec<Option<(&'static str, GoTarget)>> {
         Some(("&AppData", "AppData(&A)", Known(&FOLDERID_RoamingAppData))),
         None,
         Some(("Recent &files", "최근 파일(&F)", RecentFiles)),
+        Some(("Running app&s", "실행 중인 앱(&S)", RunningApps)),
     ];
     rows.into_iter().map(|r| r.map(|(en, k, t)| (if ko { k } else { en }, t))).collect()
 }
@@ -1973,7 +1975,7 @@ unsafe fn go_path(t: GoTarget) -> Option<String> {
     match t {
         GoTarget::Place(p) => Some(p.to_string()),
         GoTarget::Temp => Some(go_trim(&std::env::temp_dir().to_string_lossy())).filter(|p| !p.is_empty()),
-        GoTarget::RecentFiles => None,
+        GoTarget::RecentFiles | GoTarget::RunningApps => None,
         // DONT_VERIFY: a folder moved to a share or OneDrive is not probed (no wait); a missing one beeps when picked
         GoTarget::Known(id) => {
             let p = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
@@ -1994,8 +1996,12 @@ pub(crate) unsafe fn first_run_dir(seed: Seed) -> Option<String> {
         Seed::Desktop => &FOLDERID_Desktop,
     };
     let p = go_path(GoTarget::Known(id))?;
-    let local = p.get(1..3) == Some(":\\") && matches!(GetDriveTypeW(&HSTRING::from(&p[..3])), 2 | 3); // DRIVE_REMOVABLE, DRIVE_FIXED
-    (local && Path::new(&p).is_dir()).then_some(p)
+    (on_local_drive(&p) && Path::new(&p).is_dir()).then_some(p)
+}
+
+// A path on a fixed or removable drive letter: reading it can't wait on a server.
+unsafe fn on_local_drive(p: &str) -> bool {
+    p.get(1..3) == Some(":\\") && matches!(GetDriveTypeW(&HSTRING::from(&p[..3])), 2 | 3) // DRIVE_REMOVABLE, DRIVE_FIXED
 }
 
 // A known folder's own icon from its registered definition ("%SystemRoot%\system32\imageres.dll,-184" for Downloads),
@@ -2068,29 +2074,31 @@ pub(crate) fn expand_vars(file: &str, var: impl Fn(&str) -> Option<String>) -> S
 
 // Set while the Ctrl+G menu is open, for its WM_MENUCHAR (Ctrl still held while the letter is typed).
 static GO_OPEN: AtomicBool = AtomicBool::new(false);
-// Set while its recent files menu (Ctrl+G, F) is open: Ctrl+F still held repeats there.
-static RECENT_OPEN: AtomicBool = AtomicBool::new(false);
+// Set while one of its second menus is open, to the control code of the letter that opened it (recent files,
+// Ctrl+G, F: 0x06; running apps, S: 0x13): that Ctrl+letter still held repeats there; 0 when none is open.
+static SUB_OPEN: AtomicU32 = AtomicU32::new(0);
 
 // The pane window's WM_MENUCHAR while the Ctrl+G menu is open: Ctrl+letter picks as the letter alone would.
 // None: not this menu's, DefWindowProcW as before.
 pub(crate) fn go_menu_char(wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let recent = RECENT_OPEN.load(Ordering::Relaxed);
-    if !recent && !GO_OPEN.load(Ordering::Relaxed) {
+    let sub = SUB_OPEN.load(Ordering::Relaxed) as u16;
+    if sub == 0 && !GO_OPEN.load(Ordering::Relaxed) {
         return None;
     }
     const MNC_EXECUTE: isize = 2;
     const MNC_SELECT: isize = 3;
     let ch = (wp.0 & 0xffff) as u16;
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-    if !recent {
+    if sub == 0 {
+        // only in the Ctrl+G menu itself: in a second menu its row numbers would pick that menu's rows
         if let Some(k) = go_pick_char(&go_targets(KO.load(Ordering::Relaxed)), ch, ctrl) {
             return Some(LRESULT(MNC_EXECUTE << 16 | k as isize));
         }
     }
-    if ch != if recent { 0x06 } else { 0x07 } {
+    if ch != if sub != 0 { sub } else { 0x07 } {
         return None; // anything else beeps as in any menu
     }
-    // Ctrl+G held (Ctrl+F in the recent files menu): its repeats keep the highlight where it is, without a beep
+    // Ctrl+G held (Ctrl+F / Ctrl+S in a second menu): its repeats keep the highlight where it is, without a beep
     let menu = HMENU(lp.0 as _);
     let n = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
     let lit = (0..n).find(|&k| unsafe { GetMenuState(menu, k, MF_BYPOSITION) } & MF_HILITE.0 != 0).unwrap_or(0);
@@ -2122,7 +2130,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
             continue;
         };
         let here_too = paths[k].as_ref().is_some_and(|p| same_dir(p, &here));
-        let recent = matches!(r, Some((_, GoTarget::RecentFiles)));
+        let recent = matches!(r, Some((_, GoTarget::RecentFiles | GoTarget::RunningApps)));
         let flags = match &paths[k] {
             None if recent => MF_STRING,
             None => MF_STRING | MF_GRAYED,
@@ -2148,9 +2156,11 @@ pub(crate) unsafe fn go_menu(i: usize) {
     let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0;
     GO_OPEN.store(false, Ordering::Relaxed);
     _ = DestroyMenu(menu);
-    if pick > 0 && matches!(rows.get(pick as usize - 1), Some(Some((_, GoTarget::RecentFiles)))) {
-        recent_files_menu(i, h, rc.left, rc.bottom); // in the same place, as a submenu would open
-        return;
+    // a second menu opens in the same place, as a submenu would
+    match rows.get((pick as usize).wrapping_sub(1)) {
+        Some(Some((_, GoTarget::RecentFiles))) => return recent_files_menu(i, h, rc.left, rc.bottom),
+        Some(Some((_, GoTarget::RunningApps))) => return running_apps_menu(i, h, rc.left, rc.bottom),
+        _ => {}
     }
     if pick > 0 {
         let to = paths.get(pick as usize - 1).cloned().flatten();
@@ -2258,30 +2268,149 @@ unsafe fn recent_files() -> Vec<String> {
 unsafe fn recent_files_menu(i: usize, h: HWND, x: i32, y: i32) {
     let on = recent_tracked();
     let files = if on { recent_files() } else { Vec::new() };
+    let rows: Vec<(String, String, i32)> = files
+        .into_iter()
+        .filter_map(|p| {
+            let label = recent_label(&p)?;
+            let icon = type_icon(&split_file(&p)?.1, false); // by its type only: no disk access
+            Some((label, p, icon))
+        })
+        .collect();
+    let note = if on {
+        tr("(No recent files)", "(최근 파일 없음)")
+    } else {
+        tr("Windows isn't keeping recent files", "Windows에서 최근 파일 기록이 꺼져 있음")
+    };
+    files_menu(i, h, x, y, &rows, note, 0x06);
+}
+
+// A second menu of Ctrl+G: (row, file path, icon) rows, or `note` greyed when there are none; the picked file is
+// shown selected in its folder in pane i. `key`: the control code of the letter that opened it (go_menu_char).
+unsafe fn files_menu(i: usize, h: HWND, x: i32, y: i32, rows: &[(String, String, i32)], note: &str, key: u32) {
     let mut icons = MenuIcons::new(app(|a| a.dpi)); // dropped after DestroyMenu
     let Ok(menu) = CreatePopupMenu() else { return };
-    if files.is_empty() {
-        let note = if on {
-            tr("(No recent files)", "(최근 파일 없음)")
-        } else {
-            tr("Windows isn't keeping recent files", "Windows에서 최근 파일 기록이 꺼져 있음")
-        };
+    if rows.is_empty() {
         _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(note));
     }
-    for (k, p) in files.iter().enumerate() {
-        let Some(label) = recent_label(p) else { continue };
-        _ = AppendMenuW(menu, MF_STRING, RECENT_ID + k, &HSTRING::from(label));
-        let name = split_file(p).map_or(String::new(), |(_, n)| n);
-        icons.put(menu, RECENT_ID + k, type_icon(&name, false)); // by its type only: no disk access
+    for (k, (label, _, icon)) in rows.iter().enumerate() {
+        _ = AppendMenuW(menu, MF_STRING, RECENT_ID + k, &HSTRING::from(label.as_str()));
+        icons.put(menu, RECENT_ID + k, *icon);
     }
-    RECENT_OPEN.store(true, Ordering::Relaxed);
+    SUB_OPEN.store(key, Ordering::Relaxed);
     let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, None, h, None).0 as usize;
-    RECENT_OPEN.store(false, Ordering::Relaxed);
+    SUB_OPEN.store(0, Ordering::Relaxed);
     _ = DestroyMenu(menu);
-    match pick.checked_sub(RECENT_ID).and_then(|k| files.get(k)).and_then(|p| split_file(p)) {
+    match pick.checked_sub(RECENT_ID).and_then(|k| rows.get(k)).and_then(|r| split_file(&r.1)) {
         Some((dir, name)) => _ = show_in_pane(i, dir, Some(name)),
         None => focus_view(i),
     }
+}
+
+// ---------- Ctrl+G, S: running apps (Task Manager's "Open file location", Finder's "Show in Finder") ----------
+const APPS_KEEP: usize = 20; // rows shown
+
+// Windows on the taskbar, front to back, as (title, program file; empty when it can't be read): visible, unowned,
+// not a tool window or one that never takes the focus, not cloaked (another desktop's, a suspended store app's),
+// not the desktop or the taskbar. One program file lookup per process; the title by GetWindowTextW only, which
+// never waits on a hung app.
+unsafe fn running_apps() -> Vec<(String, String)> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    unsafe extern "system" fn each(w: HWND, lp: LPARAM) -> BOOL {
+        let out = &mut *(lp.0 as *mut Vec<(HWND, u32)>);
+        let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
+        let no_focus = ex & WS_EX_NOACTIVATE.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0;
+        if !IsWindowVisible(w).as_bool() || GetWindow(w, GW_OWNER).is_ok() || ex & WS_EX_TOOLWINDOW.0 != 0 || no_focus {
+            return true.into();
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut u32 as _, 4).is_ok() && cloaked != 0 {
+            return true.into();
+        }
+        let mut c = [0u16; 32];
+        let n = GetClassNameW(w, &mut c) as usize;
+        if matches!(String::from_utf16_lossy(&c[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return true.into();
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        out.push((w, pid));
+        true.into()
+    }
+    let mut wins: Vec<(HWND, u32)> = Vec::new();
+    _ = EnumWindows(Some(each), LPARAM(&mut wins as *mut _ as isize));
+    let mut exes: Vec<(u32, String)> = Vec::new();
+    wins.into_iter()
+        .map(|(w, pid)| {
+            let path = match exes.iter().find(|e| e.0 == pid) {
+                Some(e) => e.1.clone(),
+                None => {
+                    exes.push((pid, exe_path(pid)));
+                    exes[exes.len() - 1].1.clone()
+                }
+            };
+            let mut t = [0u16; 256];
+            let n = GetWindowTextW(w, &mut t) as usize;
+            (String::from_utf16_lossy(&t[..n]), path)
+        })
+        .collect()
+}
+
+// running_apps → the menu's rows, (label "title<tab>program", program file), front window first: no unreadable
+// path, not Grids itself (`me`), Explorer, the store apps' frame host or Windows' own shell parts (under `windir`
+// SystemApps, ImmersiveControlPanel), not WindowsApps (a store app's folder, closed to its user); one row per
+// program file (any case), at most APPS_KEEP. A blank title shows the file name; & doubled so it shows as itself.
+pub(crate) fn app_rows(raw: Vec<(String, String)>, me: &str, windir: &str) -> Vec<(String, String)> {
+    let win = windir.trim_end_matches('\\').to_lowercase();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (title, path) in raw {
+        if out.len() == APPS_KEEP {
+            break;
+        }
+        let p = path.to_lowercase();
+        let shell = !win.is_empty() && (p == format!("{win}\\explorer.exe") || p.starts_with(&format!("{win}\\systemapps\\")));
+        let skip = p.is_empty()
+            || p == me.to_lowercase()
+            || shell
+            || p.ends_with("\\applicationframehost.exe")
+            || p.contains("\\windowsapps\\")
+            || p.contains("\\immersivecontrolpanel\\");
+        if skip || out.iter().any(|o| o.1.to_lowercase() == p) {
+            continue;
+        }
+        let Some((_, name)) = split_file(&path) else { continue };
+        let title = title.trim();
+        let label = format!("{}\t{name}", mid_cut(if title.is_empty() { &name } else { title }, 50));
+        out.push((label.replace('&', "&&"), path));
+    }
+    out
+}
+
+// A program file's own icon; one not on a local drive by its type only, so the menu doesn't wait on a server.
+unsafe fn exe_icon(path: &str) -> i32 {
+    if !on_local_drive(path) {
+        return type_icon(path, false);
+    }
+    let mut fi = SHFILEINFOW::default();
+    let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON;
+    if SHGetFileInfoW(&HSTRING::from(path), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut fi), size_of::<SHFILEINFOW>() as u32, flags) == 0 {
+        return type_icon(path, false);
+    }
+    fi.iIcon
+}
+
+// Ctrl+G, S: the apps open on the taskbar, each with its own icon; the picked one's program file is shown selected
+// in its folder in pane i.
+unsafe fn running_apps_menu(i: usize, h: HWND, x: i32, y: i32) {
+    let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let windir = std::env::var("WINDIR").unwrap_or_default();
+    let rows: Vec<(String, String, i32)> = app_rows(running_apps(), &me, &windir)
+        .into_iter()
+        .map(|(label, p)| {
+            let icon = exe_icon(&p);
+            (label, p, icon)
+        })
+        .collect();
+    files_menu(i, h, x, y, &rows, tr("(No open apps)", "(열린 앱 없음)"), 0x13);
 }
 
 // ---------- the name filter's wait after typing ----------

@@ -678,12 +678,16 @@ pub(crate) unsafe fn holders(paths: &[String]) -> Option<Vec<Holder>> {
 }
 
 pub(crate) unsafe fn exe_name(pid: u32) -> String {
+    exe_path(pid).rsplit('\\').next().unwrap_or_default().to_string()
+}
+
+// A process's program file, the full path; empty when it can't be read (an elevated or protected process).
+pub(crate) unsafe fn exe_path(pid: u32) -> String {
     let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
     let (mut buf, mut n) = ([0u16; 1024], 1024u32);
     let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
     _ = CloseHandle(p);
-    let full = if ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() };
-    full.rsplit('\\').next().unwrap_or_default().to_string()
+    if ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() }
 }
 
 // "Notepad  (notepad.exe, PID 1234)"

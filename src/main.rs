@@ -3989,7 +3989,42 @@ mod tests {
         for rows in [&en, &ko] {
             assert!(go_pick_char(rows, 0x06, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RecentFiles)));
             assert_eq!(at(rows, 'f' as u16), Some('F'));
+            // S (Ctrl+S) is the running apps row, a second menu too
+            assert!(go_pick_char(rows, 0x13, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RunningApps)));
+            assert!(go_pick_char(rows, 's' as u16, false).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RunningApps)));
         }
+    }
+
+    // Ctrl+G, S: one row per program file (the front window's), Grids, Explorer, the store apps' host and Windows'
+    // shell parts left out, at most 20, & shown as itself, a blank title by the file name.
+    #[test]
+    fn running_app_rows() {
+        let r = |t: &str, p: &str| (t.to_string(), p.to_string());
+        let raw = vec![
+            r("Notes - R&D", r"C:\Tools\Notepad2\Notepad2.exe"),
+            r("Other note", r"c:\tools\notepad2\NOTEPAD2.EXE"),
+            r("Grids", r"D:\Apps\grids.exe"),
+            r("File Explorer", r"C:\Windows\explorer.exe"),
+            r("Settings", r"C:\Windows\System32\ApplicationFrameHost.exe"),
+            r("Calculator", r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_1\CalculatorApp.exe"),
+            r("Start", r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"),
+            r("Settings", r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe"),
+            r("Elevated", ""),
+            r("", r"\\srv\tools\tool.exe"),
+            r("Paint", r"C:\Windows\System32\mspaint.exe"),
+        ];
+        let got = app_rows(raw, r"d:\apps\Grids.exe", r"C:\Windows\");
+        assert_eq!(
+            got,
+            vec![
+                r("Notes - R&&D\tNotepad2.exe", r"C:\Tools\Notepad2\Notepad2.exe"),
+                r("tool.exe\ttool.exe", r"\\srv\tools\tool.exe"),
+                r("Paint\tmspaint.exe", r"C:\Windows\System32\mspaint.exe"),
+            ]
+        );
+        let many: Vec<(String, String)> = (0..30).map(|k| r(&format!("App {k}"), &format!(r"C:\A{k}\a.exe"))).collect();
+        let rows = app_rows(many, "", "");
+        assert_eq!((rows.len(), rows[0].0.as_str()), (20, "App 0\ta.exe"));
     }
 
     // Alt+F1's menu: drive letters and place numbers never share a key, a name's & shows as itself, and a row with
@@ -4514,7 +4549,7 @@ mod tests {
         };
         let pair = |r: Option<(&'static str, GoTarget)>, k: Option<(&'static str, GoTarget)>| Some((r?.0, k?.0));
         let go: Vec<(&str, &str)> = go_targets(false).into_iter().zip(go_targets(true)).filter_map(|(e, k)| pair(e, k)).collect();
-        assert_eq!(go.len(), 12);
+        assert_eq!(go.len(), 13);
         let mut kinds: Vec<(&str, &str)> = FILE_KINDS.iter().map(|k| (k.0, k.1)).collect();
         kinds.extend([SAME_TYPE_ITEM, SEARCH_ITEM, CLEAR_FILTER_ITEM]);
         let toolbar = (line(md, "- **Per-pane toolbar**"), line(md_ko, "- **패널별 도구줄**"));
