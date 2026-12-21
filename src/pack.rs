@@ -1,0 +1,485 @@
+use crate::*;
+use miniz_oxide::deflate::core::{compress, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::MetadataExt;
+
+// ---------- Alt+F5 / ⇄ menu: the selected files and folders into one named ZIP ----------
+// Unpack's other half (unpack.rs). Explorer's "Compress to > ZIP file" is two menus deep and always lands beside the
+// items; this is Total Commander's Alt+F5, 7-Zip's 'Add to "name.zip"', Bandizip's "Compress here": one key, one ZIP
+// named after the selection, here or in another pane's folder (a USB stick, a share). Written by Grids itself
+// (miniz_oxide deflate, file by file in pieces) on a worker in its disk's turn; never over an existing file.
+
+pub(crate) const ID_PACK_TO: usize = 951; // ⇄ menu: + pane index (951–966; 950 is ID_SKEL_CHOOSE)
+// set on the way out: the ZIP being written stops and is removed
+pub(crate) static PACK_STOP: AtomicBool = AtomicBool::new(false);
+// the finished ZIP to select: (pane, its folder, name), handed to pick_later on the UI thread (copy_done_msg)
+pub(crate) static PACK_PICK: Mutex<Option<(usize, String, String)>> = Mutex::new(None);
+// already compressed: stored as they are, deflating them only costs time
+const STORED_EXT: [&str; 22] =
+    ["jpg", "jpeg", "png", "gif", "heic", "webp", "mp4", "mkv", "mov", "avi", "mp3", "m4a", "aac", "flac", "zip", "7z", "rar", "gz", "bz2", "xz", "zst", "docx"];
+
+pub(crate) fn is_pack_pick(p: usize) -> bool {
+    (ID_PACK_TO..ID_PACK_TO + MAXP).contains(&p)
+}
+
+const fn crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        t[n] = c;
+        n += 1;
+    }
+    t
+}
+static CRC: [u32; 256] = crc_table();
+
+// CRC-32 (ZIP's), carried on from `crc` (0 to start)
+fn crc32(crc: u32, data: &[u8]) -> u32 {
+    !data.iter().fold(!crc, |c, &b| CRC[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8))
+}
+
+fn stored_kind(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| STORED_EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+// A FILETIME as MS-DOS (time, date), local; before 1980 (or unknown) as 1980-01-01 00:00, after 2107 as 2107.
+fn dos_time(ft: u64) -> (u16, u16) {
+    let d = local_date(ft);
+    if d[0] < 1980 {
+        return (0, 1 << 5 | 1);
+    }
+    (d[3] << 11 | d[4] << 5 | d[5] / 2, (d[0].min(2107) - 1980) << 9 | d[1] << 5 | d[2])
+}
+
+// The ZIP's name before ".zip": one folder by its whole name ("v1.2", not "v1"), otherwise as Ctrl+F7's new folder.
+fn pack_base(names: &[&str], one_dir: bool, fallback: &str) -> String {
+    match names {
+        [one] if one_dir => group_base(&[format!("{one}.x").as_str()], fallback), // ".x": the part group_base cuts
+        _ => group_base(names, fallback),
+    }
+}
+
+// An item's name in the ZIP: a drive picked in This PC is "D:", which would make Path::join drop the target folder
+fn item_name(p: &str) -> String {
+    short_name(p).replace(':', "")
+}
+
+// "name.zip", then "name (2).zip" …
+fn zip_names(base: &str) -> impl Iterator<Item = String> + '_ {
+    (1..=999).map(move |k| group_name(base, k) + ".zip")
+}
+
+struct Item {
+    name: String, // in the ZIP: '/' between parts, a folder ends in '/'
+    path: String,
+    dir: bool,
+    size: u64,
+    ft: u64,
+}
+
+#[derive(Debug)]
+enum PackFail {
+    Big,  // shortcut: no ZIP64, so 4 GB a file / in all; ZIP64 if people pack more than that
+    Many, // over 65,535 entries (no ZIP64 either)
+    Stop,
+    Io(std::io::Error, String),
+}
+
+fn at(e: std::io::Error, path: &str) -> PackFail {
+    if e.kind() == std::io::ErrorKind::Interrupted { PackFail::Stop } else { PackFail::Io(e, path.to_string()) }
+}
+
+#[derive(Default)]
+struct Packed {
+    name: String, // the ZIP made; empty: nothing to pack
+    items: usize, // picked
+    bytes: u64,   // files' sizes
+    zip: u64,     // the ZIP's
+    links: usize, // junctions and symbolic links, skipped
+    online: usize,
+}
+
+// One picked item and everything under it, folders first; links and online-only cloud files are counted, not read.
+fn walk(path: &str, name: String, out: &mut Vec<Item>, c: &mut Packed) -> std::result::Result<(), PackFail> {
+    if PACK_STOP.load(Ordering::Relaxed) {
+        return Err(PackFail::Stop);
+    }
+    let m = std::fs::symlink_metadata(path).map_err(|e| at(e, path))?;
+    if m.file_type().is_symlink() {
+        c.links += 1; // a junction too (a name-surrogate reparse point); OneDrive's own files are not
+        return Ok(());
+    }
+    if !m.is_dir() {
+        if m.file_attributes() & ONLINE_ONLY != 0 {
+            c.online += 1;
+        } else {
+            out.push(Item { name, path: path.to_string(), dir: false, size: m.len(), ft: m.last_write_time() });
+        }
+        return Ok(());
+    }
+    out.push(Item { name: format!("{name}/"), path: path.to_string(), dir: true, size: 0, ft: m.last_write_time() });
+    let mut kids: Vec<String> = std::fs::read_dir(path).map_err(|e| at(e, path))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    kids.sort_by_key(|k| k.to_lowercase());
+    for k in kids {
+        walk(&format!("{}\\{k}", path.trim_end_matches('\\')), format!("{name}/{k}"), out, c)?;
+    }
+    Ok(())
+}
+
+// Checked before anything is written.
+fn pack_limit(items: &[Item]) -> std::result::Result<(), PackFail> {
+    if items.len() > 0xFFFF {
+        return Err(PackFail::Many);
+    }
+    match items.iter().map(|t| t.size).sum::<u64>() {
+        n if n >= 0xFFFF_FFFF => Err(PackFail::Big),
+        _ => Ok(()),
+    }
+}
+
+fn le(h: &mut Vec<u8>, v: &[u32], w16: bool) {
+    for x in v {
+        if w16 { h.extend((*x as u16).to_le_bytes()) } else { h.extend(x.to_le_bytes()) }
+    }
+}
+
+// One file's bytes into `w`, stored or raw-deflated: (crc, size, written).
+fn pack_file<W: Write>(path: &str, mut comp: Option<&mut CompressorOxide>, w: &mut W, buf: &mut [u8], out: &mut [u8]) -> std::io::Result<(u32, u64, u64)> {
+    let mut f = std::fs::File::open(path)?;
+    let (mut crc, mut size, mut csize) = (0, 0u64, 0u64);
+    loop {
+        if PACK_STOP.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let n = f.read(buf)?;
+        crc = crc32(crc, &buf[..n]);
+        size += n as u64;
+        match comp.as_deref_mut() {
+            None => {
+                w.write_all(&buf[..n])?;
+                csize += n as u64;
+            }
+            Some(c) => {
+                let flush = if n == 0 { TDEFLFlush::Finish } else { TDEFLFlush::None };
+                let mut rest = &buf[..n];
+                loop {
+                    let (st, used, made) = compress(c, rest, out, flush);
+                    w.write_all(&out[..made])?;
+                    csize += made as u64;
+                    rest = &rest[used..];
+                    match st {
+                        TDEFLStatus::Done => break,
+                        TDEFLStatus::Okay if n > 0 && rest.is_empty() => break,
+                        TDEFLStatus::Okay => {}
+                        _ => return Err(std::io::Error::other("deflate")),
+                    }
+                }
+            }
+        }
+        if n == 0 {
+            return Ok((crc, size, csize));
+        }
+    }
+}
+
+// The ZIP: each entry's local header, its data, then the header filled in (no data descriptor), the central
+// directory and its end. UTF-8 names (flag bit 11). Returns the ZIP's size.
+fn pack_write<W: Write + Seek>(w: &mut W, items: &[Item]) -> std::result::Result<u64, PackFail> {
+    let mut comp = CompressorOxide::new(create_comp_flags_from_zip_params(6, -15, 0)); // -15: raw deflate, no zlib header
+    let (mut buf, mut out) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    let (mut cd, mut off) = (Vec::new(), 0u64);
+    let big = |v: u64| v > 0xFFFF_FFFF;
+    for it in items {
+        let (time, date) = dos_time(it.ft);
+        let method = if it.dir || stored_kind(&it.name) { 0 } else { 8 };
+        let name = it.name.as_bytes();
+        let mut h = 0x0403_4b50u32.to_le_bytes().to_vec();
+        le(&mut h, &[20, 0x800, method, time as u32, date as u32], true);
+        le(&mut h, &[0, 0, 0], false);
+        le(&mut h, &[name.len() as u32, 0], true);
+        h.extend(name);
+        w.write_all(&h).map_err(|e| at(e, &it.name))?;
+        let (crc, size, csize) = if it.dir {
+            (0, 0, 0)
+        } else {
+            comp.reset();
+            let c = (method == 8).then_some(&mut comp);
+            pack_file(&it.path, c, w, &mut buf, &mut out).map_err(|e| at(e, &it.path))?
+        };
+        // a file that grew while it was read
+        if big(off) || big(size) || big(csize) {
+            return Err(PackFail::Big);
+        }
+        if !it.dir {
+            let mut fill = vec![];
+            le(&mut fill, &[crc, csize as u32, size as u32], false);
+            w.seek(SeekFrom::Start(off + 14)).and_then(|_| w.write_all(&fill)).and_then(|_| w.seek(SeekFrom::End(0))).map_err(|e| at(e, &it.name))?;
+        }
+        cd.extend(0x0201_4b50u32.to_le_bytes());
+        le(&mut cd, &[20, 20, 0x800, method, time as u32, date as u32], true);
+        le(&mut cd, &[crc, csize as u32, size as u32], false);
+        le(&mut cd, &[name.len() as u32, 0, 0, 0, 0], true);
+        le(&mut cd, &[if it.dir { 0x10 } else { 0x20 }, off as u32], false); // MS-DOS attributes: folder / archive
+        cd.extend(name);
+        off += h.len() as u64 + csize;
+    }
+    let end = off + cd.len() as u64;
+    if big(end) {
+        return Err(PackFail::Big);
+    }
+    let mut e = 0x0605_4b50u32.to_le_bytes().to_vec();
+    le(&mut e, &[0, 0, items.len() as u32, items.len() as u32], true);
+    le(&mut e, &[cd.len() as u32, off as u32], false);
+    le(&mut e, &[0], true);
+    cd.extend(e);
+    w.write_all(&cd).map_err(|e| at(e, "ZIP"))?;
+    Ok(end + 22)
+}
+
+// Worker thread: the whole list first (so a ZIP made inside a picked folder never holds itself), the limits, then
+// the ZIP under a free name; a ZIP left half-written (a locked file, an error, Grids closing) is removed.
+fn pack_job(all: &[String], dst: &str, fallback: &str) -> std::result::Result<Packed, PackFail> {
+    let (mut items, mut c) = (Vec::new(), Packed { items: all.len(), ..Default::default() });
+    for p in all {
+        walk(p, item_name(p), &mut items, &mut c)?;
+    }
+    if items.is_empty() {
+        return Ok(c);
+    }
+    pack_limit(&items)?;
+    let names: Vec<String> = all.iter().map(|p| item_name(p)).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let base = pack_base(&names, all.len() == 1 && items[0].dir, fallback);
+    let made = zip_names(&base).find_map(|n| {
+        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(Path::new(dst).join(&n)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            r => Some(r.map(|f| (n, f))),
+        }
+    });
+    let (name, f) = made.unwrap_or_else(|| Err(std::io::ErrorKind::AlreadyExists.into())).map_err(|e| at(e, dst))?;
+    let path = Path::new(dst).join(&name).to_string_lossy().into_owned();
+    let mut w = std::io::BufWriter::with_capacity(1 << 18, f);
+    let res = pack_write(&mut w, &items).and_then(|n| w.flush().map(|_| n).map_err(|e| at(e, &path)));
+    drop(w);
+    let wide = HSTRING::from(path.as_str());
+    match res {
+        Ok(zip) => {
+            unsafe { SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, Some(wide.as_ptr() as _), None) };
+            c.bytes = items.iter().map(|t| t.size).sum();
+            (c.name, c.zip) = (name, zip);
+            Ok(c)
+        }
+        Err(e) => {
+            _ = std::fs::remove_file(&path);
+            Err(e)
+        }
+    }
+}
+
+// The status line's words when it is over; (text, warn).
+fn pack_text(ko: bool, c: &Packed) -> (String, bool) {
+    let n = c.items;
+    let mut s = match (ko, c.name.is_empty()) {
+        (true, true) => "ZIP으로 묶을 것이 없음".to_string(),
+        (false, true) => "Nothing to pack".to_string(),
+        (true, false) => format!("{n}개를 ZIP으로 묶었습니다 → {} ({} → {})", mid_cut(&c.name, 40), human(c.bytes), human(c.zip)),
+        (false, false) => format!("Packed {n} {} into a ZIP → {} ({} → {})", if n == 1 { "item" } else { "items" }, mid_cut(&c.name, 40), human(c.bytes), human(c.zip)),
+    };
+    for (k, en, kr) in [(c.links, "{k} links skipped", "링크 {k}개 건너뜀"), (c.online, "{k} online-only skipped", "온라인 전용 {k}개 건너뜀")] {
+        if k > 0 {
+            s += " · ";
+            s += &if ko { kr } else { en }.replace("{k}", &k.to_string());
+        }
+    }
+    (s, c.name.is_empty() || c.links + c.online > 0)
+}
+
+fn pack_fail_text(ko: bool, f: &PackFail) -> String {
+    match (f, ko) {
+        (PackFail::Big, false) => "Not packed: over 4 GB, too big for this ZIP · use 7-Zip".into(),
+        (PackFail::Big, true) => "묶지 않음: 4GB가 넘어 이 ZIP에 담을 수 없음 · 7-Zip을 쓰세요".into(),
+        (PackFail::Many, false) => "Not packed: over 65,535 files and folders · use 7-Zip".into(),
+        (PackFail::Many, true) => "묶지 않음: 파일·폴더가 65,535개를 넘음 · 7-Zip을 쓰세요".into(),
+        (PackFail::Io(e, p), false) => format!("Packing stopped at {}: {e}", short_name(p)),
+        (PackFail::Io(e, p), true) => format!("ZIP 묶기 멈춤 ({}): {e}", short_name(p)),
+        (PackFail::Stop, _) => String::new(),
+    }
+}
+
+// Alt+F5 in a file list: the pane's whole selection into a ZIP in its own folder.
+pub(crate) unsafe fn pack_key(i: usize) {
+    let arr = view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok());
+    let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
+    let picked = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) });
+    let dir = app(|a| a.s.paths[i].clone());
+    pack_start(i, dir, picked);
+}
+
+// The ⇄ menu's entry: here, then the other panes' folders (grey where a ZIP can't be made).
+pub(crate) unsafe fn pack_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    let Ok(sub) = CreatePopupMenu() else { return };
+    let ok = picked.is_ok();
+    let here = app(|a| a.s.paths[src].clone());
+    let flags = |dst: &str| if ok && is_fs(dst) { MF_STRING } else { MF_STRING | MF_GRAYED };
+    _ = AppendMenuW(sub, flags(&here), ID_PACK_TO + src, &HSTRING::from(tr2(M_PACK_HERE)));
+    if !others.is_empty() {
+        _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+    for (k, label, path) in others {
+        _ = AppendMenuW(sub, flags(path), ID_PACK_TO + k, label);
+    }
+    _ = AppendMenuW(menu, if ok { MF_POPUP } else { MF_POPUP | MF_GRAYED }, sub.0 as usize, &HSTRING::from(tr2(M_PACK)));
+}
+
+// Picked from the ⇄ menu: pane `k`'s folder as the menu showed it (the menu's own pane: here).
+pub(crate) unsafe fn pack_pick(src: usize, k: usize, picked: std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    let now = app(|a| a.s.paths.get(k).cloned().unwrap_or_default());
+    if k != src && !others.iter().any(|(i, _, shown)| *i == k && *shown == now) {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    pack_start(src, now, picked);
+}
+
+unsafe fn say(text: &str) {
+    _ = MessageBeep(MB_ICONWARNING);
+    set_note(text.to_string());
+}
+
+// Checks on the UI thread, then the work on a worker in its turn for `dst`'s disk (as a copy's).
+unsafe fn pack_start(i: usize, dst: String, picked: std::result::Result<Vec<String>, Pick>) {
+    let all = match picked {
+        _ if stale(i) => return say(tr("Can't pack here yet · the folder is still opening", "아직 ZIP으로 묶을 수 없음 · 폴더를 여는 중")),
+        Ok(p) => p,
+        Err(Pick::Empty) => return say(tr("Select the files or folders to pack into a ZIP first", "ZIP으로 묶을 파일·폴더를 먼저 고르세요")),
+        Err(Pick::TooMany) => return say(tr("Too many items selected to pack (over 10,000)", "ZIP으로 묶을 항목이 너무 많음 (1만 개 초과)")),
+        Err(Pick::Unreadable) => return say(tr("Only items in a folder on disk can be packed", "디스크 폴더에 있는 항목만 ZIP으로 묶을 수 있음")),
+    };
+    if !is_fs(&dst) {
+        return say(tr("A ZIP can be made only in a folder on disk", "ZIP은 디스크 폴더에만 만들 수 있음"));
+    }
+    let (main, ko) = (app(|a| a.main.0 as isize), KO.load(Ordering::Relaxed));
+    let here = app(|a| a.s.paths[i] == dst);
+    let fallback = tr("Archive", "압축 파일").to_string();
+    let busy = Busy::new();
+    let turn = queue_key(&all, &dst, false).map(Turn::take);
+    let waits = turn_waits(turn.as_ref());
+    let job = std::thread::Builder::new().spawn(move || {
+        let _busy = busy;
+        let (res, start) = {
+            let _run = CopyRun::new();
+            let _turn = turn;
+            if let Some(t) = &_turn {
+                t.wait();
+            }
+            let start = Instant::now();
+            (pack_job(&all, &dst, &fallback), start)
+        };
+        let (text, warn) = match res {
+            Err(PackFail::Stop) => return,
+            Err(f) => (pack_fail_text(ko, &f), true),
+            Ok(c) => {
+                if here && !c.name.is_empty() {
+                    *PACK_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((i, dst.clone(), c.name.clone()));
+                }
+                pack_text(ko, &c)
+            }
+        };
+        // said as an unpack's is (paste.rs copy_done_msg)
+        *UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, start.elapsed(), warn));
+        _ = PostMessageW(Some(HWND(main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0));
+    });
+    match job {
+        Ok(job) => keep_job(job),
+        Err(_) => return say(tr("Couldn't start packing", "ZIP 묶기를 시작하지 못함")),
+    }
+    if waits > 0 {
+        set_note(wait_text(waits));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc_and_names() {
+        assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(crc32(0, b"1234"), b"56789"), 0xCBF4_3926); // carried on piece by piece
+        assert!(stored_kind("a/IMG_1.JPG") && stored_kind("x.zip") && !stored_kind("a.txt") && !stored_kind("jpg"));
+        // one folder whole, one file without its extension, several by what they share
+        assert_eq!(pack_base(&["v1.2"], true, "Archive"), "v1.2");
+        assert_eq!(pack_base(&["사진.jpg"], false, "Archive"), "사진");
+        assert_eq!(pack_base(&["Report 1.docx", "Report 2.docx"], false, "Archive"), "Report");
+        assert_eq!(pack_base(&["a.txt", "b.txt"], false, "Archive"), "Archive");
+        assert_eq!(pack_base(&["con"], true, "Archive"), "Archive");
+        assert_eq!(item_name("D:\\"), "D");
+        let z: Vec<String> = zip_names("사진").take(3).collect();
+        assert_eq!(z, ["사진.zip", "사진 (2).zip", "사진 (3).zip"]);
+        assert!(is_pack_pick(ID_PACK_TO) && is_pack_pick(ID_PACK_TO + MAXP - 1) && !is_pack_pick(ID_PACK_TO + MAXP) && !is_pack_pick(ID_PACK_TO - 1));
+    }
+
+    #[test]
+    fn limits() {
+        let it = |size| Item { name: "a".into(), path: String::new(), dir: false, size, ft: 0 };
+        assert!(pack_limit(&[it(0xFFFF_FFFE)]).is_ok());
+        assert!(matches!(pack_limit(&[it(0xFFFF_FFFF)]), Err(PackFail::Big)));
+        assert!(matches!(pack_limit(&[it(1 << 31), it(1 << 31)]), Err(PackFail::Big)));
+        assert!(pack_limit(&(0..0xFFFF).map(|_| it(1)).collect::<Vec<_>>()).is_ok());
+        assert!(matches!(pack_limit(&(0..0x10000).map(|_| it(1)).collect::<Vec<_>>()), Err(PackFail::Many)));
+        assert_eq!(dos_time(0), (0, 0x21)); // 1601: 1980-01-01
+    }
+
+    // Written, then read back by the preview's ZIP reader: names (Korean, subfolders, an empty folder), bytes,
+    // stored or deflated, and each CRC in the local (+14) and central (+16) headers.
+    #[test]
+    fn zip_round_trip() {
+        let root = std::env::temp_dir().join(format!("grids_pack_{}", std::process::id()));
+        let top = root.join("사진 모음");
+        std::fs::create_dir_all(top.join("빈 폴더")).unwrap();
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        let text = "가나다 hello ".repeat(5000);
+        std::fs::write(top.join("메모.txt"), &text).unwrap();
+        std::fs::write(top.join("sub").join("a.jpg"), b"not really a jpeg").unwrap();
+        let mut c = Packed::default();
+        let mut items = vec![];
+        walk(&top.to_string_lossy(), "사진 모음".into(), &mut items, &mut c).unwrap();
+        let mut cur = std::io::Cursor::new(Vec::new());
+        let size = pack_write(&mut cur, &items).unwrap();
+        let z = cur.into_inner();
+        assert_eq!(size, z.len() as u64);
+        assert!(z.len() < text.len() / 4, "deflated: {}", z.len());
+        let mut r = std::io::Cursor::new(z.clone());
+        let es = zip_entries(&mut r).unwrap();
+        let names: Vec<&str> = es.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["사진 모음/", "사진 모음/sub/", "사진 모음/sub/a.jpg", "사진 모음/메모.txt", "사진 모음/빈 폴더/"]);
+        let want: [&[u8]; 5] = [b"", b"", b"not really a jpeg", text.as_bytes(), b""];
+        let cd = u32::from_le_bytes(z[z.len() - 6..z.len() - 2].try_into().unwrap()) as usize;
+        let mut p = cd;
+        for (e, w) in es.iter().zip(want) {
+            assert_eq!(zip_read(&mut r, e, 1 << 20).unwrap(), w, "{}", e.name);
+            let local = u32::from_le_bytes(z[p + 42..p + 46].try_into().unwrap()) as usize;
+            let crc = |at: usize| u32::from_le_bytes(z[at..at + 4].try_into().unwrap());
+            assert_eq!((crc(local + 14), crc(p + 16)), (crc32(0, w), crc32(0, w)), "{}", e.name);
+            let method = u16::from_le_bytes([z[p + 10], z[p + 11]]);
+            assert_eq!(method, if e.name.ends_with(".txt") { 8 } else { 0 }, "{}", e.name);
+            p += 46 + u16::from_le_bytes([z[p + 28], z[p + 29]]) as usize;
+        }
+        _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_texts() {
+        let c = Packed { name: "사진.zip".into(), items: 3, bytes: 13_002_342, zip: 10_276_045, links: 0, online: 1 };
+        assert_eq!(pack_text(true, &c), ("3개를 ZIP으로 묶었습니다 → 사진.zip (12.4 MB → 9.8 MB) · 온라인 전용 1개 건너뜀".into(), true));
+        let c = Packed { name: "a.zip".into(), items: 1, bytes: 10, zip: 120, ..Default::default() };
+        assert_eq!(pack_text(false, &c), ("Packed 1 item into a ZIP → a.zip (10 B → 120 B)".into(), false));
+        assert!(pack_text(false, &Packed { items: 1, links: 1, ..Default::default() }).1);
+    }
+}

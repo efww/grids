@@ -1923,6 +1923,8 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             p if is_touch_pick(p) => ("Date modified to the date taken or to now, or back; asks first", "수정한 날짜를 찍은 날짜나 지금으로 바꾸거나 되돌립니다 (먼저 물어봄)"),
             p if is_unpack_pick(p) && head => ("Each selected ZIP, 7z or RAR into a folder of its name; Ctrl+Z", "고른 ZIP·7z·RAR를 각각 이름이 같은 폴더에 풉니다 (Ctrl+Z로 되돌림)"),
             p if is_unpack_pick(p) => ("Unpacks the selected archives into that folder (grey: can't go there)", "고른 압축 파일을 그 폴더에 풉니다 (회색: 풀 수 없는 곳)"),
+            p if is_pack_pick(p) && head => ("One ZIP of the selected files and folders, named after them", "고른 파일·폴더를 그 이름을 딴 ZIP 파일 하나로 묶습니다"),
+            p if is_pack_pick(p) => ("Makes the ZIP in that folder (grey: can't make one there)", "그 폴더에 ZIP을 만듭니다 (회색: 만들 수 없는 곳)"),
             p if is_skel_pick(p) && head => ("The selected folders and all their subfolders, empty, without files", "고른 폴더와 그 하위 폴더를 파일 없이 빈 폴더로 만듭니다"),
             ID_SKEL_CHOOSE => ("Makes the folder structure in a folder you pick (no files)", "직접 고른 폴더에 폴더 구조만 만듭니다 (파일 없이)"),
             p if is_skel_pick(p) => ("Makes the folder structure in that folder (grey: can't go there)", "그 폴더에 폴더 구조만 만듭니다 (회색: 만들 수 없는 곳)"),

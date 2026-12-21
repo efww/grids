@@ -1415,7 +1415,10 @@ pub(crate) fn utf16_cut(s: &str, cap: usize) -> Vec<u16> {
 // WM_COPY_DONE on the main window.
 pub(crate) unsafe fn copy_done_msg(main: HWND) {
     let done: Vec<CopyDone> = std::mem::take(&mut *COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()));
-    let unpacked = UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()).take(); // its own words (unpack.rs)
+    let unpacked = UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()).take(); // its own words (unpack.rs, pack.rs)
+    if let Some((i, dir, name)) = PACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        pick_later(main, i, dir, name, Duration::from_secs(5)); // the new ZIP selected once the list has it
+    }
     if !done.is_empty() || unpacked.is_some() {
         ask_space(false); // the drive buttons' bars: the target filled up, a move freed its source
     }

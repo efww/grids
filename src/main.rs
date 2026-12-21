@@ -94,6 +94,7 @@ mod dupes;
 mod touch;
 mod unblock;
 mod unpack;
+mod pack;
 mod quickfind;
 mod undelete;
 
@@ -144,6 +145,7 @@ use dupes::*;
 use touch::*;
 use unblock::*;
 use unpack::*;
+use pack::*;
 use quickfind::*;
 use undelete::*;
 
@@ -672,6 +674,7 @@ fn main() -> Result<()> {
         // The window is gone; copies still running finish first. Waiting keeps COM calls and messages
         // moving, in case a shell extension calls back into this apartment.
         PHOTOS_STOP.store(true, Ordering::Relaxed); // smaller photo copies: the one being made is the last
+        PACK_STOP.store(true, Ordering::Relaxed); // a ZIP being written: stopped and removed
         for job in JOBS.take() {
             if !job.is_finished() {
                 let h = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&job));
@@ -743,7 +746,8 @@ mod tests {
             assert_eq!(open_in_pick(ID_LOCK_TO + k), OpenPick::Lock(k));
             assert_eq!(open_in_pick(ID_UNPACK_TO + k), OpenPick::Shell);
             assert_eq!(open_in_pick(ID_SKEL_TO + k), OpenPick::Shell);
-            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k]);
+            assert_eq!(open_in_pick(ID_PACK_TO + k), OpenPick::Shell);
+            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k]);
         }
         let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE];
         for p in shell {
@@ -769,7 +773,7 @@ mod tests {
         }
         assert_eq!(open_in_pick(0), OpenPick::Nothing);
         // just past each range: never an open in, or a copy / move to, a pane
-        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 800, 817, 900, 917, 949, 951, 1129, 1138, 3116, 5000] {
+        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 800, 817, 900, 917, 949, 967, 1129, 1138, 3116, 5000] {
             assert_eq!(open_in_pick(p), OpenPick::Unknown, "{p}");
         }
         for p in 0..5000 {
@@ -4335,7 +4339,7 @@ mod tests {
         for k in [0, MAXP - 1] {
             open.extend([(ID_OPEN_TO + k, ("", ""), false), (ID_SWAP_TO + k, M_SWAP, true), (ID_COPY_TO + k, M_COPY, true), (ID_MOVE_TO + k, M_MOVE, true)]);
             open.extend([(ID_DIFF_TO + k, M_DIFF, true), (ID_LOCK_TO + k, M_LOCK, true), (ID_WM_PANE + k, M_WM_PANE, true), (ID_UNPACK_TO + k, M_UNPACK, true)]);
-            open.push((ID_SKEL_TO + k, M_SKEL, true));
+            open.extend([(ID_SKEL_TO + k, M_SKEL, true), (ID_PACK_TO + k, M_PACK, true)]);
         }
         open.push((ID_SKEL_CHOOSE, M_SKEL, true)); // the submenu's first row with no other pane
         for n in [0, SEND_SLOTS - 1] {
@@ -5008,7 +5012,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 51] = [
+    const SOURCES: [(&str, &str); 52] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5052,6 +5056,7 @@ mod tests {
         ("touch.rs", include_str!("touch.rs")),
         ("unblock.rs", include_str!("unblock.rs")),
         ("unpack.rs", include_str!("unpack.rs")),
+        ("pack.rs", include_str!("pack.rs")),
         ("undelete.rs", include_str!("undelete.rs")),
         ("tour.rs", include_str!("tour.rs")),
         ("tray.rs", include_str!("tray.rs")),
@@ -5574,8 +5579,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 31] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_SKEL], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 32] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it
@@ -8256,6 +8261,8 @@ mod tests { tr("in", "안") }
         assert_eq!((l("Shift+F5"), route("addr", "Shift+F5"), l("Ctrl+Shift+F5")), (Stamp, BoxKey, Shell));
         // Alt+F9: the list's unpack; the boxes and other F9s stay as they were
         assert_eq!((l("Alt+F9"), route("addr", "Alt+F9"), l("F9"), l("Ctrl+Alt+F9")), (Unpack, BoxKey, Shell, Shell));
+        // Alt+F5: the list's ZIP; F5 stays Refresh, Shift+F5 the dated copy
+        assert_eq!((l("Alt+F5"), route("addr", "Alt+F5"), l("F5"), l("Shift+F5")), (Pack, BoxKey, Refresh, Stamp));
         // Shift+F2: the list's compare; F2 stays the view's rename, the boxes keep theirs
         assert_eq!((l("Shift+F2"), l("F2"), route("addr", "Shift+F2"), l("Ctrl+Shift+F2")), (Diff, Shell, BoxKey, Shell));
         // F2 in a pane's rename box: its selection steps on; the box's Shift+F2 / Ctrl+F2 stay its own

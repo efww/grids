@@ -1778,6 +1778,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     _ = AppendMenuW(menu, flags, ID_INUSE, &HSTRING::from(tr2(M_INUSE)));
     unblock_menu(menu, picked, &app(|a| a.s.paths[src].clone())); // files or folders, all in one folder
     unpack_menu(menu, src, picked, others); // here or another pane's folder
+    pack_menu(menu, src, picked, others); // the same places
     skel_menu(menu, src, picked, no_dirs, others); // the folders only: another pane's folder or one chosen
     // SHA-256: up to HASH_MAX picked files, no folders; while one runs, the same place stops it
     let (flags, label) = match hash_busy() {
@@ -2081,7 +2082,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_skel_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -2089,6 +2090,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_INUSE, Ok(paths), _) => _ = who_uses(h, &paths),
         (ID_UNBLOCK, picked, _) => unblock_pick(src, picked), // checked again against the pane's folder now
         (p, picked, _) if is_unpack_pick(p) => unpack_pick(src, p - ID_UNPACK_TO, picked, others),
+        (p, picked, _) if is_pack_pick(p) => pack_pick(src, p - ID_PACK_TO, picked, others),
         (p, picked, _) if is_skel_pick(p) => skel_pick(src, p, picked, others), // checked again there
         (ID_HASH, picked, _) => hash_pick(picked),
         // the selection the menu counted, checked again against the folder the pane shows now
