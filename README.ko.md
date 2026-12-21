@@ -238,6 +238,7 @@ grids.exe 옆에 생기는 파일은 모두 폴더와 함께 사라집니다. �
 - `grids.ini`: 설정, 패널, 즐겨찾기, 이름 바꾸기 프리셋. `sessions`: 이름 붙인 세션.
 - `grids-jumplist-removed.txt`: 작업 표시줄 점프 목록에서 뺀 세션.
 - `grids.starting`: Grids가 시작하는 동안에만 있거나, 끝까지 가지 못하고 꺼진 시작이 남깁니다. 그런 시작이 연달아 몇 번인지 세어 안전 시작에 씁니다. Grids가 스스로 지웁니다.
+- `grids-crash.txt`와 `grids-crash-last.txt`: Grids가 오류로 꺼졌을 때만 생기며, 무엇이 어디서 잘못됐는지 적혀 있습니다. 다음 시작이 앞의 것을 뒤의 이름으로 바꾸고 상태줄에 알립니다. 결함 보고에 붙이면 됩니다. 언제 지워도 됩니다.
 - `grids.new.exe`와 `grids.old.exe`, `grids.old2.exe`, `grids.old3.exe`, `grids.old4.exe`, `grids.old5.exe`: 업데이트가 남긴 파일(받은 exe, 바뀌기 전 exe)이고, 옆에 체크섬 기록이 하나씩 있습니다(`grids.new.exe.sha256`, `grids.old.exe.sha256` …). 나중에 Grids가 시작할 때 스스로 지웁니다. 직접 지우려면 Grids를 닫고 `.sha256`과 함께 지우되, `grids.exe`가 있을 때만 지우세요(없으면 Grids가 이 파일로 다시 시작합니다).
 - `grids-rename-journal-*.txt`: 일괄 이름 바꾸기가 중간에 끊겼을 때만(드라이브를 뽑음, 전원이 나감) 생깁니다. `~grids-rename-….tmp` 이름으로 남은 파일의 이름을 되돌리는 근거이니 지우지 마세요. 그 드라이브를 연결한 채 Grids를 한 번 실행하면 일괄 작업을 마무리하고 이 파일을 지웁니다.
 

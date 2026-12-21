@@ -238,6 +238,7 @@ Files next to grids.exe, all gone with the folder. To keep your setup, back up `
 - `grids.ini`: the settings, panes, favourites and rename presets. `sessions`: the named sessions.
 - `grids-jumplist-removed.txt`: the sessions you took off the taskbar's jump list.
 - `grids.starting`: only while Grids is starting, or left by a start that closed before getting all the way; it counts such starts in a row for the safe start. Grids removes it itself.
+- `grids-crash.txt` and `grids-crash-last.txt`: only after Grids closed because of an error, what went wrong and where. The next start renames the first to the second and says so on the status line; attach it to a bug report. Either can be deleted any time.
 - `grids.new.exe` and `grids.old.exe`, `grids.old2.exe`, `grids.old3.exe`, `grids.old4.exe`, `grids.old5.exe`: left by an update (the downloaded exe, the replaced one), each with a record of its checksum beside it (`grids.new.exe.sha256`, `grids.old.exe.sha256` …). Grids removes them itself at a later start; to do it yourself, close Grids and delete each together with its `.sha256`, as long as `grids.exe` is there (if it is missing, Grids starts again from them).
 - `grids-rename-journal-*.txt`: only after a batch rename was cut off (a drive pulled, power gone). It is how Grids gives files left under a `~grids-rename-….tmp` name their names back, so don't delete it: start Grids once with that drive connected, and it finishes the batch and removes the file.
 

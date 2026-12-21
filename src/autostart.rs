@@ -445,8 +445,8 @@ unsafe fn quiet_wake(main: HWND, kind: u32) {
         }
     }
     let pending = SAFE_NOTE.lock().map_or(None, |mut n| n.take());
-    if let Some(first) = pending {
-        safe_start_note(false, first);
+    if let Some((safe, first)) = pending {
+        start_note(false, safe, first);
     }
 }
 
@@ -482,9 +482,9 @@ const SAFE_SETTLE: Duration = Duration::from_secs(30);
 
 /// This start's mark and since when no pane has been waiting to open its first folder; None once it is gone.
 static MARK: Mutex<Option<(PathBuf, Option<Instant>)>> = Mutex::new(None);
-/// A safe start at sign-in (minimized): its note waits for the window to be shown (quiet_wake), with the note
-/// it goes after (a session file given that didn't open), if any.
-static SAFE_NOTE: Mutex<Option<Option<String>>> = Mutex::new(None);
+/// A sign-in start (minimized) with a start note: it waits for the window to be shown (quiet_wake). Whether it is a
+/// safe start, and the note the safe start's goes after (a crash last time, a session file given that didn't open).
+static SAFE_NOTE: Mutex<Option<(bool, Option<String>)>> = Mutex::new(None);
 
 /// The mark's text: the starts in a row that didn't get all the way. Anything but a number is 0; a huge one, the most.
 pub(crate) fn start_mark_count(text: &str) -> u8 {
@@ -594,19 +594,109 @@ pub(crate) fn start_mark_clear() {
     }
 }
 
-/// The safe start's note: now, or (a minimized sign-in start, whose note would be gone before anyone saw it)
-/// once the window is first shown. `first`: another start note it would overwrite (a session file given that
-/// didn't open), shown ahead of it in the same note.
-pub(crate) unsafe fn safe_start_note(later: bool, first: Option<String>) {
+/// The safe start's note (`safe`) or another start note alone (a crash last time): now, or (a minimized sign-in
+/// start, whose note would be gone before anyone saw it) once the window is first shown. `first`: another start
+/// note the safe start's would overwrite (a crash last time, a session file given that didn't open), shown ahead
+/// of it in the same note.
+pub(crate) unsafe fn start_note(later: bool, safe: bool, first: Option<String>) {
     if later {
         if let Ok(mut n) = SAFE_NOTE.lock() {
-            *n = Some(first);
+            *n = Some((safe, first));
         }
         return;
     }
-    let text = app(|a| safe_note_after(first.as_deref(), safe_note(a.s.ko, a.s.tabs_on)));
+    let text = match safe {
+        true => app(|a| safe_note_after(first.as_deref(), safe_note(a.s.ko, a.s.tabs_on))),
+        false => match first {
+            Some(t) => t,
+            None => return,
+        },
+    };
     _ = MessageBeep(MB_ICONWARNING);
     warn_note(text, 30);
+}
+
+// ---------- a crash last time ----------
+// The window procedures are extern "system": a Rust panic in one can't unwind out of it and ends Grids at once,
+// with no box and nothing left behind. (Firefox / Chrome / VS Code telling of the last crash, Directory Opus's crash log.)
+
+/// Next to grids.ini: what went wrong and where, written as the main thread panics.
+pub(crate) const CRASH_LOG: &str = "grids-crash.txt";
+/// The record once the next start has told of it (renamed, so it is told once and stays for a bug report).
+pub(crate) const CRASH_LAST: &str = "grids-crash-last.txt";
+const CRASH_MAX: usize = 4096;
+const CRASH_AT: &str = "at: ";
+
+/// The record's text, cut to CRASH_MAX bytes (the place comes before the message, so a long message can't cut it).
+pub(crate) fn crash_text(version: &str, when: &str, at: &str, msg: &str) -> String {
+    let mut t = format!("Grids {version} closed after an error\ntime: {when}\n{CRASH_AT}{at}\nmessage: {msg}\n");
+    if t.len() > CRASH_MAX {
+        let mut n = CRASH_MAX;
+        while !t.is_char_boundary(n) {
+            n -= 1;
+        }
+        t.truncate(n);
+    }
+    t
+}
+
+/// Where it went wrong, from a record: its first "at: " line without the column (src/nav.rs:1234:5 → src/nav.rs:1234).
+/// None for an empty or broken record.
+pub(crate) fn crash_where(text: &str) -> Option<String> {
+    let at = text.lines().find_map(|l| l.strip_prefix(CRASH_AT))?.trim();
+    let at = match at.rsplit_once(':') {
+        Some((head, col)) if !col.is_empty() && col.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => at,
+    };
+    // only the path's last two parts: a dependency's long path would push the details hint off the status bar
+    let at = &at[at.rmatch_indices(['/', '\\']).nth(1).map_or(0, |(i, _)| i + 1)..];
+    (!at.is_empty()).then(|| at.to_string())
+}
+
+/// The note at the next start; `kept`: the record is there as CRASH_LAST to look at.
+pub(crate) fn crash_note(ko: bool, at: &str, kept: bool) -> String {
+    match (ko, kept) {
+        (false, true) => format!("Grids closed after an error last time (at {at}) · details in {CRASH_LAST}"),
+        (true, true) => format!("지난번 Grids가 오류로 꺼졌습니다 (위치 {at}) · 자세한 내용: {CRASH_LAST}"),
+        (false, false) => format!("Grids closed after an error last time (at {at})"),
+        (true, false) => format!("지난번 Grids가 오류로 꺼졌습니다 (위치 {at})"),
+    }
+}
+
+/// main, before any window: a main-thread panic leaves its record in `dir` (grids.ini's folder). Only the first one
+/// of a run: a panic that can't unwind out of an extern "system" procedure is followed by std's own "panic in a
+/// function that cannot unwind" (in core), which would hide the real place. Worker threads' panics are caught
+/// where they run (hwpdoc, peek, grep) and close nothing.
+/// shortcut: a panic in a COM callback the shell's views make on their own threads (state.rs, nav.rs #[implement])
+/// still ends Grids unrecorded, as does a native crash (a shell extension); record those too if one turns up.
+pub(crate) fn crash_hook(dir: PathBuf) {
+    static WROTE: AtomicBool = AtomicBool::new(false);
+    let main = std::thread::current().id();
+    let prev = std::panic::take_hook();
+    // no app(), lock or window call in here: a panic inside a RefCell borrow re-entering it would hang, not end
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == main && !WROTE.swap(true, Ordering::Relaxed) {
+            let p = info.payload();
+            let msg = p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str)).unwrap_or("");
+            let at = info.location().map_or(String::new(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+            let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            let when = format!("{}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            _ = std::fs::write(dir.join(CRASH_LOG), crash_text(env!("CARGO_PKG_VERSION"), &when, &at, msg));
+        }
+        prev(info);
+    }));
+}
+
+/// main, once grids.ini is read: a record left last time is renamed to CRASH_LAST (or, failing that, deleted, so
+/// it isn't told at every start) and its note made. None: no record, a broken one, or one that can't be moved.
+pub(crate) fn crash_take(dir: &Path, ko: bool) -> Option<String> {
+    let path = dir.join(CRASH_LOG);
+    let text = std::fs::read(&path).ok()?;
+    let kept = std::fs::rename(&path, dir.join(CRASH_LAST)).is_ok();
+    if !kept {
+        std::fs::remove_file(&path).ok()?;
+    }
+    crash_where(&String::from_utf8_lossy(&text)).map(|at| crash_note(ko, &at, kept))
 }
 
 #[cfg(test)]
@@ -615,6 +705,51 @@ mod tests {
 
     fn v(p: &[&str]) -> Vec<String> {
         p.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn crash_record() {
+        let t = crash_text("1.2.3", "2026-12-21 10:22:33", r"src\nav.rs:1234:5", "already borrowed");
+        assert_eq!(t, "Grids 1.2.3 closed after an error\ntime: 2026-12-21 10:22:33\nat: src\\nav.rs:1234:5\nmessage: already borrowed\n");
+        assert_eq!(crash_where(&t).as_deref(), Some(r"src\nav.rs:1234"));
+        assert_eq!(crash_where(&t.replace("\n", "\r\n")).as_deref(), Some(r"src\nav.rs:1234"));
+        // the first place is the one told (a record that went on with std's "cannot unwind" panic)
+        assert_eq!(crash_where(&format!("{t}at: library/core/src/panicking.rs:221:5\n")).as_deref(), Some(r"src\nav.rs:1234"));
+        assert_eq!(crash_where("at: src/a.rs\n").as_deref(), Some("src/a.rs")); // no column: line kept as is
+        // a long path keeps its last two parts
+        let dep = "at: C:\\Users\\u\\.cargo\\registry\\src\\index.crates.io-6f17d22bba15001f\\windows-0.58.0\\src\\core.rs:12:3\n";
+        assert_eq!(crash_where(dep).as_deref(), Some("src\\core.rs:12"));
+        assert_eq!(crash_where("at: /rustc/abc/library/core/src/panicking.rs:221:5\n").as_deref(), Some("src/panicking.rs:221"));
+        // empty or broken: no note
+        for bad in ["", "\0\0\0", "garbage\n", "at: \n", "at: :5\n"] {
+            assert_eq!(crash_where(bad), None, "{bad:?}");
+        }
+        // a long message is cut to 4 KB on a character boundary, the place still there
+        let long = crash_text("1.2.3", "now", "src/a.rs:1:1", &"가".repeat(3000));
+        assert!(long.len() <= CRASH_MAX && long.len() > CRASH_MAX - 3 && long.ends_with('가'));
+        assert_eq!(crash_where(&long).as_deref(), Some("src/a.rs:1"));
+        // both languages, with and without the kept record
+        assert_eq!(crash_note(false, "src/a.rs:1", true), "Grids closed after an error last time (at src/a.rs:1) · details in grids-crash-last.txt");
+        assert_eq!(crash_note(true, "src/a.rs:1", true), "지난번 Grids가 오류로 꺼졌습니다 (위치 src/a.rs:1) · 자세한 내용: grids-crash-last.txt");
+        assert!(!crash_note(false, "x", false).contains(CRASH_LAST) && !crash_note(true, "x", false).contains(CRASH_LAST));
+    }
+
+    #[test]
+    fn crash_take_once() {
+        let dir = std::env::temp_dir().join(format!("grids-crash-test-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(crash_take(&dir, false), None); // nothing left
+        let t = crash_text("1.2.3", "now", "src/nav.rs:9:2", "boom");
+        std::fs::write(dir.join(CRASH_LOG), &t).unwrap();
+        assert_eq!(crash_take(&dir, false), Some(crash_note(false, "src/nav.rs:9", true)));
+        assert!(!dir.join(CRASH_LOG).exists());
+        assert_eq!(std::fs::read_to_string(dir.join(CRASH_LAST)).unwrap(), t);
+        assert_eq!(crash_take(&dir, false), None); // told once
+        std::fs::write(dir.join(CRASH_LOG), "").unwrap(); // empty: moved away, no note
+        assert_eq!(crash_take(&dir, true), None);
+        assert!(!dir.join(CRASH_LOG).exists());
+        _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

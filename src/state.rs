@@ -503,8 +503,13 @@ pub(crate) fn filter_of(i: usize) -> String {
     FILTERS.lock().map(|f| f[i].clone()).unwrap_or_default()
 }
 
+// track_caller + panicking out here (not in the closure): a re-entered borrow's crash record names the caller, not this line
+#[track_caller]
 pub(crate) fn app<R>(f: impl FnOnce(&mut App) -> R) -> R {
-    APP.with(|a| f(&mut a.borrow_mut()))
+    let Some(r) = APP.with(|a| a.try_borrow_mut().ok().map(|mut b| f(&mut b))) else {
+        panic!("already borrowed: app() re-entered");
+    };
+    r
 }
 
 pub(crate) fn eb_of(i: usize) -> Option<IExplorerBrowser> {

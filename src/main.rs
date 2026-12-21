@@ -169,6 +169,7 @@ pub(crate) fn work_dir(exe: &Path) -> Option<PathBuf> {
 
 fn main() -> Result<()> {
     quiet_critical_errors();
+    crash_hook(ini_path().parent().unwrap_or(Path::new(".")).to_path_buf()); // told at the next start (crash_take)
     take_update_env(); // before any thread: started by an update (or its roll-back)
     unsafe {
         let mut raw: Vec<String> = std::env::args().skip(1).collect();
@@ -313,6 +314,8 @@ fn main() -> Result<()> {
         // the last starts closed before getting all the way (a folder whose shell extension takes Grids down):
         // the panes open This PC, their folders kept as tabs to open one at a time
         let safe = saved_layout && !fresh && failed.is_some_and(safe_start_due) && safe_start(&mut s) > 0;
+        // Grids closed after an error last time: told once the window is up
+        let crashed = crash_take(ini_path().parent().unwrap_or(Path::new(".")), s.ko);
 
         _ = BufferedPaintInit();
 
@@ -613,12 +616,16 @@ fn main() -> Result<()> {
         // not there, locked, or there but not a Grids session (startup_args left grids.ini's state for it)
         let unread = unread.map(|path| session_unopened_note(KO.load(Ordering::Relaxed), &path));
         // one start tip (start_tip_tick) once the window is in front; not on a new install (the tour has the stage),
-        // a safe start or one whose session file didn't open (their notes matter more, a minimized one's comes later)
-        app(|a| a.start_tip_due = !fresh && !safe && unread.is_none());
-        if safe {
-            // one note for both, so the safe start's doesn't hide that the session file didn't open;
-            // a sign-in start still minimized: once it is first shown
-            safe_start_note(app(|a| a.quiet != Quiet::No), unread);
+        // a safe start, a crash last time or a session file that didn't open (their notes matter more, a minimized one's comes later)
+        app(|a| a.start_tip_due = !fresh && !safe && crashed.is_none() && unread.is_none());
+        if safe || crashed.is_some() {
+            // one note for all, so the last one doesn't hide the others (the crash, the session file that didn't
+            // open, the safe start); a sign-in start still minimized: once it is first shown
+            let first = match (crashed, unread) {
+                (Some(c), Some(u)) => Some(safe_note_after(Some(&c), u)),
+                (c, u) => c.or(u),
+            };
+            start_note(app(|a| a.quiet != Quiet::No), safe, first);
         } else if let Some(text) = unread {
             app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(5))));
             _ = MessageBeep(MB_ICONWARNING);
@@ -4990,7 +4997,7 @@ mod tests {
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
         both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR)]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
-        both.push(format!("`{}`", autostart::START_MARK));
+        both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));
         // the Programs folder comes from SHGetKnownFolderPath, so only the shortcut's name ends a backticked path
         both.extend([hkcu(&format!("{}\\{}", autostart::APP_PATHS, autostart::APP_KEY)), format!("\\{}`", autostart::LNK_NAME)]);
         both.extend([format!("`{}`", autostart::APP_MARK), format!("`{}`", autostart::LNK_MARK)]);
