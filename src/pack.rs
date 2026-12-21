@@ -472,6 +472,76 @@ mod tests {
         _ = std::fs::remove_dir_all(&root);
     }
 
+    // Real files through pack_job: a ZIP name already there is kept, a locked file leaves no ZIP behind, a ZIP made
+    // inside the picked folder doesn't hold itself, a junction alone packs nothing. Everything is read before the
+    // folder goes, then asserted. PACK_STOP is never set here: it is global and would stop zip_round_trip too.
+    #[test]
+    fn pack_job_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("grids_pack_job_{}", std::process::id())); // not under zip_round_trip's
+        _ = std::fs::remove_dir_all(&root);
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let listing = |d: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let entries = |p: &Path| -> Option<Vec<(String, Vec<u8>)>> {
+            let mut f = std::fs::File::open(p).ok()?;
+            zip_entries(&mut f)?.iter().map(|e| Some((e.name.clone(), zip_read(&mut f, e, 1 << 20)?))).collect()
+        };
+        let pair = |n: &str, b: &[u8]| (n.to_string(), b.to_vec());
+
+        // (a) v1.2.zip already there: "v1.2 (2).zip", the old one untouched
+        std::fs::create_dir_all(root.join("v1.2")).unwrap();
+        std::fs::write(root.join("v1.2").join("x.txt"), b"hello zip").unwrap();
+        std::fs::write(root.join("v1.2.zip"), b"keep").unwrap();
+        let a = pack_job(&[s(&root.join("v1.2"))], &s(&root), "Archive").map(|c| c.name);
+        let a_zip = entries(&root.join("v1.2 (2).zip"));
+        let a_kept = std::fs::read(root.join("v1.2.zip")).ok();
+
+        // (b) b.txt locked: stopped at it, no half-written Archive.zip left
+        let lk = root.join("lock");
+        std::fs::create_dir_all(&lk).unwrap();
+        std::fs::write(lk.join("a.txt"), b"a").unwrap();
+        std::fs::write(lk.join("b.txt"), b"b").unwrap();
+        let b_before = listing(&lk);
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(lk.join("b.txt"));
+        let b = pack_job(&[s(&lk.join("a.txt")), s(&lk.join("b.txt"))], &s(&lk), "Archive");
+        drop(hold);
+        let b_failed = matches!(&b, Err(PackFail::Io(_, p)) if p.ends_with("b.txt"));
+        let b_after = listing(&lk);
+
+        // (c) folder A packed into A\sub: A.zip there, not inside itself
+        std::fs::create_dir_all(root.join("A").join("sub")).unwrap();
+        std::fs::write(root.join("A").join("f.txt"), b"f").unwrap();
+        let c = pack_job(&[s(&root.join("A"))], &s(&root.join("A").join("sub")), "Archive").map(|c| c.name);
+        let c_zip = entries(&root.join("A").join("sub").join("A.zip"));
+
+        // (d) only a junction picked: nothing packed, followed or made, counted as a link
+        let jd = root.join("jd");
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(&jd).unwrap();
+        std::fs::write(root.join("target").join("t.txt"), b"t").unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(jd.join("j")).arg(root.join("target")).output();
+        let linked = made.is_ok_and(|o| o.status.success()) && jd.join("j").join("t.txt").exists();
+        let d_before = listing(&jd);
+        let d = pack_job(&[s(&jd.join("j"))], &s(&jd), "Archive").map(|c| (c.name, c.items, c.links));
+        let d_after = listing(&jd);
+        _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(a.ok().as_deref(), Some("v1.2 (2).zip"));
+        assert_eq!(a_zip, Some(vec![pair("v1.2/", b""), pair("v1.2/x.txt", b"hello zip")]));
+        assert_eq!(a_kept.as_deref(), Some(&b"keep"[..]));
+        assert!(b_failed, "{b:?}", b = b.map(|c| c.name));
+        assert_eq!(b_after, b_before);
+        assert_eq!(c.ok().as_deref(), Some("A.zip"));
+        assert_eq!(c_zip, Some(vec![pair("A/", b""), pair("A/f.txt", b"f"), pair("A/sub/", b"")]));
+        assert!(linked);
+        assert_eq!(d.ok(), Some((String::new(), 1, 1)));
+        assert_eq!(d_after, d_before);
+    }
+
     #[test]
     fn pack_texts() {
         let c = Packed { name: "사진.zip".into(), items: 3, bytes: 13_002_342, zip: 10_276_045, links: 0, online: 1 };
