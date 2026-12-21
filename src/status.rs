@@ -1978,6 +1978,12 @@ unsafe fn show_menu_help(text: Option<&'static str>) {
     }
 }
 
+// A submenu's first item with a command says what its heading is: for the status line's help and the ⇄ menu's icons.
+pub(crate) unsafe fn first_cmd(sub: HMENU) -> Option<usize> {
+    let n = GetMenuItemCount(Some(sub)).max(0);
+    (0..n).map(|k| GetMenuItemID(sub, k)).find(|&id| id != 0 && id != u32::MAX).map(|id| id as usize)
+}
+
 // WM_MENUSELECT (main_proc's view menu, pane_proc's ⇄ menu): LOWORD(wParam) the item's command, or its place
 // when it opens a submenu; HIWORD the flags; lParam the menu. Nothing while no menu of ours is up.
 pub(crate) unsafe fn menu_select(wp: WPARAM, lp: LPARAM) {
@@ -1994,10 +2000,8 @@ pub(crate) unsafe fn menu_select(wp: WPARAM, lp: LPARAM) {
     let text = if menu.is_invalid() || flags == 0xffff || flags & MF_SEPARATOR.0 != 0 {
         None // closing, or a separator
     } else if flags & MF_POPUP.0 != 0 {
-        // a submenu's heading (grey ones never open): its first item with a command says what it is
-        let sub = GetSubMenu(menu, item as i32);
-        let n = GetMenuItemCount(Some(sub)).max(0);
-        (0..n).map(|k| GetMenuItemID(sub, k)).find(|&id| id != 0 && id != u32::MAX).and_then(|id| help(id as usize, true))
+        // a submenu's heading (grey ones never open)
+        first_cmd(GetSubMenu(menu, item as i32)).and_then(|id| help(id, true))
     } else {
         help(item as usize, false) // a title row (command 0) says nothing
     };

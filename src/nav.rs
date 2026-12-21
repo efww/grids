@@ -1640,6 +1640,67 @@ pub(crate) fn open_in_pick(p: usize) -> OpenPick {
     }
 }
 
+// The ⇄ menu row's icon for command `p` (a submenu heading's: its first_cmd), as Windows 11 Explorer's context
+// menu puts one before each action. None: the pane rows (their colour chip instead), titles, numbers it never puts up.
+pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
+    Some(match open_in_pick(p) {
+        OpenPick::Again => MI_AGAIN,
+        OpenPick::Swap(_) => MI_SWAP,
+        OpenPick::Diff(_) => MI_DIFF,
+        OpenPick::Lock(_) => ICON_LINK,
+        OpenPick::Send { mv: true, .. } => MI_MOVE,
+        OpenPick::Send { mv: false, .. } => MI_COPY,
+        OpenPick::Elsewhere => match send_pick(p)? {
+            SendPick::To(true, _) | SendPick::Choose(true) => MI_MOVE,
+            SendPick::To(false, _) | SendPick::Choose(false) => MI_COPY,
+        },
+        OpenPick::Shell => match p {
+            ID_INUSE => MI_INUSE,
+            ID_UNBLOCK => MI_UNBLOCK,
+            ID_HASH => MI_HASH,
+            ID_GROUP => MI_GROUP,
+            ID_STAMP => MI_STAMP,
+            ID_EMPTY => MI_EMPTY,
+            ID_UNDELETE => MI_UNDELETE,
+            ID_DUPES => MI_DUPES,
+            ID_GREP => ICON_SEARCH,
+            ID_USAGE => MI_USAGE,
+            ID_LIST => MI_LIST,
+            ID_CLIPADD => MI_CLIPADD,
+            ID_RESTORE => MI_RESTORE,
+            ID_CLIPSEL => MI_CLIPSEL,
+            ID_EXPLORER => MI_EXPLORER,
+            ID_WT_TABS => MI_WT,
+            ID_LINK => MI_SHORTCUT,
+            p if is_unpack_pick(p) => MI_UNPACK,
+            p if is_skel_pick(p) => MI_SKEL,
+            p if is_org_pick(p) => MI_ORG,
+            p if is_photo_pick(p) => MI_PHOTO,
+            p if is_touch_pick(p) => MI_TOUCH,
+            _ => MI_WINMERGE, // ID_WM_PAIR and ID_WM_PANE's rows: is_shell_pick's last
+        },
+        OpenPick::Open(_) | OpenPick::Nothing | OpenPick::Unknown => return None,
+    })
+}
+
+// The ⇄ menu's top rows get menu_glyph's icon, faint on a grey row; a submenu heading by its first_cmd. Not under
+// high contrast: a lit row's highlight there could swallow a fixed-colour icon. `icons` lives until after DestroyMenu.
+unsafe fn menu_glyphs(menu: HMENU, icons: &mut MenuGlyphs) {
+    if HC_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    for pos in 0..GetMenuItemCount(Some(menu)).max(0) as u32 {
+        let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_ID | MIIM_SUBMENU | MIIM_STATE, ..Default::default() };
+        if GetMenuItemInfoW(menu, pos, true, &mut mi).is_err() {
+            continue;
+        }
+        let id = if mi.hSubMenu.is_invalid() { Some(mi.wID as usize).filter(|&id| id != 0) } else { first_cmd(mi.hSubMenu) };
+        if let Some(g) = id.and_then(menu_glyph) {
+            icons.put_at(menu, pos, g, mi.fState.0 & MFS_GRAYED.0 != 0);
+        }
+    }
+}
+
 // `keys`: opened with Ctrl+M, so a live "Again" row comes up lit and Enter sends there (a click lights nothing).
 pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     // (pane, shown name, folder it held when the menu opened, colour label)
@@ -1751,6 +1812,8 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     }
     let others: Vec<(usize, HSTRING, String)> = items.iter().map(|(k, disp, path, t)| (*k, label(*k, *t, disp), path.clone())).collect();
     let wm = shell_menu(menu, src, &picked, no_dirs, &others);
+    let mut icons = MenuGlyphs::new(app(|a| a.dpi)); // dropped after DestroyMenu
+    menu_glyphs(menu, &mut icons);
     // a labelled pane's rows (open, swap, copy, move, compare) start with its colour; found in the submenus by
     // their numbers, which the whole menu never repeats
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu

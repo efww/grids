@@ -402,6 +402,35 @@ pub(crate) const ICON_PREV: &str = "\u{E76B}";
 pub(crate) const ICON_NEXT: &str = "\u{E76C}";
 pub(crate) const ICON_LINK: &str = "\u{E71B}"; // two panes navigating together, by their numbers
 
+// The ⇄ menu's row icons (nav.rs menu_glyph): all from the E7xx–E8xx set the first Windows 10 MDL2 already had
+pub(crate) const MI_AGAIN: &str = "\u{E8EE}"; // RepeatAll
+pub(crate) const MI_SWAP: &str = "\u{E8AB}"; // Switch, as the ⇄ button
+pub(crate) const MI_DIFF: &str = "\u{E762}"; // MultiSelect
+pub(crate) const MI_COPY: &str = "\u{E8C8}"; // Copy
+pub(crate) const MI_MOVE: &str = "\u{E8DE}"; // MoveToFolder
+pub(crate) const MI_INUSE: &str = "\u{E72E}"; // Lock
+pub(crate) const MI_UNBLOCK: &str = "\u{E785}"; // Unlock
+pub(crate) const MI_UNPACK: &str = "\u{E7B8}"; // Package
+pub(crate) const MI_SKEL: &str = "\u{E8B7}"; // Folder
+pub(crate) const MI_HASH: &str = "\u{E73E}"; // CheckMark
+pub(crate) const MI_ORG: &str = "\u{E8CB}"; // Sort
+pub(crate) const MI_PHOTO: &str = "\u{E8B9}"; // Picture
+pub(crate) const MI_TOUCH: &str = "\u{E787}"; // Calendar
+pub(crate) const MI_GROUP: &str = "\u{E8F4}"; // NewFolder
+pub(crate) const MI_STAMP: &str = "\u{E823}"; // Recent
+pub(crate) const MI_EMPTY: &str = "\u{E74D}"; // Delete
+pub(crate) const MI_UNDELETE: &str = "\u{E7A7}"; // Undo
+pub(crate) const MI_DUPES: &str = "\u{E7C4}"; // TaskView: two alike
+pub(crate) const MI_USAGE: &str = "\u{E81E}"; // MapLayers
+pub(crate) const MI_LIST: &str = "\u{E8FD}"; // BulletedList
+pub(crate) const MI_CLIPADD: &str = "\u{E77F}"; // Paste
+pub(crate) const MI_RESTORE: &str = "\u{E81C}"; // History
+pub(crate) const MI_CLIPSEL: &str = "\u{E8B3}"; // SelectAll
+pub(crate) const MI_EXPLORER: &str = "\u{E838}"; // FolderOpen
+pub(crate) const MI_WT: &str = "\u{E756}"; // CommandPrompt
+pub(crate) const MI_SHORTCUT: &str = "\u{E8AD}"; // Go
+pub(crate) const MI_WINMERGE: &str = "\u{E89A}"; // TwoPage
+
 pub(crate) fn glyph(id: i32) -> &'static str {
     match id {
         ID_BACK => "\u{E72B}",

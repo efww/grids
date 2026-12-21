@@ -410,6 +410,97 @@ impl Drop for MenuSwatches {
     }
 }
 
+// ---------- action icons in the ⇄ menu ----------
+// As Windows 11 Explorer's context menu, Office's and Files': a one-colour icon before each action, found by eye.
+
+/// `glyph` of icon font `face` in `ink` (0xRRGGBB), placed as the buttons place theirs on a px × px canvas,
+/// premultiplied. None: the font lacks it (GDI would draw a box), or nothing came out.
+pub(crate) unsafe fn glyph_pix_in(face: &str, glyph: &str, px: i32, ink: u32) -> Option<Pix> {
+    let px = px.max(1);
+    let w: Vec<u16> = glyph.encode_utf16().collect();
+    let len = (px * px * 4) as usize;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: px, biHeight: -px, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let dc = CreateCompatibleDC(None);
+    let mut bits = std::ptr::null_mut();
+    let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        _ = DeleteDC(dc);
+        return None;
+    };
+    // grey smoothing: ClearType's colour fringes would leave no one coverage to read
+    let font = CreateFontIndirectW(&LOGFONTW { lfQuality: ANTIALIASED_QUALITY, ..logfont(face, px) });
+    let old_bmp = SelectObject(dc, bmp.into());
+    let old_font = SelectObject(dc, font.into());
+    let mut gi = vec![0u16; w.len()];
+    let have = !w.is_empty() && !bits.is_null() && GetGlyphIndicesW(dc, PCWSTR(w.as_ptr()), w.len() as i32, gi.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS) == w.len() as u32 && gi.iter().all(|&g| g != 0xFFFF);
+    let mut out = None;
+    if have {
+        // white on the DIB's black: any channel is the coverage, green taken
+        crate::draw::text(dc, RECT { left: 0, top: 0, right: px, bottom: px }, glyph, font, 0xFFFFFF, DT_CENTER);
+        _ = GdiFlush();
+        let src = std::slice::from_raw_parts(bits as *const u8, len);
+        let mut bgra = vec![0u8; len];
+        for (o, s) in bgra.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            let a = s[1] as u32;
+            for (k, sh) in [0, 8, 16].into_iter().enumerate() {
+                o[k] = (((ink >> sh) & 0xFF) * a / 255) as u8;
+            }
+            o[3] = a as u8;
+        }
+        if bgra.chunks_exact(4).any(|q| q[3] != 0) {
+            out = Some(Pix { w: px, h: px, bgra });
+        }
+    }
+    SelectObject(dc, old_font);
+    SelectObject(dc, old_bmp);
+    _ = DeleteObject(font.into());
+    _ = DeleteObject(bmp.into());
+    _ = DeleteDC(dc);
+    out
+}
+
+/// The icon font the buttons use now (Segoe Fluent Icons on Windows 11, else MDL2).
+pub(crate) unsafe fn glyph_pix(glyph: &str, px: i32, ink: u32) -> Option<Pix> {
+    glyph_pix_in(if FLUENT_ON.load(Ordering::Relaxed) { FLUENT_ICONS } else { MDL2_ICONS }, glyph, px, ink)
+}
+
+/// One menu's action icons, one bitmap per (glyph, faint). As MenuIcons: keep it alive until after DestroyMenu.
+pub(crate) struct MenuGlyphs {
+    px: i32,
+    made: std::collections::HashMap<(&'static str, bool), Option<HBITMAP>>,
+}
+
+impl MenuGlyphs {
+    pub(crate) fn new(dpi: i32) -> Self {
+        Self { px: 16 * dpi / 96, made: Default::default() } // MenuSwatches' size, so icons and chips line up
+    }
+
+    /// `glyph` before the item at place `pos` (a submenu's heading has no command to find it by). faint: a grey
+    /// row, which Windows doesn't dim a 32-bit bitmap for, so the ink is the theme's faint one.
+    pub(crate) unsafe fn put_at(&mut self, menu: HMENU, pos: u32, glyph: &'static str, faint: bool) {
+        let px = self.px;
+        let bmp = *self.made.entry((glyph, faint)).or_insert_with(|| {
+            let p = theme_pal(DARK_ON.load(Ordering::Relaxed));
+            let ink = if faint { blend(p.card, p.text, crate::draw::FAINT) } else { p.text };
+            glyph_pix(glyph, px, ink).and_then(|q| pix_bitmap(&q))
+        });
+        if let Some(b) = bmp {
+            let mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: b, ..Default::default() };
+            _ = SetMenuItemInfoW(menu, pos, true, &mi);
+        }
+    }
+}
+
+impl Drop for MenuGlyphs {
+    fn drop(&mut self) {
+        for b in self.made.values().flatten() {
+            unsafe { _ = DeleteObject((*b).into()) };
+        }
+    }
+}
+
 // The folder icon's square at the front of the address pill, like Explorer's address bar; none in a narrow pill.
 // Fixed by the geometry alone, so crumbs and edit never shift when an icon arrives or goes.
 pub(crate) fn addr_icon(addr: RECT, dpi: i32) -> Option<RECT> {
@@ -1154,6 +1245,53 @@ mod tests {
                 let k = contrast(chip_edge(f, p), p.card);
                 assert!(k >= 3.0, "{f:?}: rim contrast {k:.2}");
             }
+        }
+    }
+
+    // ⇄ menu icons: every glyph menu_glyph hands out is in the icon font (MDL2, and Fluent where installed: GDI would
+    // quietly take another face), drawn premultiplied, not empty and about centred; one the font lacks gives none.
+    #[test]
+    fn menu_glyph_icons() {
+        let glyphs: std::collections::BTreeSet<&str> = (0..5000).filter_map(menu_glyph).collect();
+        assert!(glyphs.len() >= 25, "{} icons", glyphs.len());
+        let installed = |face: &str| unsafe {
+            let dc = CreateCompatibleDC(None);
+            let font = CreateFontIndirectW(&logfont(face, 16));
+            let old = SelectObject(dc, font.into());
+            let mut buf = [0u16; 32];
+            let n = GetTextFaceW(dc, Some(&mut buf)).clamp(0, 32) as usize;
+            SelectObject(dc, old);
+            _ = DeleteObject(font.into());
+            _ = DeleteDC(dc);
+            String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').eq_ignore_ascii_case(face)
+        };
+        let ink = 0x2A2825u32;
+        for face in [MDL2_ICONS, FLUENT_ICONS] {
+            if !installed(face) {
+                eprintln!("{face} not installed here: skipped");
+                continue;
+            }
+            for px in [16, 20, 24, 32] {
+                for g in glyphs.iter().copied().chain([ICON_CLOSE]) {
+                    let p = unsafe { glyph_pix_in(face, g, px, ink) }.unwrap_or_else(|| panic!("{face} {px} px: U+{:04X} missing", g.chars().next().unwrap() as u32));
+                    assert_eq!((p.w, p.h, p.bgra.len()), (px, px, (px * px * 4) as usize));
+                    let (mut lo, mut hi) = ((px, px), (-1, -1));
+                    for (i, q) in p.bgra.chunks_exact(4).enumerate() {
+                        assert!(q[..3].iter().all(|&c| c <= q[3]), "{face} {px} px {g:?}: not premultiplied");
+                        let a = q[3] as u32;
+                        assert_eq!([q[0], q[1], q[2]], [(ink & 0xFF) * a / 255, (ink >> 8 & 0xFF) * a / 255, (ink >> 16) * a / 255].map(|c| c as u8));
+                        if q[3] > 0 {
+                            let (x, y) = (i as i32 % px, i as i32 / px);
+                            (lo, hi) = ((lo.0.min(x), lo.1.min(y)), (hi.0.max(x), hi.1.max(y)));
+                        }
+                    }
+                    // twice the box's centre against px: within px/4 for any icon, ±1 px for the symmetric ✕
+                    let off = (lo.0 + hi.0 + 1 - px).abs().max((lo.1 + hi.1 + 1 - px).abs());
+                    let most = if g == ICON_CLOSE { 2 } else { px / 2 };
+                    assert!(off <= most, "{face} {px} px {g:?}: off centre ({lo:?}–{hi:?})");
+                }
+            }
+            assert!(unsafe { glyph_pix_in(face, "가", 16, ink) }.is_none(), "{face}: a missing glyph drew");
         }
     }
 

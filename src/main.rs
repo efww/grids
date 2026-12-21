@@ -763,6 +763,10 @@ mod tests {
         assert_eq!(send_pick(ID_AGAIN), None);
         menu.push(ID_AGAIN);
         distinct("⇄ menu", &menu);
+        // every row but the pane rows (a colour chip there) has its icon, a submenu heading by its rows' numbers
+        for &p in &menu {
+            assert_eq!(menu_glyph(p).is_some(), !matches!(open_in_pick(p), OpenPick::Open(_)), "{p}: icon");
+        }
         assert_eq!(open_in_pick(0), OpenPick::Nothing);
         // just past each range: never an open in, or a copy / move to, a pane
         for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 800, 817, 900, 917, 949, 951, 1129, 1138, 3116, 5000] {

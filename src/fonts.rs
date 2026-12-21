@@ -10,8 +10,8 @@ pub(crate) fn logfont(face: &str, px: i32) -> LOGFONTW {
     lf
 }
 
-const FLUENT_ICONS: &str = "Segoe Fluent Icons";
-const MDL2_ICONS: &str = "Segoe MDL2 Assets";
+pub(crate) const FLUENT_ICONS: &str = "Segoe Fluent Icons";
+pub(crate) const MDL2_ICONS: &str = "Segoe MDL2 Assets";
 
 // The icon font to keep, given the face GDI actually picked for a Segoe Fluent Icons request: GDI quietly
 // substitutes a missing font (Windows 10), and that one would draw boxes, so only an exact match counts.
