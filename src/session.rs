@@ -1725,6 +1725,63 @@ mod tests {
         assert!(bad.is_empty(), "the READMEs' grids.ini switch defaults differ from Session::parse:\n{}", bad.join("\n"));
     }
 
+    // The READMEs' named-session-file paragraph: the keys opening one takes (take_layout) and the keys saving one
+    // leaves out (snapshot), both found from the code. Sets, not lists: the README's order isn't to_ini's.
+    #[test]
+    fn session_file_keys_documented() {
+        use std::collections::BTreeSet;
+        let key = |l: &str| l.split_once('=').unwrap().0.to_string();
+        // p0, v4 … as pN, vN: the same rule as ini_keys_documented
+        let group = |k: &str| {
+            let (a, n) = k.split_at(1);
+            if a.chars().all(|c| c.is_ascii_alphabetic()) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) { format!("{a}N") } else { k.to_string() }
+        };
+        let keys = |t: &str| t.lines().map(|l| group(&key(l))).collect::<BTreeSet<_>>();
+        let snap = every().snapshot();
+        let left_out: BTreeSet<String> = keys(&every().to_ini()).difference(&keys(&snap)).cloned().collect();
+        // a key counts as opened when dropping only its lines changes what take_layout brings in (colr and rowr
+        // are read against cols, so a line can't be parsed on its own)
+        let open = |t: &str| {
+            let mut s = Session::default();
+            s.take_layout(&Session::parse(t));
+            s.to_ini()
+        };
+        let full = open(&snap);
+        let mut opened = BTreeSet::new();
+        for k in snap.lines().map(key).collect::<BTreeSet<_>>() {
+            let without: String = snap.lines().filter(|l| key(l) != k).map(|l| format!("{l}\n")).collect();
+            if open(&without) != full {
+                opened.insert(group(&k));
+            }
+        }
+        let ticks = |s: &str| s.split('`').skip(1).step_by(2).map(String::from).collect::<BTreeSet<_>>();
+        let between = |s: &'static str, file: &str, a: &str, b: &str| -> &'static str {
+            let s = s.split_once(a).unwrap_or_else(|| panic!("{file}: no {a:?} in the session file paragraph")).1;
+            s.split_once(b).unwrap_or_else(|| panic!("{file}: no {b:?} in the session file paragraph")).0
+        };
+        let para = |md: &'static str, file: &str, start: &str| -> &'static str {
+            md.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("{file}: no line starting {start:?}"))
+        };
+        let (en, ko) = (include_str!("../README.md"), include_str!("../README.ko.md"));
+        let en = para(en, "README.md", "A named session file (`.grids`)");
+        let ko = para(ko, "README.ko.md", "이름 붙인 세션 파일(`.grids`)");
+        let en_open = between(en, "README.md", "takes only", "Saving one leaves out");
+        let en_save = en.split_once("Saving one leaves out").unwrap_or_else(|| panic!("README.md: no \"Saving one leaves out\" in the session file paragraph")).1;
+        let ko_open = between(ko, "README.ko.md", "열 때 쓰는 것은", "세션을 저장할 때는");
+        let ko_save = between(ko, "README.ko.md", "세션을 저장할 때는", "빼고 씁니다");
+        let panes = ["pN", "vN", "cN", "tN", "bN"].map(String::from);
+        let mut bad = Vec::new();
+        for (file, open_doc, save_doc) in [("README.md", en_open, en_save), ("README.ko.md", ko_open, ko_save)] {
+            let open_doc: BTreeSet<String> = ticks(open_doc).into_iter().chain(panes.clone()).collect();
+            let save_doc = ticks(save_doc);
+            bad.extend(opened.difference(&open_doc).map(|k| format!("{file}: opening a session file takes `{k}`, not named")));
+            bad.extend(open_doc.difference(&opened).map(|k| format!("{file}: opening a session file doesn't take `{k}`")));
+            bad.extend(left_out.difference(&save_doc).map(|k| format!("{file}: saving a session file leaves out `{k}`, not named")));
+            bad.extend(save_doc.difference(&left_out).map(|k| format!("{file}: saving a session file doesn't leave out `{k}`")));
+        }
+        assert!(bad.is_empty(), "the READMEs' session file paragraph differs from snapshot / take_layout:\n{}", bad.join("\n"));
+    }
+
     // One start as main.rs runs it: grids.ini read, the window made on the primary monitor (`made`), moved hidden to its
     // saved monitor (`target`, WM_DPICHANGED when the DPI differs), then saved. `win_dpi`: the DPI under its old win=.
     fn start(ini: &str, win_dpi: Option<i32>, made: i32, target: i32) -> Session {
