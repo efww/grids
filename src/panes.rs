@@ -92,17 +92,20 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     let dt: IDropTarget = PaneDrop { slot: slot.clone(), hwnd: h, ok: Cell::new(false), helper, relay: Relay::default(), lit: Cell::new(false) }.into();
     _ = RegisterDragDrop(h, &dt);
     let pending = Some(app(|a| a.s.cols[i].clone())); // the session's, for the first folder
-    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, recover: None, follow: None, unplugged: None, icon: -1, ticket: 0, slot, spin: None, loading: None, load_framed: false, hist: None, root: false, going: None, moving: None, wait_first: false, pace: FilterPace::default(), lock_hold: None, stale: false, reopen: false, spot: None })
+    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, recover: None, follow: None, unplugged: None, icon: -1, ticket: 0, slot, spin: None, loading: None, load_framed: false, hist: None, root: false, going: None, moving: None, wait_first: false, pace: FilterPace::default(), lock_hold: None, stale: false, reopen: false, spot: None, sel: 0 })
 }
 
 // Screen readers otherwise just say "edit", with no word on which of up to 16 panes; redone when a pane changes slot
-// and when the language changes. After the name, what the edit takes (field_desc).
+// and when the language changes, and the address's when its selected count does (the ✓ chip, update_status).
+// After the name, what the edit takes (field_desc).
 pub(crate) unsafe fn name_fields(h: HWND, i: usize) {
     let pane = format!("{} {}", tr("Pane", "패널"), i + 1);
     let ko = KO.load(Ordering::Relaxed);
-    for (id, what) in [(ID_EDIT, tr("address", "주소")), (ID_FILTER, tr("name filter (Ctrl+F)", "이름 필터 (Ctrl+F)"))] {
+    let sel = app(|a| a.panes.iter().flatten().find(|p| p.hwnd == h).map_or(0, |p| p.sel));
+    let chip = if sel == 0 { String::new() } else { format!(" · {}", if ko { format!("{}개 선택", sel_count(sel)) } else { format!("{} selected", sel_count(sel)) }) };
+    for (id, what, more) in [(ID_EDIT, tr("address", "주소"), chip.as_str()), (ID_FILTER, tr("name filter (Ctrl+F)", "이름 필터 (Ctrl+F)"), "")] {
         let e = GetDlgItem(Some(h), id).unwrap_or_default();
-        a11y_name(e, Some(&format!("{pane} {what}")));
+        a11y_name(e, Some(&format!("{pane} {what}{more}")));
         a11y_desc(e, Some(field_desc(id, ko)));
     }
 }

@@ -37,6 +37,8 @@ pub(crate) struct Pane {
     pub(crate) reopen: bool,
     // back in a folder seen before: the item last selected there, to select again once the list has it (TIMER_SPOT)
     pub(crate) spot: Option<SpotWait>,
+    // its list's selected count at the last status tick (update_status): the ✓ chip in its address pill (sel_chip)
+    pub(crate) sel: u32,
 }
 
 // A pane's wait to select, in a folder it came back to, the item last selected there (nav.rs spot_tick). Runtime only.

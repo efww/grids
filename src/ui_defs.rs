@@ -402,6 +402,7 @@ pub(crate) const ICON_WARN: &str = "\u{E7BA}"; // a failure note's chip (MDL2 an
 pub(crate) const ICON_PREV: &str = "\u{E76B}";
 pub(crate) const ICON_NEXT: &str = "\u{E76C}";
 pub(crate) const ICON_LINK: &str = "\u{E71B}"; // two panes navigating together, by their numbers
+pub(crate) const ICON_CHECK: &str = "\u{E73E}"; // CheckMark: a pane's selected count chip, a ticked row
 
 // The ⇄ menu's row icons (nav.rs menu_glyph): all from the E7xx–E8xx set the first Windows 10 MDL2 already had
 pub(crate) const MI_AGAIN: &str = "\u{E8EE}"; // RepeatAll

@@ -524,6 +524,42 @@ pub(crate) fn crumb_field(addr: RECT, dpi: i32) -> RECT {
     RECT { left, top: addr.top + s(3), right: (addr.right - s(6)).max(left), bottom: addr.bottom - s(3) }
 }
 
+// A selected count as the ✓ chip and its spoken name write it: past 9999 just "9999+".
+pub(crate) fn sel_count(n: u32) -> String {
+    if n > 9999 {
+        "9999+".into()
+    } else {
+        n.to_string()
+    }
+}
+
+// The ✓ chip at the right end of the crumb field for n selected items (label_w: the count's text width);
+// None with nothing selected or when the crumbs would keep less than s(80).
+pub(crate) fn sel_chip(field: RECT, n: u32, label_w: i32, dpi: i32) -> Option<RECT> {
+    let s = |v: i32| v * dpi / 96;
+    let w = s(6) + s(14) + label_w + s(6);
+    (n > 0 && field.right - field.left - w - s(4) >= s(80)).then_some(RECT { left: field.right - w, ..field })
+}
+
+// The crumb field less the ✓ chip of pane i's selection, and the chip with its count. Painting, clicks and the '›'
+// menu all lay crumbs out in this, so what is drawn is what is hit. The chip's room hangs on the count alone
+// (not on which pane is active), so making a pane active never moves its crumbs.
+pub(crate) unsafe fn crumb_area(dc: HDC, font: HFONT, i: usize, addr: RECT, dpi: i32) -> (RECT, Option<(RECT, u32)>) {
+    let field = crumb_field(addr, dpi);
+    let n = app(|a| a.panes[i].as_ref().map_or(0, |p| p.sel));
+    if n == 0 {
+        return (field, None);
+    }
+    let old = SelectObject(dc, font.into());
+    let mut sz = SIZE::default();
+    _ = GetTextExtentPoint32W(dc, &sel_count(n).encode_utf16().collect::<Vec<u16>>(), &mut sz);
+    SelectObject(dc, old);
+    match sel_chip(field, n, sz.cx, dpi) {
+        Some(c) => (RECT { right: c.left - dpi * 4 / 96, ..field }, Some((c, n))),
+        None => (field, None),
+    }
+}
+
 // Pane i's crumbs laid out in `field`: (rect, label, target). Painting and mouse hits both go through here.
 pub(crate) unsafe fn crumb_layout(dc: HDC, font: HFONT, i: usize, field: RECT) -> Vec<(RECT, String, Crumb)> {
     let Some((parse, disp, dpi)) = app(|a| Some((a.s.paths[i].clone(), a.panes[i].as_ref()?.disp.clone(), a.dpi))) else {
@@ -592,7 +628,7 @@ pub(crate) unsafe fn crumb_at(h: HWND, i: usize, x: i32, y: i32) -> Option<Optio
         return None;
     }
     let dc = GetDC(Some(h));
-    let items = crumb_layout(dc, font, i, crumb_field(addr, dpi));
+    let items = crumb_layout(dc, font, i, crumb_area(dc, font, i, addr, dpi).0);
     ReleaseDC(Some(h), dc);
     Some(items.into_iter().enumerate().find(|(_, (r, ..))| inr(r)).map(|(k, (r, _, c))| (k, r, c)))
 }
@@ -802,7 +838,7 @@ pub(crate) unsafe fn kids_show(h: HWND, id: usize) {
         return;
     }
     let dc = GetDC(Some(h));
-    let items = crumb_layout(dc, font, k.i, crumb_field(addr, dpi));
+    let items = crumb_layout(dc, font, k.i, crumb_area(dc, font, k.i, addr, dpi).0);
     ReleaseDC(Some(h), dc);
     let Some(r) = kids_anchor(&items, &k.dir) else { return };
     let kid = |name: &str| format!("{}\\{name}", k.dir.trim_end_matches('\\'));
@@ -1122,7 +1158,18 @@ pub(crate) unsafe fn paint_pane(h: HWND) {
         // idle address bar: C: › Users › Public, parents dimmed, the crumb under the mouse shaded,
         // a '›' whose subfolder list is on its way tinted and showing '…'
         if let Some(i) = i.filter(|_| crumbs_on && pg.addr.right > pg.addr.left) {
-            for (k, (r, label, c)) in crumb_layout(dc, font, i, crumb_field(pg.addr, dpi)).into_iter().enumerate() {
+            let (field, chip) = crumb_area(dc, font, i, pg.addr, dpi);
+            // what this pane has selected, readable from any pane: ✓ and the count on a light selection-colour chip
+            if let Some((c, n)) = chip {
+                let (bg, ink) = match hc_colors() {
+                    Some(hc) => (hc.hl, hc.hl_text),
+                    None => (blend(pal().pill, accent, 0.22), pal().text),
+                };
+                round_fill(dc, c, s(3), bg, pal().pill);
+                text(dc, RECT { left: c.left + s(6), right: c.left + s(6) + s(14), ..c }, ICON_CHECK, icon_font, ink, DT_CENTER);
+                text(dc, RECT { left: c.left + s(6) + s(14), right: c.right - s(6), ..c }, &sel_count(n), font, ink, DT_LEFT);
+            }
+            for (k, (r, label, c)) in crumb_layout(dc, font, i, field).into_iter().enumerate() {
                 let wait = matches!(&c, Crumb::Kids(d, _) if waiting.as_ref() == Some(d));
                 if wait {
                     round_fill(dc, r, s(3), blend(pal().pill, accent, 0.25), pal().pill);
@@ -1182,6 +1229,31 @@ mod tests {
         assert_eq!(sibling_note(true, 0, 500, true, r"D:\Big\"), "폴더 1/500+ · Big");
         assert_eq!(sibling_note(false, 1, 5, false, r"C:\"), "Folder 2/5 · C:");
         assert_eq!(sibling_note(false, 1, 5, false, r"\\nas\share"), "Folder 2/5 · share");
+    }
+
+    // The ✓ chip: none for no selection or a narrow pill; else at the field's right end, inside it, clear of the crumbs
+    #[test]
+    fn selection_chip() {
+        assert_eq!(sel_count(3), "3");
+        assert_eq!(sel_count(9999), "9999");
+        assert_eq!(sel_count(10000), "9999+");
+        for dpi in [96, 120, 192] {
+            let s = |v: i32| v * dpi / 96;
+            let field = |w| RECT { left: 100, top: s(7), right: 100 + w, bottom: s(23) };
+            let lw = s(8);
+            assert_eq!(sel_chip(field(s(400)), 0, lw, dpi), None);
+            let need = s(6) + s(14) + lw + s(6) + s(4) + s(80);
+            assert_eq!(sel_chip(field(need - 1), 3, lw, dpi), None, "{dpi}");
+            for w in [need, s(400)] {
+                let f = field(w);
+                let c = sel_chip(f, 3, lw, dpi).unwrap();
+                assert!(c.left >= f.left && c.right == f.right && c.top == f.top && c.bottom == f.bottom, "{dpi}");
+                // painted label column (left + s(6) + s(14) .. right - s(6)) is exactly the measured width
+                assert_eq!(c.right - s(6) - (c.left + s(6) + s(14)), lw, "{dpi}");
+                // crumb_area keeps the crumbs to the left of a s(4) gap: at least s(80) of them
+                assert!(c.left - s(4) - f.left >= s(80), "{dpi}");
+            }
+        }
     }
 
     #[test]

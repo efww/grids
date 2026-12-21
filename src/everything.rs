@@ -952,7 +952,7 @@ unsafe fn paint_ev(h: HWND) {
         let hot_scope = hot == Some(EvSpot::Scope);
         if here {
             fill(dc, g.check, accent);
-            text(dc, g.check, "\u{E73E}", icon_font, on_color(accent), DT_CENTER);
+            text(dc, g.check, ICON_CHECK, icon_font, on_color(accent), DT_CENTER);
         } else {
             frame(dc, g.check, 1, if hot_scope { pal().text } else { pal().sub });
         }

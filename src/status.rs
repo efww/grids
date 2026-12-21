@@ -905,6 +905,28 @@ pub(crate) unsafe fn update_status() {
             app(|a| a.status_key = if settled { key } else { String::new() });
         }
     }
+    // every pane's selected count for the ✓ chip in its address pill (paint.rs crumb_area), read outside app()
+    // (a list still opening counts 0); a changed one repaints that pill and renames its address for screen readers
+    let hs = app(|a| a.panes.iter().enumerate().filter_map(|(k, p)| p.as_ref().map(|p| (k, p.hwnd))).collect::<Vec<_>>());
+    let counts: Vec<(usize, HWND, u32)> = hs
+        .into_iter()
+        .map(|(k, h)| (k, h, view_of::<IFolderView2>(k).and_then(|fv| fv.ItemCount(SVGIO_SELECTION).ok()).unwrap_or(0).max(0) as u32))
+        .collect();
+    let dpi = app(|a| a.dpi);
+    for (k, h, n) in counts {
+        let moved = app(|a| {
+            let Some(p) = a.panes[k].as_mut().filter(|p| p.hwnd == h && p.sel != n) else { return false };
+            p.sel = n;
+            if a.crumb_hot.is_some_and(|(w, _)| w == h) {
+                a.crumb_hot = None; // the crumbs may fold anew under it
+            }
+            true
+        });
+        if moved {
+            _ = InvalidateRect(Some(h), Some(&addr_rect(h, dpi)), false);
+            name_fields(h, k);
+        }
+    }
     let (job, one, cloud) = {
         let j = size_job();
         let one = match j.target.as_slice() {
