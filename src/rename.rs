@@ -530,8 +530,37 @@ fn file_date(path: &str) -> [u16; 6] {
     std::fs::metadata(path).map(|m| local_date(m.last_write_time())).unwrap_or([0; 6])
 }
 
-// (folders, items). Only real files and folders: a virtual item (a phone, a ZIP's inside) has no path to rename.
-unsafe fn gather(i: usize) -> Option<(Vec<String>, Vec<(usize, Src)>)> {
+// One read of a folder: its names as folder_names gives them, and each name exactly as listed -> last write
+// FILETIME. On Windows a DirEntry's metadata comes with the listing, so a NAS folder of 5,000 photos is one
+// listing, not 5,000 round trips. Links (0x400) carry their own time there, not the target's: left out.
+// shortcut: a hard link renamed under another name can show a stale time here (as Explorer's Date modified
+// column does); read each such file with file_date if that ever matters.
+fn read_folder(dir: &str) -> (HashSet<String>, HashMap<String, u64>) {
+    let (mut names, mut dates) = (HashSet::new(), HashMap::new());
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(m) = e.metadata().ok().filter(|m| m.file_attributes() & 0x400 == 0) {
+            dates.insert(name.clone(), m.last_write_time());
+        }
+        names.insert(name.to_lowercase());
+    }
+    (names, dates)
+}
+
+// Each item's date from its folder's listing; a name not in it (a link, a file made since, a folder that
+// couldn't be listed, a case-sensitive folder's other spelling) is asked for on its own.
+fn dates_from_listing(items: &mut [(usize, Src)], listed: &[HashMap<String, u64>], fallback: impl Fn(&str) -> [u16; 6]) {
+    for (d, s) in items {
+        s.date = match listed[*d].get(&s.name) {
+            Some(&ft) => local_date(ft),
+            None => fallback(&s.path),
+        };
+    }
+}
+
+// (folders, items, the names in each folder now). Only real files and folders: a virtual item (a phone, a
+// ZIP's inside) has no path to rename.
+unsafe fn gather(i: usize) -> Option<(Vec<String>, Vec<(usize, Src)>, Vec<HashSet<String>>)> {
     let fv = view_of::<IFolderView2>(i)?;
     let sel = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0) > 0;
     let what = if sel { SVGIO_SELECTION } else { SVGIO_ALLVIEW };
@@ -557,9 +586,11 @@ unsafe fn gather(i: usize) -> Option<(Vec<String>, Vec<(usize, Src)>)> {
             dirs.push(dir);
             dirs.len() - 1
         });
-        items.push((d, Src { name: name.to_string_lossy().into_owned(), is_dir, date: file_date(&path), taken: None, path }));
+        items.push((d, Src { name: name.to_string_lossy().into_owned(), is_dir, date: [0; 6], taken: None, path }));
     }
-    Some((dirs, items))
+    let (existing, listed): (Vec<_>, Vec<_>) = dirs.iter().map(|d| read_folder(d)).unzip();
+    dates_from_listing(&mut items, &listed, file_date);
+    Some((dirs, items, existing))
 }
 
 pub(crate) unsafe fn open_rename(i: usize) {
@@ -571,7 +602,7 @@ pub(crate) unsafe fn open_rename(i: usize) {
         return;
     }
     recover(app(|a| a.main)); // an earlier batch cut off, its drive back since: finished first
-    let Some((dirs, items)) = gather(i) else {
+    let Some((dirs, items, existing)) = gather(i) else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
@@ -579,7 +610,6 @@ pub(crate) unsafe fn open_rename(i: usize) {
         warn(tr("Nothing to rename here", "이름을 바꿀 파일이 없음").into());
         return;
     }
-    let existing = dirs.iter().map(|d| folder_names(d)).collect();
     let title = HSTRING::from(format!("{} - {}", tr("Batch rename", "일괄 이름 바꾸기"), short_name(&dirs[0])));
     let open = rn(|r| {
         (r.pane, r.dirs, r.items, r.existing, r.note) = (i, dirs, items, existing, String::new());
@@ -2290,6 +2320,43 @@ mod tests {
         assert_eq!(ft, 134_285_904_000_000_000);
         assert_eq!(local_date_in(ft, None), local_date(ft));
         assert_eq!(local_date(u64::MAX), [0; 6]);
+    }
+
+    #[test]
+    fn dates_come_from_the_listing_and_fall_back_per_file() {
+        let src = |name: &str| Src { name: name.into(), is_dir: false, date: [0; 6], taken: None, path: format!("C:\\x\\{name}") };
+        let ft = ft_utc(2026, 7, 15, 12, 0);
+        let listed = vec![HashMap::from([("A.jpg".to_string(), ft)]), HashMap::new()];
+        // listed / other case (a case-sensitive folder's other file) / not listed / a folder that wasn't listed
+        let mut items = vec![(0, src("A.jpg")), (0, src("a.jpg")), (0, src("new.jpg")), (1, src("b.jpg"))];
+        let asked = std::cell::RefCell::new(Vec::new());
+        dates_from_listing(&mut items, &listed, |p| {
+            asked.borrow_mut().push(p.to_string());
+            [1999, 1, 1, 0, 0, 0]
+        });
+        assert_eq!(items[0].1.date, local_date(ft));
+        assert!(items[1..].iter().all(|(_, s)| s.date == [1999, 1, 1, 0, 0, 0]));
+        assert_eq!(*asked.borrow(), ["C:\\x\\a.jpg", "C:\\x\\new.jpg", "C:\\x\\b.jpg"]);
+    }
+
+    #[test]
+    fn listing_has_the_files_own_time_to_the_second() {
+        let dir = std::env::temp_dir().join(format!("grids-rename-list-test-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Photo.JPG");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_784_106_303); // 2026-07-15 09:05:03Z, an odd second
+        {
+            let f = std::fs::File::create(&file).unwrap();
+            f.set_modified(when).unwrap();
+        } // closed first: NTFS updates the folder entry's time on close
+        let (names, dates) = read_folder(&dir.to_string_lossy());
+        let want = std::fs::metadata(&file).unwrap().last_write_time();
+        _ = std::fs::remove_dir_all(&dir);
+        assert!(names.contains("photo.jpg"));
+        assert_eq!(dates.get("Photo.JPG"), Some(&want));
+        assert_eq!(want % 20_000_000, 10_000_000, "the odd second is kept");
+        assert_eq!(read_folder("C:\\no such folder\\x"), (HashSet::new(), HashMap::new()));
     }
 
     #[test]
