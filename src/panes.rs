@@ -705,6 +705,8 @@ pub(crate) unsafe fn relayout() {
             _ = SetWindowTextW(b, &HSTRING::from(label));
             layout_a11y(b);
         }
+        // its picture follows splitter drags, swaps and zoom too, which keep the label
+        _ = InvalidateRect(Some(b), None, false);
     }
     _ = InvalidateRect(Some(main), None, true);
     status_dirty(); // its zones depend on the width, and the main window no longer paints over it
@@ -1093,6 +1095,10 @@ pub(crate) unsafe fn repaint_header(pane: HWND) {
         if let Ok(c) = GetDlgItem(Some(pane), id) {
             _ = InvalidateRect(Some(c), None, true);
         }
+    }
+    // the layout button's picture shows the active pane and colour labels
+    if let Ok(b) = GetDlgItem(Some(app(|a| a.main)), ID_TB_LAYOUT) {
+        _ = InvalidateRect(Some(b), None, false);
     }
 }
 

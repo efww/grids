@@ -15,6 +15,24 @@ pub(crate) fn cells(start: i32, len: i32, ratios: &[f64], gap: i32) -> Vec<(i32,
     out
 }
 
+/// The panes of a layout scaled into `r` (slot order: down each column, left to right), for the layout button's
+/// picture. Empty when the ratios don't match the layout or a pane would be under 1 px: the glyph is drawn instead.
+pub(crate) fn layout_map(h: &[usize], colr: &[f64], rowr: &[Vec<f64>], r: RECT, gap: i32) -> Vec<RECT> {
+    if colr.len() != h.len() || rowr.len() != h.len() || h.iter().zip(rowr).any(|(&n, rr)| rr.len() != n) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (c, (x0, x1)) in cells(r.left, r.right - r.left, colr, gap).into_iter().enumerate() {
+        for (y0, y1) in cells(r.top, r.bottom - r.top, &rowr[c], gap) {
+            if x1 <= x0 || y1 <= y0 {
+                return Vec::new();
+            }
+            out.push(RECT { left: x0, top: y0, right: x1, bottom: y1 });
+        }
+    }
+    out
+}
+
 /// Whole wheel notches (120 each) from a `WM_MOUSEWHEEL` delta, keeping the rest in `acc` for the next message:
 /// precision touchpads and smooth wheels send 10-60 at a time. Turning back starts the rest over, so it answers at once.
 pub(crate) fn wheel_notches(acc: &mut i32, delta: i32) -> i32 {
@@ -701,6 +719,29 @@ mod tests {
 
     fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn layout_button_map() {
+        let even = |n: usize| vec![1.0 / n as f64; n];
+        let r = rc(4, 3, 22, 17); // the icon slot at 100%: 18 x 14
+        for h in [vec![1], vec![2, 1, 2], vec![4, 4, 4, 4], vec![1, 3]] {
+            let rowr: Vec<_> = h.iter().map(|&n| even(n)).collect();
+            let m = layout_map(&h, &even(h.len()), &rowr, r, 1);
+            assert_eq!(m.len(), h.iter().sum::<usize>());
+            for (i, a) in m.iter().enumerate() {
+                assert!(a.left >= r.left && a.top >= r.top && a.right <= r.right && a.bottom <= r.bottom && a.right > a.left && a.bottom > a.top);
+                for b in &m[i + 1..] {
+                    assert!(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top, "{h:?}: {a:?} overlaps {b:?}");
+                }
+            }
+        }
+        // slot order: down the first column, then the next
+        let m = layout_map(&[2, 1], &even(2), &[even(2), even(1)], r, 1);
+        assert!(m[0].left == m[1].left && m[0].top < m[1].top && m[2].left > m[0].left);
+        // too small for 5 columns of 1 px gaps, or ratios that don't match: nothing (the glyph instead)
+        assert!(layout_map(&[1; 5], &even(5), &vec![even(1); 5], rc(0, 0, 8, 8), 1).is_empty());
+        assert!(layout_map(&[2, 2], &even(2), &[even(2)], r, 1).is_empty());
     }
 
     #[test]

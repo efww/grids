@@ -338,7 +338,24 @@ unsafe fn draw_button_face(d: &DRAWITEMSTRUCT) {
     if id == ID_TB_LAYOUT {
         // the one label in the chrome: the current grid
         let icon = RECT { left: rc.left + s(4), right: rc.left + s(22), ..rc };
-        text(dc, icon, glyph(id), icon_font, fg, DT_CENTER);
+        // the layout itself in small: the active pane in the selection colour, labelled panes in a soft label colour
+        let top = rc.top + (rc.bottom - rc.top - s(14)) / 2;
+        let map = RECT { top, bottom: top + s(14), ..icon };
+        let (cellv, active, zoom, tints, accent) = app(|a| {
+            let pane = a.panes.get(a.s.active).and_then(|p| p.as_ref()).map_or(HWND::default(), |p| p.hwnd);
+            (layout_map(&a.s.heights, &a.s.colr, &a.s.rowr, map, 1), a.s.active, a.zoom.is_some(), a.s.tints.clone(), focus_accent(a, pane))
+        });
+        if cellv.is_empty() {
+            text(dc, icon, glyph(id), icon_font, fg, DT_CENTER);
+        } else if zoom {
+            fill(dc, map, accent);
+        } else {
+            let plain = blend(pal().card, pal().text, 0.25);
+            for (i, c) in cellv.into_iter().enumerate() {
+                let tint = tints.get(i).and_then(|&k| tint_color(k));
+                fill(dc, c, if i == active { accent } else { tint.map_or(plain, |t| blend(bg, t, 0.5)) });
+            }
+        }
         return text(dc, RECT { left: icon.right + s(4), ..rc }, &text_of(d.hwndItem), font, pal().text, DT_LEFT);
     }
     if (ID_DRIVE..ID_DRIVE + 26).contains(&id) {
