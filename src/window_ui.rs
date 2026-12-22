@@ -719,6 +719,22 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         });
                     }
                 }
+                ID_DIM_IDLE => {
+                    toggle_said(ID_DIM_IDLE, false, || toggle_dim_idle());
+                    // nothing to see there either (as the type colours above): say so
+                    let ko = KO.load(Ordering::Relaxed);
+                    if app(|a| a.s.dim_idle) && HC_ON.load(Ordering::Relaxed) {
+                        set_note(match ko {
+                            true => "고대비 테마에서는 다른 패널을 흐리게 하지 않습니다".into(),
+                            false => "High contrast doesn't dim panes; dimming returns with a normal theme".into(),
+                        });
+                    } else if app(|a| a.s.dim_idle) && !(0..MAXP).any(|i| view_of::<IShellView>(i).is_some() && !dui_list(i)) {
+                        set_note(match ko {
+                            true => "다른 패널 흐리게는 고전 파일 목록에서만 보입니다 (Windows 11 새 목록은 그대로)".into(),
+                            false => "Dimming shows in the classic file list only; Windows 11's newer list stays as it is".into(),
+                        });
+                    }
+                }
                 // the note says the setting, not the theme: WM_THEME_SYNC comes after (and high contrast keeps it)
                 ID_FOLLOW => toggle_said(ID_FOLLOW, false, || {
                     if app(|a| {
@@ -812,6 +828,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_TABS, TABS_ON.load(Ordering::Relaxed));
                 check(ID_COMPACT, app(|a| a.s.compact));
                 check(ID_KIND_INK, app(|a| a.s.kind_ink));
+                check(ID_DIM_IDLE, app(|a| a.s.dim_idle));
                 check(ID_HOTKEY, hot);
                 check(ID_BRING_HERE, app(|a| a.s.bring_here));
                 check(ID_TO_MOUSE, app(|a| a.s.to_mouse));
@@ -3800,7 +3817,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 14] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 15] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -3810,6 +3827,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 14] = [
     (ID_GATHER, "&Open folders from Explorer windows\tCtrl+Shift+O", "탐색기 창의 폴더 가져오기(&O)\tCtrl+Shift+O"),
     (ID_EXT, "Show file name e&xtensions", "파일 확장명 표시(&X)"),
     (ID_KIND_INK, "Colori&ze file names by type", "파일 이름 종류별 색(&Z)"),
+    (ID_DIM_IDLE, "Dim &background panes", "다른 패널 흐리게(&B)"),
     (ID_DBLUP, "Double-click &empty space: parent folder", "빈 곳 더블클릭: 위 폴더로(&E)"),
     (ID_SPOT, "Re&visited folders: select the last item", "돌아온 폴더에서 마지막 항목 고르기(&V)"),
     (ID_NET_REFRESH, "Auto-&refresh network folders", "네트워크 폴더 자동 새로 고침(&R)"),

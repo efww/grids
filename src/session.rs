@@ -55,6 +55,7 @@ pub(crate) struct Session {
     pub(crate) queue_copies: bool,     // copies and moves to one drive or share go one at a time (View menu, paste.rs), app-wide
     pub(crate) compact: bool,          // Compact spacing: thinner gaps between panes and tab strips (View menu, geometry.rs), app-wide
     pub(crate) kind_ink: bool,         // file names coloured by kind in the classic list (View menu, panes.rs dark_view_proc), app-wide
+    pub(crate) dim_idle: bool,         // the other panes' file lists dimmed (View menu, panes.rs dark_view_proc), app-wide
     pub(crate) fav_quick: bool,        // favourites are pinned to Explorer's Quick access too (View menu, favourites.rs sync_quick_pins), app-wide
     pub(crate) qa_pins: Vec<String>,   // the folders Grids itself pinned there, the only ones it unpins; app-wide
     pub(crate) ext_tab: bool,          // folders handed over by other apps open in a new tab or go to the pane showing them (View menu, sessions_ui.rs ext_open), app-wide
@@ -114,6 +115,7 @@ impl Default for Session {
             queue_copies: true,
             compact: false,
             kind_ink: true,
+            dim_idle: false,
             fav_quick: false,
             qa_pins: Vec::new(),
             ext_tab: true,
@@ -411,6 +413,7 @@ impl Session {
                 "ext_tab" => s.ext_tab = v.trim() != "0",
                 "compact" => s.compact = v.trim() == "1",
                 "kind_ink" => s.kind_ink = v.trim() != "0",
+                "dim_idle" => s.dim_idle = v.trim() == "1",
                 "fav_quick" => s.fav_quick = v.trim() == "1",
                 "qa_pin" if !v.trim().is_empty() => s.qa_pins.push(v.trim().to_string()),
                 "lang" => s.ko = v.trim() == "ko",
@@ -516,6 +519,9 @@ impl Session {
         }
         if !self.kind_ink {
             o += "kind_ink=0\n"; // only when off, the same way round
+        }
+        if self.dim_idle {
+            o += "dim_idle=1\n"; // only when on, as compact
         }
         if self.fav_quick {
             o += "fav_quick=1\n"; // only when on, as compact
@@ -1603,6 +1609,7 @@ mod tests {
             queue_copies: false,
             compact: true,
             kind_ink: false,
+            dim_idle: true,
             fav_quick: true,
             qa_pins: strs(&[r"C:\Users\홍길동"]),
             ext_tab: false,
@@ -1664,6 +1671,7 @@ mod tests {
             "ext_tab=0",
             "compact=1",
             "kind_ink=0",
+            "dim_idle=1",
             "fav_quick=1",
             "lang=ko",
             r"session=C:\Grids\sessions\일.grids",
@@ -2075,6 +2083,9 @@ mod tests {
         assert!(!Session::default().to_ini().contains("kind_ink="));
         let off = Session { kind_ink: false, ..Session::default() };
         assert_eq!(Session::parse(&off.to_ini()), off);
+        // the other panes dimmed: off unless turned on, and written only then
+        assert!(Session::parse("dim_idle=1\n").dim_idle && !Session::parse("").dim_idle && !Session::parse("dim_idle=yes\n").dim_idle);
+        assert!(!Session::default().to_ini().contains("dim_idle="));
         let s = Session { key_tips_seen: [0, 0, 0, 0, 0, 0, 0, 2, 0], ..Session::default() };
         assert!(s.to_ini().contains("key_tips_seen=000000020\n"));
         assert_eq!(Session::parse(&s.to_ini()), s);
@@ -2221,6 +2232,7 @@ mod tests {
             queue_copies: true,
             compact: false,
             kind_ink: true,
+            dim_idle: false,
             fav_quick: false,
             qa_pins: strs(&[r"F:\fav"]),
             ext_tab: true,

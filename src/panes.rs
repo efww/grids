@@ -1145,6 +1145,12 @@ pub(crate) unsafe fn set_active_keep(i: usize, keep: bool) {
         }
         for h in hs.into_iter().flatten() {
             repaint_header(h);
+            if DIM_ON.load(Ordering::Relaxed) {
+                // one list fades, the other clears; erased, as names drawn over faded ones would leave rough edges
+                for lv in children_of(h, "SysListView32") {
+                    _ = InvalidateRect(Some(lv), None, true);
+                }
+            }
         }
         request_tree_sync();
         mark_drive();
@@ -1407,7 +1413,8 @@ pub(crate) unsafe fn children_of(pane: HWND, class: &str) -> Vec<HWND> {
 // selection colour (sel_tint) instead of Windows' blue; a list without the keyboard (another pane, Grids
 // behind) keeps Windows' own grey selection, as does high contrast. The unselected row under the mouse takes
 // a paler shade (hover_tint) in every pane, a selected one a deeper one (sel_hot_tint). Only the classic list (SysListView32)
-// sends these; Windows 11's newer one keeps its own colours.
+// sends these; Windows 11's newer one keeps its own colours. With Dim background panes on, a list outside the
+// active pane is veiled once it is all drawn (dim_list).
 pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     let r = DefSubclassProc(h, msg, wp, lp);
     if msg != WM_NOTIFY || (*(lp.0 as *const NMHDR)).code != NM_CUSTOMDRAW {
@@ -1423,7 +1430,11 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
     if stage == CDDS_PREPAINT.0 {
         // every pane's list, the keyboard's or not: the row under the mouse takes hover_tint
         let plain = cd.dwItemType != LVCDI_GROUP && !HC_ON.load(Ordering::Relaxed);
-        return if dark || plain { LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize) } else { r };
+        let post = if dimmed(cd) { CDRF_NOTIFYPOSTPAINT as isize } else { 0 };
+        return if dark || plain { LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize | post) } else { r };
+    }
+    if stage == CDDS_POSTPAINT.0 && dimmed(cd) {
+        dim_list(cd, dark);
     }
     if stage & CDDS_ITEMPREPAINT.0 == CDDS_ITEMPREPAINT.0 {
         let sub = stage & CDDS_SUBITEM.0 != 0;
@@ -1489,6 +1500,54 @@ thread_local! {
     static VIEW_LISTS: RefCell<Vec<(HWND, IFolderView2)>> = const { RefCell::new(Vec::new()) };
     // the row last coloured: (list, row, colour, the colour it had), for its other cells
     static INKED: Cell<Option<(HWND, usize, COLORREF, COLORREF)>> = const { Cell::new(None) };
+    // the active pane when a list was last drawn (dimmed)
+    static ACTIVE_PANE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+// Whether the list being drawn is to be dimmed: Dim background panes is on and the list is not the active pane's.
+// Not for a group title's own stages, nor in high contrast. The active pane is read as cur_accent reads its colour:
+// the last one known while App is held.
+unsafe fn dimmed(cd: &NMLVCUSTOMDRAW) -> bool {
+    if !DIM_ON.load(Ordering::Relaxed) || HC_ON.load(Ordering::Relaxed) || cd.dwItemType == LVCDI_GROUP {
+        return false;
+    }
+    if let Some(p) = APP.with(|a| a.try_borrow().ok().and_then(|a| a.panes.get(a.s.active)?.as_ref().map(|p| p.hwnd))) {
+        ACTIVE_PANE.set(p);
+    }
+    let pane = ACTIVE_PANE.get();
+    !pane.0.is_null() && !IsChild(pane, cd.nmcd.hdr.hwndFrom).as_bool()
+}
+
+// The list's own background at 40% over all it has drawn: names, icons, dates and the grey selection fade alike.
+// The column header is a window of its own and stays clear (it would fade further with every paint).
+unsafe fn dim_list(cd: &NMLVCUSTOMDRAW, dark: bool) {
+    let lv = cd.nmcd.hdr.hwndFrom;
+    let mut rc = RECT::default();
+    _ = GetClientRect(lv, &mut rc);
+    let header = HWND(SendMessageW(lv, LVM_GETHEADER, None, None).0 as _);
+    if !header.0.is_null() && IsWindowVisible(header).as_bool() {
+        let mut hr = RECT::default();
+        _ = GetClientRect(header, &mut hr);
+        rc.top += hr.bottom;
+    }
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        return;
+    }
+    let mut bg = cref(pal().card);
+    if !dark {
+        bg = COLORREF(SendMessageW(lv, LVM_GETBKCOLOR, None, None).0 as u32);
+        if bg == CLR_NONE {
+            bg = COLORREF(GetSysColor(COLOR_WINDOW));
+        }
+    }
+    blit_bgra(cd.nmcd.hdc, rc, 1, 1, &veil(bg));
+}
+
+// One premultiplied BGRA pixel of `c` at 40%, rounded so that `c` under it stays exactly `c`.
+fn veil(c: COLORREF) -> [u8; 4] {
+    const A: u32 = 102;
+    let pre = |ch: u32| (((ch & 0xFF) * A + 127) / 255) as u8;
+    [pre(c.0 >> 16), pre(c.0 >> 8), pre(c.0), A as u8]
 }
 
 // Pairs a pane's new list with its view (on_nav, each folder). Lists gone with an old folder or a closed pane
@@ -2589,6 +2648,17 @@ pub(crate) unsafe fn toggle_kind_ink() {
     redraw_all();
 }
 
+// View menu > Dim background panes (as VS Code's accessibility.dimUnfocused or tmux's window-style): every file
+// list but the active pane's fades (dim_list); set_active_keep repaints the two lists when another pane is picked.
+pub(crate) unsafe fn toggle_dim_idle() {
+    let on = app(|a| {
+        a.s.dim_idle ^= true;
+        a.s.dim_idle
+    });
+    DIM_ON.store(on, Ordering::Relaxed);
+    redraw_all();
+}
+
 /// Splitter release stores the clamped sidebar width; while the tree is hidden the kept width stays.
 pub(crate) fn kept_side(tree: bool, stored: i32, clamped: i32) -> i32 {
     if tree { clamped } else { stored }
@@ -2780,6 +2850,17 @@ pub(crate) unsafe fn toggle_extensions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Dim background panes: the veil's bytes are B, G, R, A, and a list's empty background keeps its exact colour
+    #[test]
+    fn veil_keeps_background() {
+        assert_eq!(veil(COLORREF(0x0000FF)), [0, 0, 102, 102]); // COLORREF is 0xBBGGRR: red
+        for ch in 0..=255u32 {
+            let [b, _, _, a] = veil(COLORREF(ch << 16));
+            let under = (ch * (255 - a as u32) + 127) / 255; // AlphaBlend's share of what was there
+            assert_eq!(b as u32 + under, ch);
+        }
+    }
 
     // The name box: field colours in dark only, the selection colour round it in both, all Windows' in high contrast
     #[test]
