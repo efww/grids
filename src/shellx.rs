@@ -241,7 +241,7 @@ unsafe fn group_work(srcs: &[String], dir: &str, base: &str) -> Option<String> {
         return Some(new);
     }
     if let Err(e) = &op {
-        if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
+        if !is_cancel(e.code()) {
             warn(format!("{}{}", tr("Moving failed: ", "이동하지 못했습니다: "), e.message()));
         }
     }
@@ -385,7 +385,7 @@ unsafe fn ungroup_work(src: &str, dir: &str) -> std::result::Result<(usize, bool
     let srcs: Vec<String> = inside.iter().map(|c| Path::new(&from).join(c).to_string_lossy().into_owned()).collect();
     // FOF_RENAMEONCOLLISION: an item next door of the same name is never replaced, the newcomer gets " (2)"
     let op = run_op(&srcs, dir, true, true);
-    let cancelled = op.as_ref().is_err_and(|e| e.code() == COPYENGINE_E_USER_CANCELLED || e.code() == ERROR_CANCELLED.to_hresult());
+    let cancelled = op.as_ref().is_err_and(|e| is_cancel(e.code()));
     if let Err(e) = &op {
         if !cancelled {
             _ = MessageBoxW(None, &HSTRING::from(format!("{}{}", tr("Moving failed: ", "이동하지 못했습니다: "), e.message())), w!("Grids"), MB_ICONWARNING);
@@ -714,7 +714,7 @@ pub(crate) unsafe fn start_stamp_copy(i: usize, picked: std::result::Result<Vec<
                 _ = PostMessageW(Some(HWND(main as _)), WM_STAMPED, WPARAM(0), LPARAM(0));
             }
             Err(e) => {
-                if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
+                if !is_cancel(e.code()) {
                     let text = HSTRING::from(format!("{}{}", tr("Copying failed: ", "복사하지 못했습니다: "), e.message()));
                     MessageBoxW(None, &text, w!("Grids"), MB_ICONWARNING);
                 }

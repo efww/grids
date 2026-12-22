@@ -165,7 +165,7 @@ unsafe fn unpack_start(i: usize, dst: String, picked: std::result::Result<Vec<St
                 *UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, start.elapsed(), warn));
                 _ = PostMessageW(Some(HWND(main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0));
             }
-            Err(e) if e.code() == COPYENGINE_E_USER_CANCELLED || e.code() == ERROR_CANCELLED.to_hresult() => {}
+            Err(e) if is_cancel(e.code()) => {}
             Err(e) => {
                 let text = HSTRING::from(format!("{}{}", tr("Unpacking failed: ", "압축을 풀지 못했습니다: "), e.message()));
                 MessageBoxW(None, &text, w!("Grids"), MB_ICONWARNING);

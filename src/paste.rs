@@ -1279,7 +1279,7 @@ impl IFileOperationProgressSink_Impl for CopySink_Impl {
 }
 
 // A cancel, in the progress window or a conflict dialog.
-fn is_cancel(hr: HRESULT) -> bool {
+pub(crate) fn is_cancel(hr: HRESULT) -> bool {
     hr == COPYENGINE_E_USER_CANCELLED || hr == ERROR_CANCELLED.to_hresult()
 }
 
@@ -2128,6 +2128,16 @@ mod tests {
         assert_eq!(t, "Copy to Backup ended (some skipped or cancelled)");
         assert_eq!(why_text(true, COPYENGINE_E_USER_CANCELLED, false), "건너뜀");
         assert_eq!(why_text(false, ERROR_CANCELLED.to_hresult(), true), "cancelled");
+    }
+
+    #[test]
+    fn is_cancel_codes() {
+        for hr in [COPYENGINE_E_USER_CANCELLED, ERROR_CANCELLED.to_hresult()] {
+            assert!(is_cancel(hr), "{hr:?}");
+        }
+        for hr in [COPYENGINE_S_USER_IGNORED, E_FAIL, ERROR_ACCESS_DENIED.to_hresult(), S_OK] {
+            assert!(!is_cancel(hr), "{hr:?}");
+        }
     }
 
     #[test]

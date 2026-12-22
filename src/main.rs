@@ -5546,6 +5546,21 @@ mod tests { tr("in", "안") }
         assert!(at.len() == 1 && at[0].starts_with("src/session.rs:"), "fn same_dir( outside session.rs: use session::same_dir instead\n{}", at.join("\n"));
     }
 
+    // "Did the user cancel?" is decided in one place, is_cancel (paste.rs): a copied check that missed one of its
+    // two codes would warn of a failure after a cancel. Limit: a check of ERROR_CANCELLED alone isn't seen.
+    #[test]
+    fn cancel_decided_once() {
+        let mut at = Vec::new();
+        for (file, src) in SOURCES {
+            for (k, l) in app_code(src).lines().enumerate() {
+                if l.split("//").next().unwrap().contains("COPYENGINE_E_USER_CANCELLED") {
+                    at.push(format!("src/{file}:{}", k + 1));
+                }
+            }
+        }
+        assert!(at.len() == 1 && at[0].starts_with("src/paste.rs:"), "COPYENGINE_E_USER_CANCELLED outside is_cancel: use is_cancel instead\n{}", at.join("\n"));
+    }
+
     // A file's app code: everything before its `#[cfg(test)] mod`, so tests (and their sample strings) aren't seen.
     fn app_code(src: &str) -> &str {
         let cut = src.match_indices("\n#[cfg(test)]").map(|(i, _)| i).find(|&i| src[i + 13..].trim_start().starts_with("mod "));

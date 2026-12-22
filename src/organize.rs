@@ -321,7 +321,7 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     let op = move_groups(parent, &groups);
     let mut failed = false;
     if let Err(e) = &op {
-        if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
+        if !is_cancel(e.code()) {
             failed = true;
             warn(format!("{}{}", tr("Moving failed: ", "이동하지 못했습니다: "), e.message()));
         }
@@ -552,7 +552,7 @@ unsafe fn empty_work(root: &Path, ko: bool) {
     let op = delete_all(tops.iter().map(|(p, _)| p.as_path()));
     let aborted = op.as_ref().map_or(true, |op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
     if let Err(e) = &op {
-        if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
+        if !is_cancel(e.code()) {
             let warn = format!("{}{}", tr("Removing failed: ", "지우지 못했습니다: "), e.message());
             _ = MessageBoxW(None, &HSTRING::from(warn), w!("Grids"), MB_ICONWARNING | MB_SETFOREGROUND);
         }
@@ -1237,7 +1237,7 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
         };
         let said = match res {
             Ok(said) => said,
-            Err(e) if e.code() == COPYENGINE_E_USER_CANCELLED || e.code() == ERROR_CANCELLED.to_hresult() => (String::new(), false),
+            Err(e) if is_cancel(e.code()) => (String::new(), false),
             Err(e) => (format!("{}{}", tr("Copying failed: ", "복사하지 못했습니다: "), e.message()), true),
         };
         if !said.0.is_empty() {
