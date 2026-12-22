@@ -1671,6 +1671,8 @@ pub(crate) const M_UNGROUP: (&str, &str) = ("Take out what's in the selected fol
 pub(crate) const M_STAMP_N: (&str, &str) = ("Make a dated &backup copy of {n} selected items  (Shift+F5)", "선택한 {n}개의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
 pub(crate) const M_STAMP: (&str, &str) = ("Make a dated &backup copy of the selected items  (Shift+F5)", "선택한 항목의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
 pub(crate) const M_EMPTY: (&str, &str) = ("Remove &empty folders in this folder…", "이 폴더 안의 빈 폴더 지우기…(&E)");
+// '\' in a tail (the ₩ key on a Korean keyboard): every letter and the other signs are taken
+pub(crate) const M_JUNK: (&str, &str) = ("Remove junk files in this folder…  (&\\)", "이 폴더의 찌꺼기 파일 지우기…(&\\)");
 // '-' in a tail: every letter is taken; "휴지통에서" keeps it apart from T's "이전 선택 되살리기"
 pub(crate) const M_UNDELETE: (&str, &str) = ("Restore items deleted from this folder…  (&-)", "이 폴더에서 지운 항목 휴지통에서 되살리기…(&-)");
 pub(crate) const M_DUPES: (&str, &str) = ("Select duplicate &files in this folder (same content)", "이 폴더의 중복 파일 찾아 선택(&F) (내용 기준)");
@@ -1779,6 +1781,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_UNGROUP => MI_UNGROUP,
             ID_STAMP => MI_STAMP,
             ID_EMPTY => MI_EMPTY,
+            ID_JUNK => MI_JUNK,
             ID_UNDELETE => MI_UNDELETE,
             ID_DUPES => MI_DUPES,
             ID_GREP => ICON_SEARCH,

@@ -1969,6 +1969,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_UNGROUP => ("Moves what's inside up into this folder, then removes the empty folder", "폴더 안의 항목을 이 폴더로 꺼내고 빈 폴더를 지웁니다"),
             ID_STAMP => ("Copies with the date and time in the name; Ctrl+Z removes them", "이름에 날짜·시각을 붙인 사본을 만듭니다 (Ctrl+Z로 지움)"),
             ID_EMPTY => ("Empty subfolders here go to the Recycle Bin after asking; Ctrl+Z", "하위의 빈 폴더를 물어본 뒤 휴지통으로 보냅니다 (Ctrl+Z로 되돌림)"),
+            ID_JUNK => ("Mac, Windows, Office leftovers to the Recycle Bin (or for good); asks first", "맥·Thumbs.db·오피스 ~$ 찌꺼기를 물어본 뒤 휴지통(없으면 영구 삭제)으로"),
             ID_UNDELETE => ("Lists what was deleted from here, newest first, to put back", "여기서 지운 항목을 최근 순으로 보여 주고 휴지통에서 제자리로 되살립니다"),
             ID_DUPES => ("Selects all but one of each set of same-content files; again stops", "내용이 같은 파일을 하나씩만 남기고 선택합니다 (다시 누르면 중지)"),
             ID_GREP => ("Files here and in subfolders with that text inside, with the line", "이 폴더와 하위 폴더에서 그 글자가 든 파일을 맞은 줄과 함께 찾습니다"),

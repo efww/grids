@@ -1,6 +1,7 @@
 use crate::*;
 use std::collections::BTreeMap;
-use std::os::windows::fs::MetadataExt;
+use std::io::Read;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Photo_DateTaken;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -385,6 +386,8 @@ pub(crate) fn org_done_text(ko: bool, moved: usize, planned: usize, folders: usi
 pub(crate) const ID_EMPTY: usize = 1137;
 pub(crate) const EMPTY_CAP: usize = 200_000; // items looked at, at most
 const EMPTY_DEPTH: usize = 256; // deeper than this: left alone
+// both questions' word for a walk stopped at EMPTY_CAP
+const CAP_NOTE: (&str, &str) = ("Stopped after 200,000 items: only part of this folder was checked.", "항목이 20만 개를 넘어 이 폴더의 일부만 확인했습니다.");
 
 // A folder entry's attributes say: leave it alone and count it as content.
 // hidden 0x2, system 0x4, reparse point 0x400, offline 0x1000, recall on open 0x4_0000, recall on data access 0x40_0000
@@ -480,36 +483,41 @@ pub(crate) fn empty_ask_text(ko: bool, total: usize, names: &[String], partial: 
         false => "Folders holding any file (hidden ones too), hidden or system folders and links stay.",
     });
     if partial {
-        text.push_str(match ko {
-            true => "\n항목이 20만 개를 넘어 이 폴더의 일부만 확인했습니다.",
-            false => "\nStopped after 200,000 items: only part of this folder was checked.",
-        });
+        text.push('\n');
+        text.push_str(if ko { CAP_NOTE.1 } else { CAP_NOTE.0 });
     }
     text
 }
 
-// "Remove empty folders in this folder…": live for a file system folder while no date sort / removal runs.
+// "Remove empty folders in this folder…" and "Remove junk files in this folder…": live for a file system folder
+// while no date sort / removal runs.
 pub(crate) unsafe fn empty_menu(menu: HMENU, ok: bool) {
     let flags = if ok && !ORGANIZING.load(Ordering::SeqCst) { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(menu, flags, ID_EMPTY, &HSTRING::from(tr2(M_EMPTY)));
+    _ = AppendMenuW(menu, flags, ID_JUNK, &HSTRING::from(tr2(M_JUNK)));
 }
 
 // Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
 pub(crate) unsafe fn remove_empty(src: usize) {
+    tidy(src, tr("Looking for empty folders…", "빈 폴더 찾는 중…"), empty_work);
+}
+
+// Runs `work` (the folder, Korean UI) on a worker thread, one at a time with the date sort.
+unsafe fn tidy(src: usize, looking: &str, work: unsafe fn(&Path, bool)) {
     let root = app(|a| a.s.paths[src].clone());
     if !is_fs(&root) || ORGANIZING.swap(true, Ordering::SeqCst) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
     let done = OrganizingDone; // released when the worker ends, or right away if it can't start
-    set_note(tr("Looking for empty folders…", "빈 폴더 찾는 중…").to_string());
+    set_note(looking.to_string());
     let ko = KO.load(Ordering::Relaxed);
     let busy = Busy::new();
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
         let _done = done;
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        empty_work(Path::new(&root), ko);
+        work(Path::new(&root), ko);
         if com {
             CoUninitialize();
         }
@@ -541,7 +549,7 @@ unsafe fn empty_work(root: &Path, ko: bool) {
         note(none());
         return;
     }
-    let op = delete_dirs(&tops);
+    let op = delete_all(tops.iter().map(|(p, _)| p.as_path()));
     let aborted = op.as_ref().map_or(true, |op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
     if let Err(e) = &op {
         if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
@@ -563,14 +571,14 @@ unsafe fn empty_work(root: &Path, ko: bool) {
     });
 }
 
-// One shell delete for every folder: one progress window, one undo record. A folder the shell can't name
+// One shell delete for every path: one progress window, one undo record. A path the shell can't name
 // (too long a path …) is left out, not the whole lot. Windows still warns before anything is deleted for good.
-unsafe fn delete_dirs(dirs: &[(PathBuf, usize)]) -> Result<IFileOperation> {
+unsafe fn delete_all<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<IFileOperation> {
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
     op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD)?;
     let mut any = false;
-    for (d, _) in dirs {
-        let item: Result<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(d.as_os_str()), None);
+    for p in paths {
+        let item: Result<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None);
         let Ok(item) = item else { continue };
         any |= op.DeleteItem(&item, None).is_ok();
     }
@@ -579,6 +587,209 @@ unsafe fn delete_dirs(dirs: &[(PathBuf, usize)]) -> Result<IFileOperation> {
     }
     op.PerformOperations()?;
     Ok(op)
+}
+
+// ---------- ⇄ menu: junk files under this folder, to the Recycle Bin ----------
+// What a Mac, Windows and Office leave behind, and nothing else: .DS_Store, AppleDouble ._ files, Thumbs.db and
+// Office's ~$ lock files. Never desktop.ini (a folder's icon and name). Walked as remove_empty walks (keep_dir's
+// folders and .git are not entered); online-only files are passed over, as looking inside would download them.
+
+pub(crate) const ID_JUNK: usize = 1189; // ⇄ menu (1188 is the view menu's ID_FAV_QUICK)
+
+// The kinds by index (junk_kind), as the question lists them.
+const JUNK_KINDS: [(&str, &str); 4] = [
+    (".DS_Store (Mac folder view)", ".DS_Store (맥 폴더 보기 설정)"),
+    ("._ files (Mac extras)", "._ 파일 (맥이 함께 남긴 정보)"),
+    ("Thumbs.db (Windows thumbnails)", "Thumbs.db (윈도 미리 보기 그림)"),
+    ("~$ files (Office locks)", "~$ 파일 (오피스 임시 잠금 파일)"),
+];
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct JunkFile {
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) kind: usize, // JUNK_KINDS
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct JunkPlan {
+    pub(crate) files: Vec<JunkFile>,
+    pub(crate) partial: bool, // stopped at the cap
+}
+
+// The JUNK_KINDS entry a file is, None for the user's own. `apple`: starts with AppleDouble's mark (asked only for a
+// small ._ file). A Mac's plain ._ file is 4096 bytes; a bigger one holds real content (a clipping, an old font).
+pub(crate) fn junk_kind(name: &str, size: u64, apple: impl FnOnce() -> bool) -> Option<usize> {
+    const OFFICE: [&str; 16] = ["doc", "docx", "docm", "dot", "dotx", "dotm", "xls", "xlsx", "xlsm", "xlsb", "xltx", "ppt", "pptx", "pptm", "ppsx", "rtf"];
+    let is = |n: &str| name.eq_ignore_ascii_case(n);
+    if name == ".DS_Store" {
+        Some(0)
+    } else if name.starts_with("._") {
+        (size <= 4096 && apple()).then_some(1)
+    } else if is("Thumbs.db") || is("ehthumbs.db") || is("ehthumbs_vista.db") {
+        Some(2)
+    } else {
+        let ext = name.strip_prefix("~$").and_then(|n| n.rsplit_once('.'))?.1;
+        (size <= 1024 && OFFICE.iter().any(|x| x.eq_ignore_ascii_case(ext))).then_some(3)
+    }
+}
+
+fn apple_double(f: &mut std::fs::File) -> bool {
+    let mut head = [0u8; 4];
+    f.read_exact(&mut head).is_ok() && head == [0x00, 0x05, 0x16, 0x07]
+}
+
+pub(crate) fn junk_plan(root: &Path, cap: usize) -> JunkPlan {
+    let mut plan = JunkPlan::default();
+    let (mut seen, mut todo) = (0, vec![(root.to_path_buf(), 0)]);
+    'walk: while let Some((dir, depth)) = todo.pop() {
+        let Ok(list) = std::fs::read_dir(&dir) else { continue };
+        for e in list.flatten() {
+            seen += 1;
+            if seen > cap {
+                plan.partial = true;
+                break 'walk;
+            }
+            // the listing's own attributes: a link is never followed to read them
+            let (Ok(m), Ok(kind)) = (e.metadata(), e.file_type()) else { continue };
+            let (attr, path, name) = (m.file_attributes(), e.path(), e.file_name());
+            if attr & 0x10 != 0 {
+                if !keep_dir(attr) && depth < EMPTY_DEPTH && !name.eq_ignore_ascii_case(".git") {
+                    todo.push((path, depth + 1));
+                }
+                continue;
+            }
+            // is_file: no symbolic link, but a synced cloud file (a reparse point too) counts
+            if !kind.is_file() || cloud_only(attr) {
+                continue;
+            }
+            let apple = || std::fs::File::open(&path).is_ok_and(|mut f| apple_double(&mut f));
+            if let Some(kind) = junk_kind(&name.to_string_lossy(), m.len(), apple) {
+                plan.files.push(JunkFile { path, size: m.len(), kind });
+            }
+        }
+    }
+    plan.files.sort_by_key(|f| f.path.to_string_lossy().to_lowercase());
+    plan
+}
+
+// Checked again right before the delete: the same size and kind, and open nowhere (share_mode 0), so the ~$ file of a
+// document being edited and a Thumbs.db Explorer holds stay.
+fn still_junk(f: &JunkFile) -> bool {
+    // its own handle, so held_cloud_only; asked before the file is opened
+    let here = std::fs::symlink_metadata(&f.path).is_ok_and(|m| m.is_file() && !held_cloud_only(m.file_attributes()));
+    let open = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&f.path).ok();
+    let Some(mut h) = here.then(open).flatten() else { return false };
+    let name = f.path.file_name().unwrap_or_default().to_string_lossy();
+    h.metadata().is_ok_and(|m| m.len() == f.size) && junk_kind(&name, f.size, || apple_double(&mut h)) == Some(f.kind)
+}
+
+// USB sticks, cards and network folders have no Recycle Bin: what is deleted there is gone.
+fn no_bin(path: &str) -> bool {
+    remote_path(path) || path.get(1..3) == Some(":\\") && unsafe { GetDriveTypeW(&HSTRING::from(&path[..3])) } == 2 // DRIVE_REMOVABLE
+}
+
+// "Send 37 junk files (1.2 MB) to the Recycle Bin?", how many of each kind, the first 4 by path.
+pub(crate) fn junk_ask_text(ko: bool, plan: &JunkPlan, root: &Path, no_bin: bool) -> String {
+    let n = plan.files.len();
+    let size = human(plan.files.iter().map(|f| f.size).sum());
+    let s = if n == 1 { "" } else { "s" };
+    let mut text = match (ko, no_bin) {
+        (true, true) => format!("찌꺼기 파일 {n}개({size})를 영구 삭제합니다(되돌릴 수 없음). 계속할까요?"),
+        (true, false) => format!("찌꺼기 파일 {n}개({size})를 휴지통으로 보낼까요?"),
+        (false, true) => format!("Delete {n} junk file{s} ({size}) for good? This can't be undone."),
+        (false, false) => format!("Send {n} junk file{s} ({size}) to the Recycle Bin?"),
+    };
+    text.push('\n');
+    let count = |k: usize| plan.files.iter().filter(|f| f.kind == k).count();
+    for (k, label) in JUNK_KINDS.iter().enumerate().filter(|(k, _)| count(*k) > 0) {
+        text.push_str(&match ko {
+            true => format!("\n{}: {}개", label.1, count(k)),
+            false => format!("\n{}: {}", label.0, count(k)),
+        });
+    }
+    text.push('\n');
+    for f in plan.files.iter().take(4) {
+        text.push_str(&format!("\n{}", f.path.strip_prefix(root).unwrap_or(&f.path).display()));
+    }
+    text.push_str(if n > 4 { "\n…\n" } else { "\n" });
+    if count(0) + count(1) > 0 {
+        text.push_str(if ko { "\n맥에서 붙인 태그·메모가 사라집니다." } else { "\nTags and comments added on a Mac are lost." });
+    }
+    text.push_str(match (ko, no_bin) {
+        (true, true) => "\n이 드라이브에는 휴지통이 없습니다.",
+        (false, true) => "\nThis drive has no Recycle Bin.",
+        (true, false) => "\n휴지통이 없는 드라이브면 Windows가 영구 삭제하기 전에 경고합니다.",
+        (false, false) => "\nOn a drive with no Recycle Bin, Windows warns before deleting for good.",
+    });
+    if plan.partial {
+        text.push('\n');
+        text.push_str(if ko { CAP_NOTE.1 } else { CAP_NOTE.0 });
+    }
+    text
+}
+
+// The status bar's word, from what is really gone; left: found but still there (in use, changed, cancelled).
+pub(crate) fn junk_done_text(ko: bool, gone: usize, bytes: u64, left: usize) -> String {
+    let size = human(bytes);
+    let mut text = match (gone, ko) {
+        (0, true) => "지운 찌꺼기 파일 없음".to_string(),
+        (0, false) => "No junk files removed".to_string(),
+        (n, true) => format!("찌꺼기 파일 {n}개({size})를 지움 (휴지통으로 갔으면 Ctrl+Z로 되돌리기)"),
+        (1, false) => format!("Removed 1 junk file ({size}) (Ctrl+Z brings it back from the Recycle Bin)"),
+        (n, false) => format!("Removed {n} junk files ({size}) (Ctrl+Z brings them back from the Recycle Bin)"),
+    };
+    if left > 0 {
+        text += &if ko { format!(" · {left}개는 남음 (사용 중 등)") } else { format!(" · {left} left (in use, say)") };
+    }
+    if gone > 0 {
+        text += if ko { " · 남은 빈 폴더는 ⇄ 메뉴 E로" } else { " · folders left empty: ⇄ menu, E" };
+    }
+    text
+}
+
+// Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
+pub(crate) unsafe fn remove_junk(src: usize) {
+    tidy(src, tr("Looking for junk files…", "찌꺼기 파일 찾는 중…"), junk_work);
+}
+
+// Worker thread: the plan, one question (No by default), each file checked again, then one undoable delete.
+unsafe fn junk_work(root: &Path, ko: bool) {
+    let plan = junk_plan(root, EMPTY_CAP);
+    if plan.files.is_empty() {
+        let none = if ko { "찌꺼기 파일 없음" } else { "No junk files" };
+        let cap = if ko { CAP_NOTE.1 } else { CAP_NOTE.0 };
+        save_note(if plan.partial { format!("{none} · {cap}") } else { none.to_string() }, false);
+        return;
+    }
+    let no_bin = no_bin(&root.to_string_lossy());
+    let ask = HSTRING::from(junk_ask_text(ko, &plan, root, no_bin));
+    let icon = if no_bin { MB_ICONWARNING } else { MB_ICONQUESTION };
+    if MessageBoxW(None, &ask, w!("Grids"), MB_YESNO | icon | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) != IDYES {
+        return;
+    }
+    let found = plan.files.len();
+    let files: Vec<JunkFile> = plan.files.into_iter().filter(still_junk).collect();
+    let mut failed = false;
+    if !files.is_empty() {
+        if let Err(e) = delete_all(files.iter().map(|f| f.path.as_path())) {
+            if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
+                failed = true;
+                let warn = format!("{}{}", tr("Removing failed: ", "지우지 못했습니다: "), e.message());
+                _ = MessageBoxW(None, &HSTRING::from(warn), w!("Grids"), MB_ICONWARNING | MB_SETFOREGROUND);
+            }
+        }
+    }
+    // a drive that dropped off makes every file look gone: nothing is counted then
+    if std::fs::read_dir(root).is_err() {
+        return;
+    }
+    // counted whether or not something was skipped or cancelled: the rest is gone all the same
+    let is_gone = |f: &&JunkFile| matches!(std::fs::symlink_metadata(&f.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let gone: Vec<&JunkFile> = files.iter().filter(is_gone).collect();
+    if !gone.is_empty() || !failed {
+        save_note(junk_done_text(ko, gone.len(), gone.iter().map(|f| f.size).sum(), found - gone.len()), gone.is_empty());
+    }
 }
 
 // ---------- ⇄ menu: the selected folders' structure only, no files, made in another folder ----------
@@ -1238,6 +1449,83 @@ mod tests {
         assert!(empty_ask_text(true, 6, &six, true).ends_with("이 폴더의 일부만 확인했습니다."));
         assert!(empty_ask_text(false, 6, &six, true).contains("only part of this folder"));
         assert!(!empty_ask_text(false, 6, &six, false).contains("200,000"));
+    }
+
+    #[test]
+    fn junk_file_kinds() {
+        let kind = |name: &str, size: u64, mark: bool| junk_kind(name, size, || mark);
+        assert_eq!(kind(".DS_Store", 6148, false), Some(0));
+        assert_eq!(kind("._사진.jpg", 4096, true), Some(1));
+        assert_eq!(kind("._메모.txt", 120, false), None); // the user's own file by such a name
+        assert_eq!(kind("._clipping", 4097, true), None); // a real resource fork
+        for n in ["Thumbs.db", "thumbs.db", "ehthumbs.db", "ehthumbs_vista.db"] {
+            assert_eq!(kind(n, 90_000, false), Some(2), "{n}");
+        }
+        assert_eq!(kind("~$보고서.docx", 162, false), Some(3));
+        assert_eq!(kind("~$sheet.XLSX", 165, false), Some(3));
+        assert_eq!(kind("~$보고서.docx", 1025, false), None); // a real document
+        for n in ["~$note.txt", "~$docx", "desktop.ini", "DS_Store", ".DS_Store.txt", "my Thumbs.db", "a.docx", ""] {
+            assert_eq!(kind(n, 100, true), None, "{n}");
+        }
+        assert!(is_shell_pick(ID_JUNK) && !is_shell_pick(ID_JUNK + 1));
+    }
+
+    #[test]
+    fn junk_file_plan() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL};
+        let root = std::env::temp_dir().join(format!("grids-junk-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        for d in [r"a\b", "hid", r"w\.git"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let file = |p: &str, data: &[u8]| std::fs::write(root.join(p), data).unwrap();
+        let attr = |p: &str, a| unsafe { SetFileAttributesW(&HSTRING::from(root.join(p).as_os_str()), a).unwrap() };
+        file(r"a\.DS_Store", b"x");
+        attr(r"a\.DS_Store", FILE_ATTRIBUTE_HIDDEN); // a hidden file is found, a hidden folder not entered
+        file(r"a\b\._p.jpg", &[0, 5, 0x16, 7, 0, 2]);
+        file(r"a\b\._mine.txt", b"my own words");
+        file(r"a\b\~$r.docx", &[0; 162]);
+        file("desktop.ini", b"x");
+        file("Thumbs.db", b"xx");
+        file(r"hid\.DS_Store", b"x");
+        attr("hid", FILE_ATTRIBUTE_HIDDEN);
+        file(r"w\.git\.DS_Store", b"x");
+        let plan = junk_plan(&root, EMPTY_CAP);
+        let got: Vec<(String, u64, usize)> = plan.files.iter().map(|f| (f.path.strip_prefix(&root).unwrap().to_string_lossy().into_owned(), f.size, f.kind)).collect();
+        assert_eq!(got, [(r"a\.DS_Store".to_string(), 1, 0), (r"a\b\._p.jpg".into(), 6, 1), (r"a\b\~$r.docx".into(), 162, 3), ("Thumbs.db".into(), 2, 2)]);
+        assert!(!plan.partial && plan.files.iter().all(still_junk));
+        assert!(junk_plan(&root, 2).partial);
+        // open somewhere (a document being edited): stays; changed since: stays
+        let held = std::fs::File::open(&plan.files[2].path).unwrap();
+        assert!(!still_junk(&plan.files[2]));
+        drop(held);
+        assert!(still_junk(&plan.files[2]));
+        file(r"a\b\._p.jpg", b"mine!!"); // same size, no mark
+        file("Thumbs.db", b"xxx");
+        assert!(!still_junk(&plan.files[1]) && !still_junk(&plan.files[3]));
+        attr("hid", FILE_ATTRIBUTE_NORMAL);
+        _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn junk_file_words() {
+        let root = Path::new(r"E:\p");
+        let f = |name: &str, size, kind| JunkFile { path: root.join(name), size, kind };
+        let plan = JunkPlan { files: vec![f(".DS_Store", 1024, 0), f(r"s\._a.jpg", 512, 1), f(r"s\._b.jpg", 512, 1)], partial: false };
+        let ko = junk_ask_text(true, &plan, root, false);
+        assert!(ko.starts_with("찌꺼기 파일 3개(2.0 KB)를 휴지통으로 보낼까요?\n\n.DS_Store (맥 폴더 보기 설정): 1개\n._ 파일 (맥이 함께 남긴 정보): 2개\n\n.DS_Store\ns\\._a.jpg\ns\\._b.jpg\n\n맥에서 붙인 태그·메모가 사라집니다.\n"), "{ko}");
+        assert!(ko.contains("경고합니다") && !ko.contains("Thumbs.db") && !ko.contains("20만"));
+        assert!(junk_ask_text(false, &plan, root, false).starts_with("Send 3 junk files (2.0 KB) to the Recycle Bin?\n"));
+        // no Recycle Bin there: said first
+        assert!(junk_ask_text(true, &plan, root, true).starts_with("찌꺼기 파일 3개(2.0 KB)를 영구 삭제합니다(되돌릴 수 없음)."));
+        assert!(junk_ask_text(false, &plan, root, true).starts_with("Delete 3 junk files (2.0 KB) for good? This can't be undone."));
+        assert!(no_bin(r"\\nas\share\p"));
+        let plan = JunkPlan { files: (0..5).map(|k| f(&format!(r"{k}\Thumbs.db"), 1, 2)).collect(), partial: true };
+        let en = junk_ask_text(false, &plan, root, false);
+        assert!(en.contains("\n3\\Thumbs.db\n…\n") && !en.contains("4\\Thumbs.db") && !en.contains("Mac") && en.ends_with("only part of this folder was checked."), "{en}");
+        assert_eq!(junk_done_text(true, 37, 2048, 0), "찌꺼기 파일 37개(2.0 KB)를 지움 (휴지통으로 갔으면 Ctrl+Z로 되돌리기) · 남은 빈 폴더는 ⇄ 메뉴 E로");
+        assert_eq!(junk_done_text(false, 1, 10, 2), "Removed 1 junk file (10 B) (Ctrl+Z brings it back from the Recycle Bin) · 2 left (in use, say) · folders left empty: ⇄ menu, E");
+        assert_eq!(junk_done_text(true, 0, 0, 1), "지운 찌꺼기 파일 없음 · 1개는 남음 (사용 중 등)");
     }
 
     #[test]
