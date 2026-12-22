@@ -482,6 +482,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             app(|x| x.held = Some(vk.0));
             restore_selection(a);
         }
+        // held, it hides (or shows) the rest once
+        KeyRoute::OnlySel => {
+            app(|x| x.held = Some(vk.0));
+            only_selected(a);
+        }
         // held, it compares once
         KeyRoute::Diff => {
             app(|x| x.held = Some(vk.0));
@@ -852,6 +857,7 @@ pub(crate) enum KeyRoute {
     Invert,
     QuickFind,
     RestoreSel,
+    OnlySel,
     Diff,
     Lock,
     Glance,
@@ -1041,6 +1047,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         },
         // Num/: the selection lost last in this folder back, as in Total Commander (Ctrl+Num/ stays the view's)
         VK_DIVIDE if !ctrl && !alt && list() => RestoreSel,
+        // Ctrl+Shift+X: only the selected items stay in the list; again: all of them (Ctrl+X stays the view's cut)
+        VK_X if ctrl && shift && !alt && list() => OnlySel,
         // '/': go to an item by any part of its name, the list as it is (Firefox's and vim's find; no file name has a '/',
         // so Explorer's type-to-find never wanted it)
         VK_OEM_2 if !ctrl && !shift && !alt && c.slash && list() => QuickFind,

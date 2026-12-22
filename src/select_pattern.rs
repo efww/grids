@@ -983,7 +983,7 @@ pub(crate) unsafe fn select_from_clip(i: usize) {
     if pick.want == 0 {
         return warn(tr("No list of names on the clipboard · copy file names or numbers first", "클립보드에 이름 목록 없음 · 파일 이름이나 번호를 먼저 복사하세요").into());
     }
-    let filtered = !filter_of(i).is_empty();
+    let filtered = narrowed(i);
     // items is in view order, so these stay ascending
     let hits: Vec<i32> = pick.hits.iter().map(|&j| items[j].0).collect();
     let Some(&first) = hits.first() else {
@@ -1048,6 +1048,61 @@ pub(crate) unsafe fn reselect_left(picked: &[String], left: &[String]) -> bool {
         return marked.is_some_and(|c| c > 0);
     }
     false
+}
+
+// ---------- Ctrl+Shift+X: only the selected items stay in the list, the rest hidden for now (Total Commander's
+// "Only selected files", Directory Opus' "Hide unselected"); again, or another folder: all of them ----------
+
+// The names to hide: every item's but the selected ones'. By name, so where two items share one (search results
+// from several folders) and either is selected, both stay.
+pub(crate) fn unpicked(items: Vec<(String, bool)>) -> std::collections::HashSet<String> {
+    let (keep, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, picked)| *picked);
+    let mut names: std::collections::HashSet<String> = rest.into_iter().map(|(name, _)| name).collect();
+    for (name, _) in &keep {
+        names.remove(name);
+    }
+    names
+}
+
+// The status line's filter zone while on, `n` items showing.
+pub(crate) fn only_sel_text(ko: bool, n: i32) -> String {
+    if ko { format!("선택한 {n}개만 보는 중 · Ctrl+Shift+X로 모두 보기") } else { format!("Showing only the {n} selected · Ctrl+Shift+X shows all") }
+}
+
+// Ctrl+Shift+X in pane i: on with something selected, else only why not; off again. The list is read again either
+// way, which may drop the selection, so it is kept for Num/.
+pub(crate) unsafe fn only_selected(i: usize) {
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let on = hide_of(i).is_none();
+    let picked = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0);
+    if on {
+        if picked == 0 {
+            return warn(tr("Nothing selected · select some items first", "고른 항목이 없습니다 · 먼저 항목을 선택하세요").into());
+        }
+        let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+        if n as u32 > SEND_MAX {
+            return warn(tr("Too many items to hide the rest (over 10,000)", "항목이 너무 많아 나머지를 숨기지 않음 (1만 개 초과)").into());
+        }
+        let Ok(sf) = fv.GetFolder::<IShellFolder>() else {
+            return warn(tr("Can't hide the rest here", "여기서는 나머지를 숨길 수 없습니다").into());
+        };
+        // an item whose name or state can't be read is never hidden
+        let items = (0..n)
+            .filter_map(|k| {
+                let pidl = fv.Item(k).ok()?;
+                let (name, state) = (child_name(&sf, pidl), fv.GetSelectionState(pidl));
+                CoTaskMemFree(Some(pidl as _));
+                Some((name.ok()?, state.map_or(true, |s| s & SVSI_SELECT.0 as u32 != 0)))
+            })
+            .collect();
+        set_hide(i, Some(Hide { names: Arc::new(unpicked(items)), sieved: !filter_of(i).is_empty() }));
+    } else {
+        set_hide(i, None);
+    }
+    let (dir, sel) = (app(|a| a.s.paths[i].clone()), selected_size(&fv));
+    app(|a| remember_sel(&mut a.sel_prev, &dir, sel, &[]));
+    sieve_again(i);
+    set_note(if on { only_sel_text(KO.load(Ordering::Relaxed), picked) } else { tr("Showing all items again", "모든 항목을 다시 봅니다").into() });
 }
 
 // Insert, as in Total Commander: (the focused item's flags, the next item's). The focused item flips and keeps
@@ -1337,7 +1392,7 @@ pub(crate) unsafe fn diff_select(src: usize, k: usize, here: &str, there: &str) 
     let (ha, hb) = (hits(&ia, &m.a), hits(&ib, &m.b));
     diff_apply(src, &fa, &ha);
     diff_apply(k, &fb, &hb);
-    let filtered = !filter_of(src).is_empty() || !filter_of(k).is_empty();
+    let filtered = narrowed(src) || narrowed(k);
     set_note(diff_note(KO.load(Ordering::Relaxed), ha.len(), hb.len(), k, m.same, filtered));
 }
 
@@ -1483,6 +1538,19 @@ mod tests {
         for c in [Bigger(0), Smaller(u64::MAX), Older(0), Newer(u64::MAX)] {
             assert!(!cond_ok(c, None, None, NOW) && !cond_ok(c, None, Some(0), NOW), "{c:?}");
         }
+    }
+
+    // Ctrl+Shift+X: the unselected names go; a name a selected item shares (search results) stays.
+    #[test]
+    fn unpicked_names() {
+        let hide = |items: &[(&str, bool)]| {
+            let mut v: Vec<String> = unpicked(items.iter().map(|(n, p)| (n.to_string(), *p)).collect()).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(hide(&[("a.txt", false), ("b.txt", true), ("Sub", false)]), ["Sub", "a.txt"]);
+        assert!(hide(&[("a.txt", true), ("a.txt", false)]).is_empty());
+        assert!(hide(&[("a.txt", false), ("a.txt", true)]).is_empty());
     }
 
     // F8 / Shift+F8: the next / previous selected place from the focus's, round the ends.

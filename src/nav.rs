@@ -620,6 +620,7 @@ pub(crate) unsafe fn browse(i: usize, flags: u32) -> bool {
     let ok = eb.BrowseToIDList(std::ptr::null(), flags).is_ok();
     if !ok {
         load_end(i, Some(asked)); // a Pending raised for this refused move leaves no bar behind
+        unhid_stays(i);
     }
     let fix = app(|a| {
         let p = a.panes.get_mut(i)?.as_mut()?;
@@ -2853,7 +2854,7 @@ pub(crate) unsafe fn net_stamped(main: HWND) {
 
 // EN_CHANGE in pane i's filter: the wait to arm. The list counted while no filter is on is the whole folder.
 pub(crate) unsafe fn filter_typed(i: usize) -> u32 {
-    let items = if filter_of(i).is_empty() {
+    let items = if !narrowed(i) {
         view_of::<IFolderView2>(i).and_then(|fv| fv.ItemCount(SVGIO_ALLVIEW).ok()).map(|n| n.max(0) as u32)
     } else {
         None
@@ -2905,31 +2906,47 @@ pub(crate) unsafe fn filter_tick(h: HWND, i: usize) {
 
 pub(crate) unsafe fn apply_filter(i: usize) {
     let Some(f) = pane_ctl(i, ID_FILTER) else { return };
-    let pane = app(|a| a.panes[i].as_ref().map(|p| p.hwnd));
-    if let Some(h) = pane {
+    if let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) {
         _ = KillTimer(Some(h), TIMER_FILTER); // Enter, Esc, the kind menu: now, with no typed wait left to apply again
     }
     let spec = filter_spec(&text_of(f));
     let changed = FILTERS.lock().map(|mut fl| std::mem::replace(&mut fl[i], spec.clone()) != spec).unwrap_or(false);
-    if let (true, Some(fv)) = (changed, view_of::<IFolderView2>(i)) {
-        set_empty_text(&fv, &spec); // before the refresh, so an emptied list shows the new words
+    if changed {
+        // Ctrl+Shift+X read its names through the old filter: what that kept out would come back among the selected
+        if hide_of(i).is_some_and(|h| h.sieved) {
+            set_hide(i, None);
+        }
+        sieve_again(i);
     }
-    if let (true, Some(sv)) = (changed, view_of::<IShellView>(i)) {
+}
+
+// Pane i's name filter or Ctrl+Shift+X's hidden names changed: its list is read again through them.
+pub(crate) unsafe fn sieve_again(i: usize) {
+    if let Some(fv) = view_of::<IFolderView2>(i) {
+        set_empty_text(&fv, i); // before the refresh, so an emptied list shows the new words
+    }
+    if let Some(sv) = view_of::<IShellView>(i) {
         app(|a| a.panes[i].as_mut().map(|p| p.pace.at = Some(Instant::now())));
         _ = sv.Refresh(); // re-enumerates, asking IncludeObject again
     }
-    if let (true, Some(pane)) = (changed, pane) {
+    if let Some(pane) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) {
         _ = InvalidateRect(Some(pane), None, false); // filter badge on/off
     }
 }
 
-// The words in the middle of an empty list: the filter's, or (no filter) Windows' own again via NULL.
-pub(crate) unsafe fn set_empty_text(fv: &IFolderView2, spec: &str) {
-    if spec.is_empty() {
-        _ = fv.SetText(FVST_EMPTYTEXT, PCWSTR::null());
+// The words in the middle of pane i's list when it is empty: Ctrl+Shift+X's (the selected items moved away), the
+// filter's, or (neither) Windows' own again via NULL.
+pub(crate) unsafe fn set_empty_text(fv: &IFolderView2, i: usize) {
+    let spec = filter_of(i);
+    let words = if hide_of(i).is_some() {
+        tr("Only the selected items show · Ctrl+Shift+X shows all", "선택한 항목만 보는 중 · Ctrl+Shift+X로 모두 보기").to_string()
+    } else if !spec.is_empty() {
+        empty_text(&spec, KO.load(Ordering::Relaxed))
     } else {
-        _ = fv.SetText(FVST_EMPTYTEXT, &HSTRING::from(empty_text(spec, KO.load(Ordering::Relaxed))));
-    }
+        _ = fv.SetText(FVST_EMPTYTEXT, PCWSTR::null());
+        return;
+    };
+    _ = fv.SetText(FVST_EMPTYTEXT, &HSTRING::from(words));
 }
 
 // The kind menu's own items after FILE_KINDS (English, Korean); README.md / README.ko.md name them word for word.
@@ -4091,6 +4108,43 @@ pub(crate) fn icon_worker(me: usize) {
     }
 }
 
+// A move to another folder starts in pane i: what Ctrl+Shift+X hid there goes now, before the new folder is read
+// (the same names in it would be left out). F5 and the filter read the same folder: it stays.
+unsafe fn unhide_moving(i: usize, to: *const ITEMIDLIST) {
+    if hide_of(i).is_none() || same_dir(&name(to, SIGDN_DESKTOPABSOLUTEPARSING), &app(|a| a.s.paths[i].clone())) {
+        return;
+    }
+    set_hide(i, None);
+    let h = app(|a| {
+        let p = a.panes.get_mut(i)?.as_mut()?;
+        p.unhid = true;
+        Some(p.hwnd)
+    });
+    if h.is_some() {
+        _ = InvalidateRect(h, None, false); // the filter badge goes
+    }
+}
+
+// The move failed or was refused: pane i is still in the old folder, whose hidden names unhide_moving let go, so
+// its list shows them again.
+unsafe fn unhid_stays(i: usize) {
+    if app(|a| a.panes.get_mut(i).and_then(|p| p.as_mut()).is_some_and(|p| std::mem::take(&mut p.unhid))) {
+        sieve_again(i);
+    }
+}
+
+// An item's own name in its folder, extension and all: what the filter matches and Ctrl+Shift+X hides by. Lossy, not
+// pwstr's "": a name that is no valid UTF-16 still matches by the rest of it.
+pub(crate) unsafe fn child_name(sf: &IShellFolder, pidl: *const ITEMIDLIST) -> Result<String> {
+    let mut sr = STRRET::default();
+    let mut name = PWSTR::null();
+    sf.GetDisplayNameOf(pidl, SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FORPARSING.0), &mut sr)?;
+    StrRetToStrW(&mut sr, Some(pidl), &mut name)?;
+    let s = String::from_utf16_lossy(name.as_wide());
+    CoTaskMemFree(Some(name.0 as _));
+    Ok(s)
+}
+
 #[implement(IExplorerBrowserEvents)]
 pub(crate) struct Events(pub(crate) Arc<AtomicUsize>); // the pane's slot, read at each event (panes can swap places)
 
@@ -4103,6 +4157,7 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         app(|a| a.panes.get_mut(i).and_then(|p| p.as_mut()).map(|p| p.moving = Some(p.going.take().unwrap_or(Go::New))));
         unsafe {
             rec_event(i, Nav::Pending, pidl);
+            unhide_moving(i, pidl);
             note_spot(i); // not in save_view, which skips a pane whose columns are still settling
             save_view(i);
             load_start(i)
@@ -4111,10 +4166,10 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
     }
     fn OnViewCreated(&self, sv: Ref<IShellView>) -> Result<()> {
         // each browse makes a new list: a filtered one says the filter, not "This folder is empty", when nothing shows
-        let spec = filter_of(self.0.load(Ordering::SeqCst)); // a copy: the lock is let go before the shell is called
-        if !spec.is_empty() {
+        let i = self.0.load(Ordering::SeqCst);
+        if narrowed(i) {
             if let Some(fv) = sv.ok().ok().and_then(|v| v.cast::<IFolderView2>().ok()) {
-                unsafe { set_empty_text(&fv, &spec) };
+                unsafe { set_empty_text(&fv, i) };
             }
         }
         Ok(())
@@ -4124,6 +4179,7 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         let i = self.0.load(Ordering::SeqCst);
         bump_pane(i);
         load_timed(i);
+        app(|a| a.panes.get_mut(i).and_then(|p| p.as_mut()).map(|p| p.unhid = false));
         unsafe {
             load_end(i, None); // here, not in on_nav, which returns early without its pane
             on_nav(i, pidl)
@@ -4141,6 +4197,7 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         app(|a| a.say_nav = a.say_nav.filter(|&p| p != i)); // the tab key's words go with its browse
         app(|a| a.panes.get_mut(i).and_then(|p| p.as_mut()).map(|p| p.moving = None)); // no step taken
         unsafe { post_redo(i) }; // a kept pane whose new folder didn't open is made again (not from in here)
+        unsafe { unhid_stays(i) };
         Ok(())
     }
 }
@@ -4230,23 +4287,30 @@ impl ICommDlgBrowser_Impl for Host_Impl {
     }
     fn IncludeObject(&self, sv: Ref<IShellView>, pidl: *const ITEMIDLIST) -> Result<()> {
         // may run on the view's own thread: the slot is read under the lock swap_panes moves it under
-        let spec = FILTERS.lock().map(|f| f[self.0.load(Ordering::SeqCst)].clone()).unwrap_or_default();
-        if spec.is_empty() {
+        let (spec, hide) = FILTERS
+            .lock()
+            .map(|f| {
+                let i = self.0.load(Ordering::SeqCst);
+                (f[i].clone(), hide_of(i))
+            })
+            .unwrap_or_default();
+        if spec.is_empty() && hide.is_none() {
             return Ok(());
         }
         unsafe {
             let sf: IShellFolder = sv.ok()?.cast::<IFolderView>()?.GetFolder()?;
+            // Ctrl+Shift+X: folders too
+            if hide.is_some_and(|h| child_name(&sf, pidl).is_ok_and(|n| h.names.contains(&n))) {
+                return Err(S_FALSE.into());
+            }
+            if spec.is_empty() {
+                return Ok(());
+            }
             let mut attr = SFGAO_FOLDER.0 | SFGAO_STREAM.0;
             if filter_keeps_unnamed(sf.GetAttributesOf(&[pidl], &mut attr).ok().map(|_| attr)) {
                 return Ok(()); // folders stay, so a filtered pane can still be navigated
             }
-            let mut sr = STRRET::default();
-            let mut name = PWSTR::null();
-            sf.GetDisplayNameOf(pidl, SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FORPARSING.0), &mut sr)?;
-            StrRetToStrW(&mut sr, Some(pidl), &mut name)?;
-            let hit = PathMatchSpecW(PCWSTR(name.0), &HSTRING::from(spec)).as_bool();
-            CoTaskMemFree(Some(name.0 as _));
-            if hit {
+            if PathMatchSpecW(&HSTRING::from(child_name(&sf, pidl)?), &HSTRING::from(spec)).as_bool() {
                 Ok(())
             } else {
                 Err(S_FALSE.into())

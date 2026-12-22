@@ -889,7 +889,8 @@ pub(crate) unsafe fn update_status() {
         let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
         let sel = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0);
         let spec = filter_of(i);
-        seen = Some((n, !spec.is_empty()));
+        let only = hide_of(i).is_some(); // Ctrl+Shift+X
+        seen = Some((n, !spec.is_empty() || only));
         // while a background copy runs, the disk is left alone (size and free space come back after)
         let busy = COPYING.load(Ordering::Relaxed) > 0;
         let awake = AWAKE.load(Ordering::Relaxed);
@@ -897,7 +898,7 @@ pub(crate) unsafe fn update_status() {
         let waiting = if busy { queued() } else { 0 };
         let zoom = app(|a| a.zoom);
         let rev = SEL_REV[i].load(Ordering::Relaxed);
-        let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{busy}|{awake}|{waiting}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1));
+        let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{only}|{busy}|{awake}|{waiting}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1));
         // a big selection still changing isn't settled: no key is kept (not the last settled one either:
         // the selection may go back to it), so the next look runs this again
         if app(|a| a.status_key != key) {
@@ -1678,6 +1679,9 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderV
     let mut disk = None;
     if !spec.is_empty() {
         parts.push(format!("{} {spec}", tr("Filter", "필터")));
+    }
+    if hide_of(i).is_some() {
+        parts.push(only_sel_text(ko, n));
     }
     if busy {
         parts.push(copy_note(ko, AWAKE.load(Ordering::Relaxed), queued()));

@@ -5045,6 +5045,8 @@ mod tests {
                 "| Alt+PgDn / Alt+PgUp |", "폴더 4/12", paint::sibling_note(true, 3, 12, false, r"C:\Users\me\Photos"), START),
             ("sel_step_note", "| F8 / Shift+F8 |", "Selected 3/12 · name", select_pattern::sel_step_note(false, 3, 12, "name", false, false),
                 "| F8 / Shift+F8 |", "선택 3/12 · 이름", select_pattern::sel_step_note(true, 3, 12, "이름", false, false), START),
+            ("only_sel_text", "| Ctrl+Shift+X |", "Showing only the 12 selected · Ctrl+Shift+X shows all", select_pattern::only_sel_text(false, 12),
+                "| Ctrl+Shift+X |", "선택한 12개만 보는 중 · Ctrl+Shift+X로 모두 보기", select_pattern::only_sel_text(true, 12), START),
             ("tab_note", addr, "Tab 3/12", nav::tab_note(2, 12, "Documents", false), addr, "Tab 3/12", nav::tab_note(2, 12, "문서", true), START),
             ("run_sel_note", addr, "Handed 3 items to code", nav::run_sel_note("code", 3, 0, false), addr, "code에 3개 넘김", nav::run_sel_note("code", 3, 0, true), START),
             ("toggle_note", "| F11 |", "Full screen · F11 to return", full(false), "| F11 |", "전체 화면 · F11로 돌아가기", full(true), START),
@@ -8584,6 +8586,9 @@ mod tests { tr("in", "안") }
         assert_eq!((l("F8"), l("Shift+F8"), route("addr", "F8"), l("Ctrl+F8")), (NextSel(1), NextSel(-1), BoxKey, Shell));
         // Num/: the list's; the boxes type a '/', Ctrl+Num/ stays the view's
         assert_eq!((l("Num/"), l("Shift+Num/"), route("addr", "Num/"), l("Ctrl+Num/")), (RestoreSel, RestoreSel, BoxKey, Shell));
+        // Ctrl+Shift+X: the list's; the boxes and a rename box keep theirs, Ctrl+X stays the view's cut
+        assert_eq!((l("Ctrl+Shift+X"), route("addr", "Ctrl+Shift+X"), route("filter", "Ctrl+Shift+X"), route("rename", "Ctrl+Shift+X")), (OnlySel, BoxKey, BoxKey, Shell));
+        assert_eq!((l("Ctrl+X"), l("Ctrl+Alt+Shift+X")), (Shell, Typing));
         assert_eq!(route_with("", "Space", true, 9, Some(Duration::from_millis(300))), Shell);
         assert_eq!(l("Space"), Peek);
         assert_eq!((l("Ctrl+Shift+S"), l("Ctrl+F4"), l("Shift+Num+"), l("Num\u{2212}")), (Save, FocusAddr, Match(false), Match(true)));

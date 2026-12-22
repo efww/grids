@@ -1062,7 +1062,7 @@ pub(crate) unsafe fn paint_pane(h: HWND) {
     });
     let ilist = if folder >= 0 || tabs.is_some() { small_ilist() } else { app(|a| a.ilist.clone()) };
     let crumbs_on = GetDlgItem(Some(h), ID_EDIT).is_ok_and(|e| !IsWindowVisible(e).as_bool());
-    let filtered = i.is_some_and(|i| FILTERS.lock().is_ok_and(|f| !f[i].is_empty()));
+    let filtered = i.is_some_and(narrowed);
     // navigating together (Ctrl+Shift+Y): a link under the number; a quick view (Ctrl+Q): an eye. Never both (glance_key)
     let mark = i.and_then(|i| app(|a| if lock_partner(a, i).is_some() { Some(ICON_LINK) } else if in_glance(a, i) { Some(ICON_EYE) } else { None }));
     let (head, ink) = header_colors(h);

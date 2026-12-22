@@ -298,7 +298,7 @@ pub(crate) unsafe fn dupes_pick(src: usize) {
     let dir = Path::new(&here);
     let paths: Vec<String> = items.iter().filter(|(_, s, _)| s.is_some_and(|s| by.get(&s).is_some_and(|&c| c > 1))).map(|(name, ..)| dir.join(name).to_string_lossy().into_owned()).collect();
     if paths.is_empty() {
-        set_note(dupes_note(KO.load(Ordering::Relaxed), 0, 0, 0, 0, !filter_of(src).is_empty()));
+        set_note(dupes_note(KO.load(Ordering::Relaxed), 0, 0, 0, 0, narrowed(src)));
         return;
     }
     if !begin(src, here, paths) {
@@ -356,7 +356,7 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
     }
     // the list as it is now: a file is matched by name and only while it has the size it was read at; one the
     // filter hides now is left alone and not counted as unread (the filter named is the one on now)
-    let filtered = !filter_of(pane).is_empty();
+    let filtered = narrowed(pane);
     let (idx, items) = diff_items(&fv, n);
     let here: HashMap<String, usize> = items.iter().enumerate().map(|(k, (name, ..))| (name.to_lowercase(), k)).collect();
     let (mut list, mut at, mut unread) = (Vec::new(), Vec::new(), 0);

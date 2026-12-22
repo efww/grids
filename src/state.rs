@@ -39,6 +39,8 @@ pub(crate) struct Pane {
     pub(crate) spot: Option<SpotWait>,
     // its list's selected count at the last status tick (update_status): the ✓ chip in its address pill (sel_chip)
     pub(crate) sel: u32,
+    // a move under way let go of the names Ctrl+Shift+X hides: failed, the old list is read again (OnNavigationFailed)
+    pub(crate) unhid: bool,
 }
 
 // A pane's wait to select, in a folder it came back to, the item last selected there (nav.rs spot_tick). Runtime only.
@@ -529,6 +531,31 @@ pub(crate) static FILTERS: Mutex<[String; MAXP]> = Mutex::new([const { String::n
 
 pub(crate) fn filter_of(i: usize) -> String {
     FILTERS.lock().map(|f| f[i].clone()).unwrap_or_default()
+}
+
+// What Ctrl+Shift+X hides in a pane: the names not selected when it was pressed. A name not here (new since) shows.
+#[derive(Clone)]
+pub(crate) struct Hide {
+    pub(crate) names: Arc<std::collections::HashSet<String>>, // copied per item asked about: the Arc only
+    pub(crate) sieved: bool, // read with a name filter on: what that kept out isn't in `names`
+}
+
+// Per pane, moved and cleared along with FILTERS and out of APP for the same reason. Both locks: FILTERS first.
+pub(crate) static HIDE: Mutex<[Option<Hide>; MAXP]> = Mutex::new([const { None }; MAXP]);
+
+pub(crate) fn hide_of(i: usize) -> Option<Hide> {
+    HIDE.lock().ok().and_then(|h| h[i].clone())
+}
+
+pub(crate) fn set_hide(i: usize, to: Option<Hide>) {
+    if let Ok(mut h) = HIDE.lock() {
+        h[i] = to;
+    }
+}
+
+// Pane i's list leaves items out: the name filter or Ctrl+Shift+X.
+pub(crate) fn narrowed(i: usize) -> bool {
+    !filter_of(i).is_empty() || hide_of(i).is_some()
 }
 
 // track_caller + panicking out here (not in the closure): a re-entered borrow's crash record names the caller, not this line

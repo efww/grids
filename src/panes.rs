@@ -109,7 +109,7 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     let dt: IDropTarget = PaneDrop { slot: slot.clone(), hwnd: h, ok: Cell::new(false), helper, relay: Relay::default(), lit: Cell::new(false) }.into();
     _ = RegisterDragDrop(h, &dt);
     let pending = Some(app(|a| a.s.cols[i].clone())); // the session's, for the first folder
-    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, recover: None, follow: None, unplugged: None, icon: -1, ticket: 0, slot, spin: None, loading: None, load_framed: false, hist: None, root: false, going: None, moving: None, wait_first: false, pace: FilterPace::default(), lock_hold: None, stale: false, reopen: false, spot: None, sel: 0 })
+    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, recover: None, follow: None, unplugged: None, icon: -1, ticket: 0, slot, spin: None, loading: None, load_framed: false, hist: None, root: false, going: None, moving: None, wait_first: false, pace: FilterPace::default(), lock_hold: None, stale: false, reopen: false, spot: None, sel: 0, unhid: false })
 }
 
 // Screen readers otherwise just say "edit", with no word on which of up to 16 panes; redone when a pane changes slot
@@ -237,6 +237,7 @@ pub(crate) unsafe fn destroy_pane(i: usize) {
     if let Ok(mut f) = FILTERS.lock() {
         f[i].clear();
     }
+    set_hide(i, None);
 }
 
 // Only the panes visible in the current grid exist; hidden slots keep just their path.
@@ -352,6 +353,7 @@ pub(crate) unsafe fn reuse_pane(i: usize) {
     if let Ok(mut f) = FILTERS.lock() {
         f[i].clear();
     }
+    set_hide(i, None);
     if let Ok(e) = GetDlgItem(Some(h), ID_FILTER) {
         _ = SetWindowTextW(e, w!(""));
     }
@@ -2514,6 +2516,7 @@ pub(crate) unsafe fn swap_panes(i: usize, j: usize) {
         // filters and slots together: IncludeObject on a view thread sees both before or both after
         let mut f = FILTERS.lock().unwrap_or_else(|e| e.into_inner());
         f.swap(i, j);
+        HIDE.lock().unwrap_or_else(|e| e.into_inner()).swap(i, j);
         si.store(j, Ordering::SeqCst);
         sj.store(i, Ordering::SeqCst);
     }
@@ -2715,9 +2718,11 @@ unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Op
     {
         // filters and slots together, as in swap_panes
         let mut f = FILTERS.lock().unwrap_or_else(|e| e.into_inner());
-        let old = f.clone();
+        let mut hide = HIDE.lock().unwrap_or_else(|e| e.into_inner());
+        let (old, old_hide) = (f.clone(), hide.clone());
         for (j, &k) in perm.iter().enumerate() {
             f[j] = if fresh == Some(j) { String::new() } else { old[k].clone() };
+            hide[j] = old_hide[k].clone().filter(|_| fresh != Some(j));
             if let Some(s) = &slots[j] {
                 s.store(j, Ordering::SeqCst);
             }

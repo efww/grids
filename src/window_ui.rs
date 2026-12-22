@@ -3801,9 +3801,8 @@ pub(crate) unsafe fn set_language(ko: bool) {
     }
     // a filtered pane's empty-list words follow the new language now, not at the next browse
     for i in 0..MAXP {
-        let spec = filter_of(i);
-        if let (false, Some(fv)) = (spec.is_empty(), view_of::<IFolderView2>(i)) {
-            set_empty_text(&fv, &spec);
+        if let (true, Some(fv)) = (narrowed(i), view_of::<IFolderView2>(i)) {
+            set_empty_text(&fv, i);
         }
     }
     refresh_save_button();
