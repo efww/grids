@@ -1,4 +1,5 @@
 use crate::*;
+use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 
 // ---------- favourites: ☆+ in each pane header, the ★ list in the toolbar ----------
 
@@ -657,5 +658,216 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             _ => return DefWindowProcW(h, msg, wp, lp),
         }
         LRESULT(0)
+    }
+}
+
+// ---------- favourites pinned to Explorer's Quick access (View > Windows integration) ----------
+// So Explorer and other apps' Open / Save dialogs list them too. Only what Grids pinned itself (Session::qa_pins,
+// noted once Quick access really lists it) is ever unpinned. Drive paths only: a share's pin couldn't be checked.
+
+pub(crate) const WM_QUICK_PINS: u32 = WM_APP + 82; // from the worker: what it did is in QUICK_JOB
+
+struct QuickJob {
+    busy: bool,               // the worker runs, one at a time
+    failed: bool,             // a folder that is there couldn't be pinned
+    got: Vec<(bool, String)>, // done and checked: (pinned / unpinned, path)
+}
+
+static QUICK_JOB: Mutex<QuickJob> = Mutex::new(QuickJob { busy: false, failed: false, got: Vec::new() });
+
+fn quick_job() -> std::sync::MutexGuard<'static, QuickJob> {
+    QUICK_JOB.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    // (on, favourites) last worked on, and whether the failure note went up (once a run)
+    static QUICK_LAST: RefCell<Option<(bool, Vec<String>)>> = const { RefCell::new(None) };
+    static QUICK_TOLD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// (to unpin, to pin): Grids' own pins no longer wanted, and favourites on a drive that aren't its pins yet
+/// (the worker leaves those Quick access lists already).
+pub(crate) fn quick_pin_plan(favs: &[String], ours: &[String], on: bool) -> (Vec<String>, Vec<String>) {
+    let has = |list: &[String], p: &str| list.iter().any(|q| same_dir(q, p));
+    let unpin = ours.iter().filter(|p| !(on && has(favs, p))).cloned().collect();
+    let pin = favs.iter().filter(|p| on && drive_path(p) && !has(ours, p)).cloned().collect();
+    (unpin, pin)
+}
+
+/// How Quick access has a folder now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Quick {
+    Gone,
+    Frequent, // listed only as a folder used often
+    Pinned,   // or listed, and Windows doesn't say which
+}
+
+/// A pin is Grids' own only when the folder wasn't listed at all before and is pinned after.
+pub(crate) fn pin_ours(before: Quick, after: Quick) -> bool {
+    before == Quick::Gone && after == Quick::Pinned
+}
+
+/// From autosave: pins and unpins when the switch or the favourites changed. What failed waits for the next change.
+pub(crate) unsafe fn sync_quick_pins() {
+    let (key, ours, main) = app(|a| ((a.s.fav_quick, a.s.favs.clone()), a.s.qa_pins.clone(), a.main.0 as usize));
+    if QUICK_LAST.with_borrow(|l| l.as_ref() == Some(&key)) || quick_job().busy {
+        return;
+    }
+    let (unpin, pin) = quick_pin_plan(&key.1, &ours, key.0);
+    QUICK_LAST.set(Some(key));
+    if unpin.is_empty() && pin.is_empty() {
+        return;
+    }
+    quick_job().busy = true;
+    if std::thread::Builder::new().spawn(move || quick_worker(main, unpin, pin)).is_err() {
+        quick_job().busy = false;
+    }
+}
+
+fn quick_worker(main: usize, unpin: Vec<String>, pin: Vec<String>) {
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        // told one by one: closing meanwhile loses at most the note of the one at hand (which then stays pinned)
+        let tell = |pinned: bool, p: String| {
+            quick_job().got.push((pinned, p));
+            _ = PostMessageW(Some(HWND(main as _)), WM_QUICK_PINS, WPARAM(0), LPARAM(0));
+        };
+        for p in unpin {
+            if quick_unpin(&p) {
+                tell(false, p);
+            }
+        }
+        for p in pin {
+            match quick_pin(&p) {
+                Some(true) => tell(true, p),
+                Some(false) => quick_job().failed = true,
+                None => {}
+            }
+        }
+        if com {
+            CoUninitialize();
+        }
+        quick_job().busy = false;
+        _ = PostMessageW(Some(HWND(main as _)), WM_QUICK_PINS, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// What the worker did so far goes into qa_pins, and with the next save into grids.ini.
+pub(crate) unsafe fn quick_pins_in() {
+    let got = std::mem::take(&mut quick_job().got);
+    app(|a| {
+        for (pinned, p) in got {
+            a.s.qa_pins.retain(|q| !same_dir(q, &p));
+            if pinned {
+                a.s.qa_pins.push(p);
+            }
+        }
+    });
+}
+
+pub(crate) unsafe fn quick_pins_msg() {
+    quick_pins_in();
+    let failed = std::mem::take(&mut quick_job().failed);
+    if failed && !QUICK_TOLD.replace(true) {
+        set_note(tr("Some favourites couldn't be pinned to Explorer's Quick access", "일부 즐겨찾기를 탐색기 빠른 액세스에 고정하지 못함").into());
+    }
+}
+
+// None: Quick access can't be listed.
+unsafe fn quick_look(path: &str) -> Option<Quick> {
+    let mut now = Quick::Gone;
+    quick_each(|sf, child, p| {
+        if now != Quick::Pinned && same_dir(&p, path) {
+            let mut key = PROPERTYKEY::default();
+            let pinned = PSGetPropertyKeyFromName(w!("System.Home.IsPinned"), &mut key)
+                .and_then(|_| SHCreateItemWithParent::<_, IShellItem2>(None, sf, child))
+                .and_then(|it| it.GetBool(&key));
+            now = if pinned.is_ok_and(|b| !b.as_bool()) { Quick::Frequent } else { Quick::Pinned };
+        }
+    })?;
+    Some(now)
+}
+
+// Looks again every 0.1 s until `done`, about 2 s at most; messages keep moving, as the shell may finish on this thread.
+unsafe fn quick_wait(path: &str, done: impl Fn(Quick) -> bool) -> Option<Quick> {
+    for _ in 0..20 {
+        let now = quick_look(path)?;
+        if done(now) {
+            return Some(now);
+        }
+        let until = Instant::now() + Duration::from_millis(100);
+        loop {
+            let left = until.saturating_duration_since(Instant::now()).as_millis() as u32;
+            if left == 0 {
+                break;
+            }
+            MsgWaitForMultipleObjectsEx(None, left, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+    }
+    quick_look(path)
+}
+
+// Run to the end before returning, and no error boxes from this background thread (the CMIC_MASK_ flags are these).
+const QUIET_VERB: u32 = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+
+// Some(true): pinned by Grids. None: left alone, as it is listed already or the folder isn't there now.
+unsafe fn quick_pin(path: &str) -> Option<bool> {
+    let Some(before) = quick_look(path) else { return Some(false) };
+    if before != Quick::Gone {
+        return None;
+    }
+    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+    let cm: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject).ok()?;
+    let ran = run_verb(&cm, HWND::default(), "pintohome", QUIET_VERB);
+    Some(ran && quick_wait(path, |q| q == Quick::Pinned).is_some_and(|after| pin_ours(before, after)))
+}
+
+// True: not pinned any more, so its note can go. By Quick access' own item, which works once the folder is gone too.
+unsafe fn quick_unpin(path: &str) -> bool {
+    match quick_look(path) {
+        None => return false,
+        Some(Quick::Pinned) => {}
+        Some(_) => return true, // unpinned in Explorer meanwhile
+    }
+    let mut cm: Option<IContextMenu> = None;
+    quick_each(|sf, child, p| {
+        if cm.is_none() && same_dir(&p, path) {
+            cm = sf.GetUIObjectOf(HWND::default(), &[child], None).ok();
+        }
+    });
+    let ran = cm.is_some_and(|cm| run_verb(&cm, HWND::default(), "unpinfromhome", QUIET_VERB));
+    ran && quick_wait(path, |q| q != Quick::Pinned).is_some_and(|q| q != Quick::Pinned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_pins_planned() {
+        let v = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let favs = v(&[r"C:\Work", r"D:\", r"\\nas\share", RECYCLE_BIN]);
+        // turned on: every favourite on a drive, no share or shell place
+        assert_eq!(quick_pin_plan(&favs, &[], true), (v(&[]), v(&[r"C:\Work", r"D:\"])));
+        // Grids' own pins stay (any case, a trailing backslash or not); one no longer a favourite goes
+        assert_eq!(quick_pin_plan(&favs, &v(&[r"c:\work\", r"C:\Old"]), true), (v(&[r"C:\Old"]), v(&[r"D:\"])));
+        // off: only Grids' own pins go, never a favourite not noted as one
+        assert_eq!(quick_pin_plan(&favs, &v(&[r"C:\Work"]), false), (v(&[r"C:\Work"]), v(&[])));
+        assert_eq!(quick_pin_plan(&favs, &[], false), (v(&[]), v(&[])));
+    }
+
+    #[test]
+    fn only_new_pins_are_ours() {
+        use Quick::*;
+        for before in [Gone, Frequent, Pinned] {
+            for after in [Gone, Frequent, Pinned] {
+                assert_eq!(pin_ours(before, after), (before, after) == (Gone, Pinned), "{before:?} {after:?}");
+            }
+        }
     }
 }

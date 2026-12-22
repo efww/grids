@@ -55,6 +55,8 @@ pub(crate) struct Session {
     pub(crate) queue_copies: bool,     // copies and moves to one drive or share go one at a time (View menu, paste.rs), app-wide
     pub(crate) compact: bool,          // Compact spacing: thinner gaps between panes and tab strips (View menu, geometry.rs), app-wide
     pub(crate) kind_ink: bool,         // file names coloured by kind in the classic list (View menu, panes.rs dark_view_proc), app-wide
+    pub(crate) fav_quick: bool,        // favourites are pinned to Explorer's Quick access too (View menu, favourites.rs sync_quick_pins), app-wide
+    pub(crate) qa_pins: Vec<String>,   // the folders Grids itself pinned there, the only ones it unpins; app-wide
     pub(crate) ext_tab: bool,          // folders handed over by other apps open in a new tab or go to the pane showing them (View menu, sessions_ui.rs ext_open), app-wide
 }
 
@@ -112,6 +114,8 @@ impl Default for Session {
             queue_copies: true,
             compact: false,
             kind_ink: true,
+            fav_quick: false,
+            qa_pins: Vec::new(),
             ext_tab: true,
         }
     }
@@ -407,6 +411,8 @@ impl Session {
                 "ext_tab" => s.ext_tab = v.trim() != "0",
                 "compact" => s.compact = v.trim() == "1",
                 "kind_ink" => s.kind_ink = v.trim() != "0",
+                "fav_quick" => s.fav_quick = v.trim() == "1",
+                "qa_pin" if !v.trim().is_empty() => s.qa_pins.push(v.trim().to_string()),
                 "lang" => s.ko = v.trim() == "ko",
                 "session" => s.file = v.trim().to_string(),
                 "fav" if !v.trim().is_empty() => s.favs.push(v.trim().to_string()),
@@ -511,6 +517,9 @@ impl Session {
         if !self.kind_ink {
             o += "kind_ink=0\n"; // only when off, the same way round
         }
+        if self.fav_quick {
+            o += "fav_quick=1\n"; // only when on, as compact
+        }
         o += &format!("lang={}\n", if self.ko { "ko" } else { "en" });
         if !self.file.is_empty() && one(&self.file) {
             o += &format!("session={}\n", self.file);
@@ -520,6 +529,9 @@ impl Session {
         }
         for f in self.favs.iter().filter(|f| one(f)) {
             o += &format!("fav={f}\n");
+        }
+        for p in self.qa_pins.iter().filter(|p| one(p)) {
+            o += &format!("qa_pin={p}\n"); // older Grids skip the key
         }
         for r in self.recent.iter().filter(|r| one(r)) {
             o += &format!("recent={r}\n");
@@ -555,13 +567,13 @@ impl Session {
         !path.is_empty() && self.favs.iter().any(|f| same_dir(f, path))
     }
 
-    /// What goes into a named session file: no window position, no pointer to itself, no favourites, recent folders or commands.
+    /// What goes into a named session file: no window position, no pointer to itself, no favourites (nor their Quick access pins), recent folders or commands.
     pub(crate) fn snapshot(&self) -> String {
         // shortcut tips and Ctrl hints are app-wide: a session file carries the default switches and no counts
         let (key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints) = (true, [0; TIP_N], [0; START_N], [0; HABIT_N], true);
         // the tree width is not part of a session's layout (take_layout), so no DPI for it either
         // nor the skipped update: this PC's, not the layout's
-        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), recent: Vec::new(), cmd_hist: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
+        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), qa_pins: Vec::new(), recent: Vec::new(), cmd_hist: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
     }
 
     /// Takes grid + folders from a named session; window position and sidebar width stay as they are.
@@ -1591,6 +1603,8 @@ mod tests {
             queue_copies: false,
             compact: true,
             kind_ink: false,
+            fav_quick: true,
+            qa_pins: strs(&[r"C:\Users\홍길동"]),
             ext_tab: false,
         }
     }
@@ -1650,11 +1664,13 @@ mod tests {
             "ext_tab=0",
             "compact=1",
             "kind_ink=0",
+            "fav_quick=1",
             "lang=ko",
             r"session=C:\Grids\sessions\일.grids",
             "order=15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0",
             r"fav=C:\Users\홍길동",
             r"fav=\\nas\share",
+            r"qa_pin=C:\Users\홍길동",
             r"recent=D:\a=b",
             r"recent=C:\Temp",
             "addr_cmd=code .",
@@ -2205,10 +2221,12 @@ mod tests {
             queue_copies: true,
             compact: false,
             kind_ink: true,
+            fav_quick: false,
+            qa_pins: strs(&[r"F:\fav"]),
             ext_tab: true,
         };
         let snap = b.snapshot();
-        for key in ["win=", "win_at=", "session=", "fav=", "recent=", "addr_cmd=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
+        for key in ["win=", "win_at=", "session=", "fav=", "qa_pin=", "recent=", "addr_cmd=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
             assert!(!snap.lines().any(|l| l.starts_with(key)), "{key} in a session file");
         }
         let mut got = a.clone();

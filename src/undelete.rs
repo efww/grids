@@ -443,11 +443,17 @@ unsafe fn invoke_undelete(owner: HWND, items: &[Gone]) -> bool {
     }
     let Ok(arr) = SHCreateShellItemArrayFromIDLists(&ids) else { return false };
     let Ok(cm) = arr.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else { return false };
+    run_verb(&cm, owner, "undelete", CMIC_MASK_NOASYNC)
+}
+
+/// Runs a shell menu's command by its verb, or failing that the menu item whose verb it is. False: neither ran.
+pub(crate) unsafe fn run_verb(cm: &IContextMenu, owner: HWND, verb: &str, mask: u32) -> bool {
     let Ok(menu) = CreatePopupMenu() else { return false };
+    let name = format!("{verb}\0");
     let run = |verb: PCSTR| {
         let ci = CMINVOKECOMMANDINFO {
             cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
-            fMask: CMIC_MASK_NOASYNC,
+            fMask: mask,
             hwnd: owner,
             lpVerb: verb,
             nShow: SW_SHOWNORMAL.0,
@@ -456,9 +462,9 @@ unsafe fn invoke_undelete(owner: HWND, items: &[Gone]) -> bool {
         cm.InvokeCommand(&ci).is_ok()
     };
     let ok = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL).is_ok()
-        && (run(s!("undelete")) || {
+        && (run(PCSTR(name.as_ptr())) || {
             let n = GetMenuItemCount(Some(menu)).max(0);
-            let id = (0..n).map(|pos| GetMenuItemID(menu, pos)).find(|&id| id >= 1 && id != u32::MAX && cm_verb(&cm, id as usize - 1).is_some_and(|v| v.eq_ignore_ascii_case("undelete")));
+            let id = (0..n).map(|pos| GetMenuItemID(menu, pos)).find(|&id| id >= 1 && id != u32::MAX && cm_verb(cm, id as usize - 1).is_some_and(|v| v.eq_ignore_ascii_case(verb)));
             id.is_some_and(|id| run(PCSTR((id as usize - 1) as *const u8)))
         });
     _ = DestroyMenu(menu);

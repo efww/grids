@@ -847,7 +847,7 @@ mod tests {
             WM_HASH, WM_SHELL_CHANGE, WM_GROUPED, WM_TOUR, WM_TRAY, WM_COPY_DONE, WM_USAGE, WM_FONT_SYNC, WM_BIN_COUNT, WM_BIN_CHANGE,
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
             WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE, WM_DBL_PRESS,
-            WM_UNGROUPED, WM_MADE,
+            WM_UNGROUPED, WM_MADE, WM_QUICK_PINS,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
@@ -5128,7 +5128,7 @@ mod tests {
         }
     }
 
-    // The "Removing Grids" sections name, as the code has them, the six view menu items that leave something
+    // The "Removing Grids" sections name, as the code has them, the view menu items that leave something
     // outside the folder, every key and value those write (whole paths in backticks, so one that is the start of
     // another can't pass on the other's account), the Start menu shortcut and every file Grids leaves beside the
     // exe or in %TEMP%.
@@ -5162,7 +5162,7 @@ mod tests {
         both.extend(autostart::SENDTO_NAMES.iter().map(|n| format!("\\SendTo\\{n}`")).chain([format!("`{SEND_FLAG}`")]));
         // all in the Windows integration submenu
         let item = |id: usize| VIEW_WIN.iter().find(|v| v.0 == id).copied().unwrap_or_else(|| panic!("view item {id} not found"));
-        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_STARTMENU, ID_SENDTO].map(item);
+        let items = [ID_AUTOSTART, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_STARTMENU, ID_SENDTO, ID_FAV_QUICK].map(item);
         let (view_en, view_ko) = (format!("View > {} > ", menu_shown(VIEW_WIN_ITEM.0)), format!("보기 > {} > ", menu_shown(VIEW_WIN_ITEM.1)));
         let mut missing = Vec::new();
         for (file, sec, view, ko_side) in [("README.md", &en, &view_en, false), ("README.ko.md", &ko, &view_ko, true)] {

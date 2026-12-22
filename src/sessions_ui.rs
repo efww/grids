@@ -362,6 +362,7 @@ pub(crate) unsafe fn save_session() {
     for i in 0..app(|a| a.s.panes()) {
         save_view(i);
     }
+    quick_pins_in(); // pins just made are noted before the last write
     let ini = ini_now();
     let out = ini_writer().write_now(&ini, true);
     ini_result(Some(ini), out, false);
@@ -392,6 +393,7 @@ pub(crate) unsafe fn autosave() {
         }
     }
     refresh_jump_list(false); // favourites, recent folders or the language changed: the jump list follows
+    sync_quick_pins(); // and, when on, Explorer's Quick access
 }
 
 // Save button / Ctrl+S: overwrite the current session file; the first time, ask for a name.

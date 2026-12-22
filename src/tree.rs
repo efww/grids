@@ -113,34 +113,40 @@ unsafe fn add_quick(t: &INameSpaceTreeControl) -> Option<IShellItem> {
 // does (folders only, so no recent files; no ZIPs). Only parsing names and attributes are asked, as device_scan
 // does: no display name or icon of a share that may not answer.
 pub(crate) unsafe fn quick_folders() -> Vec<String> {
-    let Ok(q) = SHCreateItemFromParsingName::<_, _, IShellItem>(QUICK_ACCESS, None) else { return Vec::new() };
-    let Ok(sf) = q.BindToHandler::<_, IShellFolder>(None, &BHID_SFObject) else { return Vec::new() };
+    let mut out = Vec::new();
+    quick_each(|sf, child, path| {
+        let mut attr = SFGAO_FOLDER.0 | SFGAO_STREAM.0;
+        if sf.GetAttributesOf(&[child], &mut attr).is_ok() && real_folder(attr) {
+            out.push(path);
+        }
+    });
+    out.retain(|p| drive_path(p));
+    out
+}
+
+// Every item Quick access lists now, with its parsing name (a pin whose folder is gone too). None: it can't be listed.
+pub(crate) unsafe fn quick_each(mut f: impl FnMut(&IShellFolder, *const ITEMIDLIST, String)) -> Option<()> {
+    let q: IShellItem = SHCreateItemFromParsingName(QUICK_ACCESS, None).ok()?;
+    let sf: IShellFolder = q.BindToHandler(None, &BHID_SFObject).ok()?;
     let mut en = None;
     let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NAVIGATION_ENUM.0) as u32;
     if sf.EnumObjects(HWND::default(), flags, &mut en).is_err() {
-        return Vec::new();
+        return None;
     }
-    let Some(en) = en else { return Vec::new() }; // S_FALSE: nothing there
-    let mut out = Vec::new();
+    let Some(en) = en else { return Some(()) }; // S_FALSE: nothing there
     for _ in 0..256 {
         let mut one = [std::ptr::null_mut()];
         if en.Next(&mut one, None) != S_OK || one[0].is_null() {
             break;
         }
         let child = one[0] as *const ITEMIDLIST;
-        let mut attr = SFGAO_FOLDER.0 | SFGAO_STREAM.0;
         let (mut sr, mut name) = (STRRET::default(), PWSTR::null());
-        if sf.GetAttributesOf(&[child], &mut attr).is_ok()
-            && real_folder(attr)
-            && sf.GetDisplayNameOf(child, SHGDN_FORPARSING, &mut sr).is_ok()
-            && StrRetToStrW(&mut sr, Some(child), &mut name).is_ok()
-        {
-            out.push(pwstr(name));
+        if sf.GetDisplayNameOf(child, SHGDN_FORPARSING, &mut sr).is_ok() && StrRetToStrW(&mut sr, Some(child), &mut name).is_ok() {
+            f(&sf, child, pwstr(name));
         }
         CoTaskMemFree(Some(child as _));
     }
-    out.retain(|p| drive_path(p));
-    out
+    Some(())
 }
 
 // View > Show Explorer Quick access in the folder tree: only that root goes in or out, the rest of the tree

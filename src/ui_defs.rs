@@ -66,6 +66,7 @@ pub(crate) const ID_SPOT: usize = 1118; // view menu: a folder come back to sele
 pub(crate) const ID_NET_REFRESH: usize = 1119; // view menu: network folders changed elsewhere are read again (nav.rs net_tick)
 pub(crate) const ID_STARTMENU: usize = 1128; // view menu: Grids in Start search and the Run box (autostart.rs)
 pub(crate) const ID_SENDTO: usize = 1187; // view menu: Grids in Explorer's Send to menu (autostart.rs; 1180–1186 are ID_SPLIT's)
+pub(crate) const ID_FAV_QUICK: usize = 1188; // view menu: favourites pinned to Explorer's Quick access too (favourites.rs sync_quick_pins)
 pub(crate) const ID_QUEUE: usize = 1167; // view menu: copies to one disk go one at a time (paste.rs; 1164–1166 are ID_TOUCH's)
 pub(crate) const ID_COMPACT: usize = 1168; // view menu: thinner gaps between panes and tab strips (geometry.rs geo, tab_strip_h_at)
 pub(crate) const ID_KIND_INK: usize = 1175; // view menu: file names coloured by kind (panes.rs dark_view_proc, KIND_INK)
