@@ -773,7 +773,7 @@ unsafe fn junk_work(root: &Path, ko: bool) {
     let mut failed = false;
     if !files.is_empty() {
         if let Err(e) = delete_all(files.iter().map(|f| f.path.as_path())) {
-            if e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult() {
+            if !is_cancel(e.code()) {
                 failed = true;
                 let warn = format!("{}{}", tr("Removing failed: ", "지우지 못했습니다: "), e.message());
                 _ = MessageBoxW(None, &HSTRING::from(warn), w!("Grids"), MB_ICONWARNING | MB_SETFOREGROUND);
