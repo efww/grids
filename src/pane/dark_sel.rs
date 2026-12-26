@@ -5,9 +5,10 @@
 //! background becomes the selection fill, text stays light, and a short bar is
 //! drawn on the left edge. The read starts when the selection changes. Its
 //! result is sent back, so a drag-detect loop still paints before the button
-//! comes up. A plain click also selects the hit row on button down,
-//! because a new items view commits that selection on button up. The light
-//! theme does not query or recolour.
+//! comes up. A plain click paints the hit row on button down without changing
+//! the shell selection: a new items view commits that selection on button up,
+//! and selecting first would make Explorer treat the click as a slow rename
+//! click on an already-selected item. The light theme does not query or recolour.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,9 +49,25 @@ pub(crate) fn uses_left_strip(mode: i32) -> bool {
     matches!(mode, 0 | 2 | 3 | 4 | 8)
 }
 
-/// Ctrl or Shift click. The shell owns the range or the toggle; we do not select first.
+/// Ctrl or Shift click. The shell owns the range or the toggle; we do not preview first.
 pub(crate) fn extend_click(buttons: u32) -> bool {
     buttons & (MK_CONTROL.0 as u32 | MK_SHIFT.0 as u32) != 0
+}
+
+/// Dark-mode mouse-down paints a preview and leaves the shell selection alone.
+/// Explorer starts click-to-rename when the item was already selected before
+/// the list sees the button. Committing the selection first makes every click
+/// look like that second click.
+pub(crate) fn commit_shell_selection_on_mouse_down() -> bool {
+    false
+}
+
+/// Whether the hosted Explorer list treats this plain click as the slow rename click.
+/// `was_selected` is the shell selection before the click. `dark` is the theme.
+/// Light mode never commits the selection on mouse down. Dark mode used to.
+#[cfg(test)]
+pub(crate) fn hosted_click_starts_rename(was_selected: bool, dark: bool) -> bool {
+    was_selected || (dark && commit_shell_selection_on_mouse_down())
 }
 
 /// One rectangle covering every non-empty row. The synchronous repaint uses it.
@@ -319,6 +336,10 @@ struct State {
     pane: usize,
     epoch: u64,
     rows: Vec<PaintRow>,
+    /// Mouse-down highlight. Painted instead of `rows` until the press ends and
+    /// the shell selection read catches up. The shell selection is unchanged.
+    preview: Option<Vec<PaintRow>>,
+    pressing: bool,
     hover: Option<usize>,
     cursor: Option<(i32, i32)>,
     tracking: bool,
@@ -335,6 +356,8 @@ impl Default for State {
             pane: 0,
             epoch: 1,
             rows: Vec::new(),
+            preview: None,
+            pressing: false,
             hover: None,
             cursor: None,
             tracking: false,
@@ -372,6 +395,10 @@ fn hwnd_bits(h: HWND) -> isize {
 
 fn with_state<R>(dui: isize, f: impl FnOnce(&mut State) -> R) -> R {
     PANES.with(|map| f(map.borrow_mut().entry(dui).or_default()))
+}
+
+fn painted_rows(state: &State) -> Vec<PaintRow> {
+    state.preview.clone().unwrap_or_else(|| state.rows.clone())
 }
 
 fn dark_on() -> bool {
@@ -585,6 +612,8 @@ pub(crate) unsafe fn on_leaving(pane: usize) {
     with_state(hwnd_bits(dui), |state| {
         state.epoch = state.epoch.wrapping_add(1);
         state.rows.clear();
+        state.preview = None;
+        state.pressing = false;
         state.hover = None;
         state.scrolling = false;
         state.retries = 0;
@@ -614,6 +643,8 @@ pub(crate) unsafe fn on_view_mode(pane: usize) {
     };
     with_state(hwnd_bits(dui), |state| {
         state.rows.clear();
+        state.preview = None;
+        state.pressing = false;
         state.hover = None;
         state.wipe = true;
         state.retries = 0;
@@ -643,6 +674,8 @@ pub(crate) unsafe fn on_light(pane_hwnd: HWND) {
     with_state(hwnd_bits(dui), |state| {
         state.epoch = state.epoch.wrapping_add(1);
         state.rows.clear();
+        state.preview = None;
+        state.pressing = false;
         state.hover = None;
         state.scrolling = false;
         state.wipe = false;
@@ -711,6 +744,8 @@ pub(crate) unsafe fn note_scroll(main: HWND, pane: usize) {
         state.pane = pane;
         state.epoch = state.epoch.wrapping_add(1);
         state.rows.clear();
+        state.preview = None;
+        state.pressing = false;
         state.hover = None;
         state.scrolling = true;
         state.wipe = true;
@@ -818,15 +853,19 @@ unsafe fn apply(main: HWND, snap: query::Snap) {
             return Inval::None;
         }
         state.retries = if placed.is_empty() { state.retries } else { 0 };
-        let old: Vec<PxRect> = state.rows.iter().map(|row| row.rect).collect();
+        let old: Vec<PxRect> = painted_rows(state).iter().map(|row| row.rect).collect();
         state.rows = placed;
-        state.hover = state.cursor.and_then(|(x, y)| row_at(&state.rows, x, y));
+        if !state.pressing {
+            state.preview = None;
+        }
+        let shown = painted_rows(state);
+        state.hover = state.cursor.and_then(|(x, y)| row_at(&shown, x, y));
         if state.wipe {
             state.wipe = false;
             Inval::All
         } else {
             let mut rects = old;
-            rects.extend(state.rows.iter().map(|row| row.rect));
+            rects.extend(shown.iter().map(|row| row.rect));
             Inval::Rows(rects)
         }
     });
@@ -860,15 +899,17 @@ unsafe fn sel_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, pane: usize) -> L
         return paint_sel(h, wp, lp);
     }
     // A new items view commits the selection on button up and then drag-detects
-    // inside this message. Select the hit row first so the read starts on the
-    // way down, before that loop hides timers and posted paints.
+    // inside this message. Paint the hit row first so the highlight shows on
+    // the way down. Leave the shell selection unchanged: selecting first makes
+    // Explorer treat a click on a different item as a slow rename click.
     if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
-        preselect_click(h, pane, wp, lp);
+        preview_click(h, pane, wp, lp);
     }
     // The list handles the message first. A later failure must not swallow it.
     let result = DefSubclassProc(h, msg, wp, lp);
     let main = GetAncestor(h, GA_ROOT);
     match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => finish_press(h, pane),
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_VSCROLL | WM_HSCROLL | WM_SIZE => {
             if !main.0.is_null() {
                 note_scroll(main, pane_now(h, pane));
@@ -882,7 +923,7 @@ unsafe fn sel_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, pane: usize) -> L
         WM_MOUSEMOVE => note_move(h, lp),
         WM_MOUSELEAVE => note_leave(h),
         WM_SETFOCUS | WM_KILLFOCUS => {
-            let rows = with_state(hwnd_bits(h), |state| state.rows.clone());
+            let rows = with_state(hwnd_bits(h), |state| painted_rows(state));
             invalidate_rows(h, &rows);
         }
         WM_NCDESTROY => {
@@ -901,14 +942,15 @@ fn note_move(h: HWND, lp: LPARAM) {
     let (prev, next, rows) = with_state(bits, |state| {
         let prev = state.hover;
         state.cursor = Some((x, y));
-        let next = row_at(&state.rows, x, y);
+        let shown = painted_rows(state);
+        let next = row_at(&shown, x, y);
         state.hover = next;
         if !state.tracking {
             state.tracking = true;
             let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             unsafe { let _ = TrackMouseEvent(&mut track); }
         }
-        let rows = if prev != next { state.rows.clone() } else { Vec::new() };
+        let rows = if prev != next { shown } else { Vec::new() };
         (prev, next, rows)
     });
     if prev == next {
@@ -931,7 +973,8 @@ fn note_leave(h: HWND) {
         state.tracking = false;
         state.cursor = None;
         let prev = state.hover.take();
-        let rect = prev.and_then(|i| state.rows.get(i).map(|row| row.rect));
+        let shown = painted_rows(state);
+        let rect = prev.and_then(|i| shown.get(i).map(|row| row.rect));
         (prev, rect)
     });
     if let (_, Some(rect)) = prev {
@@ -939,18 +982,69 @@ fn note_leave(h: HWND) {
     }
 }
 
-unsafe fn preselect_click(dui: HWND, pane: usize, wp: WPARAM, lp: LPARAM) {
+unsafe fn preview_click(dui: HWND, pane: usize, wp: WPARAM, lp: LPARAM) {
     if extend_click(wp.0 as u32) || pane >= crate::MAXP {
         return;
     }
-    // DirectUI has no list-view hit test. The same accessible-name lookup the
-    // right-click uses selects the row under this click before the shell's
-    // button-down handler, which on a new view waits for button up.
     let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
     if !ClientToScreen(dui, &mut pt).as_bool() {
         return;
     }
-    super::view::select_accessible_row(pane, pt);
+    if commit_shell_selection_on_mouse_down() {
+        super::view::select_accessible_row(pane, pt);
+        return;
+    }
+    // DirectUI has no list-view hit test. Paint the row under this click
+    // without SelectItem: the shell's button-down handler records whether the
+    // item was already selected, and a new view commits the selection on
+    // button up.
+    let Some(screen) = super::view::accessible_item_screen_rect(pt) else { return };
+    let mut origin = POINT { x: 0, y: 0 };
+    if !ClientToScreen(dui, &mut origin).as_bool() {
+        return;
+    }
+    let mut client = RECT::default();
+    if GetClientRect(dui, &mut client).is_err() {
+        return;
+    }
+    let client_r = PxRect { left: client.left, top: client.top, right: client.right, bottom: client.bottom };
+    let item = screen_to_client(
+        PxRect { left: screen.left, top: screen.top, right: screen.right, bottom: screen.bottom },
+        origin.x,
+        origin.y,
+    );
+    let (mode, icon, dpi) = mode_icon_dpi(pane, dui);
+    let Some(row) = place_row(item, client_r, client_r, mode, icon, dpi) else { return };
+    let inval = with_state(hwnd_bits(dui), |state| {
+        let mut rects: Vec<PxRect> = painted_rows(state).iter().map(|painted| painted.rect).collect();
+        state.preview = Some(vec![row]);
+        state.pressing = true;
+        state.hover = state.cursor.and_then(|(x, y)| row_at(state.preview.as_deref().unwrap_or(&[]), x, y));
+        rects.push(row.rect);
+        rects
+    });
+    paint_now(dui, Inval::Rows(inval));
+}
+
+unsafe fn finish_press(dui: HWND, pane: usize) {
+    if GetKeyState(VK_LBUTTON.0 as i32) < 0 {
+        return;
+    }
+    let started = with_state(hwnd_bits(dui), |state| {
+        if !state.pressing && state.preview.is_none() {
+            return false;
+        }
+        state.pressing = false;
+        true
+    });
+    if !started {
+        return;
+    }
+    let main = GetAncestor(dui, GA_ROOT);
+    if main.0.is_null() {
+        return;
+    }
+    kick(main, pane_now(dui, pane));
 }
 
 unsafe fn paint_sel(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -970,7 +1064,7 @@ unsafe fn paint_sel(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 unsafe fn recolour(dui: HWND, update: HRGN, complex: bool) {
     let bits = hwnd_bits(dui);
-    let (rows, hover, cached_bg) = with_state(bits, |state| (state.rows.clone(), state.hover, state.bg));
+    let (rows, hover, cached_bg) = with_state(bits, |state| (painted_rows(state), state.hover, state.bg));
     if rows.is_empty() {
         return;
     }
@@ -1518,6 +1612,24 @@ mod tests {
         assert_eq!(bounds_of(&[]), None);
         assert_eq!(bounds_of(&[rect(0, 10, 0, 30)]), None);
         assert_eq!(bounds_of(&[rect(8, 40, 100, 62), rect(4, 10, 80, 30)]), Some(rect(4, 10, 100, 62)));
+    }
+
+    #[test]
+    fn selecting_a_then_clicking_b_does_not_start_rename_in_dark_or_light() {
+        assert!(!commit_shell_selection_on_mouse_down());
+        for dark in [false, true] {
+            assert!(
+                !hosted_click_starts_rename(false, dark),
+                "clicking B after A only selects B (dark={dark})"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_second_click_on_already_selected_b_still_starts_rename() {
+        for dark in [false, true] {
+            assert!(hosted_click_starts_rename(true, dark), "dark={dark}");
+        }
     }
 
     #[test]

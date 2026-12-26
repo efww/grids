@@ -1996,6 +1996,24 @@ pub(crate) unsafe fn select_accessible_row(i: usize, pt: POINT) {
     }
 }
 
+/// Screen rectangle of the list item under `pt`. Dark-mode mouse-down uses this
+/// to paint the highlight without changing the shell selection.
+pub(crate) unsafe fn accessible_item_screen_rect(pt: POINT) -> Option<RECT> {
+    let (item, mut child) = list_item_at(pt)?;
+    let rect = acc_screen_rect(&item, &child).or_else(|| acc_screen_rect(&item, &VARIANT::from(0i32)));
+    let _ = VariantClear(&mut child);
+    rect
+}
+
+unsafe fn acc_screen_rect(item: &IAccessible, child: &VARIANT) -> Option<RECT> {
+    let (mut left, mut top, mut width, mut height) = (0, 0, 0, 0);
+    item.accLocation(&mut left, &mut top, &mut width, &mut height, child).ok()?;
+    if width < 2 || height < 2 {
+        return None;
+    }
+    Some(RECT { left, top, right: left.saturating_add(width), bottom: top.saturating_add(height) })
+}
+
 /// One row that shares the display name under a drop.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DropRowItem {

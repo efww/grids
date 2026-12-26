@@ -289,6 +289,40 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_then_clicking_b_does_not_start_rename_in_dark_or_light() {
+        // Native click-to-rename snapshots the selection before the click
+        // changes it, and that decision does not depend on the theme.
+        for dark in [false, true] {
+            let mut g = release(Part::NameText);
+            g.was_single_selected_focused = false;
+            assert!(!arm_on_release(g), "clicking B after A only selects B (dark={dark})");
+            assert!(!start_on_elapsed(Elapsed {
+                waiting: false,
+                same_single_selected_focused: true,
+                folder_same: true,
+                scroll_same: true,
+                focus_still_on_list: true,
+                pane_still_active: true,
+            }));
+        }
+    }
+
+    #[test]
+    fn slow_second_click_on_already_selected_b_still_starts_rename() {
+        for dark in [false, true] {
+            assert!(arm_on_release(release(Part::NameText)), "dark={dark}");
+            assert!(start_on_elapsed(Elapsed {
+                waiting: true,
+                same_single_selected_focused: true,
+                folder_same: true,
+                scroll_same: true,
+                focus_still_on_list: true,
+                pane_still_active: true,
+            }));
+        }
+    }
+
+    #[test]
     fn more_than_one_selected_item_does_not_arm() {
         let mut g = release(Part::NameText);
         g.was_single_selected_focused = false;
