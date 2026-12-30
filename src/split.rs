@@ -1,4 +1,5 @@
 use crate::*;
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::sync::atomic::AtomicU64;
@@ -62,19 +63,49 @@ pub(crate) fn joined_name(first: &str) -> Option<&str> {
     first.strip_suffix(".001").filter(|s| !s.is_empty() && !s.ends_with(['.', ' ']))
 }
 
-// The pieces from .001 on, in order, among the folder's `names`; Err(k): piece k is missing while a later one is there.
-pub(crate) fn combine_set(first: &str, names: &[String]) -> std::result::Result<Vec<String>, u64> {
-    let Some(stem) = joined_name(first) else { return Ok(Vec::new()) };
-    let nums: std::collections::HashSet<u64> = names
-        .iter()
-        .filter_map(|n| n.rsplit_once('.').filter(|(s, e)| s.eq_ignore_ascii_case(stem) && e.len() == 3 && e.bytes().all(|b| b.is_ascii_digit())))
-        .filter_map(|(_, e)| e.parse().ok())
-        .collect();
-    let run = (1..).take_while(|k| nums.contains(k)).count() as u64;
-    match nums.iter().any(|&k| k > run) {
-        true => Err(run + 1),
-        false => Ok((1..=run).map(|k| part_name(stem, k)).collect()),
+// "movie.mkv.010" → 10 for "movie.mkv"; only as part_name writes it (".0002" is no piece).
+fn piece_no(stem: &str, name: &str) -> Option<u64> {
+    let (s, e) = name.rsplit_once('.')?;
+    let k = e.parse().ok().filter(|&k: &u64| k > 0 && format!("{k:03}") == e)?;
+    s.eq_ignore_ascii_case(stem).then_some(k)
+}
+
+// The numbers of the pieces of `stem` among `names`. From .1000 on only where the three-digit ones run to their end
+// (.998: a missing .999 is still a gap): beside "data.001" … "data.005", "data.2024" is a year.
+fn piece_nums(stem: &str, names: &[String]) -> BTreeSet<u64> {
+    let mut nums: BTreeSet<u64> = names.iter().filter_map(|n| piece_no(stem, n)).collect();
+    if nums.range(998..=999).next().is_none() {
+        nums.retain(|&k| k <= 999);
     }
+    nums
+}
+
+// The pieces from .001 on, in order, among the folder's `names`; Err(k): piece k is missing while a later one is there,
+// or a browser is still downloading it ("….010.crdownload"; Firefox keeps an empty "….010" beside its "….010.part").
+pub(crate) fn combine_set(first: &str, names: &[String]) -> std::result::Result<Vec<String>, u64> {
+    const COMING: [&str; 6] = ["crdownload", "part", "partial", "download", "opdownload", "!ut"];
+    let Some(stem) = joined_name(first) else { return Ok(Vec::new()) };
+    let nums = piece_nums(stem, names);
+    let run = (1..).take_while(|k| nums.contains(k)).count() as u64;
+    let gap = nums.last().filter(|&&k| k > run).map(|_| run + 1);
+    let top = if nums.range(998..).next().is_some() { u64::MAX } else { 999 }; // as in piece_nums
+    let coming = names
+        .iter()
+        .filter_map(|n| n.rsplit_once('.').filter(|(_, x)| COMING.iter().any(|c| x.eq_ignore_ascii_case(c))))
+        .filter_map(|(n, _)| piece_no(stem, n).filter(|&k| k <= top));
+    match coming.chain(gap).min() {
+        Some(k) => Err(k),
+        None => Ok((1..=run).map(|k| part_name(stem, k)).collect()),
+    }
+}
+
+// The first piece whose size doesn't fit a file cut into equal pieces: all as big as the first, the last one no bigger
+// and not empty. A piece downloaded only in part shows so.
+fn odd_piece(sizes: &[u64]) -> Option<u64> {
+    let (&last, front) = sizes.split_last()?;
+    let &first = front.first()?; // a single piece: nothing to compare
+    let k = front.iter().position(|&s| s != first).or((last > first || last == 0).then_some(front.len()))?;
+    Some(k as u64 + 1)
 }
 
 #[derive(Debug, PartialEq)]
@@ -83,7 +114,8 @@ pub(crate) enum SplitFail {
     Small,          // no bigger than one piece: nothing to split
     Many,           // over PARTS_MAX pieces
     Exists(String), // a piece by that name is there already
-    Gap(u64),       // that piece is missing
+    Gap(u64),       // that piece is missing or still downloading
+    Cancel,         // a piece of an odd size, and the answer was not to join
     Online,         // online-only cloud file: never downloaded for this
     Space(u64),     // free space short of this
     Fat,            // the joined file would be over 4 GB on a FAT32 drive
@@ -121,6 +153,10 @@ fn local_size(path: &Path) -> std::result::Result<u64, SplitFail> {
         return Err(SplitFail::Online);
     }
     Ok(m.len())
+}
+
+fn listed(dir: &Path) -> std::io::Result<Vec<String>> {
+    Ok(std::fs::read_dir(dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
 }
 
 fn room(dir: &Path, need: u64) -> std::result::Result<(), SplitFail> {
@@ -176,6 +212,11 @@ pub(crate) fn split_work(path: &Path, piece: u64, stop: &dyn Fn() -> bool, each:
     if let Some(there) = names.iter().find(|p| dir.join(p).exists()) {
         return Err(SplitFail::Exists(there.clone()));
     }
+    // an older, finer split's later pieces would be joined onto the end of these
+    let all = [listed(dir)?, names.clone()].concat();
+    if let Some(&old) = piece_nums(&name, &all).range(n + 1..).next() {
+        return Err(SplitFail::Exists(part_name(&name, old)));
+    }
     room(dir, size)?;
     let (mut src, mut mine) = (std::fs::File::open(path)?, Mine(Vec::new()));
     let (mut buf, mut done) = (vec![0u8; CHUNK.min(piece.max(1) as usize)], 0u64);
@@ -195,18 +236,30 @@ pub(crate) fn split_work(path: &Path, piece: u64, stop: &dyn Fn() -> bool, each:
 }
 
 // Worker: the pieces from `first` (….001) on into one file beside them, under a free name. (name, pieces, bytes)
-pub(crate) fn join_work(first: &Path, stop: &dyn Fn() -> bool, each: Each) -> std::result::Result<(String, usize, u64), SplitFail> {
+// `sure(k)`: piece k is of an odd size; join all the same?
+pub(crate) fn join_work(first: &Path, sure: &dyn Fn(u64) -> bool, stop: &dyn Fn() -> bool, each: Each) -> std::result::Result<(String, usize, u64), SplitFail> {
     let (dir, name) = dir_name(first)?;
     let stem = joined_name(&name).ok_or(SplitFail::Gap(1))?;
-    let names: Vec<String> = std::fs::read_dir(dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    let parts = combine_set(&name, &names).map_err(SplitFail::Gap)?;
+    let look = || -> std::result::Result<(Vec<String>, Vec<u64>), SplitFail> {
+        let parts = combine_set(&name, &listed(dir)?).map_err(SplitFail::Gap)?;
+        let sizes = parts.iter().map(|p| local_size(&dir.join(p))).collect::<std::result::Result<_, _>>()?;
+        Ok((parts, sizes))
+    };
+    let (mut parts, mut sizes) = look()?;
+    if let Some(k) = odd_piece(&sizes) {
+        if !sure(k) {
+            return Err(SplitFail::Cancel);
+        }
+        if stop() {
+            return Err(SplitFail::Stop);
+        }
+        // the question may have stood a while: a download may have ended meanwhile
+        (parts, sizes) = look()?;
+    }
     if parts.is_empty() {
         return Err(SplitFail::Gap(1));
     }
-    let mut total = 0;
-    for p in &parts {
-        total += local_size(&dir.join(p))?;
-    }
+    let total: u64 = sizes.iter().sum();
     // on a FAT32 USB stick it would fail only after 4 GB written
     if total > FAT32_MAX && unsafe { fat_volume(&dir.to_string_lossy()) }.is_some() {
         return Err(SplitFail::Fat);
@@ -244,8 +297,10 @@ fn fail_text(ko: bool, f: &SplitFail) -> String {
         (SplitFail::Many, true) => "나누지 않음: 조각이 999개를 넘음 · 더 큰 조각 크기를 고르세요".into(),
         (SplitFail::Exists(n), false) => format!("Not split: {n} is already there"),
         (SplitFail::Exists(n), true) => format!("나누지 않음: {n} 파일이 이미 있음"),
-        (SplitFail::Gap(k), false) => format!("Not joined: piece .{k:03} is missing"),
-        (SplitFail::Gap(k), true) => format!("합치지 않음: 조각 .{k:03} 없음"),
+        (SplitFail::Gap(k), false) => format!("Not joined: piece .{k:03} is missing or still downloading"),
+        (SplitFail::Gap(k), true) => format!("합치지 않음: 없거나 아직 받는 중인 조각 .{k:03}"),
+        (SplitFail::Cancel, false) => "Not joined".into(),
+        (SplitFail::Cancel, true) => "합치지 않음".into(),
         (SplitFail::Online, false) => "Skipped: online-only, not downloaded · download it first".into(),
         (SplitFail::Online, true) => "건너뜀: 온라인 전용 파일이라 내려받지 않음 · 먼저 내려받으세요".into(),
         (SplitFail::Space(b), false) => format!("Not enough free space: {} needed", human(*b)),
@@ -256,6 +311,14 @@ fn fail_text(ko: bool, f: &SplitFail) -> String {
         (SplitFail::Changed, true) => "읽는 동안 파일이 바뀌어 만든 파일을 지웠습니다".into(),
         (SplitFail::Io(e), false) => format!("Couldn't finish: {e} · what was made was removed"),
         (SplitFail::Io(e), true) => format!("끝내지 못함: {e} · 만든 파일은 지웠습니다"),
+    }
+}
+
+// "the one before it", not "the others": where .001 is the short one, .002 is the first to differ
+fn odd_text(ko: bool, whole: &str, k: u64) -> String {
+    match ko {
+        false => format!("Piece .{k:03} isn't the same size as the one before it. Join anyway?\n\n{whole}\nIf a piece was only partly downloaded, the joined file will be broken."),
+        true => format!("조각 .{k:03}의 크기가 앞 조각과 다릅니다. 그래도 합칠까요?\n\n{whole}\n덜 받은 조각이 있으면 합친 파일이 깨집니다."),
     }
 }
 
@@ -333,6 +396,10 @@ pub(crate) unsafe fn split_pick(src: usize, p: usize, picked: std::result::Resul
             }
         };
         let stop = || SPLIT_STOP.load(Ordering::Relaxed);
+        let sure = |k: u64| {
+            let ask = odd_text(ko, joined_name(&name).unwrap_or(&name), k);
+            unsafe { ask_do(None, "Grids", &ask, tr("&Yes, join anyway", "그래도 합치기(&Y)"), tr2(NO_CANCEL), true, false) }
+        };
         let file = Path::new(&path);
         let res = match piece {
             Some(sz) if std::fs::metadata(file).is_ok_and(|m| m.len() <= sz) => Err(SplitFail::Small),
@@ -346,7 +413,7 @@ pub(crate) unsafe fn split_pick(src: usize, p: usize, picked: std::result::Resul
                 };
                 (names[0].clone(), text)
             }),
-            None => join_work(file, &stop, &mut each).map(|(fin, n, bytes)| {
+            None => join_work(file, &sure, &stop,&mut each).map(|(fin, n, bytes)| {
                 let text = match ko {
                     true => format!("조각 {n}개를 합침: {fin} ({})", human(bytes)),
                     false => format!("Joined {n} pieces: {fin} ({})", human(bytes)),
@@ -354,16 +421,18 @@ pub(crate) unsafe fn split_pick(src: usize, p: usize, picked: std::result::Resul
                 (fin, text)
             }),
         };
+        // the user's own no, however long the question stood: no "it's over" notification
+        let took = if res == Err(SplitFail::Cancel) { Duration::ZERO } else { start.elapsed() };
         let (text, warn) = match res {
             Ok((pick, text)) => {
                 let dir = file.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned());
                 *PACK_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((src, dir, pick));
                 (text, false)
             }
-            Err(f) => (fail_text(ko, &f), f != SplitFail::Stop),
+            Err(f) => (fail_text(ko, &f), !matches!(f, SplitFail::Stop | SplitFail::Cancel)),
         };
         // said as a ZIP's is (paste.rs copy_done_msg), the new file selected once the pane lists it
-        *UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, start.elapsed(), warn));
+        *UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, took, warn));
         _ = PostMessageW(Some(HWND(main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0));
     });
     match job {
@@ -387,6 +456,29 @@ mod tests {
         assert_eq!(combine_set("a.bin.001", &v(&["a.bin.002", "A.BIN.001", "a.bin", "b.bin.003", "a.bin.003"])), Ok(v(&["a.bin.001", "a.bin.002", "a.bin.003"])));
         assert_eq!(combine_set("a.bin.001", &v(&["a.bin.001", "a.bin.003"])), Err(2));
         assert_eq!(combine_set("a.bin.001", &v(&["a.bin.001", "a.bin.0002", "a.bin.x02"])), Ok(v(&["a.bin.001"])));
+        // .1000 on: pieces after a whole .001–.999, else another file's name
+        let run = |n: u64| (1..=n).map(|k| part_name("a", k)).collect::<Vec<_>>();
+        assert_eq!(combine_set("a.001", &run(1001)), Ok(run(1001)));
+        assert_eq!(combine_set("a.001", &[run(998), v(&["a.1000"])].concat()), Err(999));
+        assert_eq!(combine_set("a.001", &[run(5), v(&["a.2024", "a.2025.part"])].concat()), Ok(run(5)));
+        // still downloading: after the last one, or beside Firefox's empty placeholder
+        assert_eq!(combine_set("a.001", &[run(2), v(&["A.003.crdownload"])].concat()), Err(3));
+        assert_eq!(combine_set("a.001", &[run(3), v(&["a.003.part"])].concat()), Err(3));
+        assert_eq!(combine_set("a.001", &[run(999), v(&["a.1000.!ut"])].concat()), Err(1000));
+        assert_eq!(combine_set("a.001", &[run(2), v(&["a.003.txt", "b.003.part", "a.part"])].concat()), Ok(run(2)));
+        for (sizes, odd) in [
+            (&[4, 4, 4][..], None),
+            (&[4, 4, 1], None),
+            (&[4, 2, 4, 1], Some(2)),
+            (&[4, 4, 5], Some(3)),
+            (&[4, 4, 0], Some(3)),
+            (&[2, 4, 4], Some(2)),
+            (&[7], None),
+            (&[0], None),
+            (&[], None),
+        ] {
+            assert_eq!(odd_piece(sizes), odd, "{sizes:?}");
+        }
         assert!(is_split_pick(ID_SPLIT) && is_split_pick(ID_JOIN) && is_split_pick(ID_SPLIT_STOP) && !is_split_pick(ID_SPLIT_STOP + 1));
         assert!(SPLIT_SIZES[0] < 4 << 30 && SIZE_WORDS.len() == SPLIT_SIZES.len());
     }
@@ -399,6 +491,7 @@ mod tests {
         _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let never = || false;
+        let no = |_: u64| false;
         let listing = || {
             let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
             v.sort();
@@ -410,14 +503,14 @@ mod tests {
             std::fs::write(dir.join(name), &data).unwrap();
             let names = split_work(&dir.join(name), 4, &never, &mut |_, _| {});
             let sizes: Vec<u64> = names.as_ref().map(|v| v.iter().map(|p| std::fs::metadata(dir.join(p)).unwrap().len()).collect()).unwrap_or_default();
-            let joined = join_work(&dir.join(format!("{name}.001")), &never, &mut |_, _| {});
+            let joined = join_work(&dir.join(format!("{name}.001")), &no, &never, &mut |_, _| {});
             let back = joined.as_ref().ok().map(|(n, ..)| std::fs::read(dir.join(n)).unwrap());
             got.push((names, sizes, joined, back == Some(data)));
         }
         // a piece missing in the middle: nothing joined
         std::fs::remove_file(dir.join("odd.bin.002")).unwrap();
         let before = listing();
-        let gap = join_work(&dir.join("odd.bin.001"), &never, &mut |_, _| {});
+        let gap = join_work(&dir.join("odd.bin.001"), &no, &never, &mut |_, _| {});
         let after_gap = listing();
         // a piece name already there: refused, that file untouched
         std::fs::write(dir.join("x.bin"), [1u8; 9]).unwrap();
@@ -433,6 +526,33 @@ mod tests {
         std::fs::write(dir.join("k.bin"), [0u8; 1000]).unwrap();
         let many = split_work(&dir.join("k.bin"), 1, &never, &mut |_, _| {});
         let after_many = listing();
+        // .002 cut short: asked about; a no makes no file, a yes joins what is there
+        for (k, piece) in [&b"abcd"[..], b"ef", b"ijkl", b"m"].iter().enumerate() {
+            std::fs::write(dir.join(part_name("cut.bin", k as u64 + 1)), piece).unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        let before_cut = listing();
+        let ask_no = |k: u64| {
+            asked.set(k);
+            false
+        };
+        let refused = join_work(&dir.join("cut.bin.001"), &ask_no, &never, &mut |_, _| {});
+        let after_refused = listing();
+        let agreed = join_work(&dir.join("cut.bin.001"), &|_| true, &never, &mut |_, _| {});
+        let cut = std::fs::read(dir.join("cut.bin")).unwrap_or_default();
+        // 1,001 pieces, as 7-Zip makes them
+        let long: Vec<u8> = (0..1001u32).map(|k| (k % 251) as u8).collect();
+        for (k, b) in long.iter().enumerate() {
+            std::fs::write(dir.join(part_name("long.bin", k as u64 + 1)), [*b]).unwrap();
+        }
+        let long_joined = join_work(&dir.join("long.bin.001"), &no, &never, &mut |_, _| {});
+        let long_back = std::fs::read(dir.join("long.bin")).unwrap_or_default();
+        // .004 left from an older split into more pieces: refused, that file untouched
+        std::fs::write(dir.join("old.bin"), [1u8; 9]).unwrap();
+        std::fs::write(dir.join("old.bin.004"), b"keep").unwrap();
+        let before_old = listing();
+        let old = split_work(&dir.join("old.bin"), 4, &never, &mut |_, _| {});
+        let (after_old, old_kept) = (listing(), std::fs::read(dir.join("old.bin.004")).unwrap());
         _ = std::fs::remove_dir_all(&dir);
 
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
@@ -447,5 +567,12 @@ mod tests {
         assert!(!after_stop.iter().any(|n| n.starts_with("x.bin.")), "{after_stop:?}");
         assert_eq!(many, Err(SplitFail::Many));
         assert!(!after_many.iter().any(|n| n.starts_with("k.bin.")), "{after_many:?}");
+        assert_eq!((refused, asked.get()), (Err(SplitFail::Cancel), 2));
+        assert_eq!(after_refused, before_cut);
+        assert_eq!((agreed, &cut[..]), (Ok(("cut.bin".into(), 4, 11)), &b"abcdefijklm"[..]));
+        assert_eq!(long_joined, Ok(("long.bin".into(), 1001, 1001)));
+        assert!(long_back == long);
+        assert_eq!(old, Err(SplitFail::Exists("old.bin.004".into())));
+        assert_eq!((after_old, &old_kept[..]), (before_old, &b"keep"[..]));
     }
 }
