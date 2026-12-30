@@ -47,9 +47,11 @@ struct DupJob {
     rows: Vec<Row>,
     to: Option<(usize, String)>, // a run of "already in another pane": that pane and its folder; None: duplicates
     found: Option<Found>,        // what such a run got, instead of rows
+    req: Option<(isize, Vec<String>)>, // duplicates: main window, paths, until a worker takes it
 }
 
-static JOB: Mutex<DupJob> = Mutex::new(DupJob { gen: 0, busy: false, done: 0, total: 0, name: String::new(), note: String::new(), pane: 0, dir: String::new(), rows: Vec::new(), to: None, found: None });
+static JOB: Mutex<DupJob> = Mutex::new(DupJob { gen: 0, busy: false, done: 0, total: 0, name: String::new(), note: String::new(), pane: 0, dir: String::new(), rows: Vec::new(), to: None, found: None, req: None });
+static WAKE: Condvar = Condvar::new();
 static DUP_GEN: AtomicUsize = AtomicUsize::new(0);
 
 fn job() -> std::sync::MutexGuard<'static, DupJob> {
@@ -144,23 +146,43 @@ pub(crate) fn dupes_note(ko: bool, copies: usize, groups: usize, bytes: u64, unr
     s
 }
 
-type Req = (isize, usize, Vec<String>); // (main window, gen, paths)
-static QUEUE: OnceLock<Mutex<std::sync::mpsc::Sender<Req>>> = OnceLock::new();
+/// The volume of the request no worker has taken yet (relay_tick: a fresh worker past one stuck elsewhere).
+pub(crate) fn dupes_waiting() -> Option<Vol> {
+    job().req.as_ref().map(|r| sel_vol(&r.1))
+}
 
-fn submit(req: Req) -> bool {
-    let tx = QUEUE.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Req>();
-        _ = std::thread::Builder::new().name("grids-dupes".into()).spawn(move || {
-            crate::status::low_mem_priority(); // files read once: other apps' cached data stays
-            for (main, gen, paths) in rx {
-                if DUP_GEN.load(Ordering::Relaxed) == gen {
-                    worker(main, gen, paths);
+// As hash_worker (hashsum.rs), with DUPES_RELAY. All the paths are of one folder, so one volume holds for the run.
+pub(crate) fn dupes_worker(me: usize) {
+    crate::status::low_mem_priority(); // files read once: other apps' cached data stays
+    loop {
+        let (gen, main, paths) = {
+            let mut j = job();
+            loop {
+                if let Some((main, paths)) = j.req.take_if(|r| !DUPES_RELAY.blocked(&sel_vol(&r.1))) {
+                    break (j.gen, main, paths);
                 }
+                j = WAKE.wait(j).unwrap_or_else(|e| e.into_inner());
             }
-        });
-        Mutex::new(tx)
-    });
-    tx.lock().unwrap_or_else(|e| e.into_inner()).send(req).is_ok()
+        };
+        let vol = sel_vol(&paths);
+        DUPES_RELAY.busy(me, vol.clone());
+        let rows = dupes_run(&DUPES_RELAY, me, main, gen, paths);
+        if !DUPES_RELAY.done(me, &vol) {
+            wake_owner(&JOB, &WAKE);
+            return;
+        }
+        let Some(rows) = rows else { continue };
+        let mut j = job();
+        if j.gen == gen {
+            j.rows = rows;
+            drop(j);
+            post(main, gen, 1);
+        }
+    }
+}
+
+fn post(main: isize, gen: usize, fin: isize) {
+    unsafe { _ = PostMessageW(Some(HWND(main as _)), WM_DUPES, WPARAM(gen), LPARAM(fin)) };
 }
 
 // SHA-256 of the first 64 KiB (online-only files were left out before); None: not read.
@@ -179,18 +201,24 @@ fn shared<K: std::hash::Hash + Eq + Clone>(v: Vec<(String, u64, K)>, gone: &mut 
     v.into_iter().filter(|(_, sz, k)| n[k] > 1 || { *gone += sz; false }).collect()
 }
 
-fn worker(main: isize, gen: usize, paths: Vec<String>) {
-    let stop = || DUP_GEN.load(Ordering::Relaxed) != gen;
-    let post = |fin: usize| unsafe { _ = PostMessageW(Some(HWND(main as _)), WM_DUPES, WPARAM(gen), LPARAM(fin as isize)) };
+// None: stopped, or left behind.
+fn dupes_run(relay: &WorkerRelay, me: usize, main: isize, gen: usize, paths: Vec<String>) -> Option<Vec<Row>> {
+    let stop = || !relay.alive(me) || DUP_GEN.load(Ordering::Relaxed) != gen;
+    // only while this run is still the current one
     let set = |f: &mut dyn FnMut(&mut DupJob)| {
         let mut j = job();
-        if j.gen == gen {
+        let mine = j.gen == gen && relay.alive(me);
+        if mine {
             f(&mut j);
         }
+        mine
     };
     let mut rows: Vec<Row> = Vec::new();
     let mut live = Vec::new();
     for p in paths {
+        if stop() {
+            return None;
+        }
         match std::fs::symlink_metadata(&p) {
             // a link or junction: left as the "original", Del on the real file would lose the content
             Ok(m) if m.file_type().is_symlink() => {}
@@ -199,15 +227,16 @@ fn worker(main: isize, gen: usize, paths: Vec<String>) {
         }
     }
     let live = shared(live, &mut 0); // sizes read again on disk
-    set(&mut |j| j.total = live.iter().map(|x| x.1).sum());
-    post(0); // shown at once, before anything slow is read
+    if set(&mut |j| j.total = live.iter().map(|x| x.1).sum()) {
+        post(main, gen, 0); // shown at once, before anything slow is read
+    }
     let mut last = Instant::now();
     let mut gone = 0; // bytes not read whole, counted as done
     // the first 64 KiB first: same-sized videos that differ early are never read whole
     let mut heads = Vec::new();
     for (p, sz, _) in live {
         if stop() {
-            return;
+            return None;
         }
         if sz <= HEAD {
             heads.push((p, sz, (sz, String::new())));
@@ -216,8 +245,9 @@ fn worker(main: isize, gen: usize, paths: Vec<String>) {
         set(&mut |j| j.name = base_name(&p).to_string());
         if last.elapsed() >= Duration::from_millis(200) {
             last = Instant::now();
-            set(&mut |j| j.done = gone);
-            post(0);
+            if set(&mut |j| j.done = gone) {
+                post(main, gen, 0);
+            }
         }
         match head_sum(&p) {
             Some(h) => heads.push((p, sz, (sz, h))),
@@ -231,15 +261,19 @@ fn worker(main: isize, gen: usize, paths: Vec<String>) {
     let mut base = gone;
     let mut read: Vec<(String, String, u64, u64, Option<Id>)> = Vec::new(); // path, sum, size, date modified when read, id
     for (p, sz, _) in todo {
+        if stop() {
+            return None;
+        }
         set(&mut |j| j.name = base_name(&p).to_string());
         let mut each = |b: u64| {
             if last.elapsed() >= Duration::from_millis(200) {
                 last = Instant::now();
-                set(&mut |j| j.done = base + b.min(sz));
-                post(0);
+                if set(&mut |j| j.done = base + b.min(sz)) {
+                    post(main, gen, 0);
+                }
             }
         };
-        let Some(got) = hash_file(&p, &stop, &mut each) else { return };
+        let got = hash_file(&p, &stop, &mut each)?;
         base += sz;
         let f = std::fs::File::open(&p);
         match (got, f.as_ref().map(|f| (f.metadata(), file_id(f)))) {
@@ -249,20 +283,25 @@ fn worker(main: isize, gen: usize, paths: Vec<String>) {
     }
     // looked at once more just before it is handed over: a file changed or gone since it was read is left out
     for (p, s, sz, t, id) in read {
+        if stop() {
+            return None;
+        }
         let same = std::fs::metadata(&p).is_ok_and(|m| m.len() == sz && m.last_write_time() == t);
         rows.push((p, same.then_some((s, sz, id))));
     }
-    let mut j = job();
-    if j.gen == gen {
-        j.rows = rows;
-        drop(j);
-        post(1);
-    }
+    Some(rows)
 }
 
 // Starts a run over `paths` for pane `pane` showing `dir`. false: the worker could not be started.
 fn begin(pane: usize, dir: String, paths: Vec<String>) -> bool {
-    start(pane, dir, None, |main, gen| submit((main, gen, paths)))
+    start(pane, dir, None, |main, _| {
+        let vol = sel_vol(&paths);
+        job().req = Some((main, paths));
+        // the job's lock is let go first: a fresh worker's first look is at the job
+        DUPES_RELAY.ensure(Some(vol), dupes_worker);
+        WAKE.notify_one();
+        DUPES_RELAY.started()
+    })
 }
 
 // Makes a new run the current one and hands (main window, gen) to `go`; idle again when that fails.
@@ -279,7 +318,7 @@ fn start(pane: usize, dir: String, to: Option<(usize, String)>, go: impl FnOnce(
     }
     let mut j = job();
     if j.gen == gen {
-        j.busy = false;
+        (j.busy, j.req) = (false, None);
     }
     false
 }
@@ -291,7 +330,7 @@ pub(crate) unsafe fn dupes_pick(src: usize) {
         let mine = {
             let mut j = job();
             j.gen += 1;
-            j.busy = false;
+            (j.busy, j.req) = (false, None);
             DUP_GEN.store(j.gen, Ordering::Relaxed);
             std::mem::take(&mut j.note)
         };
@@ -885,6 +924,24 @@ mod tests {
         assert!(dupes_note(false, 1, 1, 5, 0, false).starts_with("Selected 1 duplicate copy in 1 group · "));
         assert!(dupes_note(false, 2, 1, 5, 0, false).starts_with("Selected 2 duplicate copies in 1 group · "));
         assert!(dupes_note(true, 1, 1, 5, 2, false).contains(" · 2개는 읽지 못해"));
+    }
+
+    // As the checksum's test: a run already stopped, or left behind on a dead share, ends at the first file's look (a
+    // file that isn't there is looked at nowhere else) and gives no rows. A relay of its own.
+    #[test]
+    fn stopped_or_left_behind_gives_no_rows() {
+        static R: WorkerRelay = WorkerRelay::new();
+        fn nop(_: usize) {}
+        let (nas, c) = (vol_key(r"\\nas\share\a"), vol_key(r"C:\a"));
+        let paths = || vec![r"C:\grids-not-there\a".to_string()];
+        assert!(R.ensure_at(0, Some(nas.clone()), nop));
+        assert_eq!(dupes_run(&R, 1, 0, usize::MAX, paths()), None, "stopped before it began"); // no run has that gen
+        assert!(R.busy(1, nas.clone())); // a call on the share hangs
+        let later = relay_ms() + STUCK_MS + 1;
+        assert!(!R.ensure_at(later, Some(nas.clone()), nop), "the share again: waits");
+        assert!(R.ensure_at(later, Some(c), nop), "C: gets worker 2");
+        assert_eq!(dupes_run(&R, 1, 0, DUP_GEN.load(Ordering::Relaxed), paths()), None, "left behind: nothing to post");
+        assert!(!R.done(1, &nas) && !R.blocked(&nas), "the share is free again");
     }
 
     // The worker reports to the main window (only main_proc handles WM_DUPES); same content pairs up, a file of

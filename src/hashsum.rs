@@ -7,9 +7,10 @@ use windows::Win32::System::Memory::GlobalSize;
 use windows::Win32::UI::Controls::{TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TD_INFORMATION_ICON, TD_WARNING_ICON};
 
 // ---------- ⇄ menu: SHA-256 of the selected files, checked against a hash copied to the clipboard ----------
-// One long-lived worker thread takes the requests in turn, so stopping and restarting during a slow network read
+// One long-lived worker thread takes the newest request, so stopping and restarting during a slow network read
 // never piles up threads; HASH_GEN moves on with every new request or "stop", and an older run notices within
-// 1 MiB and quits (a request already replaced by the time it comes up is skipped). The clipboard is read once when the item is picked, written only by the result box's Copy.
+// 1 MiB (or one file) and quits. One hung on a dead share is left behind by HASH_RELAY once a request for another
+// drive waits. The clipboard is read once when the item is picked, written only by the result box's Copy.
 // A lone hash on the clipboard is checked only when one file is selected; a "hash  name" list is checked by name.
 
 pub(crate) const ID_HASH: usize = 1132;
@@ -237,9 +238,11 @@ pub(crate) struct HashJob {
     clip: String,
     held: Option<String>, // the clipboard's text could not be read: held by this program ("" unknown)
     rows: Vec<Got>,
+    req: Option<(isize, Vec<String>)>, // main window, paths: until a worker takes it
 }
 
-static JOB: Mutex<HashJob> = Mutex::new(HashJob { gen: 0, busy: false, done: 0, total: 0, name: String::new(), note: String::new(), paths: Vec::new(), clip: String::new(), held: None, rows: Vec::new() });
+static JOB: Mutex<HashJob> = Mutex::new(HashJob { gen: 0, busy: false, done: 0, total: 0, name: String::new(), note: String::new(), paths: Vec::new(), clip: String::new(), held: None, rows: Vec::new(), req: None });
+static WAKE: Condvar = Condvar::new();
 static HASH_GEN: AtomicUsize = AtomicUsize::new(0);
 
 fn job() -> std::sync::MutexGuard<'static, HashJob> {
@@ -264,59 +267,92 @@ pub(crate) fn hash_paths() -> Vec<String> {
     if j.busy { j.paths.clone() } else { Vec::new() }
 }
 
-type Req = (isize, usize, Vec<String>); // (main window, gen, paths)
-static QUEUE: OnceLock<Mutex<std::sync::mpsc::Sender<Req>>> = OnceLock::new();
-
-// Hands the request to the one worker thread (started on first use). false: it could not be started.
-fn submit(req: Req) -> bool {
-    let tx = QUEUE.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Req>();
-        _ = std::thread::Builder::new().name("grids-hash".into()).spawn(move || {
-            crate::status::low_mem_priority(); // files read once: other apps' cached data stays
-            for (main, gen, paths) in rx {
-                if HASH_GEN.load(Ordering::Relaxed) == gen {
-                    worker(main, gen, paths);
-                }
-            }
-        });
-        Mutex::new(tx)
-    });
-    tx.lock().unwrap_or_else(|e| e.into_inner()).send(req).is_ok()
+/// The volume of the request no worker has taken yet (relay_tick: a fresh worker past one stuck elsewhere).
+pub(crate) fn hash_waiting() -> Option<Vol> {
+    job().req.as_ref().map(|r| sel_vol(&r.1))
 }
 
-fn worker(main: isize, gen: usize, paths: Vec<String>) {
-    let stop = || HASH_GEN.load(Ordering::Relaxed) != gen;
-    let post = |fin: usize| unsafe { _ = PostMessageW(Some(HWND(main as _)), WM_HASH, WPARAM(gen), LPARAM(fin as isize)) };
-    let size = |p: &String| std::fs::metadata(p).ok().filter(|m| m.is_file() && m.file_attributes() & ONLINE_ONLY == 0).map_or(0, |m| m.len());
-    let sizes: Vec<u64> = paths.iter().map(size).collect();
+// Lives until the process ends, or until HASH_RELAY leaves it behind on a dead share (then it posts nothing and
+// ends once its call returns). The lock is never held across file system calls.
+pub(crate) fn hash_worker(me: usize) {
+    crate::status::low_mem_priority(); // files read once: other apps' cached data stays
+    loop {
+        let (gen, main, paths) = {
+            let mut j = job();
+            loop {
+                if let Some((main, paths)) = j.req.take_if(|r| !HASH_RELAY.blocked(&sel_vol(&r.1))) {
+                    break (j.gen, main, paths);
+                }
+                j = WAKE.wait(j).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let mut vol = None;
+        let rows = hash_run(&HASH_RELAY, me, main, gen, &paths, &mut vol);
+        if !HASH_RELAY.done(me, &vol) {
+            wake_owner(&JOB, &WAKE);
+            return;
+        }
+        let Some(rows) = rows else { continue };
+        let mut j = job();
+        if j.gen == gen {
+            j.rows = rows;
+            drop(j);
+            post(main, gen, 1);
+        }
+    }
+}
+
+fn post(main: isize, gen: usize, fin: isize) {
+    unsafe { _ = PostMessageW(Some(HWND(main as _)), WM_HASH, WPARAM(gen), LPARAM(fin)) };
+}
+
+// None: stopped, or left behind. vol: the drive or share `relay` was last told.
+fn hash_run(relay: &WorkerRelay, me: usize, main: isize, gen: usize, paths: &[String], vol: &mut Vol) -> Option<Vec<Got>> {
+    let stop = || !relay.alive(me) || HASH_GEN.load(Ordering::Relaxed) != gen;
+    // before each file: the selection may be from several drives (search results, a library). false: end here
+    let mut on = |p: &str| {
+        let v = vol_key(p);
+        let go = !stop() && relay.busy(me, v.clone());
+        if go {
+            *vol = v;
+        }
+        go
+    };
     // only while this run is still the current one
     let set = |f: &mut dyn FnMut(&mut HashJob)| {
         let mut j = job();
-        if j.gen == gen {
+        let mine = j.gen == gen && relay.alive(me);
+        if mine {
             f(&mut j);
         }
+        mine
     };
+    let mut sizes: Vec<u64> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !on(p) {
+            return None;
+        }
+        sizes.push(std::fs::metadata(p).ok().filter(|m| m.is_file() && m.file_attributes() & ONLINE_ONLY == 0).map_or(0, |m| m.len()));
+    }
     set(&mut |j| j.total = sizes.iter().sum());
     let (mut rows, mut base, mut last) = (Vec::new(), 0u64, Instant::now());
     for (p, &sz) in paths.iter().zip(&sizes) {
+        if !on(p) {
+            return None;
+        }
         set(&mut |j| j.name = base_name(p).to_string());
         let mut each = |b: u64| {
             if last.elapsed() >= Duration::from_millis(200) {
                 last = Instant::now();
-                set(&mut |j| j.done = base + b.min(sz));
-                post(0);
+                if set(&mut |j| j.done = base + b.min(sz)) {
+                    post(main, gen, 0);
+                }
             }
         };
-        let Some(got) = hash_file(p, &stop, &mut each) else { return };
+        rows.push(hash_file(p, &stop, &mut each)?);
         base += sz;
-        rows.push(got);
     }
-    let mut j = job();
-    if j.gen == gen {
-        j.rows = rows;
-        drop(j);
-        post(1);
-    }
+    Some(rows)
 }
 
 // Ok(""): no text on the clipboard (nothing to check against); Err: there is text but the clipboard stayed held
@@ -355,7 +391,7 @@ pub(crate) unsafe fn hash_pick(picked: std::result::Result<Vec<String>, Pick>) {
         let mine = {
             let mut j = job();
             j.gen += 1;
-            j.busy = false;
+            (j.busy, j.req) = (false, None);
             HASH_GEN.store(j.gen, Ordering::Relaxed);
             std::mem::take(&mut j.note)
         };
@@ -371,17 +407,19 @@ pub(crate) unsafe fn hash_pick(picked: std::result::Result<Vec<String>, Pick>) {
         Ok(t) => (t, None),
         Err(who) => (String::new(), Some(who)),
     };
-    let gen = {
+    let vol = sel_vol(&paths);
+    let req = Some((app(|a| a.main).0 as isize, paths.clone()));
+    {
         let mut j = job();
-        *j = HashJob { gen: j.gen + 1, busy: true, paths: paths.clone(), clip, held, ..Default::default() };
+        *j = HashJob { gen: j.gen + 1, busy: true, paths, clip, held, req, ..Default::default() };
         HASH_GEN.store(j.gen, Ordering::Relaxed);
-        j.gen
-    };
-    if !submit((app(|a| a.main).0 as isize, gen, paths)) {
+    }
+    // the job's lock is let go first: a fresh worker's first look is at the job
+    HASH_RELAY.ensure(Some(vol), hash_worker);
+    WAKE.notify_one();
+    if !HASH_RELAY.started() {
         let mut j = job();
-        if j.gen == gen {
-            j.busy = false;
-        }
+        (j.busy, j.req) = (false, None);
         drop(j);
         _ = MessageBeep(MB_ICONWARNING);
     }
@@ -607,6 +645,30 @@ mod tests {
             assert!(hash_busy().is_none(), "the ⇄ menu is free again");
             assert!(finish(gen).is_none(), "a second finish is ignored");
         }
+    }
+
+    // A dead share holds worker 1: a later request for C: gets a fresh worker, one for the share waits, and worker 1
+    // comes back with nothing to post. A file that isn't there is never read, so only the look before each file can
+    // end these runs. A relay of its own: the app's HASH_RELAY isn't touched.
+    #[test]
+    fn stopped_or_left_behind_ends_before_the_next_file() {
+        static R: WorkerRelay = WorkerRelay::new();
+        fn nop(_: usize) {}
+        let (nas, c) = (vol_key(r"\\nas\share\a.iso"), vol_key(r"C:\a.iso"));
+        let paths = [r"C:\grids-not-there\a.iso".to_string()];
+        assert!(R.ensure_at(0, Some(nas.clone()), nop));
+        let mut vol = None;
+        assert_eq!(hash_run(&R, 1, 0, usize::MAX, &paths, &mut vol), None, "stopped before it began"); // no run has that gen
+        assert_eq!(vol, None);
+        assert!(R.busy(1, nas.clone())); // a call on the share hangs
+        let later = relay_ms() + STUCK_MS + 1;
+        assert!(!R.ensure_at(later, Some(nas.clone()), nop), "the share again: waits");
+        assert!(R.ensure_at(later, Some(c.clone()), nop), "C: gets worker 2");
+        assert!(R.blocked(&nas) && !R.blocked(&c));
+        let (gen, mut vol) = (HASH_GEN.load(Ordering::Relaxed), nas.clone());
+        assert_eq!(hash_run(&R, 1, 0, gen, &paths, &mut vol), None, "left behind: nothing to post");
+        assert!(!R.busy(1, c) && vol == nas, "done() is told the share it hung on");
+        assert!(!R.done(1, &vol) && !R.blocked(&nas), "the share is free again");
     }
 
     // hash_file on real files: what both the checksum and the duplicate finder (dupes.rs) get back.

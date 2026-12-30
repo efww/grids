@@ -101,8 +101,8 @@ pub(crate) fn size_text(ko: bool, job: Option<(u64, bool, bool, bool)>, collect_
 }
 
 // ---------- worker relay ----------
-// The free space, selection size, '›', network stamp, F3 preview, folder icon and folder usage workers are one thread each, and a dead share can hang one call for
-// minutes. A worker in one call over STUCK_MS on another drive or share than the request waiting is left behind
+// The free space, selection size, '›', network stamp, F3 preview, folder icon, folder usage, checksum and duplicate
+// finder workers are one thread each, and a dead share can hang one call for minutes. A worker in one call over STUCK_MS on another drive or share than the request waiting is left behind
 // (it ends once that call returns and posts nothing) and a fresh thread takes the requests; at most RELAY_CAP
 // are left behind per kind. A request for a volume a left-behind worker hangs on waits for it to come back (a
 // fresh thread would only hang there too). A fresh worker's first relay call is blocked() (the lock), so it
@@ -131,6 +131,8 @@ pub(crate) static NET_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static PEEK_RELAY: WorkerRelay = WorkerRelay::new();
 pub(crate) static ICON_RELAY: WorkerRelay = WorkerRelay::new(); // address bar and tab folder icons (nav.rs icon_worker)
 pub(crate) static USAGE_RELAY: WorkerRelay = WorkerRelay::new(); // folder usage, Ctrl+Shift+U (usage.rs usage_worker)
+pub(crate) static HASH_RELAY: WorkerRelay = WorkerRelay::new(); // checksums (hashsum.rs hash_worker)
+pub(crate) static DUPES_RELAY: WorkerRelay = WorkerRelay::new(); // duplicate files (dupes.rs dupes_worker)
 
 pub(crate) fn relay_ms() -> u64 {
     static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -182,17 +184,24 @@ impl WorkerRelay {
         true
     }
 
-    // The owner starts a call that may hang.
-    pub(crate) fn busy(&self, me: usize, vol: Vol) {
-        self.busy_at(me, vol, relay_ms());
+    // A worker was started at some time (false after ensure: no thread could be made).
+    pub(crate) fn started(&self) -> bool {
+        self.owner.load(Ordering::Relaxed) != 0
     }
 
-    fn busy_at(&self, me: usize, vol: Vol, now: u64) {
+    // The owner starts a call that may hang. false = left behind: not noted, done() still wants the volume before.
+    pub(crate) fn busy(&self, me: usize, vol: Vol) -> bool {
+        self.busy_at(me, vol, relay_ms())
+    }
+
+    fn busy_at(&self, me: usize, vol: Vol, now: u64) -> bool {
         let mut s = self.lock();
-        if self.owner.load(Ordering::Relaxed) == me {
+        let mine = self.owner.load(Ordering::Relaxed) == me;
+        if mine {
             (s.busy, s.vol) = (true, vol);
             self.beat.store(now, Ordering::Relaxed);
         }
+        mine
     }
 
     // A sign of life between calls (no lock: called per entry); false = left behind.
@@ -280,6 +289,9 @@ pub(crate) fn relay_tick() {
     USAGE_RELAY.ensure(usage.clone(), usage_worker);
     let hung = usage.is_some_and(|v| usage_hung(USAGE_RELAY.blocked(&v), USAGE_RELAY.busy_for(&v)));
     unsafe { usage_hung_tick(hung) };
+    // checksum, duplicates: a request no worker has taken yet
+    HASH_RELAY.ensure(hash_waiting(), hash_worker);
+    DUPES_RELAY.ensure(dupes_waiting(), dupes_worker);
 }
 
 // ---------- network folder stamps (nav.rs net_tick) ----------
@@ -493,7 +505,7 @@ pub(crate) fn want_size(paths: &[String], busy: bool) {
 }
 
 // The volume a selection is on (its first path's; a selection comes from one folder).
-fn sel_vol(target: &[String]) -> Vol {
+pub(crate) fn sel_vol(target: &[String]) -> Vol {
     target.first().and_then(|p| vol_key(p))
 }
 
