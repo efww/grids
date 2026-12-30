@@ -944,7 +944,7 @@ unsafe fn edit_one(path: &str) -> Option<EditHow> {
 
 // ShellExecuteEx that waits for the shell to hand over (the worker ends right after) and shows no error box of
 // its own. `as_text`: `file` opened as a .txt is, whatever its own type.
-unsafe fn shell_run(verb: PCWSTR, file: &str, params: Option<&str>, as_text: bool, dir: &str) -> bool {
+pub(crate) unsafe fn shell_run(verb: PCWSTR, file: &str, params: Option<&str>, as_text: bool, dir: &str) -> bool {
     let (file, dir) = (HSTRING::from(file), HSTRING::from(dir));
     let params = params.map(HSTRING::from);
     let mut info = SHELLEXECUTEINFOW {

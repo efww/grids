@@ -842,7 +842,7 @@ mod tests {
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
-        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL]);
+        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL]);
         distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
@@ -3642,9 +3642,28 @@ mod tests {
         let (gb, tb) = (120u64 << 30, 512u64 << 30);
         assert_eq!(space_words(false, gb, tb), "120.0 GB free of 512.0 GB");
         assert_eq!(space_words(true, gb, tb), "남은 공간 120.0 GB / 전체 512.0 GB");
-        let tip = drive_tip(b'C', 3, Some((gb, tb)));
+        let tip = drive_tip(b'C', 3, Some((gb, tb)), false);
         assert!(tip.starts_with(&format!("{} (C:) · ", tr("Local disk", "로컬 디스크"))) && tip.contains(" — "), "{tip}");
-        assert_eq!(drive_tip(b'C', 3, Some((gb, 0))), drive_tip(b'C', 3, None)); // no total: no words
+        assert_eq!(drive_tip(b'C', 3, Some((gb, 0)), false), drive_tip(b'C', 3, None, false)); // no total: no words
+        let tip = drive_tip(b'E', 2, None, true);
+        assert!(tip.contains(tr("(E:) · Locked (BitLocker) — click to unlock", "(E:) · 잠김 (BitLocker) — 누르면 잠금 해제")), "{tip}");
+    }
+
+    // A drive locked by BitLocker: told from one not ready or denied, and once unlocked it opens only in the pane it
+    // was picked in, still where it was.
+    #[test]
+    fn locked_drive() {
+        assert!(is_locked(HRESULT::from_win32(0x8031_0000))); // as GetLastError gives it
+        for code in [21, 5, 0] {
+            assert!(!is_locked(HRESULT::from_win32(code)), "{code}"); // not ready, denied, fine
+        }
+        let want = (0x20, 7);
+        assert_eq!(unlock_pane(&[Some((0x10, 7)), None, Some((0x20, 7))], want), Some(2)); // still there
+        assert_eq!(unlock_pane(&[Some((0x10, 7)), None, Some((0x20, 8))], want), None); // went elsewhere
+        assert_eq!(unlock_pane(&[Some((0x10, 7)), None, None], want), None); // closed
+        assert_eq!(unlock_note(true, b'E'), "E: 드라이브가 BitLocker로 잠겨 있음 · Windows 창에서 잠금을 풀면 여기서 엽니다");
+        assert_eq!(unlocked_text(false, "E:", 1), "Drive E: was unlocked · reopened its folder");
+        assert_eq!(unlocked_text(true, "E:", 2), "E: 드라이브의 잠금이 풀려 패널 2개의 원래 폴더를 다시 엶");
     }
 
     // Every text-on-fill pair painted from a palette, in CONTRAST_FLOOR's order.
@@ -4183,7 +4202,7 @@ mod tests {
     // no key (past 9 places) can't be picked by Windows' first-letter match on a drive letter.
     #[test]
     fn place_menu_rows() {
-        let drives = [(b'C', 3, Some((120 << 30, 500 << 30))), (b'E', 2, None), (b'Z', 4, Some((0, 0)))];
+        let drives = [(b'C', 3, Some((120 << 30, 500 << 30)), false), (b'E', 2, None, false), (b'Z', 4, Some((0, 0)), false)];
         let mut others: Vec<String> = (1..=11).map(|k| format!("Place {k}")).collect();
         others[0] = "R&D share".into();
         for ko in [false, true] {
@@ -4207,6 +4226,9 @@ mod tests {
         assert_eq!((en[1].as_deref(), en[2].as_deref()), (Some("&E:  Removable drive"), Some("&Z:  Network drive")));
         assert_eq!((en[4].as_deref(), en[12].as_deref()), (Some("&1  R&&D share"), Some("&9  Place 9")));
         assert_eq!(en[13].as_deref(), Some("\u{2007}  Place 10"));
+        let locked = |ko| place_rows(&[(b'E', 2, None, true)], &[], ko)[0].clone().unwrap();
+        assert_eq!(locked(false), "&E:  Removable drive\tLocked (BitLocker) — click to unlock");
+        assert_eq!(locked(true), "&E:  이동식 드라이브\t잠김 (BitLocker) — 누르면 잠금 해제");
         // nothing but the bin: no stray separator
         assert_eq!(place_rows(&[], &[], false), vec![Some("&0  Recycle Bin".to_string())]);
     }

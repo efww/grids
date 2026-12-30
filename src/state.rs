@@ -344,6 +344,7 @@ pub(crate) struct App {
     pub(crate) drive_mask: u32,              // GetLogicalDrives() they were made for
     pub(crate) drive_mark: Option<u8>,       // the active pane's drive (underlined)
     pub(crate) drive_space: [Option<(u64, u64)>; 26], // A→Z: a local drive's (free, total) for its button bar (set_space)
+    pub(crate) locked: u32,                  // local drives BitLocker has locked, a drive_bit each (set_space)
     pub(crate) eject_wait: Option<EjectWait>, // a drive menu's Eject held while the panes on that drive move off (runtime only)
     // removable drives a pane shows, watched for a removal query: letter, the root's handle (closed at the query),
     // its registration (null: the root couldn't be opened, not tried again until the panes leave), over (refused or
@@ -504,6 +505,7 @@ thread_local! {
         drive_mask: 0,
         drive_mark: None,
         drive_space: [None; 26],
+        locked: 0,
         eject_wait: None,
         eject_watch: Vec::new(),
         clouds: Vec::new(),

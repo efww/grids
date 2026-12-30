@@ -401,6 +401,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_EJECT_GO => _ = release_drive(wp.0 as u8, true),
             WM_EJECT_SYNC => eject_watch_sync(),
             WM_TIMER if wp.0 == TIMER_EJECT => eject_tick(h),
+            WM_TIMER if wp.0 == TIMER_UNLOCK => unlock_tick(),
             // mid-drag or mid-resize, end_drag / WM_EXITSIZEMOVE pick it up instead
             WM_DEVICES => {
                 if !app(|a| a.drag.is_some() || a.sizing) && devices_found() {
@@ -2058,9 +2059,13 @@ pub(crate) fn drive_of(path: &str) -> Option<u8> {
 }
 
 // The drive's kind only: reading a volume label can wait on a sleeping disk or a dead share. A local drive's
-// free space follows its name once the space worker has it (`space`: free, total).
-pub(crate) fn drive_tip(c: u8, kind: u32, space: Option<(u64, u64)>) -> String {
+// free space follows its name once the space worker has it (`space`: free, total); `locked`: by BitLocker.
+pub(crate) fn drive_tip(c: u8, kind: u32, space: Option<(u64, u64)>, locked: bool) -> String {
     let name = drive_kind(kind, KO.load(Ordering::Relaxed));
+    if locked {
+        let menu = tr("Right-click: drive menu (Eject, Properties)", "오른쪽 클릭: 드라이브 메뉴(꺼내기·속성)");
+        return format!("{name} ({}:) · {} · {menu}", c as char, locked_words(KO.load(Ordering::Relaxed)));
+    }
     let free = space.filter(|s| s.1 > 0).map_or(String::new(), |(f, t)| format!(" · {}", space_words(KO.load(Ordering::Relaxed), f, t)));
     format!(
         "{name} ({}:){free} — {}",
@@ -2070,6 +2075,12 @@ pub(crate) fn drive_tip(c: u8, kind: u32, space: Option<(u64, u64)>) -> String {
             "지금 패널에서 열기 · 끌어 놓기: 복사·이동 · 오른쪽 클릭: 드라이브 메뉴(꺼내기·속성)"
         )
     )
+}
+
+// What a locked drive's tooltip and Alt+F1 row say in place of its free space.
+fn locked_words(ko: bool) -> &'static str {
+    let (en, k) = ("Locked (BitLocker) — click to unlock", "잠김 (BitLocker) — 누르면 잠금 해제");
+    if ko { k } else { en }
 }
 
 // A drive kind's name (GetDriveTypeW), for its button's tooltip and the Alt+F1 menu.
@@ -2087,14 +2098,18 @@ pub(crate) fn drive_kind(kind: u32, ko: bool) -> &'static str {
 // ---------- Alt+F1: the top toolbar's drives and places as a menu (Total Commander's Alt+F1 drive list) ----------
 
 // Alt+F1's rows in the toolbar's order: each drive underlined by its letter, with its kind and a local drive's free
-// space; then the phones, WSL, network locations and clouds (`others`' names) numbered 1 … 9, later ones with no key
-// (a figure space first, so Windows' first-letter match can't take a missing drive's letter); then the Recycle Bin
+// space (or that BitLocker has it locked, the last of a drive's four); then the phones, WSL, network locations and
+// clouds (`others`' names) numbered 1 … 9, later ones with no key (a figure space first, so Windows' first-letter match can't take a missing drive's letter); then the Recycle Bin
 // on 0. None: a separator.
-pub(crate) fn place_rows(drives: &[(u8, u32, Option<(u64, u64)>)], others: &[String], ko: bool) -> Vec<Option<String>> {
+pub(crate) fn place_rows(drives: &[(u8, u32, Option<(u64, u64)>, bool)], others: &[String], ko: bool) -> Vec<Option<String>> {
     let mut rows: Vec<Option<String>> = drives
         .iter()
-        .map(|&(c, kind, space)| {
-            let free = space.filter(|s| s.1 > 0).map_or(String::new(), |(f, t)| format!("\t{}", space_words(ko, f, t)));
+        .map(|&(c, kind, space, locked)| {
+            let free = if locked {
+                format!("\t{}", locked_words(ko))
+            } else {
+                space.filter(|s| s.1 > 0).map_or(String::new(), |(f, t)| format!("\t{}", space_words(ko, f, t)))
+            };
             Some(format!("&{}:  {}{free}", c as char, drive_kind(kind, ko)))
         })
         .collect();
@@ -2152,7 +2167,7 @@ pub(crate) unsafe fn place_menu(i: usize, at: Option<POINT>) {
     let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) else { return };
     let ko = KO.load(Ordering::Relaxed);
     let (dpi, here, drives, others) = app(|a| {
-        let drives: Vec<(u8, u32, Option<(u64, u64)>)> = a.drives.iter().map(|d| (d.0, d.1, a.drive_space[(d.0 - b'A') as usize])).collect();
+        let drives: Vec<_> = a.drives.iter().map(|d| (d.0, d.1, a.drive_space[(d.0 - b'A') as usize], a.locked >> (d.0 - b'A') & 1 != 0)).collect();
         let mut others: Vec<(String, PlaceGo, i32)> = Vec::new();
         for d in &a.devices {
             let name = device_label(&d.reg.name);
@@ -2235,10 +2250,11 @@ pub(crate) fn space_words(ko: bool, free: u64, total: u64) -> String {
 pub(crate) const WM_DRIVE_SPACE: u32 = WM_APP + 74; // from the space worker: the answers wait in SPACE_JOB.got
 
 struct SpaceJob {
-    want: Option<Vec<u8>>,              // the letters of the next round; the worker takes them
-    busy: bool,                         // the worker runs
-    got: Vec<(u8, Option<(u64, u64)>)>, // answers not yet taken by the window: letter, (free, total) or None = failed
-    at: Option<Instant>,                // when a round was last asked
+    want: Option<Vec<u8>>, // the letters of the next round; the worker takes them
+    busy: bool,            // the worker runs
+    // answers not yet taken by the window: letter, (free, total) or None = failed, locked by BitLocker
+    got: Vec<(u8, Option<(u64, u64)>, bool)>,
+    at: Option<Instant>, // when a round was last asked
 }
 
 static SPACE_JOB: Mutex<SpaceJob> = Mutex::new(SpaceJob { want: None, busy: false, got: Vec::new(), at: None });
@@ -2279,20 +2295,45 @@ fn space_worker(main: usize) {
             l
         };
         for c in letters {
-            let (mut free, mut total) = (0, 0);
-            let root = HSTRING::from(format!("{}:\\", c as char));
-            let ok = unsafe { GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None) }.is_ok();
-            space_job().got.push((c, ok.then_some((free, total))));
+            let (space, locked) = drive_room(c);
+            space_job().got.push((c, space, locked));
             _ = unsafe { PostMessageW(Some(HWND(main as _)), WM_DRIVE_SPACE, WPARAM(0), LPARAM(0)) };
         }
     }
 }
 
-// WM_DRIVE_SPACE on the main window.
+// Drive `c`'s (free, total), None = failed, and whether it failed as BitLocker has the drive locked. May wait on the disk.
+fn drive_room(c: u8) -> (Option<(u64, u64)>, bool) {
+    let (mut free, mut total) = (0, 0);
+    let root = HSTRING::from(format!("{}:\\", c as char));
+    match unsafe { GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None) } {
+        Ok(()) => (Some((free, total)), false),
+        Err(e) => (None, is_locked(e.code())),
+    }
+}
+
+// FVE_E_LOCKED_VOLUME: "This drive is locked by BitLocker Drive Encryption". Not ready, denied and the like are not.
+pub(crate) fn is_locked(code: HRESULT) -> bool {
+    code.0 as u32 == 0x8031_0000
+}
+
+// WM_DRIVE_SPACE on the main window. The one place a locked drive is seen unlocked: the panes waiting for it open it.
 pub(crate) unsafe fn space_msg() {
     let got = std::mem::take(&mut space_job().got);
-    for (c, v) in got {
-        set_space(c, v);
+    for (c, v, locked) in got {
+        let opens = v.is_some() && app(|a| a.locked >> (c - b'A') & 1 != 0);
+        if opens {
+            let main = app(|a| a.main);
+            let (enabled, menu, busy) = hold_state(main);
+            if defer_args(enabled, menu, busy) {
+                SetTimer(Some(main), TIMER_UNLOCK, 2000, None); // still marked locked: asked again after the menu or drag
+                continue;
+            }
+        }
+        set_space(c, v, locked);
+        if opens {
+            drive_unlocked(c);
+        }
     }
 }
 
@@ -2303,16 +2344,21 @@ fn bar_key(v: Option<(u64, u64)>) -> Option<(i64, bool)> {
 
 // A local drive's (free, total), None = not known (failed: a card reader with no card): its button is redrawn and
 // its tooltip changed only when what they show does. Network, CD and gone letters are left alone.
-pub(crate) unsafe fn set_space(c: u8, v: Option<(u64, u64)>) {
+// `locked`: failed as BitLocker has it locked. While its unlocking is waited for, another failure (the volume coming
+// up) leaves it marked locked, so the answer after that still counts as unlocked.
+pub(crate) unsafe fn set_space(c: u8, v: Option<(u64, u64)>, locked: bool) {
     if !c.is_ascii_uppercase() {
         return;
     }
     let k = (c - b'A') as usize;
+    let locked = locked || (v.is_none() && UNLOCK.with_borrow(|w| w.as_ref().is_some_and(|w| w.c == c)));
     let Some((h, redraw, tip)) = app(|a| {
         let &(_, kind, h) = a.drives.iter().find(|d| d.0 == c && matches!(d.1, 2 | 3))?;
         let old = std::mem::replace(&mut a.drive_space[k], v);
-        let tip = drive_tip(c, kind, v);
-        Some((h, bar_key(old) != bar_key(v), (drive_tip(c, kind, old) != tip).then_some(tip)))
+        let was = a.locked >> k & 1 != 0;
+        a.locked = (a.locked & !(1 << k)) | ((locked as u32) << k);
+        let tip = drive_tip(c, kind, v, locked);
+        Some((h, bar_key(old) != bar_key(v), (drive_tip(c, kind, old, was) != tip).then_some(tip)))
     }) else {
         return;
     };
@@ -2333,10 +2379,108 @@ pub(crate) unsafe fn open_drive(c: u8) {
 }
 
 unsafe fn open_drive_now(i: usize, c: u8) {
-    if navigate(i, &format!("{}:\\", c as char)) {
+    let root = format!("{}:\\", c as char);
+    let mark = app(|a| a.panes[i].as_ref().and_then(|p| p.unplugged.clone()));
+    if navigate(i, &root) {
         focus_view(i);
+    } else if drive_locked(&root) {
+        // the failed try dropped the pane's mark (rec_event): it is still on This PC, and goes home once unlocked
+        app(|a| a.panes[i].as_mut().map(|p| p.unplugged = mark));
+        unlock_drive(i, c);
     } else {
         fail(Fail::DriveCantOpen, &format!("{}:", c as char)); // no medium, or gone since
+    }
+}
+
+// ---------- drives locked by BitLocker ----------
+// Like a double-click on one in Explorer: Windows' own unlock prompt comes up (the password never passes through
+// Grids), and once the drive is unlocked the pane it was picked in opens it, if it hasn't gone elsewhere since. A pane
+// whose saved folder is on a locked drive at start waits on This PC (first_nav) and gets its folder back. A drive
+// unlocked in Explorer is noticed by the space worker's next round, when Grids comes to the front.
+
+struct UnlockWait {
+    c: u8,
+    pane: (usize, usize), // the pane's window, and its pane_gen when the prompt came up
+    at: Instant,
+}
+
+thread_local! {
+    static UNLOCK: RefCell<Option<UnlockWait>> = const { RefCell::new(None) }; // the latest pick only
+}
+
+// Whether the local drive `path` is on is locked, asked now on the window's thread: only once opening it has failed.
+pub(crate) unsafe fn drive_locked(path: &str) -> bool {
+    let Some((c, _)) = drive_letter(path) else { return false };
+    let local = matches!(GetDriveTypeW(&HSTRING::from(format!("{}:\\", c as char))), 2 | 3); // DRIVE_REMOVABLE, DRIVE_FIXED
+    let locked = local && drive_room(c).1;
+    if locked {
+        set_space(c, None, true);
+    }
+    locked
+}
+
+pub(crate) fn unlock_note(ko: bool, c: u8) -> String {
+    let (en, k) = ("Drive {d} is locked by BitLocker · unlock it in the Windows prompt and it opens here", "{d} 드라이브가 BitLocker로 잠겨 있음 · Windows 창에서 잠금을 풀면 여기서 엽니다");
+    (if ko { k } else { en }).replace("{d}", &format!("{}:", c as char))
+}
+
+// Drive `c`, picked in pane i, is locked: Windows' unlock prompt, and every 2 s a look whether it worked.
+unsafe fn unlock_drive(i: usize, c: u8) {
+    let Some((main, h)) = app(|a| Some((a.main, a.panes[i].as_ref()?.hwnd))) else { return };
+    let wait = UnlockWait { c, pane: (h.0 as usize, pane_gen(i)), at: Instant::now() };
+    let d = format!("{}:", c as char);
+    // the drive menu's own "Unlock Drive…" verb, else the program behind it
+    let exe = format!(r"{}\System32\bdeunlock.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+    if !shell_run(w!("unlock-bde"), &format!("{d}\\"), None, false, "") && !shell_run(w!("open"), &exe, Some(&d), false, "") {
+        fail(Fail::DriveLocked, &d);
+        return;
+    }
+    _ = unlock_end(); // an earlier pick's wait
+    UNLOCK.set(Some(wait));
+    SetTimer(Some(main), TIMER_UNLOCK, 2000, None);
+    app(|a| (a.note, a.lost) = (Some((unlock_note(KO.load(Ordering::Relaxed), c), Instant::now() + Duration::from_secs(30))), 0));
+    update_status();
+}
+
+// The wait is over: its timer goes, and its note if that still shows.
+unsafe fn unlock_end() -> Option<UnlockWait> {
+    _ = KillTimer(Some(app(|a| a.main)), TIMER_UNLOCK);
+    let w = UNLOCK.take()?;
+    let note = unlock_note(KO.load(Ordering::Relaxed), w.c);
+    if app(|a| a.note.as_ref().is_some_and(|n| n.0 == note) && a.note.take().is_some()) {
+        update_status();
+    }
+    Some(w)
+}
+
+// The slot of the pane that waits: the same window, with no navigation since. None: closed, or taken elsewhere.
+pub(crate) fn unlock_pane(panes: &[Option<(usize, usize)>], want: (usize, usize)) -> Option<usize> {
+    panes.iter().position(|p| *p == Some(want))
+}
+
+// TIMER_UNLOCK: asks again, and once more as the wait ends: after 5 minutes, or the drive or the pane gone.
+pub(crate) unsafe fn unlock_tick() {
+    let locked = app(|a| a.locked);
+    let on = UNLOCK.with_borrow(|w| {
+        w.as_ref().is_some_and(|w| w.at.elapsed() < Duration::from_secs(300) && locked >> (w.c - b'A') & 1 != 0 && IsWindow(Some(HWND(w.pane.0 as _))).as_bool())
+    });
+    if !on {
+        _ = unlock_end();
+    }
+    ask_space(false);
+}
+
+// Drive `c` was locked and answers now: panes marked with a folder on it go home, then the one it was picked in opens it.
+unsafe fn drive_unlocked(c: u8) {
+    let wait = if UNLOCK.with_borrow(|w| w.as_ref().is_some_and(|w| w.c == c)) { unlock_end() } else { None };
+    drives_changed(0, 1 << (c - b'A'), true);
+    let Some(w) = wait else { return };
+    let panes: Vec<_> = app(|a| a.panes.iter().enumerate().map(|(i, p)| p.as_ref().map(|p| (p.hwnd.0 as usize, pane_gen(i)))).collect());
+    let Some(i) = unlock_pane(&panes, w.pane) else { return };
+    if !navigate(i, &format!("{}:\\", c as char)) {
+        fail(Fail::DriveCantOpen, &format!("{}:", c as char));
+    } else if app(|a| a.s.active == i && a.main == GetForegroundWindow()) {
+        focus_view(i);
     }
 }
 
@@ -2900,6 +3044,7 @@ pub(crate) unsafe fn refresh_drives() -> bool {
                 a.drive_space[k] = None;
             }
         }
+        a.locked &= !(old ^ mask);
         Some((a.main, a.hover, gone, mask_letters(mask & !old), old & !mask))
     }) else {
         return false;
@@ -2916,7 +3061,7 @@ pub(crate) unsafe fn refresh_drives() -> bool {
         cache_drive_icon(kind);
         let name = HSTRING::from(format!("{}:", c as char)); // also the accessible name
         let h = child(main, w!("BUTTON"), PCWSTR(name.as_ptr()), BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0), ID_DRIVE + (c - b'A') as i32, HFONT::default());
-        add_tip(h, &drive_tip(c, kind, None));
+        add_tip(h, &drive_tip(c, kind, None, false));
         button_drop(h, format!("{}:\\", c as char)); // files dropped on it go to that drive, as in Explorer
         app(|a| {
             a.drives.push((c, kind, h));
@@ -2926,7 +3071,7 @@ pub(crate) unsafe fn refresh_drives() -> bool {
     eject_drop(went); // an Eject held for a drive gone meanwhile (pulled by hand)
     // after the buttons: panes on a letter that went open This PC, ones moved off a letter that came back go home
     if went | back != 0 {
-        drives_changed(went, back);
+        drives_changed(went, back, false);
     }
     ask_space(false); // the bars of the letters that came (and the rest again)
     true
@@ -3808,8 +3953,9 @@ pub(crate) unsafe fn set_language(ko: bool) {
     if let Ok(b) = GetDlgItem(Some(main), ID_TB_LAYOUT) {
         layout_a11y(b);
     }
+    let locked = app(|a| a.locked);
     for (c, kind, h, space) in app(|a| a.drives.iter().map(|&(c, kind, h)| (c, kind, h, a.drive_space[(c - b'A') as usize])).collect::<Vec<_>>()) {
-        tip_text(h, &drive_tip(c, kind, space), TTM_UPDATETIPTEXTW);
+        tip_text(h, &drive_tip(c, kind, space, locked >> (c - b'A') & 1 != 0), TTM_UPDATETIPTEXTW);
     }
     for (tip, h) in app(|a| a.clouds.iter().map(|c| (cloud_tip(&c.reg.name, &c.reg.path), c.h)).collect::<Vec<_>>()) {
         tip_text(h, &tip, TTM_UPDATETIPTEXTW);

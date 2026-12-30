@@ -402,14 +402,16 @@ unsafe fn first_nav(i: usize) {
     // minimized sign-in start: a network or USB drive may just not be there yet
     let recent = app(|a| (a.quiet != Quiet::No).then(|| a.s.recent.clone()));
     if path.is_empty() || !go_near(i, &path) {
-        if let Some(recent) = recent.filter(|_| !path.is_empty()) {
+        // locked by BitLocker: marked as for a pulled drive, so unlocking it brings the folder back (drive_unlocked)
+        let locked = drive_locked(&path);
+        if let Some(recent) = recent.filter(|_| !path.is_empty() && !locked) {
             // kept as it was, and the folder is tried again when the window is first shown
             app(|a| {
                 a.s.recent = recent;
                 a.late.push((i, path.clone()));
             });
         }
-        if !navigate(i, THIS_PC) {
+        if !(if locked { step_off(i, &path) } else { navigate(i, THIS_PC) }) {
             post_redo(i); // a kept pane: not left on the last session's folder
             return;
         }

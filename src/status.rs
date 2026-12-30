@@ -794,7 +794,11 @@ pub(crate) unsafe fn disk_done() {
     // was deleted or locked) or be another volume's (a mounted folder or junction). The space worker covers the rest.
     if let (Some((c, rest)), Some(v)) = (drive_letter(&p), got) {
         if matches!(rest, "" | "\\" | "/") {
-            set_space(c, Some(v));
+            if app(|a| a.locked >> (c - b'A') & 1 != 0) {
+                ask_space(false); // unlocked meanwhile: space_msg opens what waited for it
+            } else {
+                set_space(c, Some(v), false);
+            }
         }
     }
     if COPYING.load(Ordering::Relaxed) > 0 {

@@ -129,6 +129,7 @@ pub(crate) enum Fail {
     FolderCantOpen,
     LastTab,
     DriveCantOpen,
+    DriveLocked,
     SortHere,
     ViewHere,
     PaneMin,
@@ -176,10 +177,10 @@ pub(crate) enum Fail {
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 51] = {
+pub(crate) const FAILS: [Fail; 52] = {
     use Fail::*;
     [
-        AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
+        AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, DriveLocked, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, UngroupEmpty, UngroupCant, UngroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
@@ -198,6 +199,7 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::LastTab => ("The last tab can't be closed", "마지막 탭은 닫을 수 없음"),
         Fail::NoClosedTab => ("No closed tab to reopen", "다시 열 닫은 탭이 없음"),
         Fail::DriveCantOpen => ("Drive {name} has no disc or can't be opened", "{name} 드라이브에 디스크가 없거나 열 수 없음"),
+        Fail::DriveLocked => ("Drive {name} is locked by BitLocker · unlock it in File Explorer first", "{name} 드라이브가 BitLocker로 잠겨 있음 · 파일 탐색기에서 먼저 잠금을 푸세요"),
         Fail::SortHere => ("This sort isn't available here", "여기서는 이 정렬을 쓸 수 없음"),
         Fail::ViewHere => ("This view isn't available here", "여기서는 이 보기를 쓸 수 없음"),
         Fail::PaneMin => ("The pane on that side is already at its smallest", "그쪽 패널이 이미 최소 크기임"),

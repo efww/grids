@@ -59,7 +59,7 @@ pub(crate) fn rec_step(rec: &mut Option<(String, String)>, ev: Nav, path: &str) 
 // ponytail: local drives only, so the parent probe never blocks; shares would need a worker thread.
 pub(crate) unsafe fn go_near(i: usize, path: &str) -> bool {
     let Err(e) = try_nav(i, path) else { return true };
-    if !gone(e.code()) {
+    if !gone(e.code()) || drive_locked(path) {
         return false;
     }
     // a confirmed missing folder leaves the recent list, and the pane's move away doesn't put it back (visit)
@@ -486,8 +486,9 @@ pub(crate) fn eject_text(ko: bool, asked: bool, drive: &str, n: usize) -> String
     format!("{}{more}", (if ko { k } else { en }).replace("{d}", drive).replace("{n}", &n.to_string()))
 }
 
-// Pane i (in folder `from` on a drive going away) opens This PC, marked with `from`: false if it couldn't.
-unsafe fn step_off(i: usize, from: &str) -> bool {
+// Pane i (in folder `from` on a drive going away, or locked by BitLocker) opens This PC, marked with `from`: false if
+// it couldn't.
+pub(crate) unsafe fn step_off(i: usize, from: &str) -> bool {
     // set before browsing: the mark must be there for this navigation's own events
     app(|a| a.panes[i].as_mut().map(|p| p.unplugged = Some((from.to_string(), false))));
     let ok = navigate(i, THIS_PC);
@@ -567,6 +568,16 @@ pub(crate) fn unplug_text(ko: bool, back: bool, drives: &str, n: usize) -> Strin
     (if ko { k } else { en }).replace("{drives}", drives).replace("{n}", &n.to_string())
 }
 
+// unplug_text's "is back" for a drive BitLocker had locked.
+pub(crate) fn unlocked_text(ko: bool, drives: &str, n: usize) -> String {
+    let (en, k) = if n == 1 {
+        ("Drive {drives} was unlocked · reopened its folder", "{drives} 드라이브의 잠금이 풀려 원래 폴더를 다시 엶")
+    } else {
+        ("Drive {drives} was unlocked · reopened the folders of {n} panes", "{drives} 드라이브의 잠금이 풀려 패널 {n}개의 원래 폴더를 다시 엶")
+    };
+    (if ko { k } else { en }).replace("{drives}", drives).replace("{n}", &n.to_string())
+}
+
 // "E:" or "E:, F:" for the letters of these paths, in order, each once.
 fn drive_names<'a>(paths: impl Iterator<Item = &'a str>) -> String {
     let mask = paths.filter_map(drive_bit).fold(0, |m, b| m | b);
@@ -574,8 +585,8 @@ fn drive_names<'a>(paths: impl Iterator<Item = &'a str>) -> String {
 }
 
 // From refresh_drives, after the buttons came and went (also at the end of a drag or resize): `gone` letters, and
-// `back` ones that are removable or fixed drives.
-pub(crate) unsafe fn drives_changed(gone: u32, back: u32) {
+// `back` ones that are removable or fixed drives. `unlocked`: `back` never went, BitLocker had it locked (drive_unlocked).
+pub(crate) unsafe fn drives_changed(gone: u32, back: u32, unlocked: bool) {
     let (away, home, paths) = app(|a| {
         let marks: Vec<Option<&str>> = a.panes.iter().map(|p| p.as_ref().and_then(|p| p.unplugged.as_ref()).map(|m| m.0.as_str())).collect();
         let paths = live_paths(a);
@@ -593,11 +604,20 @@ pub(crate) unsafe fn drives_changed(gone: u32, back: u32) {
     }
     // said before opening: a folder deleted meanwhile opens its parent, and on_nav's "Not found" then replaces this
     let ko = KO.load(Ordering::Relaxed);
-    let text = unplug_text(ko, true, &drive_names(homes.iter().map(|h| h.1.as_str())), homes.len());
+    let say = |drives: &str, n: usize| if unlocked { unlocked_text(ko, drives, n) } else { unplug_text(ko, true, drives, n) };
+    let text = say(&drive_names(homes.iter().map(|h| h.1.as_str())), homes.len());
     app(|a| (a.note, a.lost) = (Some((text.clone(), Instant::now() + Duration::from_secs(5))), 0));
-    let back: Vec<&str> = homes.iter().filter(|(i, p)| go_near(*i, p)).map(|h| h.1.as_str()).collect();
+    let opened = |i: usize, p: &str| {
+        let ok = go_near(i, p);
+        if !ok && drive_locked(p) {
+            // plugged back in locked by BitLocker: marked again, still on This PC, so unlocking it brings the folder back
+            app(|a| a.panes[i].as_mut().map(|m| m.unplugged = Some((p.to_string(), true))));
+        }
+        ok
+    };
+    let back: Vec<&str> = homes.iter().filter(|(i, p)| opened(*i, p)).map(|h| h.1.as_str()).collect();
     // a drive not ready yet opens nothing: the pane stays on This PC quietly, and the note counts only what opened
-    let now = (!back.is_empty()).then(|| unplug_text(ko, true, &drive_names(back.iter().copied()), back.len()));
+    let now = (!back.is_empty()).then(|| say(&drive_names(back.iter().copied()), back.len()));
     app(|a| {
         if a.note.as_ref().is_some_and(|n| n.0 == text) {
             a.note = now.map(|t| (t, Instant::now() + Duration::from_secs(5)));
