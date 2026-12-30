@@ -4159,6 +4159,9 @@ mod tests {
         for rows in [&en, &ko] {
             assert!(go_pick_char(rows, 0x06, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RecentFiles)));
             assert_eq!(at(rows, 'f' as u16), Some('F'));
+            // N (Ctrl+N) is the new downloads and screenshots row, a second menu too
+            assert!(go_pick_char(rows, 0x0E, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::NewFiles)));
+            assert!(go_pick_char(rows, 'n' as u16, false).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::NewFiles)));
             // S (Ctrl+S) is the running apps row, a second menu too
             assert!(go_pick_char(rows, 0x13, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RunningApps)));
             assert!(go_pick_char(rows, 's' as u16, false).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RunningApps)));
@@ -4264,6 +4267,35 @@ mod tests {
         assert_eq!(mid_cut("abcdefghij", 5), "ab…ij");
         assert_eq!(mid_cut("가나다라마바", 4), "가나…바");
         assert_eq!(mid_cut("short", 60), "short");
+    }
+
+    // Ctrl+G, N: folders, hidden and system files and downloads still coming in left out; the row says how long ago.
+    #[test]
+    fn new_files_list() {
+        for (name, attr, ok) in [
+            ("report.pdf", 0x20, true),
+            ("Screenshot 1.PNG", 0x20, true),
+            ("online.docx", 0x40_0020, true), // OneDrive, online only
+            ("part", 0x80, true),             // a name, not an ending
+            ("part.zip", 0x20, true),
+            ("Folder", 0x10, false),
+            ("desktop.ini", 0x26, false),
+            ("hidden.txt", 0x22, false),
+            ("Unconfirmed 1234.crdownload", 0x20, false),
+            ("movie.mp4.PART", 0x20, false),
+            ("a.partial", 0x20, false),
+            ("a.Download", 0x20, false),
+            ("a.opdownload", 0x20, false),
+            ("a.tmp", 0x20, false),
+        ] {
+            assert_eq!(new_file_ok(name, attr), ok, "{name}");
+        }
+        let p = r"C:\Users\me\Downloads\R&D.pdf";
+        assert_eq!(new_file_label(p, &ago_text(3, true)).as_deref(), Some("R&&D.pdf\tDownloads · 3분 전"));
+        assert_eq!(new_file_label(p, &ago_text(0, false)).as_deref(), Some("R&&D.pdf\tDownloads · just now"));
+        let t = |s: u64| std::time::UNIX_EPOCH + Duration::from_secs(s);
+        let v = vec![(("a.pdf", t(5)), 5), (("b.png", t(9)), 9), (("c.zip", t(7)), 7)];
+        assert_eq!(newest_first(v, 2), vec![("b.png", t(9)), ("c.zip", t(7))]);
     }
 
     // The shortcut window is the in-app manual: mouse-only actions (menus on right-click, drops, the session
@@ -4826,7 +4858,7 @@ mod tests {
         };
         let pair = |r: Option<(&'static str, GoTarget)>, k: Option<(&'static str, GoTarget)>| Some((r?.0, k?.0));
         let go: Vec<(&str, &str)> = go_targets(false).into_iter().zip(go_targets(true)).filter_map(|(e, k)| pair(e, k)).collect();
-        assert_eq!(go.len(), 14);
+        assert_eq!(go.len(), 15);
         let go: Vec<(&str, &str)> = go.into_iter().chain(WIN_FOLDERS.iter().map(|f| (f.0, f.1))).collect(); // Ctrl+G, W's rows too
         let mut kinds: Vec<(&str, &str)> = FILE_KINDS.iter().map(|k| (k.0, k.1)).collect();
         kinds.extend([SAME_TYPE_ITEM, SEARCH_ITEM, CLEAR_FILTER_ITEM]);

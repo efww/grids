@@ -2236,13 +2236,14 @@ pub(crate) enum GoTarget {
     Place(&'static str), // a parsing name, as on_nav records it (a.s.paths)
     Temp,
     RecentFiles, // not a folder: a second menu of the files other apps opened lately
+    NewFiles,    // not a folder: a second menu of the files that came into Downloads and Screenshots last
     RunningApps, // not a folder: a second menu of the apps open on the taskbar, each shown in its program's folder
     WinFolders,  // not a folder: a second menu of Windows' own hidden folders (WIN_FOLDERS)
 }
 
 pub(crate) fn go_targets(ko: bool) -> Vec<Option<(&'static str, GoTarget)>> {
     use GoTarget::*;
-    let rows: [Option<(&str, &str, GoTarget)>; 17] = [
+    let rows: [Option<(&str, &str, GoTarget)>; 18] = [
         Some(("&Home", "홈(&H)", Known(&FOLDERID_Profile))),
         Some(("&Desktop", "바탕 화면(&D)", Known(&FOLDERID_Desktop))),
         Some(("D&ocuments", "문서(&O)", Known(&FOLDERID_Documents))),
@@ -2258,6 +2259,7 @@ pub(crate) fn go_targets(ko: bool) -> Vec<Option<(&'static str, GoTarget)>> {
         Some(("&AppData", "AppData(&A)", Known(&FOLDERID_RoamingAppData))),
         None,
         Some(("Recent &files", "최근 파일(&F)", RecentFiles)),
+        Some(("&New downloads and screenshots", "새로 받은 파일·캡처(&N)", NewFiles)),
         Some(("Running app&s", "실행 중인 앱(&S)", RunningApps)),
         Some(("&Windows folders", "Windows 폴더(&W)", WinFolders)),
     ];
@@ -2308,7 +2310,7 @@ unsafe fn go_path(t: GoTarget) -> Option<String> {
     match t {
         GoTarget::Place(p) => Some(p.to_string()),
         GoTarget::Temp => Some(go_trim(&std::env::temp_dir().to_string_lossy())).filter(|p| !p.is_empty()),
-        GoTarget::RecentFiles | GoTarget::RunningApps | GoTarget::WinFolders => None,
+        GoTarget::RecentFiles | GoTarget::NewFiles | GoTarget::RunningApps | GoTarget::WinFolders => None,
         // DONT_VERIFY: a folder moved to a share or OneDrive is not probed (no wait); a missing one beeps when picked
         GoTarget::Known(id) => {
             let p = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
@@ -2408,7 +2410,7 @@ pub(crate) fn expand_vars(file: &str, var: impl Fn(&str) -> Option<String>) -> S
 // Set while the Ctrl+G menu is open, for its WM_MENUCHAR (Ctrl still held while the letter is typed).
 static GO_OPEN: AtomicBool = AtomicBool::new(false);
 // Set while one of its second menus is open, to the control code of the letter that opened it (recent files,
-// Ctrl+G, F: 0x06; running apps, S: 0x13; Windows folders, W: 0x17): that Ctrl+letter still held repeats there; 0 when none is open.
+// Ctrl+G, F: 0x06; new files, N: 0x0E; running apps, S: 0x13; Windows folders, W: 0x17): that Ctrl+letter still held repeats there; 0 when none is open.
 static SUB_OPEN: AtomicU32 = AtomicU32::new(0);
 
 // The pane window's WM_MENUCHAR while the Ctrl+G menu is open: Ctrl+letter picks as the letter alone would.
@@ -2451,6 +2453,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
         .map(|r| match r {
             Some((_, GoTarget::Known(id))) => known_icon(id),
             Some((_, GoTarget::RecentFiles)) => known_icon(&FOLDERID_Recent), // Explorer's Recent Items clock
+            Some((_, GoTarget::NewFiles)) => known_icon(&FOLDERID_Downloads),
             Some((_, GoTarget::WinFolders)) => known_icon(&FOLDERID_Windows),
             _ => -1,
         })
@@ -2464,7 +2467,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
             continue;
         };
         let here_too = paths[k].as_ref().is_some_and(|p| same_dir(p, &here));
-        let recent = matches!(r, Some((_, GoTarget::RecentFiles | GoTarget::RunningApps | GoTarget::WinFolders)));
+        let recent = matches!(r, Some((_, GoTarget::RecentFiles | GoTarget::NewFiles | GoTarget::RunningApps | GoTarget::WinFolders)));
         let flags = match &paths[k] {
             None if recent => MF_STRING,
             None => MF_STRING | MF_GRAYED,
@@ -2493,6 +2496,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
     // a second menu opens in the same place, as a submenu would
     match rows.get((pick as usize).wrapping_sub(1)) {
         Some(Some((_, GoTarget::RecentFiles))) => return recent_files_menu(i, h, rc.left, rc.bottom),
+        Some(Some((_, GoTarget::NewFiles))) => return new_files_menu(i, h, rc.left, rc.bottom),
         Some(Some((_, GoTarget::RunningApps))) => return running_apps_menu(i, h, rc.left, rc.bottom),
         Some(Some((_, GoTarget::WinFolders))) => return win_folders_menu(i, h, rc.left, rc.bottom),
         _ => {}
@@ -2651,6 +2655,59 @@ unsafe fn recent_files_menu(i: usize, h: HWND, x: i32, y: i32) {
         tr("Windows isn't keeping recent files", "Windows에서 최근 파일 기록이 꺼져 있음")
     };
     files_menu(i, h, x, y, &rows, note, 0x06);
+}
+
+// ---------- Ctrl+G, N: new downloads and screenshots (the Dock's Downloads stack, a browser's download list) ----------
+
+// A folder entry to list as a new file: not a folder, hidden or system (desktop.ini), nor a download still coming in.
+pub(crate) fn new_file_ok(name: &str, attr: u32) -> bool {
+    const PARTIAL: [&str; 6] = ["crdownload", "part", "partial", "download", "opdownload", "tmp"];
+    attr & (0x10 | 0x2 | 0x4) == 0 && !name.rsplit_once('.').is_some_and(|(_, x)| PARTIAL.iter().any(|p| x.eq_ignore_ascii_case(p)))
+}
+
+// A new file's menu row, "name<tab>folder · 3 min ago".
+pub(crate) fn new_file_label(path: &str, ago: &str) -> Option<String> {
+    Some(format!("{} · {ago}", recent_label(path)?))
+}
+
+// The files that came into `dirs` last, newest first by creation time, each with it. Only what the folder listing
+// itself carries is read, so a OneDrive file kept online is not fetched; a folder that isn't there is skipped.
+fn new_files(dirs: &[String]) -> Vec<(String, std::time::SystemTime)> {
+    use std::os::windows::fs::MetadataExt;
+    let found = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|rd| rd.flatten())
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if !new_file_ok(&e.file_name().to_string_lossy(), m.file_attributes()) {
+                return None;
+            }
+            Some(((e.path().to_string_lossy().into_owned(), m.created().ok()?), m.creation_time()))
+        })
+        .collect();
+    newest_first(found, RECENT_KEEP)
+}
+
+// Ctrl+G, N: the picked file is shown selected in its folder in pane i. A folder moved to a share is not read (no wait).
+unsafe fn new_files_menu(i: usize, h: HWND, x: i32, y: i32) {
+    let known = [&FOLDERID_Downloads, &FOLDERID_Screenshots];
+    let mut dirs: Vec<String> = known.into_iter().filter_map(|id| go_path(GoTarget::Known(id))).filter(|p| on_local_drive(p)).collect();
+    dirs.dedup_by(|a, b| same_dir(a, b));
+    let rows: Vec<(String, String, i32)> = new_files(&dirs)
+        .into_iter()
+        .filter_map(|(p, t)| {
+            let label = new_file_label(&p, &ago(t))?;
+            let icon = type_icon(&split_file(&p)?.1, false); // by its type only: no disk access
+            Some((label, p, icon))
+        })
+        .collect();
+    let note = if dirs.is_empty() {
+        tr("Not listed: the Downloads folder is on a network", "다운로드 폴더가 네트워크에 있어 표시하지 않음")
+    } else {
+        tr("(No new files)", "(새로 받은 파일 없음)")
+    };
+    files_menu(i, h, x, y, &rows, note, 0x0E);
 }
 
 // A second menu of Ctrl+G: (row, file path, icon) rows, or `note` greyed when there are none; the picked file is
