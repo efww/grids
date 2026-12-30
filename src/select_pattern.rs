@@ -532,6 +532,93 @@ pub(crate) unsafe fn select_same_ext(i: usize, desel: bool) {
     set_note(same_ext_note(ko, want.as_deref(), n, desel));
 }
 
+// ---------- Alt+Num*: files named like the selected ones but for the extension (RAW + JPG + XMP, a video and its
+// subtitles; Total Commander's "Select all with same name") ----------
+
+pub(crate) const ID_PAIRS: usize = 1193; // ⇄ menu (1192 is ID_DOCCMP)
+
+/// What Alt+Num* pairs files by: the whole path in lower case without its extension (ext_key's rule: a leading '.'
+/// is none), so files of different folders never pair. A photo sidecar's or a subtitle's inner extension or
+/// language ("IMG_1.CR3.xmp", "movie.ko.srt") adds the key without that too; two files pair when any key is shared.
+pub(crate) fn pair_keys(path: &str) -> Vec<String> {
+    let p = path.to_lowercase();
+    let name = p.rfind(['\\', '/']).map_or(0, |d| d + 1);
+    let dot = |end: usize| p[name..end].rfind('.').filter(|&d| d > 0).map(|d| name + d);
+    let Some(outer) = dot(p.len()) else { return vec![p] };
+    let mut keys = vec![p[..outer].to_string()];
+    if let Some(inner) = dot(outer) {
+        let mid = &p[inner + 1..outer];
+        let two = match &p[outer + 1..] {
+            "xmp" | "pp3" | "dop" => mid.contains(char::is_alphabetic), // not "v1.2.xmp"
+            "srt" | "smi" | "ass" | "vtt" => matches!(mid, "ko" | "kor" | "en" | "eng" | "ja" | "jpn" | "zh" | "chi"),
+            _ => false,
+        };
+        if two {
+            keys.push(p[..inner].to_string());
+        }
+    }
+    keys
+}
+
+/// The status line after Alt+Num*: `n` files added, `all` items selected now.
+pub(crate) fn pairs_note(ko: bool, n: usize, all: usize, filtered: bool) -> String {
+    let filter = clipsel_filter(ko, filtered);
+    match (ko, n) {
+        (true, _) => format!("짝 파일 {n}개 더 선택 · 모두 {all}개{filter}"),
+        (false, 1) => format!("Added 1 matching file · {all} selected{filter}"),
+        (false, _) => format!("Added {n} matching files · {all} selected{filter}"),
+    }
+}
+
+/// Alt+Num* with nothing to add; the filter may be what hides it.
+pub(crate) fn pairs_none_note(ko: bool, filtered: bool) -> String {
+    let none = if ko { "더할 짝 파일 없음 (이름이 같고 확장명만 다른 파일)" } else { "No matching files to add (same name, another extension)" };
+    none.to_string() + clipsel_filter(ko, filtered)
+}
+
+// Alt+Num* (or the ⇄ menu's #) in pane i: every file that pairs with a selected one (none selected: with the focused
+// one, selected too when it has a pair) is added to the selection. The rest of it, the focus and the scroll stay.
+pub(crate) unsafe fn select_pairs(i: usize) {
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    if fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0) as u32 > SEND_MAX {
+        _ = bulk_select(&fv, |_| false); // touches nothing: only says why
+        return;
+    }
+    let file_keys = |it: IShellItem| -> Option<Vec<String>> {
+        if real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).unwrap_or_default().0) {
+            return None;
+        }
+        let path = it.GetDisplayName(SIGDN_FILESYSPATH).or_else(|_| it.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)).ok()?;
+        Some(pair_keys(&pwstr(path)))
+    };
+    let ko = KO.load(Ordering::Relaxed);
+    let none = || warn(pairs_none_note(ko, narrowed(i)));
+    let picked = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0) > 0;
+    let focus = if picked { None } else { fv.GetFocusedItem().ok().filter(|&k| k >= 0) };
+    let keys: std::collections::HashSet<String> = if picked {
+        let Ok(arr) = fv.GetSelection(false) else { return none() };
+        (0..arr.GetCount().unwrap_or(0)).filter_map(|k| file_keys(arr.GetItemAt(k).ok()?)).flatten().collect()
+    } else {
+        // a folder in focus, or nothing: no file to go by
+        let Some(own) = focus.and_then(|k| file_keys(fv.GetItem(k).ok()?)) else { return fail(Fail::SameExtNone, "") };
+        own.into_iter().collect()
+    };
+    if keys.is_empty() {
+        return none(); // only folders selected
+    }
+    let pairs = |k: i32| fv.GetItem(k).ok().and_then(file_keys).is_some_and(|own| own.iter().any(|x| keys.contains(x)));
+    let add = |k: i32| fv.SelectItem(k, SVSI_SELECT.0 as u32).is_ok();
+    let Some(n) = bulk_select(&fv, |k| Some(k) != focus && is_selected(&fv, k) == Some(false) && pairs(k) && add(k)) else { return };
+    if n == 0 {
+        return none();
+    }
+    if let Some(k) = focus {
+        add(k);
+    }
+    let all = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0) as usize;
+    set_note(pairs_note(ko, n, all, narrowed(i)));
+}
+
 // ---------- Num/: the earlier selection back (Total Commander's / Directory Opus's "Restore selection") ----------
 
 pub(crate) const ID_RESTORE: usize = 1158; // ⇄ menu (1155–1157 are ID_PHOTO's)

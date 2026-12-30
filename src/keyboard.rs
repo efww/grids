@@ -480,6 +480,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             app(|x| x.held = Some(vk.0));
             select_same_ext(a, desel);
         }
+        // held like SameExt, so a Num* repeat after Alt is let go never inverts the selection
+        KeyRoute::SamePair => {
+            app(|x| x.held = Some(vk.0));
+            select_pairs(a);
+        }
         KeyRoute::Invert => {
             app(|x| x.held = Some(vk.0));
             invert_selection(a);
@@ -883,6 +888,7 @@ pub(crate) enum KeyRoute {
     MoveMenu,
     Match(bool),
     SameExt(bool),
+    SamePair,
     Invert,
     QuickFind,
     RestoreSel,
@@ -1079,6 +1085,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // Alt+Num+ / Alt+Num−: the focused item's extension (or every folder) into / out of the selection, as in Total
         // Commander; only in the list (a box's Alt+Num+ stays its own: hex input). Ctrl+Alt+Num+ is AltGr's, above.
         k @ (VK_ADD | VK_SUBTRACT) if alt && !ctrl && !shift && list() => SameExt(k == VK_SUBTRACT),
+        // Alt+Num*: the selected files' pairs (same name, another extension) join the selection
+        VK_MULTIPLY if alt && !ctrl && !shift && list() => SamePair,
         // (Ctrl+Num+ stays Explorer's column fit)
         k @ (VK_ADD | VK_SUBTRACT | VK_MULTIPLY) if !ctrl && !alt && list() => match k {
             VK_MULTIPLY => Invert,

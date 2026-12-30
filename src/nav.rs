@@ -1863,6 +1863,8 @@ pub(crate) const M_WT_TABS: (&str, &str) = ("Open every pane's folder in Windows
 // J as its key: O is the grey title's first letter ("Open the selected folder …")
 pub(crate) const M_LINK: (&str, &str) = ("&Jump to the shortcut's original  (Ctrl+Shift+J)", "바로 가기 원본 위치로 가기(&J)  (Ctrl+Shift+J)");
 pub(crate) const M_RESTORE: (&str, &str) = ("Res&tore the earlier selection ({n})  (Num/)", "이전 선택 {n}개 되살리기(&T)  (Num/)");
+// '#' in a tail: every letter is taken, and '*' by M_DOCCMP
+pub(crate) const M_PAIRS: (&str, &str) = ("Also select files with the same name  (&#)  (Alt+Num*)", "짝 파일도 함께 선택(&#)  (Alt+Num*)");
 pub(crate) const M_CLIPSEL: (&str, &str) = ("Select items gi&ven in a copied list", "복사한 목록의 항목 선택(&V)");
 // '+' in a tail: every letter is taken (P by the pane rows' "Pane 10"), and ';' '[' '-' '=' ','
 pub(crate) const M_MKLIST: (&str, &str) = ("Make folders from the copied list  (&+)", "복사한 목록으로 폴더 만들기(&+)");
@@ -1970,6 +1972,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_LIST => MI_LIST,
             ID_CLIPADD => MI_CLIPADD,
             ID_RESTORE => MI_RESTORE,
+            ID_PAIRS => ICON_LINK,
             ID_CLIPSEL => MI_CLIPSEL,
             ID_MKLIST => MI_GROUP, // NewFolder
             ID_EXPLORER => MI_EXPLORER,

@@ -795,7 +795,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_HAVE_TO + k), OpenPick::Shell);
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_HAVE_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -4587,7 +4587,7 @@ mod tests {
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_JUNK, M_JUNK), (ID_COMPOSE, M_COMPOSE), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
-            (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
+            (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_PAIRS, M_PAIRS), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
             (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE),
             (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP),
         ];
@@ -5799,6 +5799,32 @@ mod tests { tr("in", "안") }
         assert_eq!(same_ext_none_note(false, None), "Nothing to deselect · folders");
     }
 
+    // Alt+Num*: which files belong together, and what the status line says.
+    #[test]
+    fn pair_file_keys() {
+        for (path, want) in [
+            (r"C:\DCIM\IMG_1.JPG", &[r"c:\dcim\img_1"][..]),
+            (r"C:\a.tar.gz", &[r"c:\a.tar"]),
+            (r"C:\.gitignore", &[r"c:\.gitignore"]),
+            (r"C:\my.dir\Makefile", &[r"c:\my.dir\makefile"]), // the folder's dot is no extension
+            (r"C:\IMG.CR3.xmp", &[r"c:\img.cr3", r"c:\img"]),
+            (r"C:\movie.ko.srt", &[r"c:\movie.ko", r"c:\movie"]),
+            (r"C:\Dr.No.srt", &[r"c:\dr.no"]),
+            (r"C:\v1.2.xmp", &[r"c:\v1.2"]),
+            (r"C:\.ko.srt", &[r"c:\.ko"]),
+        ] {
+            assert_eq!(pair_keys(path), want, "{path}");
+        }
+        let pair = |a: &str, b: &str| pair_keys(a).iter().any(|k| pair_keys(b).contains(k));
+        assert!(pair(r"C:\p\IMG_1.jpg", r"c:\P\img_1.CR3.xmp") && pair(r"C:\movie.mkv", r"C:\movie.ko.srt"));
+        assert!(pair(r"C:\movie.ko.mkv", r"C:\movie.ko.srt")); // the video has the language in its name too
+        assert!(!pair(r"C:\a\IMG_1.jpg", r"C:\b\IMG_1.cr3") && !pair(r"C:\IMG_1.jpg", r"C:\IMG_10.cr3"));
+        assert_eq!(pairs_note(true, 28, 58, false), "짝 파일 28개 더 선택 · 모두 58개");
+        assert_eq!(pairs_note(false, 28, 58, true), "Added 28 matching files · 58 selected · filter on");
+        assert_eq!(pairs_note(false, 1, 2, false), "Added 1 matching file · 2 selected");
+        assert_eq!(pairs_none_note(true, true), "더할 짝 파일 없음 (이름이 같고 확장명만 다른 파일) · 필터 적용 중");
+    }
+
     #[test]
     fn held_keys() {
         let (enter, a) = (VK_RETURN.0, VK_A.0);
@@ -5969,8 +5995,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 38] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER],&[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_JUNK], &[M_COMPOSE], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 39] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER],&[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_JUNK], &[M_COMPOSE], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it
@@ -8913,7 +8939,10 @@ mod tests { tr("in", "안") }
         assert_eq!((l("Ctrl+Shift+S"), l("Ctrl+F4"), l("Shift+Num+"), l("Num\u{2212}")), (Save, FocusAddr, Match(false), Match(true)));
         // Alt+Num+ / Alt+Num−: the focused item's extension, in the list only; Num+ alone, Ctrl+Num+ (column fit),
         // Alt+Shift+Num+, AltGr (Ctrl+Alt) and the boxes (hex input) stay as they were
-        assert_eq!((l("Alt+Num+"), l("Alt+Num\u{2212}"), l("Num+"), l("Alt+Num*")), (SameExt(false), SameExt(true), Match(false), Shell));
+        assert_eq!((l("Alt+Num+"), l("Alt+Num\u{2212}"), l("Num+"), l("Num*")), (SameExt(false), SameExt(true), Match(false), Invert));
+        // Alt+Num*: the selected files' pairs, in the list only
+        assert_eq!((l("Alt+Num*"), route("addr", "Alt+Num*"), route("filter", "Alt+Num*"), route("rename", "Alt+Num*")), (SamePair, BoxKey, BoxKey, Shell));
+        assert_eq!((l("Ctrl+Num*"), l("Alt+Shift+Num*"), l("Ctrl+Alt+Num*")), (Shell, Shell, Typing));
         assert_eq!((l("Ctrl+Num+"), l("Alt+Shift+Num+"), l("Ctrl+Alt+Num+")), (Shell, Shell, Typing));
         assert_eq!((route("addr", "Alt+Num+"), route("filter", "Alt+Num\u{2212}"), route("rename", "Alt+Num+")), (BoxKey, BoxKey, Shell));
         assert_eq!((l("Alt+1"), l("Alt+9"), l("Ctrl+Shift+Tab"), l("Ctrl+Shift+PgUp")), (NthTab(1), NthTab(9), CyclePane(-1), MoveTab(-1)));
