@@ -725,22 +725,22 @@ impl Session {
     /// Closes tab k; the last one stays. Closing the current one moves to its right neighbour (else its left):
     /// that folder to browse to.
     pub(crate) fn close_tab(&mut self, i: usize, k: usize) -> Option<String> {
+        let cur = self.tab[i];
+        let next = if k == cur { *close_order(k, self.tab_list(i).len()).first()? } else { cur };
+        self.close_tab_to(i, k, next).filter(|_| k == cur)
+    }
+
+    /// Closes tab k and makes tab `next` current (its number before the close): that tab's folder. None, and nothing
+    /// changes, for the last tab, no such tab, or k itself as `next`.
+    pub(crate) fn close_tab_to(&mut self, i: usize, k: usize, next: usize) -> Option<String> {
         let mut t = self.tab_list(i);
-        if t.len() < 2 || k >= t.len() {
+        if t.len() < 2 || k >= t.len() || next == k {
             return None;
         }
-        let cur = self.tab[i];
+        let to = t.get(next)?.clone();
         t.remove(k);
-        let (next, go) = match k.cmp(&cur) {
-            std::cmp::Ordering::Less => (cur - 1, None),
-            std::cmp::Ordering::Greater => (cur, None),
-            std::cmp::Ordering::Equal => {
-                let n = k.min(t.len() - 1);
-                (n, Some(t[n].clone()))
-            }
-        };
-        (self.tabs[i], self.tab[i]) = if t.len() > 1 { (t, next) } else { (Vec::new(), 0) };
-        go
+        (self.tabs[i], self.tab[i]) = if t.len() > 1 { (t, next - (next > k) as usize) } else { (Vec::new(), 0) };
+        Some(to)
     }
 
     /// Ctrl+Shift+T: a closed tab's folder back as a tab at place `at` (0..=len; none or past the end: right after
@@ -753,6 +753,14 @@ impl Session {
         (self.tabs[i], self.tab[i]) = (t, k);
         (!same_dir(path, &self.paths[i])).then(|| path.to_string())
     }
+}
+
+/// Where closing current tab k of n may go, best first: the right neighbour (else the left), then the nearest others.
+/// Numbers before the close.
+pub(crate) fn close_order(k: usize, n: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..n).filter(|&j| j != k).collect();
+    v.sort_by_key(|&j| (j.abs_diff(k), j < k));
+    v
 }
 
 /// Panes i and j trade places in the current state and in the save baseline (so the two still line up pane

@@ -7109,6 +7109,53 @@ mod tests { tr("in", "안") }
         assert_eq!(s.tab[0], 1);
     }
 
+    // Closing the current tab when its neighbours may not open: where to go, in tab numbers from before the close
+    #[test]
+    fn tabs_close_to_another() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (k, n, want) in [(2, 5, vec![3, 1, 4, 0]), (0, 4, vec![1, 2, 3]), (3, 4, vec![2, 1, 0]), (0, 2, vec![1]), (1, 2, vec![0]), (0, 1, vec![])] {
+            assert_eq!(close_order(k, n), want, "{k} of {n}");
+        }
+        let four = || {
+            let mut s = Session::default();
+            (s.tabs[0], s.tab[0], s.paths[0]) = (v(&["a", "b", "c", "d"]), 1, "b".into());
+            s
+        };
+        for (next, to, cur) in [(0, "a", 0), (2, "c", 1), (3, "d", 2)] {
+            let mut s = four();
+            assert_eq!(s.close_tab_to(0, 1, next).as_deref(), Some(to));
+            assert_eq!((s.tabs[0].clone(), s.tab[0]), (v(&["a", "c", "d"]), cur));
+        }
+        // itself, or no such tab: nothing changes
+        for (k, next) in [(1, 1), (1, 4), (4, 0)] {
+            let mut s = four();
+            assert_eq!(s.close_tab_to(0, k, next), None);
+            assert_eq!((s.tabs[0].clone(), s.tab[0]), (v(&["a", "b", "c", "d"]), 1));
+        }
+        // two tabs: one left, no list
+        let mut s = Session::default();
+        (s.tabs[0], s.tab[0], s.paths[0]) = (v(&["a", "b"]), 1, "b".into());
+        assert_eq!(s.close_tab_to(0, 1, 0).as_deref(), Some("a"));
+        assert!(s.tabs[0].is_empty() && s.tab[0] == 0);
+
+        // which one opens: (a server that doesn't answer, folders that don't open) → the tab, and what was asked about
+        let tabs = v(&[r"C:\a", r"\\nas\s\1", r"C:\cur", r"\\NAS\s\2", r"E:\x"]);
+        let run = |off: &str, shut: &[usize]| {
+            let mut asked = Vec::new();
+            let ask = |p: &str| {
+                asked.push(p.to_string());
+                if !off.is_empty() && p.to_lowercase().starts_with(off) { Look::Later } else { Look::Now }
+            };
+            let got = first_open(&close_order(2, 5), &tabs, ask, |n| !shut.contains(&n));
+            (got, asked)
+        };
+        assert_eq!(run("", &[]), (Some(3), v(&[r"\\NAS\s\2"])));
+        assert_eq!(run("", &[3]), (Some(1), v(&[r"\\NAS\s\2", r"\\nas\s\1"]))); // the share answers: its other tab is tried
+        assert_eq!(run(r"\\nas", &[]), (Some(4), v(&[r"\\NAS\s\2", r"E:\x"]))); // it doesn't: asked once
+        assert_eq!(run(r"\\nas", &[4]).0, Some(0));
+        assert_eq!(run(r"\\nas", &[4, 0]).0, None);
+    }
+
     // Ctrl+Shift+T: a closed tab back at its place (or after the current one), made current
     #[test]
     fn tabs_reopen() {

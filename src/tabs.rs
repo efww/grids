@@ -347,8 +347,8 @@ pub(crate) unsafe fn send_tab(i: usize, k: usize, j: usize) {
         return focus_view(i);
     }
     if n > 1 {
-        // a neighbour that can't be opened keeps the tab here too (tab_go undid it and said so)
-        tab_go(i, |s| s.close_tab(i, k));
+        // the tab stays here too only when no other tab, nor This PC, could be opened (close_cur undid it and said so)
+        drop_tab(i, k);
     } else {
         let p = (j + 1).to_string();
         set_note(tr("Opened in pane {p} as a new tab · this pane's only tab stays", "패널 {p}에 새 탭으로 열었습니다 · 이 패널의 하나뿐인 탭은 남깁니다").replace("{p}", &p));
@@ -417,14 +417,91 @@ pub(crate) unsafe fn tab_menu(h: HWND, i: usize, k: usize, at: POINT) {
     focus_view(i);
 }
 
+// The first tab of `order` that `go` opens. One whose server doesn't answer `ask` is passed over, and so are the
+// other tabs on that share, unasked.
+pub(crate) fn first_open(order: &[usize], tabs: &[String], mut ask: impl FnMut(&str) -> Look, mut go: impl FnMut(usize) -> bool) -> Option<usize> {
+    let mut down = Vec::new();
+    order.iter().copied().find(|&n| {
+        let vol = vol_key(&tabs[n]);
+        if down.contains(&vol) {
+            return false;
+        }
+        if ask(&tabs[n]) != Look::Now {
+            down.push(vol);
+            return false;
+        }
+        go(n)
+    })
+}
+
+// Closes the current tab k, as a browser does whatever its other tabs are up to: gone to is the nearest tab that
+// opens (close_order). None does: the nearest one that is only out of reach waits on This PC (step_off). Nothing to
+// wait for either: undone, and said. True when a browse was started.
+unsafe fn close_cur(i: usize, k: usize) -> bool {
+    static BUSY: AtomicUsize = AtomicUsize::new(0); // not looked's: dead shares asked here don't use up its workers
+    let list = app(|a| a.s.tab_list(i));
+    let order = close_order(k, list.len());
+    let Some(&first) = order.first() else { return false };
+    // the closed tab's own wait for a folder (unplugged) goes with it
+    let (tabs, path, mark) = app(|a| ((a.s.tabs[i].clone(), a.s.tab[i]), a.s.paths[i].clone(), a.panes[i].as_mut().and_then(|p| p.unplugged.take())));
+    let start = |n: usize, to: &str| {
+        app(|a| {
+            a.s.close_tab_to(i, k, n);
+            hold_lock(a, i, to); // as in tab_go
+        })
+    };
+    let undo = || {
+        app(|a| {
+            (a.s.tabs[i], a.s.tab[i]) = tabs.clone();
+            if a.s.paths[i].is_empty() {
+                a.s.paths[i] = path.clone(); // go_near cleared it: the tab tried shows the same folder
+            }
+            a.panes[i].as_mut().map(|p| p.lock_hold = None)
+        });
+    };
+    let ask = |p: &str| look(p, LOOK_WAIT, &BUSY, net_probe, |_| ());
+    let go = |n: usize| {
+        start(n, &list[n]);
+        let ok = go_again(i, &list[n]);
+        if !ok {
+            undo();
+        }
+        ok
+    };
+    let mut went = first_open(&order, &list, ask, go).is_some();
+    if !went {
+        if let Some(&n) = order.iter().find(|&&n| out_of_reach(&list[n])) {
+            start(n, THIS_PC);
+            went = step_off(i, &list[n]);
+            if went {
+                say_waiting(&list[n]);
+            } else {
+                undo();
+            }
+        }
+    }
+    if !went {
+        app(|a| a.panes[i].as_mut().map(|p| p.unplugged = mark));
+        fail(Fail::FolderCantOpen, &list[first]);
+    }
+    repaint_tabs(i);
+    rehover_pane(i);
+    went
+}
+
+// Tab k goes from pane i's list (never its last one: the callers see to that).
+unsafe fn drop_tab(i: usize, k: usize) -> bool {
+    if k == app(|a| a.s.tab[i]) { close_cur(i, k) } else { tab_go(i, |s| s.close_tab(i, k)) }
+}
+
 pub(crate) unsafe fn close_tab(i: usize, k: usize) -> bool {
     let list = app(|a| a.s.tab_list(i));
     if list.len() < 2 {
         fail(Fail::LastTab, ""); // the last tab stays
         return false;
     }
-    let went = tab_go(i, |s| s.close_tab(i, k));
-    // noted only when it did close: a current tab whose neighbour can't be opened stays (tab_go undid it)
+    let went = drop_tab(i, k);
+    // noted only when it did close: a current tab with nowhere to go stays (close_cur undid it)
     if let Some(path) = list.get(k).filter(|_| app(|a| a.s.tab_list(i).len()) < list.len()) {
         app(|a| note_closed(&mut a.closed, Closed::Tab(ClosedTab { pane: i, at: k, path: path.clone() })));
     }

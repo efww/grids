@@ -3492,9 +3492,8 @@ pub(crate) unsafe fn looked(i: usize, path: &str, miss: Fail, name: &str, then: 
             }
             let to = main.0 as usize;
             let gen = WSL_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            let probe = |p: &str| std::fs::metadata(p).map_or_else(|e| e.raw_os_error().unwrap_or(ERROR_GEN_FAILURE.0 as i32), |_| 0);
             let late = move |err: i32| _ = PostMessageW(Some(HWND(to as _)), WM_WSL_UP, WPARAM(gen), LPARAM(err as isize));
-            match look(path, LOOK_WAIT, &BUSY, probe, late) {
+            match look(path, LOOK_WAIT, &BUSY, net_probe, late) {
                 Look::Now => return true,
                 Look::Down => {
                     fail(miss, name);

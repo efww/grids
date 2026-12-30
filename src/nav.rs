@@ -3117,6 +3117,11 @@ impl Drop for LookSlot {
     }
 }
 
+/// look's usual `probe`: the Windows error reading `path` gives, 0 for none.
+pub(crate) fn net_probe(path: &str) -> i32 {
+    std::fs::metadata(path).map_or_else(|e| e.raw_os_error().unwrap_or(ERROR_GEN_FAILURE.0 as i32), |_| 0)
+}
+
 /// Asks `probe` (a Windows error, 0 for none) about `path` on a worker, waiting at most `wait`; an answer after that
 /// goes to `late`, on the worker. A folder net_look leaves out isn't asked about. `busy`: the workers now running.
 pub(crate) fn look(path: &str, wait: Duration, busy: &'static AtomicUsize, probe: impl FnOnce(&str) -> i32 + Send + 'static, late: impl FnOnce(i32) + Send + 'static) -> Look {
