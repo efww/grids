@@ -1,4 +1,6 @@
 use crate::*;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::fs::MetadataExt;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPBAG2, PROPVARIANT};
@@ -153,18 +155,22 @@ pub(crate) fn done_text(ko: bool, c: &ShrinkCount) -> String {
     t
 }
 
-// "Make smaller copies of the selected photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px"
-pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool) {
+// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Find the same photo in other sizes".
+// The sizes are for the selection (`ok`), the last row for the whole folder: it opens in any folder on disk.
+pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, on_disk: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let hint = tr("Copies go next to the originals as “Name (1920px).jpg”", "원본 옆에 ‘이름 (1920px).jpg’로 저장, 원본은 그대로");
     _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(hint));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     let names = [tr("&Small — long side 1280 px", "작게 — 긴 변 1280px(&S)"), tr("&Medium — 1920 px", "중간 — 1920px(&M)"), tr("&Large — 2560 px", "크게 — 2560px(&L)")];
+    let live = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
     for (k, name) in names.into_iter().enumerate() {
-        _ = AppendMenuW(sub, MF_STRING, ID_PHOTO + k, &HSTRING::from(name));
+        _ = AppendMenuW(sub, live(ok && !SHRINKING.load(Ordering::SeqCst)), ID_PHOTO + k, &HSTRING::from(name));
     }
-    let busy = SHRINKING.load(Ordering::SeqCst);
-    let flags = if ok && !busy { MF_POPUP } else { MF_POPUP | MF_GRAYED };
+    _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+    // grey while a checksum, or the job it shares with the duplicate finder, runs
+    _ = AppendMenuW(sub, live(on_disk && dupes_busy().is_none() && hash_busy().is_none()), ID_SAME, &HSTRING::from(tr2(M_SAME)));
+    let flags = if on_disk { MF_POPUP } else { MF_POPUP | MF_GRAYED };
     _ = AppendMenuW(menu, flags, sub.0 as usize, &HSTRING::from(tr2(M_PHOTO)));
 }
 
@@ -248,6 +254,18 @@ unsafe fn shrink_all(photos: &[String], edge: u32, ko: bool) -> ShrinkCount {
     c
 }
 
+// The EXIF orientation (1: as it is) and date taken of a picture.
+unsafe fn orient_taken(frame: &IWICBitmapFrameDecode, jpeg: bool) -> (u16, Option<PROPVARIANT>) {
+    let reader = frame.GetMetadataQueryReader().ok();
+    let tag = |name: &str| {
+        let mut v = PROPVARIANT::default();
+        reader.as_ref()?.GetMetadataByName(&HSTRING::from(name), &mut v).ok().map(|_| v)
+    };
+    // only a JPEG's tag is applied: other decoders (HEIF) may turn the picture upright themselves
+    let orient = if jpeg { tag("/app1/ifd/{ushort=274}").and_then(|v| u16::try_from(&v).ok()).unwrap_or(1) } else { 1 };
+    (orient, tag(if jpeg { TAKEN_JPEG } else { "/ifd/exif/{ushort=36867}" }))
+}
+
 // One photo: an Err is a picture that couldn't be read (or encoded).
 unsafe fn shrink_file(wic: &IWICImagingFactory, path: &str, edge: u32, modified: Option<std::time::SystemTime>) -> Result<Shrunk> {
     let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
@@ -260,14 +278,7 @@ unsafe fn shrink_file(wic: &IWICImagingFactory, path: &str, edge: u32, modified:
         return Err(E_OUTOFMEMORY.into());
     }
     let Some((dw, dh)) = fit_size(w, h, edge) else { return Ok(Shrunk::Small) };
-    let reader = frame.GetMetadataQueryReader().ok();
-    let tag = |name: &str| {
-        let mut v = PROPVARIANT::default();
-        reader.as_ref()?.GetMetadataByName(&HSTRING::from(name), &mut v).ok().map(|_| v)
-    };
-    // only a JPEG's tag is applied: other decoders (HEIF) may turn the picture upright themselves
-    let orient = if jpeg { tag("/app1/ifd/{ushort=274}").and_then(|v| u16::try_from(&v).ok()).unwrap_or(1) } else { 1 };
-    let taken = tag(if jpeg { TAKEN_JPEG } else { "/ifd/exif/{ushort=36867}" });
+    let (orient, taken) = orient_taken(&frame, jpeg);
     // the colour profile (a phone's Display P3): without it the copy's colours look washed out
     // how many: asked the documented way, with no array (the wrapper would pass a dangling one)
     // only from an RGB-family original: the copy's pixels are RGB, a CMYK or grey profile would skew its colours
@@ -340,9 +351,284 @@ unsafe fn shrink_file(wic: &IWICImagingFactory, path: &str, edge: u32, modified:
     Ok(Shrunk::Made)
 }
 
+// ---------- ⇄ menu: the same photo in other sizes or formats, all but the biggest of each selected ----------
+// dupeGuru's Picture mode, Apple Photos' Duplicates: a photo that came back from a messenger, was shrunk for a mail or
+// turned from HEIC into JPEG. Each picture is held as 64 × 64 greys; only the same picture counts, not a similar one,
+// and whatever is in doubt is left alone. dupes.rs runs it (its job, progress and "Stop") and selects; nothing is deleted.
+
+pub(crate) const ID_SAME: usize = 1198; // ⇄ menu (1197 is ID_CONFLICTS)
+const SAME_EXTS: [&str; 10] = ["jpg", "jpeg", "jpe", "png", "heic", "heif", "webp", "tif", "tiff", "bmp"]; // no raw: RAW + JPG pairs stay
+const SIDE: usize = 64;
+// read at this size, then averaged down to SIDE: the JPEG decoder's own shrinking rounds sizes up, too coarse at 64
+const READ_SIDE: usize = 256;
+const CELL_MAX: u8 = 8; // greys (of 255) any one cell may differ by
+const MEAN_MAX: f32 = 1.5; // and all of them on average
+const FLAT: f32 = 4.0; // a picture whose cells stray less than this from their mean has nothing to tell it by
+
+pub(crate) fn same_ext(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| SAME_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+// One picture, upright.
+struct Look {
+    path: String,
+    size: u64, // of the file, and when it was changed, as read before the picture
+    time: u64,
+    w: u32,
+    h: u32,
+    kind: GUID, // the container format
+    taken: Option<String>,
+    grey: Vec<u8>,
+    mean: f32,
+}
+
+// A copy to select and the picture that stays for it: (file name, size it was read at) each.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SamePair {
+    copy: (String, u64),
+    keep: (String, u64),
+}
+
+// READ_SIDE² pixels (BGRA) as SIDE² greys and their mean; None: see-through somewhere, or nearly one colour.
+fn grey_of(px: &[u8]) -> Option<(Vec<u8>, f32)> {
+    if px.chunks_exact(4).any(|p| p[3] != 255) {
+        return None;
+    }
+    let n = READ_SIDE / SIDE;
+    let mut sum = vec![0u32; SIDE * SIDE];
+    for (i, p) in px.chunks_exact(4).enumerate() {
+        sum[i / READ_SIDE / n * SIDE + i % READ_SIDE / n] += p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77;
+    }
+    let grey: Vec<u8> = sum.iter().map(|s| (s / (256 * n * n) as u32) as u8).collect();
+    let mean = grey.iter().map(|&g| g as f32).sum::<f32>() / grey.len() as f32;
+    let stray = grey.iter().map(|&g| (g as f32 - mean).abs()).sum::<f32>() / grey.len() as f32;
+    (stray >= FLAT).then_some((grey, mean))
+}
+
+// Whether two pictures are one photo in two sizes or formats.
+fn same_photo(a: &Look, b: &Look) -> bool {
+    if (a.mean - b.mean).abs() > MEAN_MAX {
+        return false;
+    }
+    // size and format alike: a burst, screenshots, scans; true copies are the duplicate finder's
+    if (a.w, a.h, a.kind) == (b.w, b.h, b.kind) || matches!((&a.taken, &b.taken), (Some(x), Some(y)) if x != y) {
+        return false;
+    }
+    // the same shape, give or take the one pixel the smaller one's side was rounded by
+    let (aw, ah, bw, bh) = (a.w as u64, a.h as u64, b.w as u64, b.h as u64);
+    if (aw * bh).abs_diff(bw * ah) > aw.max(ah).max(bw).max(bh) {
+        return false;
+    }
+    let mut sum = 0u32;
+    for (x, y) in a.grey.iter().zip(&b.grey) {
+        let d = x.abs_diff(*y);
+        if d > CELL_MAX {
+            return false;
+        }
+        sum += d as u32;
+    }
+    sum as f32 <= MEAN_MAX * a.grey.len() as f32
+}
+
+// (copy, the one that stays for it). The best first: most pixels, a date taken, not a JPEG (the HEIC before the JPEG
+// made from it), oldest, biggest file, shortest name. A copy matches the one that stays itself, never by way of another.
+fn same_marks(looks: &[Look]) -> Vec<(usize, usize)> {
+    let mut order: Vec<usize> = (0..looks.len()).collect();
+    order.sort_by_cached_key(|&k| {
+        let l = &looks[k];
+        let name = base_name(&l.path);
+        (Reverse(l.w as u64 * l.h as u64), l.taken.is_none(), l.kind == GUID_ContainerFormatJpeg, l.time, Reverse(l.size), name.chars().count(), name.to_string())
+    });
+    let (mut kept, mut out) = (Vec::<usize>::new(), Vec::new());
+    for k in order {
+        match kept.iter().find(|&&j| same_photo(&looks[j], &looks[k])) {
+            Some(&j) => out.push((k, j)),
+            None => kept.push(k),
+        }
+    }
+    out
+}
+
+// One picture read small; an Err is one that can't be compared.
+unsafe fn look_at(wic: &IWICImagingFactory, path: &str, m: &std::fs::Metadata) -> Result<Look> {
+    let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+    let kind = dec.GetContainerFormat()?;
+    let frame = dec.GetFrame(0)?;
+    let (mut w, mut h) = (0u32, 0u32);
+    frame.GetSize(&mut w, &mut h)?;
+    // several pages, or too big or too small to tell
+    if dec.GetFrameCount()? != 1 || w as u64 * h as u64 > PIXEL_MAX || (w.min(h) as usize) < SIDE {
+        return Err(E_FAIL.into());
+    }
+    let jpeg = kind == GUID_ContainerFormatJpeg;
+    let (orient, taken) = orient_taken(&frame, jpeg);
+    let to = READ_SIDE as u32;
+    let sc = wic.CreateBitmapScaler()?;
+    if jpeg {
+        sc.Initialize(&frame, to, to, WICBitmapInterpolationModeFant)?; // straight from the decoder: it shrinks while it reads
+    } else {
+        let pre = wic.CreateFormatConverter()?; // first: a palette's numbers can't be averaged
+        pre.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        sc.Initialize(&pre, to, to, WICBitmapInterpolationModeFant)?;
+    }
+    let straight = wic.CreateFormatConverter()?;
+    straight.Initialize(&sc, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+    let mut px = vec![0u8; READ_SIDE * READ_SIDE * 4];
+    straight.CopyPixels(std::ptr::null(), to * 4, &mut px)?;
+    let (_, _, px) = upright(READ_SIDE, READ_SIDE, px, orient);
+    if (5..=8).contains(&orient) {
+        (w, h) = (h, w);
+    }
+    let (grey, mean) = grey_of(&px).ok_or_else(|| Error::from(E_FAIL))?;
+    let taken = taken.map(|t| t.to_string().trim_matches(['\0', ' ']).to_string()).filter(|t| !t.is_empty() && !t.starts_with("0000"));
+    Ok(Look { path: path.into(), size: m.len(), time: m.last_write_time(), w, h, kind, taken, grey, mean })
+}
+
+// None: stopped.
+unsafe fn look_all(paths: &[String], stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<Vec<Look>> {
+    let mut looks = Vec::new();
+    let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else { return Some(looks) };
+    for (k, p) in paths.iter().enumerate() {
+        if stop() {
+            return None;
+        }
+        tell(base_name(p), k as u64, paths.len() as u64);
+        // is_file: not a link; online-only cloud files are never downloaded for this
+        let m = std::fs::symlink_metadata(p).ok().filter(|m| m.is_file() && m.file_attributes() & ONLINE_ONLY == 0);
+        looks.extend(m.and_then(|m| look_at(&wic, p, &m).ok()));
+    }
+    Some(looks)
+}
+
+/// The copies among the pictures `paths` (of one folder), and how many couldn't be compared. None: stopped.
+/// On a thread of its own; `tell`: the picture being read, pictures done, of.
+pub(crate) fn same_photos(paths: &[String], stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<(Vec<SamePair>, usize)> {
+    let looks = unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let looks = look_all(paths, stop, tell);
+        if com {
+            CoUninitialize();
+        }
+        looks?
+    };
+    // looked at once more just before it is handed over, both of a pair
+    let same = |l: &Look| std::fs::symlink_metadata(&l.path).is_ok_and(|m| m.len() == l.size && m.last_write_time() == l.time);
+    let id = |l: &Look| (base_name(&l.path).to_string(), l.size);
+    let (mut pairs, mut left) = (Vec::new(), paths.len() - looks.len());
+    for (copy, keep) in same_marks(&looks) {
+        if stop() {
+            return None;
+        }
+        let (copy, keep) = (&looks[copy], &looks[keep]);
+        if same(copy) && same(keep) {
+            pairs.push(SamePair { copy: id(copy), keep: id(keep) });
+        } else {
+            left += 1;
+        }
+    }
+    Some((pairs, left))
+}
+
+/// (items to select, ascending; groups; bytes they take) in the list as it is now: a copy only while it and the one
+/// that stays for it are both still there with the size they were read at.
+pub(crate) fn same_hits(pairs: &[SamePair], items: &[DiffItem]) -> (Vec<usize>, usize, u64) {
+    let at: HashMap<&str, usize> = items.iter().enumerate().map(|(k, i)| (i.0.as_str(), k)).collect();
+    let find = |(name, size): &(String, u64)| at.get(name.as_str()).copied().filter(|&k| items[k].1 == Some(*size));
+    let (mut hits, mut kept, mut bytes) = (Vec::new(), HashSet::new(), 0);
+    for p in pairs {
+        if let (Some(copy), Some(keep)) = (find(&p.copy), find(&p.keep)) {
+            hits.push(copy);
+            kept.insert(keep);
+            bytes += p.copy.1;
+        }
+    }
+    hits.sort_unstable();
+    (hits, kept.len(), bytes)
+}
+
+// The status line once it is done: `copies` selected in `groups`, `left` pictures not compared.
+pub(crate) fn same_note(ko: bool, copies: usize, groups: usize, bytes: u64, left: usize, filtered: bool) -> String {
+    let mut s = match (ko, copies) {
+        (false, 0) => "No photos here that differ only in size or quality".to_string(),
+        (true, 0) => "이 폴더에 크기·화질만 다른 같은 사진이 없습니다".to_string(),
+        (false, _) => {
+            let (c, g) = (if copies == 1 { "copy" } else { "copies" }, if groups == 1 { "group" } else { "groups" });
+            format!("Selected {copies} smaller photo {c} ({groups} {g}, {}) · the biggest of each kept · check with F8 before deleting", human(bytes))
+        }
+        (true, _) => format!("크기·화질만 다른 사진 {copies}장 선택 ({groups}묶음, {}) · 묶음마다 가장 큰 사진은 남김 · 지우기 전에 F8로 확인", human(bytes)),
+    };
+    if left > 0 {
+        s += &if ko { format!(" · 비교하지 못함 {left}장") } else { format!(" · {left} couldn't be compared") };
+    }
+    if filtered {
+        s += if ko { " · 필터 적용 중" } else { " · filter on" };
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A picture of 64 × 64 greys that rise from left to right, `bump` added to one cell.
+    fn pic(name: &str, w: u32, h: u32, kind: GUID, taken: &str, time: u64, bump: u8) -> Look {
+        let mut grey: Vec<u8> = (0..SIDE * SIDE).map(|i| (i % SIDE * 3) as u8).collect();
+        grey[100] += bump;
+        let taken = Some(taken.to_string()).filter(|t| !t.is_empty());
+        Look { path: format!(r"C:\p\{name}"), size: 10, time, w, h, kind, taken, grey, mean: 94.5 }
+    }
+
+    #[test]
+    fn same_photo_only_in_other_sizes() {
+        const JPG: GUID = GUID_ContainerFormatJpeg;
+        const PNG: GUID = GUID_ContainerFormatPng;
+        let big = pic("a.jpg", 4000, 3000, JPG, "2024:05:01 12:00:00", 5, 0);
+        let is = |b: Look| same_photo(&big, &b) && same_photo(&b, &big);
+        assert!(is(pic("b.jpg", 1600, 1200, JPG, "", 5, 0)));
+        assert!(is(pic("b.jpg", 1023, 767, JPG, "", 5, CELL_MAX))); // rounded sides, a cell at the limit
+        assert!(!is(pic("b.jpg", 1600, 1200, JPG, "", 5, CELL_MAX + 1))); // one cell past it
+        assert!(!is(pic("b.jpg", 1600, 1190, JPG, "", 5, 0))); // another shape
+        assert!(!is(pic("b.jpg", 1200, 1600, JPG, "", 5, 0)));
+        assert!(is(pic("b.jpg", 1600, 1200, JPG, "2024:05:01 12:00:00", 5, 0)));
+        assert!(!is(pic("b.jpg", 1600, 1200, JPG, "2024:05:01 12:00:01", 5, 0))); // taken at another time
+        assert!(!is(pic("b.jpg", 4000, 3000, JPG, "", 5, 0))); // a burst: size and format alike
+        assert!(is(pic("b.png", 4000, 3000, PNG, "", 5, 0)));
+        // every cell a little off: past the average
+        let mut dim = pic("b.jpg", 1600, 1200, JPG, "", 5, 0);
+        dim.grey.iter_mut().for_each(|g| *g += 2);
+        assert!(!is(dim));
+    }
+
+    #[test]
+    fn same_photo_keeps_the_best() {
+        const JPG: GUID = GUID_ContainerFormatJpeg;
+        const HEIC: GUID = GUID_ContainerFormatHeif;
+        // most pixels, whatever the dates; then the date taken, then HEIC before the JPEG made from it
+        let looks = [pic("s.jpg", 1600, 1200, JPG, "", 1, 0), pic("a.jpg", 4000, 3000, JPG, "", 1, 0), pic("a.heic", 4000, 3000, HEIC, "", 9, 0)];
+        assert_eq!(same_marks(&looks), [(1, 2), (0, 2)]);
+        let looks = [pic("a.heic", 4000, 3000, HEIC, "", 1, 0), pic("a.jpg", 4000, 3000, JPG, "2024:05:01 12:00:00", 9, 0)];
+        assert_eq!(same_marks(&looks), [(0, 1)]);
+        // b is like a and like c, a and c are not alike: c stays, though b goes
+        let looks = [pic("a.jpg", 4000, 3000, JPG, "", 1, 0), pic("b.jpg", 2000, 1500, JPG, "", 1, 8), pic("c.jpg", 1000, 750, JPG, "", 1, 16)];
+        assert_eq!(same_marks(&looks), [(1, 0)]);
+    }
+
+    #[test]
+    fn same_photo_selects_only_unchanged_files() {
+        let pair = |c: &str, k: &str| SamePair { copy: (c.into(), 5), keep: (k.into(), 9) };
+        let pairs = [pair("b", "a"), pair("c", "a"), pair("d", "gone"), pair("e", "grown"), pair("changed", "a"), pair("g", "f")];
+        let items = [("g", 5), ("a", 9), ("b", 5), ("c", 5), ("d", 5), ("e", 5), ("grown", 10), ("changed", 6), ("f", 9)].map(|(n, s)| (n.to_string(), Some(s), None));
+        assert_eq!(same_hits(&pairs, &items), (vec![0, 2, 3], 2, 15));
+    }
+
+    #[test]
+    fn same_photo_files_and_notes() {
+        assert!(same_ext("a.JPG") && same_ext("a.heic") && same_ext("a.b.bmp") && !same_ext("a.cr2") && !same_ext("a.dng") && !same_ext("jpg"));
+        assert!(is_shell_pick(ID_SAME) && !is_photo_pick(ID_SAME));
+        assert_eq!(same_note(false, 1, 1, 2048, 2, true), "Selected 1 smaller photo copy (1 group, 2.0 KB) · the biggest of each kept · check with F8 before deleting · 2 couldn't be compared · filter on");
+        assert_eq!(same_note(true, 12, 9, 2048, 2, false), "크기·화질만 다른 사진 12장 선택 (9묶음, 2.0 KB) · 묶음마다 가장 큰 사진은 남김 · 지우기 전에 F8로 확인 · 비교하지 못함 2장");
+        assert_eq!(same_note(true, 0, 0, 0, 0, false), "이 폴더에 크기·화질만 다른 같은 사진이 없습니다");
+    }
 
     #[test]
     fn fit_size_bounds() {
@@ -417,17 +703,17 @@ mod tests {
     // Encodes a w × h picture (top-left quarter red, the rest blue) with WIC, with an orientation and a date taken
     // for a JPEG.
     unsafe fn make_pic(wic: &IWICImagingFactory, path: &Path, w: u32, h: u32, jpeg: bool, orient: u16, taken: &str) {
-        let mut px = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * w + x) * 4) as usize;
-                let red = x < w / 2 && y < h / 2;
-                px[i..i + 4].copy_from_slice(&if red { [0, 0, 255, 255] } else { [255, 0, 0, 255] });
-            }
-        }
+        make_pic_of(wic, path, w, h, jpeg, orient, taken, &|x, y| if x < w / 2 && y < h / 2 { [0, 0, 255, 255] } else { [255, 0, 0, 255] });
+    }
+
+    // The same with each pixel's BGRA given by `at`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn make_pic_of(wic: &IWICImagingFactory, path: &Path, w: u32, h: u32, jpeg: bool, orient: u16, taken: &str, at: &dyn Fn(u32, u32) -> [u8; 4]) {
+        let px: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| at(x, y))).collect();
         let bmp = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, &px).unwrap();
         let conv = wic.CreateFormatConverter().unwrap();
-        conv.Initialize(&bmp, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).unwrap();
+        let fmt = if px.chunks_exact(4).all(|p| p[3] == 255) { GUID_WICPixelFormat24bppBGR } else { GUID_WICPixelFormat32bppBGRA };
+        conv.Initialize(&bmp, &fmt, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).unwrap();
         let stream = wic.CreateStream().unwrap();
         stream.InitializeFromFilename(&HSTRING::from(path.to_string_lossy().as_ref()), GENERIC_WRITE.0).unwrap();
         let enc = wic.CreateEncoder(if jpeg { &GUID_ContainerFormatJpeg } else { &GUID_ContainerFormatPng }, std::ptr::null()).unwrap();
@@ -509,6 +795,48 @@ mod tests {
             assert!(shrink_file(&wic, &txt.to_string_lossy(), 1280, None).is_err());
             assert!(!d.join("fake (1280px).jpg").exists());
             _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    // Real files: smaller, turned and converted copies pair up; a picture that differs in a part, in shape, is nearly
+    // one colour, see-through or unreadable never does.
+    #[test]
+    fn same_photo_in_real_pictures() {
+        unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let d = std::env::temp_dir().join(format!("grids-same-{}", std::process::id()));
+            _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let shrink = |n: &str| assert!(matches!(shrink_file(&wic, &d.join(n).to_string_lossy(), 1280, None), Ok(Shrunk::Made)), "{n}");
+            make_pic(&wic, &d.join("a.jpg"), 1600, 1200, true, 1, "2024:05:01 12:34:56");
+            make_pic(&wic, &d.join("a.png"), 1600, 1200, false, 1, "");
+            shrink("a.jpg");
+            shrink("a.png");
+            make_pic(&wic, &d.join("side.jpg"), 1600, 1200, true, 6, "2024:05:01 12:34:56");
+            shrink("side.jpg");
+            make_pic(&wic, &d.join("wide.png"), 1600, 1000, false, 1, "");
+            make_pic_of(&wic, &d.join("dot.png"), 1280, 960, false, 1, "", &|x, y| match (x, y) {
+                (900..=959, 700..=759) => [255, 255, 255, 255],
+                _ if x < 640 && y < 480 => [0, 0, 255, 255],
+                _ => [255, 0, 0, 255],
+            });
+            make_pic_of(&wic, &d.join("flat.png"), 800, 600, false, 1, "", &|_, _| [200, 200, 200, 255]);
+            make_pic_of(&wic, &d.join("clear.png"), 800, 600, false, 1, "", &|x, _| [x as u8, 0, 0, if x < 400 { 0 } else { 255 }]);
+            std::fs::write(d.join("fake.jpg"), b"not a picture").unwrap();
+            let names = ["a.jpg", "a.png", "a (1280px).jpg", "a (1280px).png", "side.jpg", "side (1280px).jpg", "wide.png", "dot.png", "flat.png", "clear.png", "fake.jpg"];
+            let paths = names.map(|n| d.join(n).to_string_lossy().into_owned());
+            let mut told = Vec::new();
+            let got = same_photos(&paths, &|| false, &mut |_, done, of| told.push((done, of)));
+            let stopped = same_photos(&paths, &|| true, &mut |_, _, _| {});
+            _ = std::fs::remove_dir_all(&d);
+            let (pairs, left) = got.expect("not stopped");
+            let mut pairs: Vec<(&str, &str)> = pairs.iter().map(|p| (p.copy.0.as_str(), p.keep.0.as_str())).collect();
+            pairs.sort();
+            assert_eq!(pairs, [("a (1280px).jpg", "a.jpg"), ("a (1280px).png", "a.jpg"), ("a.png", "a.jpg"), ("side (1280px).jpg", "side.jpg")]);
+            assert_eq!(left, 3, "flat, see-through, not a picture");
+            assert_eq!((told.len(), told[0], told[10]), (11, (0, 11), (10, 11)));
+            assert_eq!(stopped, None);
         }
     }
 }

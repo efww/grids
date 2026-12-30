@@ -34,8 +34,18 @@ fn any_id(f: &std::fs::File) -> Option<Id> {
     (index != 0).then_some((i.dwVolumeSerialNumber, index, i.nNumberOfLinks))
 }
 
+// What the job is looking for: the ⇄ menu's "Stop", the notes and the finish go by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Run {
+    #[default]
+    Dupes, // files with the same content in this folder
+    Have,   // files another pane has too
+    Photos, // the same photo in other sizes (photos.rs)
+}
+
 #[derive(Default)]
 struct DupJob {
+    kind: Run,
     gen: usize,
     busy: bool,
     done: u64,
@@ -45,12 +55,12 @@ struct DupJob {
     pane: usize,
     dir: String,
     rows: Vec<Row>,
-    to: Option<(usize, String)>, // a run of "already in another pane": that pane and its folder; None: duplicates
-    found: Option<Found>,        // what such a run got, instead of rows
+    to: Option<(usize, String)>, // a run of "already in another pane": that pane and its folder
+    found: Option<Found>,        // what a run with a thread of its own got, instead of rows
     req: Option<(isize, Vec<String>)>, // duplicates: main window, paths, until a worker takes it
 }
 
-static JOB: Mutex<DupJob> = Mutex::new(DupJob { gen: 0, busy: false, done: 0, total: 0, name: String::new(), note: String::new(), pane: 0, dir: String::new(), rows: Vec::new(), to: None, found: None, req: None });
+static JOB: Mutex<DupJob> = Mutex::new(DupJob { kind: Run::Dupes, gen: 0, busy: false, done: 0, total: 0, name: String::new(), note: String::new(), pane: 0, dir: String::new(), rows: Vec::new(), to: None, found: None, req: None });
 static WAKE: Condvar = Condvar::new();
 static DUP_GEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -70,10 +80,9 @@ pub(crate) fn dupes_progress() -> Option<(u64, u64)> {
     j.busy.then_some((j.done, j.total))
 }
 
-/// The run going on is "already in another pane", not duplicates (the ⇄ menu's "Stop" names it).
-pub(crate) fn have_busy() -> bool {
-    let j = job();
-    j.busy && j.to.is_some()
+/// What the run going on (or the last one) looks for: the ⇄ menu's "Stop" names it.
+pub(crate) fn dupes_kind() -> Run {
+    job().kind
 }
 
 /// The folders the run going on reads, the other pane's too (none when idle).
@@ -294,7 +303,7 @@ fn dupes_run(relay: &WorkerRelay, me: usize, main: isize, gen: usize, paths: Vec
 
 // Starts a run over `paths` for pane `pane` showing `dir`. false: the worker could not be started.
 fn begin(pane: usize, dir: String, paths: Vec<String>) -> bool {
-    start(pane, dir, None, |main, _| {
+    start(pane, dir, Run::Dupes, None, |main, _| {
         let vol = sel_vol(&paths);
         job().req = Some((main, paths));
         // the job's lock is let go first: a fresh worker's first look is at the job
@@ -305,10 +314,10 @@ fn begin(pane: usize, dir: String, paths: Vec<String>) -> bool {
 }
 
 // Makes a new run the current one and hands (main window, gen) to `go`; idle again when that fails.
-fn start(pane: usize, dir: String, to: Option<(usize, String)>, go: impl FnOnce(isize, usize) -> bool) -> bool {
+fn start(pane: usize, dir: String, kind: Run, to: Option<(usize, String)>, go: impl FnOnce(isize, usize) -> bool) -> bool {
     let gen = {
         let mut j = job();
-        *j = DupJob { gen: j.gen + 1, busy: true, pane, dir, to, ..Default::default() };
+        *j = DupJob { kind, gen: j.gen + 1, busy: true, pane, dir, to, ..Default::default() };
         DUP_GEN.store(j.gen, Ordering::Relaxed);
         j.gen
     };
@@ -323,20 +332,23 @@ fn start(pane: usize, dir: String, to: Option<(usize, String)>, go: impl FnOnce(
     false
 }
 
-/// The ⇄ menu item: looks for duplicates in pane src's folder, or stops the run going on (of either kind).
+/// The ⇄ menu item: looks for duplicates in pane src's folder, or stops the run going on (of any kind).
 pub(crate) unsafe fn dupes_pick(src: usize) {
     if dupes_busy().is_some() {
-        let have = have_busy();
-        let mine = {
+        let (kind, mine) = {
             let mut j = job();
             j.gen += 1;
             (j.busy, j.req) = (false, None);
             DUP_GEN.store(j.gen, Ordering::Relaxed);
-            std::mem::take(&mut j.note)
+            (j.kind, std::mem::take(&mut j.note))
         };
         drop_note(&mine);
-        let dup = tr("Stopped looking for duplicates", "중복 찾기를 멈췄습니다");
-        set_note(if have { tr("Stopped looking for files already in the other pane", "다른 패널에 이미 있는 파일 찾기를 멈췄습니다") } else { dup }.into());
+        let text = match kind {
+            Run::Dupes => tr("Stopped looking for duplicates", "중복 찾기를 멈췄습니다"),
+            Run::Have => tr("Stopped looking for files already in the other pane", "다른 패널에 이미 있는 파일 찾기를 멈췄습니다"),
+            Run::Photos => tr("Stopped looking for the same photo", "같은 사진 찾기를 멈췄습니다"),
+        };
+        set_note(text.into());
         return;
     }
     let here = app(|a| a.s.paths[src].clone());
@@ -373,7 +385,9 @@ struct Done {
     dir: String,
     rows: Vec<Row>,
     mine: String,
-    have: Option<(usize, Found)>, // "already in another pane": that pane and what came out
+    kind: Run,
+    to: Option<usize>, // "already in another pane": that pane
+    found: Option<Found>,
 }
 
 // The run `gen` is over: no longer busy, its rows taken out. None: a stopped or replaced run.
@@ -383,8 +397,8 @@ fn finish(gen: usize) -> Option<Done> {
         return None;
     }
     j.busy = false;
-    let have = j.to.take().map(|t| t.0).zip(j.found.take());
-    Some(Done { pane: j.pane, dir: std::mem::take(&mut j.dir), rows: std::mem::take(&mut j.rows), mine: std::mem::take(&mut j.note), have })
+    let (to, found) = (j.to.take().map(|t| t.0), j.found.take());
+    Some(Done { pane: j.pane, dir: std::mem::take(&mut j.dir), rows: std::mem::take(&mut j.rows), mine: std::mem::take(&mut j.note), kind: j.kind, to, found })
 }
 
 /// WM_DUPES on the main window; messages from a stopped or replaced run are dropped.
@@ -396,9 +410,10 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
                 return;
             }
             let pct = (j.done * 100 / j.total.max(1)).min(99);
-            let what = match &j.to {
-                Some((k, _)) => tr("Looking for files already in pane {n}", "패널 {n}에 이미 있는 파일 찾는 중").replace("{n}", &(k + 1).to_string()),
-                None => tr("Looking for duplicates", "중복 찾는 중").to_string(),
+            let what = match (j.kind, &j.to) {
+                (Run::Photos, _) => tr("Looking for the same photo", "같은 사진 찾는 중").to_string(),
+                (_, Some((k, _))) => tr("Looking for files already in pane {n}", "패널 {n}에 이미 있는 파일 찾는 중").replace("{n}", &(k + 1).to_string()),
+                (_, None) => tr("Looking for duplicates", "중복 찾는 중").to_string(),
             };
             j.note = format!("{what} {pct}%");
             if !j.name.is_empty() {
@@ -409,11 +424,11 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
         set_progress_note(note);
         return;
     }
-    let Some(Done { pane, dir, rows, mine, have }) = finish(gen) else { return };
+    let Some(Done { pane, dir, rows, mine, kind, to, found }) = finish(gen) else { return };
     drop_note(&mine);
-    let refused = match &have {
-        Some((_, Found::Overlap)) => Some(tr("Both panes show the same folder, or one inside the other · nothing selected", "두 패널이 같은 폴더이거나 한쪽이 다른 쪽 안에 있어 선택하지 않음")),
-        Some((_, Found::Unreachable)) => Some(tr("Can't read one of the two folders · nothing selected", "두 폴더 가운데 하나를 읽을 수 없어 선택하지 않음")),
+    let refused = match &found {
+        Some(Found::Overlap) => Some(tr("Both panes show the same folder, or one inside the other · nothing selected", "두 패널이 같은 폴더이거나 한쪽이 다른 쪽 안에 있어 선택하지 않음")),
+        Some(Found::Unreachable) => Some(tr("Can't read one of the two folders · nothing selected", "두 폴더 가운데 하나를 읽을 수 없어 선택하지 않음")),
         _ => None,
     };
     if let Some(why) = refused {
@@ -423,9 +438,12 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
     let now = app(|a| (pane < a.s.panes()).then(|| a.s.paths[pane].clone()));
     let fv = view_of::<IFolderView2>(pane);
     let (Some(fv), true) = (fv, now.as_deref() == Some(dir.as_str())) else {
-        let dup = tr("Duplicates: that pane shows another folder now · nothing selected", "중복 찾기: 그 패널이 다른 폴더로 바뀌어 선택하지 않음");
-        let had = tr("Files already in another pane: this pane shows another folder now · nothing selected", "이미 있는 파일 찾기: 그 패널이 다른 폴더로 바뀌어 선택하지 않음");
-        warn(if have.is_some() { had } else { dup }.into());
+        let text = match kind {
+            Run::Dupes => tr("Duplicates: that pane shows another folder now · nothing selected", "중복 찾기: 그 패널이 다른 폴더로 바뀌어 선택하지 않음"),
+            Run::Have => tr("Files already in another pane: this pane shows another folder now · nothing selected", "이미 있는 파일 찾기: 그 패널이 다른 폴더로 바뀌어 선택하지 않음"),
+            Run::Photos => tr("Same photo: that pane shows another folder now · nothing selected", "같은 사진 찾기: 그 패널이 다른 폴더로 바뀌어 선택하지 않음"),
+        };
+        warn(text.into());
         return;
     };
     let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
@@ -437,12 +455,24 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
     // filter hides now is left alone and not counted as unread (the filter named is the one on now)
     let filtered = narrowed(pane);
     let (idx, items) = diff_items(&fv, n);
-    if let Some((k, Found::Rows { rows, partial })) = have {
-        let (hits, c) = have_hits(&rows, &items);
-        // always, even with none: a selection left from before would read as "already there"
-        diff_apply(pane, &fv, &hits.iter().map(|&k| idx[k]).collect::<Vec<i32>>());
-        set_note(have_note(KO.load(Ordering::Relaxed), k, c, partial, filtered));
-        return;
+    let at_idx = |hits: &[usize]| hits.iter().map(|&k| idx[k]).collect::<Vec<i32>>();
+    match (to, found) {
+        (Some(k), Some(Found::Rows { rows, partial })) => {
+            let (hits, c) = have_hits(&rows, &items);
+            // always, even with none: a selection left from before would read as "already there"
+            diff_apply(pane, &fv, &at_idx(&hits));
+            set_note(have_note(KO.load(Ordering::Relaxed), k, c, partial, filtered));
+            return;
+        }
+        (_, Some(Found::Same { pairs, left })) => {
+            let (hits, groups, bytes) = same_hits(&pairs, &items);
+            if !hits.is_empty() {
+                diff_apply(pane, &fv, &at_idx(&hits));
+            }
+            set_note(same_note(KO.load(Ordering::Relaxed), hits.len(), groups, bytes, left, filtered));
+            return;
+        }
+        _ => {}
     }
     let here: HashMap<String, usize> = items.iter().enumerate().map(|(k, (name, ..))| (name.to_lowercase(), k)).collect();
     let (mut list, mut at, mut unread) = (Vec::new(), Vec::new(), 0);
@@ -492,6 +522,7 @@ enum Found {
     Rows { rows: Vec<(String, Have)>, partial: bool }, // partial: not all of the other folder was seen
     Overlap,                                           // one folder is the other, or inside it
     Unreachable,
+    Same { pairs: Vec<SamePair>, left: usize }, // the same photo in other sizes; `left`: photos not compared
 }
 
 // A file of either side that may have its like on the other.
@@ -652,7 +683,8 @@ fn have_there(here: &Path, names: &[String], there: &Path, cap: usize, stop: &dy
     Some(Found::Rows { rows: names.iter().cloned().zip(have).collect(), partial })
 }
 
-fn have_worker(main: isize, gen: usize, here: String, names: Vec<String>, there: String) {
+// The thread of a run of its own (not the duplicate finder's worker): `go` gets have_there's stop and tell.
+fn own_worker(main: isize, gen: usize, go: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(&str, u64, u64)) -> Option<Found>) {
     crate::status::low_mem_priority(); // as the duplicate finder's
     let stop = || DUP_GEN.load(Ordering::Relaxed) != gen;
     let post = |fin: usize| unsafe { _ = PostMessageW(Some(HWND(main as _)), WM_DUPES, WPARAM(gen), LPARAM(fin as isize)) };
@@ -670,7 +702,7 @@ fn have_worker(main: isize, gen: usize, here: String, names: Vec<String>, there:
             post(0);
         }
     };
-    let Some(found) = have_there(Path::new(&here), &names, Path::new(&there), HAVE_CAP, &stop, &mut tell) else { return };
+    let Some(found) = go(&stop, &mut tell) else { return };
     let mut j = job();
     if j.gen == gen {
         j.found = Some(found);
@@ -699,8 +731,39 @@ pub(crate) unsafe fn have_pick(src: usize, k: usize, others: &[(usize, HSTRING, 
     }
     let names: Vec<String> = diff_items(&fv, n).1.into_iter().map(|i| i.0).collect();
     let (h, t) = (here.clone(), there.clone());
-    let go = |main, gen| std::thread::Builder::new().name("grids-have".into()).spawn(move || have_worker(main, gen, h, names, t)).is_ok();
-    if !start(src, here, Some((k, there)), go) {
+    let go = |main, gen| {
+        let work = move || own_worker(main, gen, |stop, tell| have_there(Path::new(&h), &names, Path::new(&t), HAVE_CAP, stop, tell));
+        std::thread::Builder::new().name("grids-have".into()).spawn(work).is_ok()
+    };
+    if !start(src, here, Run::Have, Some((k, there)), go) {
+        _ = MessageBeep(MB_ICONWARNING);
+    }
+}
+
+/// "Find the same photo in other sizes": the pictures of pane src's folder, whatever is selected; photos.rs compares
+/// them. Only while neither a duplicate search nor a checksum runs (the ⇄ menu's duplicates row stops it).
+pub(crate) unsafe fn same_pick(src: usize) {
+    let here = app(|a| a.s.paths[src].clone());
+    let (Some(fv), true, None, None) = (view_of::<IFolderView2>(src), is_fs(&here), dupes_busy(), hash_busy()) else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+    if n as u32 > SEND_MAX {
+        warn(tr("Too many items to look through (over 10,000)", "항목이 너무 많아 찾지 않음 (1만 개 초과)").into());
+        return;
+    }
+    let dir = Path::new(&here);
+    let paths: Vec<String> = diff_items(&fv, n).1.iter().filter(|i| same_ext(&i.0)).map(|i| dir.join(&i.0).to_string_lossy().into_owned()).collect();
+    if paths.len() < 2 {
+        set_note(same_note(KO.load(Ordering::Relaxed), 0, 0, 0, 0, narrowed(src)));
+        return;
+    }
+    let go = |main, gen| {
+        let work = move || own_worker(main, gen, |stop, tell| same_photos(&paths, stop, tell).map(|(pairs, left)| Found::Same { pairs, left }));
+        std::thread::Builder::new().name("grids-photos".into()).spawn(work).is_ok()
+    };
+    if !start(src, here, Run::Photos, None, go) {
         _ = MessageBeep(MB_ICONWARNING);
     }
 }

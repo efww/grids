@@ -1826,7 +1826,9 @@ pub(crate) const M_INUSE: (&str, &str) = ("&Which program is using this?", "어�
 pub(crate) const M_HASH: (&str, &str) = ("Chec&ksum (SHA-256) of the selected files", "선택한 파일의 체크섬(SHA-256)(&K)");
 pub(crate) const M_HASH_STOP: (&str, &str) = ("Stop the chec&ksum ({p}%)", "체크섬 계산 중지(&K) ({p}%)");
 pub(crate) const M_ORG: (&str, &str) = ("Sort the selected files into &date, kind or name folders", "선택한 파일을 날짜·종류·이름별 폴더로 정리(&D)");
-pub(crate) const M_PHOTO: (&str, &str) = ("Make smaller copies of the selected p&hotos", "선택한 사진의 크기 줄인 사본 만들기(&H)");
+pub(crate) const M_PHOTO: (&str, &str) = ("P&hotos: smaller copies, find the same photo", "사진: 크기 줄인 사본 · 같은 사진 찾기(&H)");
+// in its submenu, under S / M / L
+pub(crate) const M_SAME: (&str, &str) = ("&Find the same photo in other sizes and select the smaller ones", "크기·화질만 다른 같은 사진 찾아 선택(&F)");
 // '!' in a tail: every letter and the signs the other rows use are taken
 pub(crate) const M_RECODE: (&str, &str) = ("Fix garbled text files (UTF-8 copies)  (&!)", "글자 깨지는 텍스트 파일 고치기(&!) (UTF-8 사본)");
 // Z, in a tail as Korean does: every letter of its words is taken (O and P by the unmarked title and pane rows)
@@ -1894,6 +1896,8 @@ pub(crate) const M_DIFF: (&str, &str) = ("Select the files d&ifferent from  (Shi
 pub(crate) const M_HAVE: (&str, &str) = ("Select files already in another pane (same content)  (&`)", "다른 패널에 이미 있는 파일 선택(&`) (내용 기준)");
 // in M_DUPES' place while it runs
 pub(crate) const M_HAVE_STOP: (&str, &str) = ("Stop looking &for files already in the other pane ({p}%)", "다른 패널에 이미 있는 파일 찾기 중지(&F) ({p}%)");
+// there too
+pub(crate) const M_SAME_STOP: (&str, &str) = ("Stop &finding the same photo ({p}%)", "같은 사진 찾기 중지(&F) ({p}%)");
 pub(crate) const M_GREP: (&str, &str) = ("Find files b&y the text inside  (Alt+F7)", "파일 내용에서 찾기(&Y)  (Alt+F7)");
 pub(crate) const M_USAGE: (&str, &str) = ("Folder &usage: what takes up space here  (Ctrl+Shift+U)", "이 폴더 용량 분석(&U)  (Ctrl+Shift+U)");
 // '*' in a tail (the numeric keypad's too): every letter and the signs typed without Shift are taken
@@ -2009,7 +2013,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_keep_pick(p) => MI_KEEP,
             p if is_have_pick(p) => MI_DIFF,
             p if is_org_pick(p) => MI_ORG,
-            p if is_photo_pick(p) => MI_PHOTO,
+            p if is_photo_pick(p) || p == ID_SAME => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
             p if is_split_pick(p) => MI_SPLIT,
             _ => MI_WINMERGE, // ID_WM_PAIR and ID_WM_PANE's rows: is_shell_pick's last
