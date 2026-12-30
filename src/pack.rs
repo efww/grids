@@ -1,5 +1,5 @@
 use crate::*;
-use miniz_oxide::deflate::core::{compress, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
+use miniz_oxide::deflate::core::{compress_to_output, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
@@ -8,7 +8,7 @@ use std::os::windows::fs::MetadataExt;
 // Unpack's other half (unpack.rs). Explorer's "Compress to > ZIP file" is two menus deep and always lands beside the
 // items; this is Total Commander's Alt+F5, 7-Zip's 'Add to "name.zip"', Bandizip's "Compress here": one key, one ZIP
 // named after the selection, here or in another pane's folder (a USB stick, a share). Written by Grids itself
-// (miniz_oxide deflate, file by file in pieces) on a worker in its disk's turn; never over an existing file.
+// (miniz_oxide deflate, in pieces shared among the CPU's cores) on a worker in its disk's turn; never over an existing file.
 
 pub(crate) const ID_PACK_TO: usize = 951; // ⇄ menu: + pane index (951–966; 950 is ID_SKEL_CHOOSE)
 // set on the way out: the ZIP being written stops and is removed
@@ -184,88 +184,201 @@ fn le(h: &mut Vec<u8>, v: &[u32], w16: bool) {
     }
 }
 
-// One file's bytes into `w`, stored or raw-deflated: (crc, size, written).
-fn pack_file<W: Write>(path: &str, mut comp: Option<&mut CompressorOxide>, w: &mut W, buf: &mut [u8], out: &mut [u8]) -> std::io::Result<(u32, u64, u64)> {
-    let mut f = std::fs::File::open(path)?;
-    let (mut crc, mut size, mut csize) = (0, 0u64, 0u64);
-    loop {
+// Files are deflated in pieces of this size, each on its own, so several cores can work on one batch (as pigz does).
+const PIECE: usize = 1 << 20;
+const BATCH: usize = 16 * PIECE; // read ahead at most
+const BATCH_PIECES: usize = 256;
+
+// A piece of items[item]: its bytes, and whether the file ends with it. A folder is one empty piece.
+struct Piece {
+    item: usize,
+    data: Vec<u8>,
+    last: bool,
+}
+
+// One piece raw-deflated. Sync ends a piece on a byte boundary with no end mark, so a file's pieces put one after
+// another are one deflate stream; Finish closes it.
+fn deflate(c: &mut CompressorOxide, p: &Piece) -> std::io::Result<Vec<u8>> {
+    if PACK_STOP.load(Ordering::Relaxed) {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    c.reset();
+    let mut out = Vec::new();
+    let (flush, want) = if p.last { (TDEFLFlush::Finish, TDEFLStatus::Done) } else { (TDEFLFlush::Sync, TDEFLStatus::Okay) };
+    let (st, used) = compress_to_output(c, &p.data, flush, |b| {
+        out.extend_from_slice(b);
+        true
+    });
+    if st == want && used == p.data.len() { Ok(out) } else { Err(std::io::Error::other("deflate")) }
+}
+
+// Every piece deflated, in their order, by up to `workers` threads, this one among them; `comps` are kept for the next
+// batch. A helper that can't start leaves its share to the others.
+fn deflate_all(pieces: &[Piece], items: &[Item], comps: &mut Vec<CompressorOxide>, workers: usize) -> Vec<std::io::Result<Vec<u8>>> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    let n = pieces.iter().filter(|p| !items[p.item].dir).count().clamp(1, workers.max(1));
+    while comps.len() < n {
+        comps.push(CompressorOxide::new(create_comp_flags_from_zip_params(6, -15, 0))); // -15: raw deflate, no zlib header
+    }
+    let out: Vec<OnceLock<std::io::Result<Vec<u8>>>> = pieces.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let work = |c: &mut CompressorOxide| loop {
+        let k = next.fetch_add(1, Ordering::Relaxed);
+        let Some(p) = pieces.get(k) else { break };
+        _ = out[k].set(if items[p.item].dir { Ok(Vec::new()) } else { deflate(c, p) });
+    };
+    let work = &work;
+    let (own, helpers) = comps[..n].split_at_mut(1);
+    std::thread::scope(|s| {
+        for c in helpers {
+            _ = std::thread::Builder::new().name("grids-pack".into()).spawn_scoped(s, move || {
+                // caught here: scope would pass a helper's panic on; its piece is missing below, an error
+                _ = catch_unwind(AssertUnwindSafe(|| {
+                    _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }; // the window first
+                    work(c)
+                }));
+            });
+        }
+        work(&mut own[0]);
+    });
+    out.into_iter().map(|o| o.into_inner().unwrap_or_else(|| Err(std::io::Error::other("deflate")))).collect()
+}
+
+fn pack_method(it: &Item) -> u32 {
+    if it.dir || stored_kind(&it.name) { 0 } else { 8 }
+}
+
+// The ZIP being written: the central directory so far, where the entry being written starts, and what went into it.
+struct ZipOut<'a, W> {
+    w: &'a mut W,
+    cd: Vec<u8>,
+    off: u64,
+    crc: u32,
+    size: u64,
+    csize: u64,
+}
+
+impl<W: Write + Seek> ZipOut<'_, W> {
+    // An entry's local header, its CRC and sizes left 0 until end().
+    fn begin(&mut self, it: &Item) -> std::result::Result<(), PackFail> {
+        let (time, date) = dos_time(it.ft);
+        let mut h = 0x0403_4b50u32.to_le_bytes().to_vec();
+        le(&mut h, &[20, 0x800, pack_method(it), time as u32, date as u32], true);
+        le(&mut h, &[0, 0, 0], false);
+        le(&mut h, &[it.name.len() as u32, 0], true);
+        h.extend(it.name.as_bytes());
+        (self.crc, self.size, self.csize) = (0, 0, 0);
+        self.w.write_all(&h).map_err(|e| at(e, &it.name))
+    }
+
+    // More of the entry: `raw` as read, `packed` as it goes into the ZIP.
+    fn data(&mut self, it: &Item, raw: &[u8], packed: &[u8]) -> std::result::Result<(), PackFail> {
         if PACK_STOP.load(Ordering::Relaxed) {
-            return Err(std::io::ErrorKind::Interrupted.into());
+            return Err(PackFail::Stop);
         }
-        let n = f.read(buf)?;
-        crc = crc32(crc, &buf[..n]);
-        size += n as u64;
-        match comp.as_deref_mut() {
-            None => {
-                w.write_all(&buf[..n])?;
-                csize += n as u64;
+        self.crc = crc32(self.crc, raw);
+        self.size += raw.len() as u64;
+        self.csize += packed.len() as u64;
+        self.w.write_all(packed).map_err(|e| at(e, &it.path))
+    }
+
+    // The entry is whole: its local header filled in, its line in the central directory.
+    fn end(&mut self, it: &Item) -> std::result::Result<(), PackFail> {
+        // a file that grew while it was read
+        if [self.off, self.size, self.csize].iter().any(|&v| v > 0xFFFF_FFFF) {
+            return Err(PackFail::Big);
+        }
+        let mut sums = vec![];
+        le(&mut sums, &[self.crc, self.csize as u32, self.size as u32], false);
+        if !it.dir {
+            let w = &mut *self.w;
+            w.seek(SeekFrom::Start(self.off + 14)).and_then(|_| w.write_all(&sums)).and_then(|_| w.seek(SeekFrom::End(0))).map_err(|e| at(e, &it.name))?;
+        }
+        let (time, date) = dos_time(it.ft);
+        let cd = &mut self.cd;
+        cd.extend(0x0201_4b50u32.to_le_bytes());
+        le(cd, &[20, 20, 0x800, pack_method(it), time as u32, date as u32], true);
+        cd.extend(sums);
+        le(cd, &[it.name.len() as u32, 0, 0, 0, 0], true);
+        le(cd, &[if it.dir { 0x10 } else { 0x20 }, self.off as u32], false); // MS-DOS attributes: folder / archive
+        cd.extend(it.name.as_bytes());
+        self.off += 30 + it.name.len() as u64 + self.csize;
+        Ok(())
+    }
+
+    // The batch deflated, then written in its order; `open`: the last file's entry is begun and not over yet.
+    fn flush(&mut self, batch: &mut Vec<Piece>, open: &mut bool, items: &[Item], comps: &mut Vec<CompressorOxide>, workers: usize) -> std::result::Result<(), PackFail> {
+        let packed = deflate_all(batch, items, comps, workers);
+        for (p, z) in batch.drain(..).zip(packed) {
+            let it = &items[p.item];
+            if !*open {
+                self.begin(it)?;
             }
-            Some(c) => {
-                let flush = if n == 0 { TDEFLFlush::Finish } else { TDEFLFlush::None };
-                let mut rest = &buf[..n];
-                loop {
-                    let (st, used, made) = compress(c, rest, out, flush);
-                    w.write_all(&out[..made])?;
-                    csize += made as u64;
-                    rest = &rest[used..];
-                    match st {
-                        TDEFLStatus::Done => break,
-                        TDEFLStatus::Okay if n > 0 && rest.is_empty() => break,
-                        TDEFLStatus::Okay => {}
-                        _ => return Err(std::io::Error::other("deflate")),
-                    }
-                }
+            self.data(it, &p.data, &z.map_err(|e| at(e, &it.path))?)?;
+            if p.last {
+                self.end(it)?;
             }
+            *open = !p.last;
         }
-        if n == 0 {
-            return Ok((crc, size, csize));
-        }
+        Ok(())
     }
 }
 
 // The ZIP: each entry's local header, its data, then the header filled in (no data descriptor), the central
 // directory and its end. UTF-8 names (flag bit 11). Returns the ZIP's size.
 fn pack_write<W: Write + Seek>(w: &mut W, items: &[Item]) -> std::result::Result<u64, PackFail> {
-    let mut comp = CompressorOxide::new(create_comp_flags_from_zip_params(6, -15, 0)); // -15: raw deflate, no zlib header
-    let (mut buf, mut out) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-    let (mut cd, mut off) = (Vec::new(), 0u64);
-    let big = |v: u64| v > 0xFFFF_FFFF;
-    for it in items {
-        let (time, date) = dos_time(it.ft);
-        let method = if it.dir || stored_kind(&it.name) { 0 } else { 8 };
-        let name = it.name.as_bytes();
-        let mut h = 0x0403_4b50u32.to_le_bytes().to_vec();
-        le(&mut h, &[20, 0x800, method, time as u32, date as u32], true);
-        le(&mut h, &[0, 0, 0], false);
-        le(&mut h, &[name.len() as u32, 0], true);
-        h.extend(name);
-        w.write_all(&h).map_err(|e| at(e, &it.name))?;
-        let (crc, size, csize) = if it.dir {
-            (0, 0, 0)
-        } else {
-            comp.reset();
-            let c = (method == 8).then_some(&mut comp);
-            pack_file(&it.path, c, w, &mut buf, &mut out).map_err(|e| at(e, &it.path))?
-        };
-        // a file that grew while it was read
-        if big(off) || big(size) || big(csize) {
-            return Err(PackFail::Big);
+    pack_write_on(w, items, std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
+}
+
+// This thread alone reads and writes, in the list's order; the bytes are the same for any number of `workers`.
+fn pack_write_on<W: Write + Seek>(w: &mut W, items: &[Item], workers: usize) -> std::result::Result<u64, PackFail> {
+    let mut z = ZipOut { w, cd: Vec::new(), off: 0, crc: 0, size: 0, csize: 0 };
+    let (mut batch, mut held, mut open, mut comps) = (Vec::new(), 0, false, Vec::new());
+    for (k, it) in items.iter().enumerate() {
+        let io = |e| at(e, &it.path);
+        if !it.dir && pack_method(it) == 0 {
+            z.flush(&mut batch, &mut open, items, &mut comps, workers)?;
+            held = 0;
+            z.begin(it)?;
+            let (mut f, mut buf) = (std::fs::File::open(&it.path).map_err(io)?, vec![0u8; 1 << 16]);
+            loop {
+                let n = f.read(&mut buf).map_err(io)?;
+                z.data(it, &buf[..n], &buf[..n])?;
+                if n == 0 {
+                    break;
+                }
+            }
+            z.end(it)?;
+            continue;
         }
-        if !it.dir {
-            let mut fill = vec![];
-            le(&mut fill, &[crc, csize as u32, size as u32], false);
-            w.seek(SeekFrom::Start(off + 14)).and_then(|_| w.write_all(&fill)).and_then(|_| w.seek(SeekFrom::End(0))).map_err(|e| at(e, &it.name))?;
+        let mut f = if it.dir { None } else { Some(std::fs::File::open(&it.path).map_err(io)?) };
+        loop {
+            if PACK_STOP.load(Ordering::Relaxed) {
+                return Err(PackFail::Stop);
+            }
+            let mut data = Vec::new();
+            if let Some(f) = &mut f {
+                data.reserve_exact(it.size.min(PIECE as u64) as usize);
+                f.take(PIECE as u64).read_to_end(&mut data).map_err(io)?;
+            }
+            // short of a whole piece only at the file's end; one that ends on a boundary closes with an empty piece
+            let last = data.len() < PIECE;
+            held += data.len();
+            batch.push(Piece { item: k, data, last });
+            if held + PIECE > BATCH || batch.len() >= BATCH_PIECES {
+                z.flush(&mut batch, &mut open, items, &mut comps, workers)?;
+                held = 0;
+            }
+            if last {
+                break;
+            }
         }
-        cd.extend(0x0201_4b50u32.to_le_bytes());
-        le(&mut cd, &[20, 20, 0x800, method, time as u32, date as u32], true);
-        le(&mut cd, &[crc, csize as u32, size as u32], false);
-        le(&mut cd, &[name.len() as u32, 0, 0, 0, 0], true);
-        le(&mut cd, &[if it.dir { 0x10 } else { 0x20 }, off as u32], false); // MS-DOS attributes: folder / archive
-        cd.extend(name);
-        off += h.len() as u64 + csize;
     }
+    z.flush(&mut batch, &mut open, items, &mut comps, workers)?;
+    let ZipOut { w, mut cd, off, .. } = z;
     let end = off + cd.len() as u64;
-    if big(end) {
+    if end > 0xFFFF_FFFF {
         return Err(PackFail::Big);
     }
     let mut e = 0x0605_4b50u32.to_le_bytes().to_vec();
@@ -479,6 +592,54 @@ mod tests {
         assert_eq!(dos_time(0), (0, 0x21)); // 1601: 1980-01-01
     }
 
+    // `n` bytes of text that deflates well and differs from line to line.
+    fn lines(n: usize) -> Vec<u8> {
+        let (mut v, mut k) = (Vec::with_capacity(n + 80), 0u64);
+        while v.len() < n {
+            v.extend(format!("{k:08},가나다,the quick brown fox jumps over the lazy dog,{}\r\n", k * 7919 % 1000).bytes());
+            k += 1;
+        }
+        v.truncate(n);
+        v
+    }
+
+    // Sizes around a piece's edge, a file longer than a batch, more small files than a batch holds, a stored file and
+    // folders between them: each reads back whole, its CRC in both headers, and one thread writes the same bytes as many.
+    #[test]
+    fn pieces_round_trip() {
+        let root = std::env::temp_dir().join(format!("grids_pack_pieces_{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("t").join("small")).unwrap();
+        let mut files: Vec<(String, usize)> = [0, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, BATCH + PIECE + 123].iter().map(|&n| (format!("t/{n}.csv"), n)).collect();
+        files.push(("t/photo.jpg".into(), 100_000));
+        files.extend((0..300).map(|k| (format!("t/small/{k:03}.txt"), k * 37)));
+        for (name, n) in &files {
+            std::fs::write(root.join(name), lines(*n)).unwrap();
+        }
+        let mut items = vec![];
+        walk(&root.join("t").to_string_lossy(), "t".into(), &mut items, &mut Packed::default()).unwrap();
+        let [one, many] = [1, 5].map(|workers| {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            let size = pack_write_on(&mut cur, &items, workers).unwrap();
+            assert_eq!(size, cur.get_ref().len() as u64);
+            cur.into_inner()
+        });
+        _ = std::fs::remove_dir_all(&root);
+        assert!(one == many, "{} / {} bytes", one.len(), many.len()); // not assert_eq: megabytes in the log
+        let mut r = std::io::Cursor::new(&many);
+        let es = zip_entries(&mut r).unwrap();
+        assert_eq!(es.iter().map(|e| &e.name).collect::<Vec<_>>(), items.iter().map(|t| &t.name).collect::<Vec<_>>());
+        let u32_at = |at: usize| u32::from_le_bytes(many[at..at + 4].try_into().unwrap());
+        let mut p = u32_at(many.len() - 6) as usize; // the central directory
+        for e in &es {
+            let want = files.iter().find(|f| f.0 == e.name).map_or(vec![], |f| lines(f.1));
+            assert!(zip_read(&mut r, e, BATCH * 2).unwrap() == want, "{}", e.name);
+            let crc = crc32(0, &want);
+            assert_eq!((u32_at(u32_at(p + 42) as usize + 14), u32_at(p + 16)), (crc, crc), "{}", e.name);
+            p += 46 + e.name.len();
+        }
+    }
+
     // Written, then read back by the preview's ZIP reader: names (Korean, subfolders, an empty folder), bytes,
     // stored or deflated, and each CRC in the local (+14) and central (+16) headers.
     #[test]
@@ -530,6 +691,8 @@ mod tests {
         std::fs::create_dir_all(root.join("DCIM")).unwrap();
         std::fs::write(root.join("메모.txt"), "가나다 hello").unwrap();
         std::fs::write(root.join("DCIM").join("a.jpg"), b"not really a jpeg").unwrap();
+        let big = lines(3 * PIECE + 5); // several pieces: Windows must read them as one stream
+        std::fs::write(root.join("DCIM").join("big.csv"), &big).unwrap();
         let zip = pack_job(&[s(&root.join("메모.txt")), s(&root.join("DCIM"))], &s(&root), "Archive").ok().map(|c| root.join(c.name));
         let (picked, can, copied) = unsafe {
             _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -549,10 +712,12 @@ mod tests {
             (sel_paths(Some(&arr)), all_copyable(&arr), copied.map(|(aborted, n, missing, seen)| (aborted, n, missing, seen.left())))
         };
         let got = (std::fs::read(out.join("메모.txt")).ok(), std::fs::read(out.join("DCIM").join("a.jpg")).ok());
+        let got_big = std::fs::read(out.join("DCIM").join("big.csv")).unwrap_or_default();
         _ = std::fs::remove_dir_all(&root);
         assert_eq!((picked, can), (Err(Pick::Unreadable), true)); // the case the menu used to turn away
         assert_eq!(copied.unwrap(), (false, 2, vec![], vec![]));
         assert_eq!(got, (Some("가나다 hello".into()), Some(b"not really a jpeg".to_vec())));
+        assert!(got_big == big, "{} of {} bytes", got_big.len(), big.len());
     }
 
     // Real files through pack_job: a ZIP name already there is kept, a locked file leaves no ZIP behind, a ZIP made
