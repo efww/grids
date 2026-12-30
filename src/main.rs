@@ -8541,6 +8541,46 @@ mod tests { tr("in", "안") }
     }
 
     #[test]
+    fn peek_text_size() {
+        // one step at a time, stopping at both ends; Ctrl+0 is 100 % from anywhere
+        let walk = |from: i32, by: i32| {
+            let mut s = from;
+            let mut seen = Vec::new();
+            for _ in 0..9 {
+                s = text_step(s, Some(by));
+                seen.push(text_pct(s));
+            }
+            seen
+        };
+        assert_eq!(text_pct(0), 100);
+        assert_eq!(walk(0, 1), [110, 125, 150, 175, 200, 250, 300, 300, 300]);
+        assert_eq!(walk(2, -1), [110, 100, 90, 80, 80, 80, 80, 80, 80]);
+        assert_eq!((text_pct(text_step(0, Some(99))), text_pct(text_step(0, Some(-99)))), (300, 80));
+        assert_eq!((text_step(5, None), text_step(-2, None)), (0, 0));
+        // pictures zoom, what Grids writes changes its letters, the rest ignores the keys
+        let pix = || Pix { w: 1, h: 1, bgra: vec![0; 4] };
+        assert_eq!(zoom_of(Some(&Body::Pic(pix()))), ZoomOf::Picture);
+        assert_eq!(zoom_of(Some(&Body::Pages { pages: Vec::new(), total: 3, all: 3 })), ZoomOf::Picture);
+        for b in [
+            Body::Text { text: String::new(), kind: TextKind::Code, cut: false },
+            Body::Document { pic: Some(pix()), text: String::new(), cut: false },
+            Body::Table { rows: Vec::new(), cut: false },
+            Body::List { head: String::new(), rows: Vec::new() },
+            Body::Card { icon: None, rows: Vec::new() },
+        ] {
+            assert_eq!(zoom_of(Some(&b)), ZoomOf::Text);
+        }
+        assert_eq!(zoom_of(Some(&Body::Handler(GUID::zeroed()))), ZoomOf::Nothing);
+        assert_eq!(zoom_of(None), ZoomOf::Nothing);
+        // the place read stays, by the content's height; a picture above the text doesn't grow
+        assert_eq!(rescroll(500, 0, 1000, 2000), 1000);
+        assert_eq!(rescroll(800, 700, 2700, 6700), 1000);
+        assert_eq!(rescroll(300, 700, 2700, 6700), 300);
+        assert_eq!(rescroll(500, 0, 0, 2000), 500); // first paint
+        assert_eq!(rescroll(i32::MAX, 0, 1000, 3000), i32::MAX); // End, clamped after
+    }
+
+    #[test]
     fn peek_zoom() {
         assert_eq!(zoom_k(0), 1.0);
         assert!((zoom_k(ZOOM_MAX) - 9.31).abs() < 0.01 && (zoom_k(ZOOM_MIN) - 0.41).abs() < 0.01);

@@ -344,6 +344,9 @@ pub(crate) struct PeekView {
     pub(crate) wheel: i32, // wheel delta toward the next file step (120 a notch)
     pub(crate) layout: Option<(usize, i32, Vec<Line>, i32, bool)>, // (gen, width, lines, total height, more lines than TEXT_LINES)
     pub(crate) fonts: Option<(i32, [HFONT; 4])>,              // (dpi, [mono, bold, h1, h2])
+    pub(crate) text: i32, // text size steps from 100 % (0), see text_pct; kept for the next file and the next preview
+    pub(crate) body: Option<(i32, BodyFont)>, // (dpi, the content's fonts at a text size other than 100 %)
+    pub(crate) total: i32, // content height at the last paint, px (0: none yet)
     pub(crate) hosted: Option<usize>, // generation a preview handler is showing
     pub(crate) host_win: Option<HWND>, // the picture area's child window the handler draws in
     pub(crate) hover: bool,            // the mouse is over the popup: ‹ › show
@@ -399,6 +402,15 @@ pub(crate) fn move_flags(keep: Option<bool>) -> u32 {
         Some(sel) => ins_flags(false, sel).1,
         None => (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32,
     }
+}
+
+/// The content's fonts at the chosen text size; the header keeps the app's own.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyFont {
+    base: HFONT,
+    styled: [HFONT; 4], // as PeekView::fonts
+    fh: i32,            // line height of base, px
+    pct: i32,
 }
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -494,7 +506,7 @@ unsafe fn ask(req: Option<PeekReq>) {
     let (h, dpi) = app(|a| (a.peek, a.dpi));
     unload_handler();
     view(|v| {
-        (v.y, v.x, v.layout, v.max_y, v.edge_at, v.wheel) = (0, 0, None, 0, None, 0);
+        (v.y, v.x, v.layout, v.max_y, v.total, v.edge_at, v.wheel) = (0, 0, None, 0, 0, None, 0);
         (v.zoom, v.zwheel, v.zwant, v.zsent, v.drag) = (0, 0, None, None, None);
     });
     let mut rc = RECT::default();
@@ -574,14 +586,19 @@ unsafe fn picked_now() -> Option<(bool, u32)> {
     Some((on, fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0) as u32))
 }
 
-// The words for the file shown, "Selected" after them while it is picked; None until it has come.
+// The words for the file shown, its text size after them unless 100 %, "Selected" while it is picked; None until it
+// has come.
 unsafe fn shown_speech(gen: usize) -> Option<String> {
-    let (meta, cloud) = {
+    let (mut meta, cloud, what) = {
         let j = peek_job();
         let d = j.done.as_ref().filter(|_| j.gen == gen)?;
-        (d.meta.clone(), d.cloud)
+        (d.meta.clone(), d.cloud, zoom_of(Some(&d.body)))
     };
     let (name, ko) = (app(|a| a.peek_name.clone()), KO.load(Ordering::Relaxed));
+    let pct = view(|v| text_pct(v.text));
+    if what == ZoomOf::Text && pct != 100 {
+        meta.push(text_note(pct, ko));
+    }
     let mut speech = peek_speech(&name, &meta, cloud, ko);
     if picked_now().is_some_and(|p| p.0) {
         speech += if ko { ", 선택됨" } else { ", Selected" };
@@ -830,7 +847,7 @@ pub(crate) unsafe fn peek_key(m: &MSG) -> Option<bool> {
     Some(true)
 }
 
-// ---------- zoom: pictures and PDF pages ----------
+// ---------- zoom: pictures and PDF pages, or the text size ----------
 
 pub(crate) const ZOOM_MIN: i32 = -4; // 41 %
 pub(crate) const ZOOM_MAX: i32 = 10; // 931 %
@@ -839,6 +856,47 @@ const SHARP_MAX: f32 = 16e6; // pixels in one sharper picture
 
 pub(crate) fn zoom_k(steps: i32) -> f32 {
     1.25f32.powi(steps)
+}
+
+/// What Ctrl+= / - / 0 and Ctrl+wheel change for the content shown.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ZoomOf {
+    Picture,
+    Text,
+    Nothing, // still loading, or a preview handler draws it
+}
+
+pub(crate) fn zoom_of(body: Option<&Body>) -> ZoomOf {
+    match body {
+        Some(Body::Pic(_) | Body::Pages { .. }) => ZoomOf::Picture,
+        Some(Body::Text { .. } | Body::Document { .. } | Body::Table { .. } | Body::List { .. } | Body::Card { .. }) => ZoomOf::Text,
+        Some(Body::Handler(_)) | None => ZoomOf::Nothing,
+    }
+}
+
+const TEXT_PCT: [i32; 10] = [80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+const TEXT_100: i32 = 2; // where 100 % is in it
+
+pub(crate) fn text_pct(steps: i32) -> i32 {
+    TEXT_PCT[(steps + TEXT_100) as usize]
+}
+
+/// The text size step after moving `by` steps, stopping at both ends; None: back to 100 %.
+pub(crate) fn text_step(steps: i32, by: Option<i32>) -> i32 {
+    by.map_or(0, |d| (steps + d).clamp(-TEXT_100, TEXT_PCT.len() as i32 - 1 - TEXT_100))
+}
+
+fn text_note(pct: i32, ko: bool) -> String {
+    format!("{} {pct}%", if ko { "글자" } else { "Text" })
+}
+
+/// The scroll at the same place once content `old` px high is `new` px; its first `head` px (a picture) didn't change.
+pub(crate) fn rescroll(y: i32, head: i32, old: i32, new: i32) -> i32 {
+    if y <= head || old <= head {
+        return y;
+    }
+    let below = (y - head) as i64 * (new - head) as i64 / (old - head) as i64;
+    (head as i64 + below).min(i32::MAX as i64) as i32
 }
 
 /// The scroll that keeps the content under the cursor (`at` px into the view) where it is when `len` px of
@@ -890,7 +948,14 @@ pub(crate) fn thumb_scroll(lo: i32, hi: i32, view: i32, len: i32, at: i32, min: 
 }
 
 // Ctrl+wheel (centred on the cursor), Ctrl+= / Ctrl+- (on the middle); None: Ctrl+0, back to fit.
+// Text, tables, lists and cards change their text size instead.
 unsafe fn zoom_peek(h: HWND, by: Option<i32>, at: Option<POINT>) {
+    let what = zoom_of(peek_job().done.as_ref().map(|d| &d.body));
+    match what {
+        ZoomOf::Picture => {}
+        ZoomOf::Text => return size_text(h, by),
+        ZoomOf::Nothing => return,
+    }
     let st = geo_of(h).stage;
     let (vw, vh) = (st.right - st.left, st.bottom - st.top);
     let p = at.unwrap_or(POINT { x: (st.left + st.right) / 2, y: (st.top + st.bottom) / 2 });
@@ -918,6 +983,29 @@ unsafe fn zoom_peek(h: HWND, by: Option<i32>, at: Option<POINT>) {
         None => return,
     }
     _ = InvalidateRect(Some(h), None, false);
+}
+
+// The next paint measures the content again and keeps the place read (clamp_scroll).
+unsafe fn size_text(h: HWND, by: Option<i32>) {
+    let pct = view(|v| {
+        let (old, new) = (v.text, text_step(v.text, by));
+        if new == old {
+            return None;
+        }
+        v.x = (v.x as i64 * text_pct(new) as i64 / text_pct(old) as i64) as i32;
+        (v.text, v.layout, v.edge_at, v.wheel) = (new, None, None, 0);
+        Some(text_pct(new))
+    });
+    let Some(pct) = pct else { return };
+    _ = InvalidateRect(Some(h), None, false);
+    let gen = peek_job().gen;
+    let Some(mut speech) = shown_speech(gen) else { return };
+    view(|v| v.said = Some(speech.clone()));
+    if pct == 100 {
+        // not among the file's facts, but it is the news
+        speech = format!("{speech}, {}", text_note(pct, KO.load(Ordering::Relaxed)));
+    }
+    a11y_say(h, &speech, true);
 }
 
 // The last paint wanted sharper pictures than those asked for: ask, once the zoom or scroll has settled.
@@ -1231,6 +1319,7 @@ pub(crate) unsafe fn refont() {
     for x in old.map(|(_, f)| f).into_iter().flatten() {
         _ = DeleteObject(x.into());
     }
+    drop_body();
     let (h, font, fh, dpi) = app(|a| (a.peek, a.font, a.fh, a.dpi));
     if h.0.is_null() {
         return;
@@ -1252,29 +1341,68 @@ unsafe fn fonts(dpi: i32, base: HFONT) -> [HFONT; 4] {
             _ = DeleteObject(x.into());
         }
     }
-    let mut lf = LOGFONTW::default();
-    GetObjectW(base.into(), size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as _));
-    let mono = CreateFontIndirectW(&LOGFONTW { lfFaceName: logfont("Consolas", 0).lfFaceName, ..lf });
-    let bold = CreateFontIndirectW(&LOGFONTW { lfWeight: 600, ..lf });
-    let h1 = CreateFontIndirectW(&LOGFONTW { lfWeight: 600, lfHeight: lf.lfHeight * 16 / 10, ..lf });
-    let h2 = CreateFontIndirectW(&LOGFONTW { lfWeight: 600, lfHeight: lf.lfHeight * 13 / 10, ..lf });
-    let f = [mono, bold, h1, h2];
+    let f = styled(logfont_of(base));
     view(|v| v.fonts = Some((dpi, f)));
     f
 }
 
-fn style_font(st: Style, font: HFONT, f: &[HFONT; 4]) -> HFONT {
+unsafe fn logfont_of(font: HFONT) -> LOGFONTW {
+    let mut lf = LOGFONTW::default();
+    GetObjectW(font.into(), size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as _));
+    lf
+}
+
+unsafe fn styled(lf: LOGFONTW) -> [HFONT; 4] {
+    let mono = CreateFontIndirectW(&LOGFONTW { lfFaceName: logfont("Consolas", 0).lfFaceName, ..lf });
+    let bold = CreateFontIndirectW(&LOGFONTW { lfWeight: 600, ..lf });
+    let h1 = CreateFontIndirectW(&LOGFONTW { lfWeight: 600, lfHeight: lf.lfHeight * 16 / 10, ..lf });
+    let h2 = CreateFontIndirectW(&LOGFONTW { lfWeight: 600, lfHeight: lf.lfHeight * 13 / 10, ..lf });
+    [mono, bold, h1, h2]
+}
+
+// The content's fonts at the text size chosen; at 100 % simply the app's. Takes view(): not to be called inside it.
+unsafe fn body_fonts(dc: HDC, dpi: i32, font: HFONT) -> BodyFont {
+    let (pct, made) = view(|v| (text_pct(v.text), v.body));
+    if let Some((_, b)) = made.filter(|(d, b)| *d == dpi && b.pct == pct) {
+        return b;
+    }
+    drop_body();
+    if pct == 100 {
+        return BodyFont { base: font, styled: fonts(dpi, font), fh: app(|a| a.fh), pct };
+    }
+    let mut lf = logfont_of(font);
+    lf.lfHeight = lf.lfHeight * pct / 100;
+    let base = CreateFontIndirectW(&lf);
+    let old = SelectObject(dc, base.into());
+    let mut tm = TEXTMETRICW::default();
+    _ = GetTextMetricsW(dc, &mut tm);
+    SelectObject(dc, old);
+    let b = BodyFont { base, styled: styled(lf), fh: tm.tmHeight, pct };
+    view(|v| v.body = Some((dpi, b)));
+    b
+}
+
+// Only fonts body_fonts made are kept there, never the app's own.
+unsafe fn drop_body() {
+    if let Some((_, b)) = view(|v| v.body.take()) {
+        for x in [b.base].into_iter().chain(b.styled) {
+            _ = DeleteObject(x.into());
+        }
+    }
+}
+
+fn style_font(st: Style, b: &BodyFont) -> HFONT {
     match st {
-        Style::Mono => f[0],
-        Style::H1 => f[2],
-        Style::H2 => f[3],
-        Style::H3 => f[1],
-        _ => font,
+        Style::Mono => b.styled[0],
+        Style::H1 => b.styled[2],
+        Style::H2 => b.styled[3],
+        Style::H3 => b.styled[1],
+        _ => b.base,
     }
 }
 
 // Heights of every line at this width, measured once per item and width; painting then draws only what shows.
-unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, font: HFONT, f: &[HFONT; 4], dpi: i32) -> (i32, bool) {
+unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b: &BodyFont, dpi: i32) -> (i32, bool) {
     if let Some(total) = view(|v| v.layout.as_ref().filter(|(g, w, ..)| *g == gen && *w == width).map(|l| (l.3, l.4))) {
         return total;
     }
@@ -1304,16 +1432,16 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, fo
                     if widths.len() <= col {
                         widths.push(scale(36));
                     }
-                    widths[col] = widths[col].max((text_w(dc, cell, font) + scale(14)).min(scale(260)));
+                    widths[col] = widths[col].max((text_w(dc, cell, b.base) + scale(14)).min(scale(260) * b.pct / 100));
                 }
             }
-            let rh = app(|a| a.fh) + scale(8);
+            let rh = b.fh + scale(8);
             let h = rh * rows.len() as i32;
             lines.push(Line { text: String::new(), style: st, y, h, no: no + 1, table: Some((rows, widths)) });
             y += h;
             continue;
         }
-        let old = SelectObject(dc, style_font(st, font, f).into());
+        let old = SelectObject(dc, style_font(st, b).into());
         let mut tm = TEXTMETRICW::default();
         _ = GetTextMetricsW(dc, &mut tm);
         let lh = tm.tmHeight + tm.tmExternalLeading;
@@ -1340,8 +1468,11 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, fo
 
 // ---------- painting ----------
 
-fn clamp_scroll(total: i32, page: i32) {
+// Content whose height changed since the last paint (another text size) stays at the place read; head: see rescroll.
+fn clamp_scroll(head: i32, total: i32, page: i32) {
     view(|v| {
+        v.y = rescroll(v.y, head, v.total, total);
+        v.total = total;
         v.max_y = (total - page).max(0);
         v.y = v.y.min(v.max_y).max(0);
     });
@@ -1442,8 +1573,9 @@ unsafe fn clip(dc: HDC, r: RECT, draw: impl FnOnce()) {
 
 unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind, cut: bool, font: HFONT, dpi: i32, pic: Option<&Pix>) {
     let s = |v: i32| v * dpi / 96;
-    let f = fonts(dpi, font);
-    let gutter = if kind == TextKind::Code { s(44) } else { 0 };
+    let b = body_fonts(dc, dpi, font);
+    let rh = b.fh + s(8); // a table's rows, as layout measured them
+    let gutter = if kind == TextKind::Code { s(44) * b.pct / 100 } else { 0 };
     let width = area.right - area.left - gutter - s(8);
     let pic_size = pic.map(|p| {
         let k = ((area.right - area.left) as f32 / p.w as f32)
@@ -1451,9 +1583,9 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
         ((p.w as f32 * k) as i32, (p.h as f32 * k) as i32)
     });
     let offset = pic_size.map_or(0, |(_, h)| h + s(20));
-    let (height, capped) = layout(dc, gen, width, text, kind, font, &f, dpi);
+    let (height, capped) = layout(dc, gen, width, text, kind, &b, dpi);
     let total = offset + height + if cut || capped { s(28) } else { 0 };
-    clamp_scroll(total, area.bottom - area.top);
+    clamp_scroll(offset, total, area.bottom - area.top);
     if kind == TextKind::Document {
         view(|v| {
             let full = v.layout.as_ref().map(|(_, _, lines, ..)| {
@@ -1477,7 +1609,6 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
             for l in lines[first..].iter().take_while(|l| l.y - sy < area.bottom - area.top) {
                 let top = area.top + l.y - sy;
                 if let Some((rows, widths)) = &l.table {
-                    let rh = app(|a| a.fh) + s(8);
                     let first = ((area.top - top).max(0) / rh) as usize;
                     let shown = ((area.bottom - area.top) / rh + 2) as usize;
                     for (row_no, row) in rows.iter().enumerate().skip(first).take(shown) {
@@ -1487,7 +1618,7 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
                             if x + w > area.left && x < area.right {
                                 let cell = row.get(col).map(String::as_str).unwrap_or("");
                                 let rect = RECT { left: x + s(7), top: row_top, right: x + w - s(7), bottom: row_top + rh };
-                                crate::draw::text(dc, rect, cell, font, pal().text, DT_LEFT);
+                                crate::draw::text(dc, rect, cell, b.base, pal().text, DT_LEFT);
                                 fill(dc, RECT { left: x + w - 1, top: row_top, right: x + w, bottom: row_top + rh }, pal().line);
                                 fill(dc, RECT { left: x, top: row_top + rh - 1, right: x + w, bottom: row_top + rh }, pal().line);
                             }
@@ -1501,12 +1632,12 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
                 }
                 if gutter > 0 {
                     let g = RECT { left: area.left, top, right: area.left + gutter - s(10), bottom: top + l.h };
-                    text_flags(dc, g, &l.no.to_string(), f[0], pal().sub, DT_RIGHT | DT_SINGLELINE);
+                    text_flags(dc, g, &l.no.to_string(), b.styled[0], pal().sub, DT_RIGHT | DT_SINGLELINE);
                 }
                 let mono = l.style == Style::Mono;
                 let (ink, fnt) = match l.style {
-                    Style::Quote => (pal().sub, font),
-                    st => (pal().text, style_font(st, font, &f)),
+                    Style::Quote => (pal().sub, b.base),
+                    st => (pal().text, style_font(st, &b)),
                 };
                 let left = area.left + gutter - if mono { sx } else { 0 };
                 let r = RECT { left, top, right: if mono { left + 100_000 } else { area.right - s(8) }, bottom: top + l.h };
@@ -1527,7 +1658,7 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
 // A grid: column widths from the first rows' text, the first row as a header, scrolled both ways.
 unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font: HFONT, dpi: i32) {
     let s = |v: i32| v * dpi / 96;
-    let f = fonts(dpi, font);
+    let BodyFont { base: font, styled: f, fh, pct } = body_fonts(dc, dpi, font);
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if cols == 0 {
         text(dc, area, tr("Empty", "비어 있음"), font, pal().sub, DT_CENTER);
@@ -1537,13 +1668,13 @@ unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font
     for (k, r) in rows.iter().take(200).enumerate() {
         for (c, cell) in r.iter().enumerate() {
             let w = text_w(dc, cell, if k == 0 { f[1] } else { font }) + s(14);
-            widths[c] = widths[c].max(w.min(s(260)));
+            widths[c] = widths[c].max(w.min(s(260) * pct / 100));
         }
     }
     let num = text_w(dc, &rows.len().to_string(), font) + s(14);
-    let rh = app(|a| a.fh) + s(8);
+    let rh = fh + s(8);
     let total = rh * rows.len() as i32 + if cut { rh } else { 0 };
-    clamp_scroll(total, area.bottom - area.top);
+    clamp_scroll(0, total, area.bottom - area.top);
     let full: i32 = num + widths.iter().sum::<i32>();
     view(|v| v.x = v.x.min((full - (area.right - area.left)).max(0)).max(0));
     let (sy, sx) = view(|v| (v.y, v.x));
@@ -1580,16 +1711,17 @@ unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font
 
 unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], font: HFONT, dpi: i32) {
     let s = |v: i32| v * dpi / 96;
-    let rh = app(|a| a.fh) + s(8);
+    let BodyFont { base: font, fh, pct, .. } = body_fonts(dc, dpi, font);
+    let rh = fh + s(8);
     let top0 = area.top;
     if rows.is_empty() {
         text(dc, area, tr("Empty", "비어 있음"), font, pal().sub, DT_CENTER);
         return;
     }
     let page = area.bottom - top0;
-    clamp_scroll(rh * rows.len() as i32, page);
+    clamp_scroll(0, rh * rows.len() as i32, page);
     let sy = view(|v| v.y);
-    let sw = s(90);
+    let sw = s(90) * pct / 100;
     clip(dc, RECT { top: top0, ..area }, || {
         for (k, (name, size)) in rows.iter().enumerate().skip((sy / rh) as usize).take((page / rh + 2) as usize) {
             let top = top0 + k as i32 * rh - sy;
@@ -1606,10 +1738,12 @@ unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], font: HFONT
 // Big icon (or thumbnail) on the left, the facts beside it.
 unsafe fn paint_card(dc: HDC, area: RECT, icon: Option<&Pix>, rows: &[(String, String)], font: HFONT, dpi: i32) {
     let s = |v: i32| v * dpi / 96;
+    let BodyFont { base: font, fh, .. } = body_fonts(dc, dpi, font);
     // drawn at its own size (only shrunk if it doesn't fit): scaling an icon blurs and fringes it
     let side = icon.map_or(s(96), |p| p.w.max(p.h)).min((area.right - area.left) / 3).min(area.bottom - area.top);
     // icon and facts as one block, centred
     let lw = rows.iter().map(|(l, _)| text_w(dc, l, font)).max().unwrap_or(0) + s(16);
+    let lw = lw.min((area.right - area.left - side - s(40)) / 2); // big labels leave the values room
     let vw = rows.iter().map(|(_, v)| text_w(dc, v, font)).max().unwrap_or(0);
     let block = side + s(32) + lw + vw;
     let x0 = area.left + ((area.right - area.left - block) / 2).max(s(8));
@@ -1620,19 +1754,32 @@ unsafe fn paint_card(dc: HDC, area: RECT, icon: Option<&Pix>, rows: &[(String, S
         blit_bgra(dc, RECT { left: x, top: y, right: x + dw, bottom: y + dh }, p.w, p.h, &p.bgra);
     }
     let left = x0 + side + s(32);
-    let rh = app(|a| a.fh) + s(8);
-    let mut y = area.top + ((area.bottom - area.top) - rh * rows.len() as i32).max(0) / 2;
-    for (label, value) in rows {
-        text(dc, RECT { left, top: y, right: left + lw, bottom: y + rh }, label, font, pal().sub, DT_LEFT);
-        let v = RECT { left: left + lw, top: y + s(4), right: area.right, bottom: y + rh * 3 };
-        let mut w: Vec<u16> = value.encode_utf16().collect();
-        let mut calc = v;
-        let old = SelectObject(dc, font.into());
-        DrawTextW(dc, &mut w, &mut calc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
-        SelectObject(dc, old);
-        text_flags(dc, v, value, font, pal().text, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
-        y += (calc.bottom - calc.top).clamp(rh - s(8), rh * 3 - s(8)) + s(8);
-    }
+    let rh = fh + s(8);
+    let page = area.bottom - area.top;
+    let old = SelectObject(dc, font.into());
+    let heights: Vec<i32> = rows
+        .iter()
+        .map(|(_, value)| {
+            let mut w: Vec<u16> = value.encode_utf16().collect();
+            let mut calc = RECT { left: left + lw, top: 0, right: area.right, bottom: rh * 3 };
+            DrawTextW(dc, &mut w, &mut calc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+            (calc.bottom - calc.top).clamp(rh - s(8), rh * 3 - s(8)) + s(8)
+        })
+        .collect();
+    SelectObject(dc, old);
+    // big text can be taller than the plate: then it starts at the top and scrolls
+    let height: i32 = heights.iter().sum();
+    let start = ((page - rh * rows.len() as i32).max(0) / 2).min((page - height).max(0));
+    clamp_scroll(0, start + height, page);
+    let mut y = area.top + start - view(|v| v.y);
+    clip(dc, area, || {
+        for ((label, value), h) in rows.iter().zip(heights) {
+            text(dc, RECT { left, top: y, right: left + lw, bottom: y + rh }, label, font, pal().sub, DT_LEFT);
+            let v = RECT { left: left + lw, top: y + s(4), right: area.right, bottom: y + rh * 3 };
+            text_flags(dc, v, value, font, pal().text, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+            y += h;
+        }
+    });
 }
 
 /// The part of a picture drawn at `to` that falls inside `clip`: (source x0, y0, x1, y1) and where that part goes.
@@ -1744,7 +1891,7 @@ unsafe fn paint_pages(dc: HDC, area: RECT, pages: &[Pix], sharp: &[(u32, Pix)], 
 
 pub(crate) unsafe fn paint_peek(h: HWND) {
     let (dpi, font, icon_font, name, ilist, fh, accent) = app(|a| (a.dpi, a.font, a.icon_font, a.peek_name.clone(), a.ilist.clone(), a.fh, a.s.accent_now()));
-    let (hosted, hover, hot, steps, renaming) = view(|v| (v.hosted, v.hover, v.hot, v.zoom, v.rename.map(|r| r.1)));
+    let (hosted, hover, hot, steps, pct, renaming) = view(|v| (v.hosted, v.hover, v.hot, v.zoom, text_pct(v.text), v.rename.map(|r| r.1)));
     let k = zoom_k(steps);
     let mut want = None;
     view(|v| v.canvas = Canvas::None);
@@ -1795,11 +1942,13 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
             text(dc, RECT { right: g.title.left + name_w, ..g.title }, &name, f[1], pal().text, DT_LEFT);
             if let Some(p) = &j.done {
                 let facts = RECT { left: g.title.left + name_w + s(16), ..g.title };
-                let mut meta = p.meta.join("   ·   ");
-                if steps != 0 && matches!(p.body, Body::Pic(_) | Body::Pages { .. }) {
-                    meta = format!("{meta}   ·   {:.0}%", k * 100.0);
+                let mut meta = p.meta.clone();
+                match zoom_of(Some(&p.body)) {
+                    ZoomOf::Picture if steps != 0 => meta.push(format!("{:.0}%", k * 100.0)),
+                    ZoomOf::Text if pct != 100 => meta.push(text_note(pct, KO.load(Ordering::Relaxed))),
+                    _ => {}
                 }
-                text(dc, facts, &meta, font, pal().sub, DT_LEFT);
+                text(dc, facts, &meta.join("   ·   "), font, pal().sub, DT_LEFT);
             }
         }
         if hot == Hot::Close {
