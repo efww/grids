@@ -9,6 +9,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::SFGAO_CANCOPY;
 use windows::Win32::System::Threading::{GetCurrentProcessId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
 use std::sync::atomic::{AtomicI32, AtomicIsize};
+use std::time::SystemTime;
 
 // ---------- background paste ----------
 
@@ -1612,11 +1613,57 @@ pub(crate) struct CopyDone {
     pub(crate) marked: bool,       // `left` is selected in the source pane now
 }
 
-// a list, so two copies ending together both arrive (the last one is said)
+impl CopyDone {
+    // nothing arrived, as done_text says it: the user's own act, no warning colour and no flash
+    fn plain_cancel(&self) -> bool {
+        self.cancelled && self.missing == 0 && self.left.len() == self.n
+    }
+
+    // sources not found were skipped, or some were left behind
+    fn warn(&self) -> bool {
+        self.missing > 0 || (!self.left.is_empty() && !self.plain_cancel())
+    }
+}
+
+// a list, so two copies ending together both arrive
 static COPY_DONE: Mutex<Vec<CopyDone>> = Mutex::new(Vec::new());
 // ended while another app was in front, or the main window minimized / hidden: said on the status line once
-// Grids is back (WM_ACTIVATEAPP) or the main window is shown again (WM_SIZE); true = in the warning chip
-static COPY_LATER: Mutex<Option<(String, bool)>> = Mutex::new(None);
+// Grids is back (WM_ACTIVATEAPP) or the main window is shown again (WM_SIZE); in the order they ended, with that
+// time; true = in the warning chip
+static COPY_LATER: Mutex<RecentNotes> = Mutex::new(RecentNotes::new());
+
+// Past NOTE_LOG_MAX the oldest that is no warning goes; a warning only when all are.
+fn keep_later(list: &mut RecentNotes, text: String, at: SystemTime, warn: bool) {
+    list.push_back((text, at, warn));
+    if list.len() > NOTE_LOG_MAX {
+        let k = list.iter().position(|n| !n.2).unwrap_or(0);
+        list.remove(k);
+    }
+}
+
+// Which of several finished jobs is shown, by whether each is a warning: the last warning, else the last.
+fn later_pick(mut warns: impl DoubleEndedIterator<Item = bool> + ExactSizeIterator) -> Option<usize> {
+    let last = warns.len().checked_sub(1);
+    warns.rposition(|w| w).or(last)
+}
+
+// The note to show (later_pick) with how many others there are, whether it is a warning, and those others for the
+// recent notes: merged as log_note does, so the number is that of the lines found there.
+fn later_split(ko: bool, mut list: RecentNotes) -> Option<(String, bool, RecentNotes)> {
+    let k = later_pick(list.iter().map(|n| n.2))?;
+    let (mut text, _, warn) = list.remove(k)?;
+    let mut rest = RecentNotes::new();
+    for (t, at, w) in list {
+        log_note(&mut rest, t, at, w);
+    }
+    match (rest.len(), ko) {
+        (0, _) => {}
+        (n, true) => text += &format!(" · 그 밖의 알림 {n}개 (Ctrl+Shift+I)"),
+        (1, false) => text += " · 1 other notification (Ctrl+Shift+I)",
+        (n, false) => text += &format!(" · {n} other notifications (Ctrl+Shift+I)"),
+    }
+    Some((text, warn, rest))
+}
 
 // Short jobs end before anyone looks away: only these get the taskbar / Windows notification.
 pub(crate) const NOTICE_AFTER: Duration = Duration::from_secs(5);
@@ -1734,62 +1781,74 @@ pub(crate) unsafe fn copy_done_msg(main: HWND) {
     if !done.is_empty() || unpacked.is_some() {
         ask_space(false); // the drive buttons' bars: the target filled up, a move freed its source
     }
-    // one that skipped sources not found, or left some behind, is said over a plain "done" ending at the same time
-    let pick = done.iter().rposition(|d| d.missing > 0 || !d.left.is_empty()).or(done.len().checked_sub(1));
-    if let Some(d) = pick.map(|i| &mut done[i]) {
+    // for one copy only: a second would undo the first's selection
+    if let Some(d) = later_pick(done.iter().map(|d| d.warn())).map(|i| &mut done[i]) {
         // selected first, so the words say so only when it was done; all left (nothing arrived): nothing to pick out
         if !d.left.is_empty() && d.left.len() < d.n {
             d.marked = reselect_left(&d.picked, &d.left);
         }
     }
-    let d = pick.map(|i| &done[i]);
-    let said = d.map(|d| {
-        // a plain cancel (nothing arrived, as done_text says it): the user's own act, no warning colour and no flash
-        let plain = d.cancelled && d.missing == 0 && d.left.len() == d.n;
-        let took = if plain { Duration::ZERO } else { d.took };
-        (done_text(KO.load(Ordering::Relaxed), d), took, d.missing > 0 || (!d.left.is_empty() && !plain), d.missing > 0)
-    });
-    let Some((text, took, warn, beep)) = unpacked.map(|(t, took, w)| (t, took, w, w)).or(said) else { return };
+    let (ko, now) = (KO.load(Ordering::Relaxed), SystemTime::now());
+    // the longest of them: a short copy's warning picked over a long unpack still gets the notification
+    let mut took = done.iter().filter(|d| !d.plain_cancel()).map(|d| d.took).max().unwrap_or_default();
+    let mut all: Vec<(String, bool)> = done.iter().map(|d| (done_text(ko, d), d.warn())).collect();
+    if let Some((text, t, warn)) = unpacked {
+        took = took.max(t);
+        all.push((text, warn));
+    }
+    let Some(i) = later_pick(all.iter().map(|n| n.1)) else { return };
+    let text = all[i].0.clone();
+    let beep = done.get(i).map_or(all[i].1, |d| d.missing > 0); // past the copies: the unpack's
     if beep {
         // the status chip goes in 5 s and a short copy has no notification: the beep says to look (not for a skip
         // or cancel the user chose)
         _ = MessageBeep(MB_ICONWARNING);
     }
     let how = done_notice(took, app_in_front(), !IsWindowVisible(main).as_bool(), app(|a| a.tray_on));
-    // Grids in front, but by another of its windows (a progress window, the preview) while the main one is
-    // minimized or hidden: its status line is not seen, so keep the text for when it is shown again (WM_SIZE)
-    if how.now && (IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool()) {
-        *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, warn));
-        return;
+    {
+        let mut later = COPY_LATER.lock().unwrap_or_else(|e| e.into_inner());
+        for (t, w) in all {
+            keep_later(&mut later, t, now, w);
+        }
     }
     if how.now {
-        // the same way as a saved picture: the next status tick shows it
-        save_note(text, warn);
-        update_status();
+        // Grids in front, but by another of its windows (a progress window, the preview) while the main one is
+        // minimized or hidden: its status line is not seen, so they stay kept for when it is shown again (WM_SIZE)
+        if !IsIconic(main).as_bool() && IsWindowVisible(main).as_bool() {
+            copy_done_back();
+            update_status();
+        }
         return;
     }
     if how.balloon {
         tray_balloon(main, &text);
     }
-    *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, warn));
     if how.flash {
         let f = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd: main, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
         _ = FlashWindowEx(&f);
     }
 }
 
-// Grids is in front again (WM_ACTIVATEAPP): a copy that ended meanwhile is said once on the status line.
+// Grids is in front again (WM_ACTIVATEAPP): of the jobs that ended meanwhile one is said on the status line, the
+// others go in the recent notes. The list is taken whole, so a second call (WM_SIZE) says nothing again.
 pub(crate) unsafe fn copy_done_back() {
-    let later = COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some((text, warn)) = later {
-        save_note(text, warn);
+    let later = std::mem::take(&mut *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    let Some((text, warn, rest)) = later_split(KO.load(Ordering::Relaxed), later) else { return };
+    if !rest.is_empty() {
+        app(|a| {
+            for (t, at, w) in rest {
+                log_note(&mut a.note_log, t, at, w);
+            }
+        });
     }
+    // the same way as a saved picture: the next status tick shows it
+    save_note(text, warn);
 }
 
 // Another finished job the main window may not show now (Grids behind, minimized or hidden): said the same way,
 // once Grids is back in front.
 pub(crate) fn say_when_back(text: String) {
-    *COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, false));
+    keep_later(&mut COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()), text, SystemTime::now(), false);
 }
 
 // Splits `srcs` into what `probe` made of each and the paths it found gone (file / path not found); any
@@ -2266,6 +2325,59 @@ mod tests {
         }
         // on the taskbar with an icon too: both, so a blocked notification still leaves the flash
         assert_eq!(done_notice(long, false, false, true), Notice { now: false, flash: true, balloon: true });
+    }
+
+    // Jobs ended while away: a warning is shown over the "done"s after it, the others are kept for the recent notes.
+    #[test]
+    fn later_notes_keep_warnings() {
+        let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let split = |ko, notes: &[(&str, bool)]| {
+            let mut l = RecentNotes::new();
+            for (k, (t, w)) in notes.iter().enumerate() {
+                keep_later(&mut l, t.to_string(), at(k as u64), *w);
+            }
+            let (text, warn, rest) = later_split(ko, l).unwrap();
+            (text, warn, Vec::from(rest))
+        };
+        assert!(later_split(false, RecentNotes::new()).is_none());
+        // one alone: its own words, nothing added
+        for ko in [false, true] {
+            assert_eq!(split(ko, &[("A", false)]), ("A".to_string(), false, vec![]));
+            assert_eq!(split(ko, &[("A", true)]), ("A".to_string(), true, vec![]));
+        }
+        // a warning, then a success; the other keeps the time it ended
+        let (text, warn, rest) = split(false, &[("bad", true), ("ok", false)]);
+        assert_eq!((text.as_str(), warn), ("bad · 1 other notification (Ctrl+Shift+I)", true));
+        assert_eq!(rest, vec![("ok".to_string(), at(1), false)]);
+        // two warnings: the last one, the first still among the others, in the order they ended
+        let (text, warn, rest) = split(true, &[("bad", true), ("worse", true), ("ok", false)]);
+        assert_eq!((text.as_str(), warn), ("worse · 그 밖의 알림 2개 (Ctrl+Shift+I)", true));
+        assert_eq!(rest, vec![("bad".to_string(), at(0), true), ("ok".to_string(), at(2), false)]);
+        // successes only: the last
+        assert_eq!(split(false, &[("a", false), ("b", false)]).0, "b · 1 other notification (Ctrl+Shift+I)");
+        assert_eq!(split(false, &[("a", false), ("b", false), ("c", false)]).0, "c · 2 other notifications (Ctrl+Shift+I)");
+        // the number is of lines in the recent notes, where ones differing only in their numbers are one
+        let (text, _, rest) = split(false, &[("Copied 3", false), ("Copied 5", false), ("bad", true)]);
+        assert_eq!((text.as_str(), rest.len()), ("bad · 1 other notification (Ctrl+Shift+I)", 1));
+        // past the cap the successes go, oldest first; a warning only when all are
+        let mut l = RecentNotes::new();
+        keep_later(&mut l, "bad".into(), at(0), true);
+        for k in 0..40 {
+            keep_later(&mut l, format!("ok {k}"), at(k), false);
+        }
+        assert_eq!((l.len(), l[0].0.as_str(), l[1].0.as_str()), (NOTE_LOG_MAX, "bad", "ok 26"));
+        for k in 0..NOTE_LOG_MAX {
+            keep_later(&mut l, format!("bad {k}"), at(k as u64), true);
+        }
+        assert!(l.len() == NOTE_LOG_MAX && l.iter().all(|n| n.2) && l[0].0 == "bad 0");
+    }
+
+    // What counts as a warning: sources not found or left behind, not a plain cancel nor a clean end.
+    #[test]
+    fn copy_warnings() {
+        let d = |missing, left: usize, cancelled| CopyDone { n: 3, missing, left: vec![String::new(); left], cancelled, ..Default::default() };
+        assert!(!d(0, 0, false).warn() && !d(0, 3, true).warn());
+        assert!(d(1, 0, false).warn() && d(0, 1, false).warn() && d(0, 1, true).warn() && d(0, 3, false).warn() && d(1, 3, true).warn());
     }
 
     #[test]

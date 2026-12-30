@@ -1386,7 +1386,8 @@ pub(crate) unsafe fn msg_duration_sync(first: bool) {
 // ---------- recent notes: a click on the status line, Ctrl+Shift+I or View > Recent notifications… ----------
 // A note is gone after 3–8 s (longer with a longer Windows notification time, or the mouse on it: note_until); the last NOTE_LOG_MAX of this run come back in a menu, newest first, with how long
 // ago (VS Code's notification centre, a browser's downloads list). Only notes update_status saw are kept (one
-// replaced within the same 0.3 s tick never showed), menu and edit hints never; nothing is written to disk.
+// replaced within the same 0.3 s tick never showed) and the finished jobs it only counted (paste.rs copy_done_back),
+// menu and edit hints never; nothing is written to disk.
 pub(crate) type RecentNotes = std::collections::VecDeque<(String, std::time::SystemTime, bool)>; // words, when, failure
 pub(crate) const NOTE_LOG_MAX: usize = 15;
 // the log menu's own numbers (TPM_RETURNCMD, 0: closed with nothing picked): the entries newest first, then Clear
