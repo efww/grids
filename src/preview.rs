@@ -766,7 +766,8 @@ fn office_body(path: &str, ext: &str, heads: bool) -> Option<Body> {
                 let first = es.iter().find(|e| e.name.starts_with("xl/worksheets/sheet") && e.name.ends_with(".xml"))?.name.clone();
                 part(&first)
             })?;
-            let (rows, cut) = xlsx_rows(&sheet, &strings, 2000, 60);
+            let formats = xlsx_formats(&part("xl/styles.xml").unwrap_or_default(), &part("xl/workbook.xml").unwrap_or_default());
+            let (rows, cut) = xlsx_rows(&sheet, &strings, &formats, 2000, 60);
             return Some(Body::Table { rows, cut });
         }
         "pptx" | "pptm" | "ppsx" | "potx" => {
@@ -1308,6 +1309,23 @@ mod tests {
         }
         let none = zip_bytes(&[(b"xl/sharedStrings.xml", strings.as_bytes(), false, 0x800), (b"xl/workbook.xml", b"<workbook/>", false, 0x800)]);
         assert!(read_as("nosheet", "xlsx", &none).is_none());
+    }
+
+    // Dates are numbers in the sheet: only styles.xml (and workbook.xml, for days from 1904) says what they are.
+    #[test]
+    fn office_sheet_dates() {
+        let styles = r#"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd\ h:mm"/></numFmts><cellStyleXfs><xf numFmtId="0"/></cellStyleXfs><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="20"/><xf numFmtId="164"/></cellXfs></styleSheet>"#;
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"><v>46354</v></c><c r="B1" s="2"><v>0.6041666667</v></c><c r="C1" s="3"><v>46354.6041666667</v></c><c r="D1"><v>46354</v></c></row></sheetData></worksheet>"#;
+        for (d1904, want) in [("0", ["2026-11-28", "14:30", "2026-11-28 14:30", "46354"]), ("1", ["2030-11-29", "14:30", "2030-11-29 14:30", "46354"])] {
+            let book = format!(r#"<workbook><workbookPr date1904="{d1904}"/></workbook>"#);
+            let z = zip_bytes(&[
+                (b"xl/workbook.xml", book.as_bytes(), false, 0x800),
+                (b"xl/styles.xml", styles.as_bytes(), true, 0x800),
+                (b"xl/worksheets/sheet1.xml", sheet.as_bytes(), true, 0x800),
+            ]);
+            let Some(Body::Table { rows, cut: false }) = read_as("dates", "xlsx", &z) else { panic!("no table") };
+            assert_eq!(rows, vec![want], "{d1904}");
+        }
     }
 
     #[test]

@@ -756,11 +756,152 @@ pub(crate) fn xlsx_strings(xml: &str) -> Vec<String> {
     out
 }
 
-/// A worksheet as rows of cell text, at most `max_r` x `max_c`; shared strings looked up, inline strings read.
+/// What a cell's number format shows of the serial number Excel keeps a date or time as; all false: a plain number.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct DateFmt {
+    date: bool,
+    time: bool,
+    secs: bool,
+    elapsed: bool,  // [h]:mm, hours past 24
+    by_value: bool, // a date, a time or both, depending on the language: the value tells
+}
+
+/// A workbook's cell formats by a cell's `s` number, and whether its days count from 1904.
+#[derive(Default)]
+pub(crate) struct XlsxFormats {
+    cells: Vec<DateFmt>,
+    date1904: bool,
+}
+
+/// styles.xml's <cellXfs> (what `s` counts; not <cellStyleXfs>) and workbook.xml's date1904.
+pub(crate) fn xlsx_formats(styles: &str, workbook: &str) -> XlsxFormats {
+    let mut custom = std::collections::HashMap::new();
+    let mut cells = Vec::new();
+    let mut within = "";
+    for (_, tag, _) in tags(styles) {
+        let (name, close, empty) = tag_name(tag);
+        let id = || attr(tag, "numFmtId").and_then(|n| n.trim().parse::<u32>().ok());
+        match name {
+            "numFmts" | "cellXfs" => within = if close || empty { "" } else { name },
+            // only those in <numFmts>: <dxfs> (conditional formats) reuses the same numbers
+            "numFmt" if within == "numFmts" && !close => {
+                if let (Some(id), Some(code)) = (id(), attr(tag, "formatCode")) {
+                    custom.insert(id, code_fmt(&unescape(code)));
+                }
+            }
+            "xf" if within == "cellXfs" && !close => {
+                let id = id().unwrap_or(0);
+                cells.push(custom.get(&id).copied().unwrap_or_else(|| builtin_fmt(id)));
+            }
+            _ => {}
+        }
+    }
+    let date1904 = tags(workbook).any(|(_, tag, _)| tag_name(tag).0 == "workbookPr" && matches!(attr(tag, "date1904"), Some("1" | "true")));
+    XlsxFormats { cells, date1904 }
+}
+
+fn builtin_fmt(id: u32) -> DateFmt {
+    DateFmt {
+        date: matches!(id, 14..=17 | 22),
+        time: matches!(id, 18..=22 | 45..=47),
+        secs: matches!(id, 19 | 21 | 45..=47),
+        elapsed: id == 46,
+        by_value: matches!(id, 27..=36 | 50..=58),
+    }
+}
+
+/// What a custom format code shows, from its first section without literal text, colours and locales.
+fn code_fmt(code: &str) -> DateFmt {
+    let mut plain = String::new();
+    let mut elapsed = false;
+    let mut it = code.chars().map(|c| c.to_ascii_lowercase());
+    while let Some(c) = it.next() {
+        match c {
+            ';' => break,
+            '"' => {
+                it.by_ref().find(|&c| c == '"');
+            }
+            '\\' | '_' | '*' => {
+                it.next();
+            }
+            '[' => {
+                let inner: String = it.by_ref().take_while(|&c| c != ']').collect();
+                if !inner.is_empty() && ['h', 'm', 's'].iter().any(|&u| inner.chars().all(|c| c == u)) {
+                    elapsed = true;
+                    plain.push_str(&inner);
+                }
+            }
+            c => plain.push(c),
+        }
+    }
+    let plain = plain.replace("am/pm", "").replace("a/p", ""); // their m is no month
+    let secs = plain.contains('s');
+    let time = elapsed || secs || plain.contains('h');
+    // m is minutes next to hours or seconds, months otherwise
+    let date = plain.contains(['y', 'd']) || (!time && plain.contains('m'));
+    DateFmt { date, time, secs, elapsed: elapsed && !date, by_value: false }
+}
+
+/// A date serial as "2026-11-28", "14:30", "2026-11-28 14:30" or, for elapsed time, "27:30"; ":ss" only when the
+/// format has seconds. None for a plain number format and for values that are no date.
+fn serial_text(v: &str, mut f: DateFmt, date1904: bool) -> Option<String> {
+    const DAY: i64 = 86400;
+    const END: i64 = 2_958_466; // the day after 9999-12-31
+    let x: f64 = v.trim().parse().ok()?;
+    if !(0.0..END as f64).contains(&x) {
+        return None; // NaN and infinity too
+    }
+    if f.by_value {
+        f.date = x >= 1.0 || x == 0.0;
+        f.time = x.fract() != 0.0;
+    }
+    if !f.date && !f.time {
+        return None;
+    }
+    let all = (x * DAY as f64).round() as i64;
+    let (day, sec) = (all / DAY + if date1904 { 1462 } else { 0 }, all % DAY);
+    let mut out = String::new();
+    if f.date {
+        if !(1..END).contains(&day) {
+            return None;
+        }
+        let (y, m, d) = serial_date(day);
+        out = format!("{y:04}-{m:02}-{d:02}");
+    }
+    if f.time {
+        let t = if f.elapsed { all } else { sec };
+        if f.date {
+            out.push(' ');
+        }
+        out += &format!("{:02}:{:02}", t / 3600, t / 60 % 60);
+        if f.secs {
+            out += &format!(":{:02}", t % 60);
+        }
+    }
+    Some(out)
+}
+
+/// Year, month and day of a serial day (1 = 1900-01-01), with the 1900-02-29 that Excel counts but never was.
+fn serial_date(day: i64) -> (i64, i64, i64) {
+    if day == 60 {
+        return (1900, 2, 29);
+    }
+    // days since 0000-03-01, so a leap day ends its year; then the usual 400-year cycle
+    let z = day + 693_899 + i64::from(day < 60);
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (era * 400 + yoe + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// A worksheet as rows of cell text, at most `max_r` x `max_c`; shared strings looked up, inline strings read,
+/// numbers with a date or time format shown as one.
 /// Also whether a cell with a value lies outside those limits (one only formatted is no loss).
 /// Cell and row references are optional (some tools leave them out): such a cell goes right of the one before it,
 /// such a row below the one before it, as Excel places them.
-pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], max_r: usize, max_c: usize) -> (Vec<Vec<String>>, bool) {
+pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], formats: &XlsxFormats, max_r: usize, max_c: usize) -> (Vec<Vec<String>>, bool) {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut more = false;
     let mut put = |at: Option<(usize, usize)>, tag: &str, body: &str| {
@@ -779,6 +920,11 @@ pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], max_r: usize, max_c: us
                 Some("1") => "TRUE".into(),
                 _ => "FALSE".into(),
             },
+            None | Some("n") => {
+                // no s: format 0
+                let f = attr(tag, "s").map_or(Some(0), |s| s.trim().parse::<usize>().ok()).and_then(|k| formats.cells.get(k)).copied().unwrap_or_default();
+                v.map(|v| serial_text(&v, f, formats.date1904).unwrap_or_else(|| tidy_number(&v))).unwrap_or_default()
+            }
             _ => v.map(|v| tidy_number(&v)).unwrap_or_default(),
         };
         if text.is_empty() {
@@ -856,6 +1002,114 @@ pub(crate) fn tidy_number(v: &str) -> String {
             }
         }
         _ => v.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod xlsx_date_tests {
+    use super::*;
+
+    const NUM: DateFmt = DateFmt { date: false, time: false, secs: false, elapsed: false, by_value: false };
+    const DATE: DateFmt = DateFmt { date: true, ..NUM };
+    const TIME: DateFmt = DateFmt { time: true, ..NUM };
+    const BOTH: DateFmt = DateFmt { date: true, time: true, ..NUM };
+    const ELAPSED: DateFmt = DateFmt { time: true, elapsed: true, ..NUM };
+
+    fn with_secs(f: DateFmt) -> DateFmt { DateFmt { secs: true, ..f } }
+
+    #[test]
+    fn format_codes() {
+        for (code, want) in [
+            ("yyyy-mm-dd", DATE),
+            ("DD/MM/YYYY", DATE),
+            ("mmm", DATE),
+            (r#"yyyy"년" m"월" d"일""#, DATE),
+            (r"[$-F800]dddd\,\ mmmm\ dd\,\ yyyy;@", DATE),
+            ("m/d/yy h:mm", BOTH),
+            ("YYYY-MM-DD HH:MM:SS", with_secs(BOTH)),
+            ("yyyy-mm-dd [hh]:mm", BOTH),
+            ("[$-412]AM/PM h:mm", TIME),
+            ("h:mm A/P", TIME),
+            ("mm:ss", with_secs(TIME)),
+            ("[h]:mm", ELAPSED),
+            ("[mm]:ss", with_secs(ELAPSED)),
+            ("General", NUM),
+            ("0.00", NUM),
+            ("#,##0", NUM),
+            ("0.00E+00", NUM),
+            ("[Red]0", NUM),
+            (r#""day" 0"#, NUM),
+            (r"0\d", NUM),
+            ("_d* #,##0_d;[Red]yyyy", NUM), // padding, then a section that is not the first
+            (r#""day"#, NUM), // never closed
+            ("", NUM),
+        ] {
+            assert_eq!(code_fmt(code), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn serials() {
+        let locale = DateFmt { by_value: true, ..NUM };
+        for (v, f, d1904, want) in [
+            ("1", DATE, false, Some("1900-01-01")),
+            ("59", DATE, false, Some("1900-02-28")),
+            ("60", DATE, false, Some("1900-02-29")),
+            ("61", DATE, false, Some("1900-03-01")),
+            ("45351", DATE, false, Some("2024-02-29")),
+            ("46354", DATE, false, Some("2026-11-28")),
+            ("2958465", DATE, false, Some("9999-12-31")),
+            ("46354.6041666667", DATE, false, Some("2026-11-28")),
+            ("46354.6041666667", BOTH, false, Some("2026-11-28 14:30")),
+            ("46354.6041666667", TIME, false, Some("14:30")),
+            ("0.6041666667", with_secs(TIME), false, Some("14:30:00")),
+            ("0", TIME, false, Some("00:00")),
+            ("1.1458333333", ELAPSED, false, Some("27:30")),
+            // rounded to the second first: the next day
+            ("46354.999999", DATE, false, Some("2026-11-29")),
+            ("46354.999999", with_secs(BOTH), false, Some("2026-11-29 00:00:00")),
+            ("0", DATE, true, Some("1904-01-01")),
+            ("44892", DATE, true, Some("2026-11-28")),
+            ("0.5", TIME, true, Some("12:00")),
+            ("46354", locale, false, Some("2026-11-28")),
+            ("0.5", locale, false, Some("12:00")),
+            ("46354.5", locale, false, Some("2026-11-28 12:00")),
+            ("0", DATE, false, None),
+            ("0.5", BOTH, false, None),
+            ("-1", DATE, false, None),
+            ("-1", DATE, true, None),
+            ("-0.5", TIME, false, None),
+            ("2958465.999999", DATE, false, None),
+            ("2958466", DATE, false, None),
+            ("2958000", DATE, true, None),
+            ("1E300", ELAPSED, false, None),
+            ("NaN", DATE, false, None),
+            ("inf", DATE, false, None),
+            ("abc", DATE, false, None),
+            ("46354", NUM, false, None),
+        ] {
+            assert_eq!(serial_text(v, f, d1904).as_deref(), want, "{v} {f:?} {d1904}");
+        }
+    }
+
+    #[test]
+    fn cell_formats() {
+        // number 164 again in <dxfs>, and 22 (built in: a date and time) given another meaning
+        let styles = r#"<x:styleSheet xmlns:x="m"><x:numFmts count="2"><x:numFmt numFmtId="164" formatCode="yyyy&quot;년&quot;"/><x:numFmt numFmtId="22" formatCode="0.0"/></x:numFmts><x:cellStyleXfs count="2"><x:xf numFmtId="0"/><x:xf numFmtId="14"/></x:cellStyleXfs><x:cellXfs count="5"><x:xf numFmtId="0"/><x:xf numFmtId="164"><x:alignment/></x:xf><x:xf numFmtId="20"/><x:xf numFmtId="22"/><x:xf numFmtId="31"/></x:cellXfs><x:dxfs><x:dxf><x:numFmt numFmtId="164" formatCode="0.00"/></x:dxf></x:dxfs></x:styleSheet>"#;
+        let f = xlsx_formats(styles, r#"<workbook><workbookPr date1904="0"/></workbook>"#);
+        assert_eq!(f.cells, [NUM, DATE, TIME, NUM, DateFmt { by_value: true, ..NUM }]);
+        assert!(!f.date1904);
+        for on in ["1", "true"] {
+            assert!(xlsx_formats("", &format!(r#"<x:workbookPr date1904="{on}"/>"#)).date1904);
+        }
+
+        // s out of range, not a number or left out, and a value that is no date: the number as before.
+        // Text, true/false and errors never become dates.
+        let sheet = r#"<row><c s="1"><v>46354</v></c><c s="1" t="n"><v>46354</v></c><c s="4"><v>46354</v></c><c s="9"><v>46354</v></c><c s="x"><v>46354</v></c><c><v>46354</v></c><c s="1"><v>-1</v></c><c s="1" t="str"><v>46354</v></c><c s="1" t="b"><v>1</v></c><c s="1" t="e"><v>#N/A</v></c></row>"#;
+        let row = |f: &XlsxFormats| xlsx_rows(sheet, &[], f, 10, 10).0.remove(0);
+        let (day, n) = ("2026-11-28", "46354");
+        assert_eq!(row(&f), [day, day, day, n, n, n, "-1", n, "TRUE", "#N/A"]);
+        assert_eq!(row(&xlsx_formats("", "")), [n, n, n, n, n, n, "-1", n, "TRUE", "#N/A"]); // no styles.xml
     }
 }
 

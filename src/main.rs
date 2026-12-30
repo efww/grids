@@ -7806,6 +7806,11 @@ mod tests { tr("in", "안") }
         assert!(zip_entries(&mut std::io::Cursor::new(b"not a zip at all".to_vec())).is_none());
     }
 
+    // a sheet without styles.xml: every number stays one
+    fn xlsx_rows(sheet: &str, strings: &[String], max_r: usize, max_c: usize) -> (Vec<Vec<String>>, bool) {
+        docparse::xlsx_rows(sheet, strings, &XlsxFormats::default(), max_r, max_c)
+    }
+
     #[test]
     fn xml_and_sheets() {
         let x = r#"<a:p><a:r><a:t>One</a:t></a:r><a:br/><a:r><a:t xml:space="preserve"> two</a:t></a:r></a:p><a:p><a:t/><a:t>&#xD55C;&lt;</a:t></a:p>"#;
