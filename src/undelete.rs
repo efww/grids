@@ -253,7 +253,7 @@ unsafe fn bin_scan(dir: &str, cap: usize) -> Option<BinScan> {
     Some(s)
 }
 
-unsafe fn pidl_bytes(it: &IShellItem) -> Option<Vec<u8>> {
+pub(crate) unsafe fn pidl_bytes(it: &IShellItem) -> Option<Vec<u8>> {
     let p = SHGetIDListFromObject(it).ok()?;
     let n = ILGetSize(Some(p)) as usize;
     let v = (n >= 2).then(|| std::slice::from_raw_parts(p as *const u8, n).to_vec());

@@ -2044,6 +2044,8 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
             let attr = arr.as_ref().and_then(|a| a.GetItemAt(k).ok()).and_then(|it| it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).ok());
             attr.is_some_and(|f| !real_folder(f.0))
         });
+    // items with no file path (a phone's, inside a ZIP): no commands that need paths, but they can be copied
+    let bare = picked.as_ref().is_err_and(|why| items_ok(why, &here, || arr.as_ref().is_some_and(|a| all_copyable(a))));
     // the folder the menu last sent a selection to, as it stood now: (move, folder, can go there)
     let again = match &picked {
         Ok(srcs) => app(|a| a.last_send.clone()).and_then(|last| Some((last.0, again_row(Some(&last), &here, srcs, &src_keys(srcs))?, last.1))),
@@ -2083,17 +2085,28 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
         _ = AppendMenuW(menu, flags, sub.0 as usize, &HSTRING::from(tr2(M_LOCK)));
     }
     match &picked {
-        Ok(srcs) => {
-            let n = srcs.len();
-            let keys = src_keys(srcs);
+        Err(why) if !bare => {
+            let text = match why {
+                Pick::TooMany => tr("Copy / move: more than 10,000 selected items — use Ctrl+C / Ctrl+V", "복사·이동: 선택이 10,000개를 넘습니다 — Ctrl+C / Ctrl+V를 쓰세요"),
+                Pick::Unreadable => tr("Copy / move: some selected items aren't regular files", "복사·이동: 일반 파일이 아닌 항목이 섞여 있습니다"),
+                Pick::Empty => tr("Copy / move: select files first", "복사·이동: 먼저 파일을 고르세요"),
+            };
+            _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(text));
+        }
+        _ => {
+            let keys = picked.as_deref().map_or(Vec::new(), src_keys);
             let titles = [
-                (false, ID_COPY_TO, tr2(M_COPY).replace("{n}", &n.to_string())),
-                (true, ID_MOVE_TO, tr2(M_MOVE).replace("{n}", &n.to_string())),
+                (false, ID_COPY_TO, tr2(M_COPY).replace("{n}", &count.to_string())),
+                (true, ID_MOVE_TO, tr2(M_MOVE).replace("{n}", &count.to_string())),
             ];
-            for (mv, base, title) in titles {
+            // no move for items with no file path: it would delete the originals on the phone
+            for (mv, base, title) in titles.into_iter().filter(|t| !(bare && t.0)) {
                 let Ok(sub) = CreatePopupMenu() else { continue };
                 for (k, disp, path, t) in &items {
-                    let ok = is_fs(path) && send_mode(srcs, path, mv).is_some();
+                    let ok = match &picked {
+                        Ok(srcs) => is_fs(path) && send_mode(srcs, path, mv).is_some(),
+                        Err(_) => items_to(&here, path),
+                    };
                     let flags = if ok { MF_STRING } else { MF_STRING | MF_GRAYED };
                     _ = AppendMenuW(sub, flags, base + k, &label(*k, *t, disp));
                 }
@@ -2107,7 +2120,11 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
                         let head = if *fav { tr("Favourites", "즐겨찾기") } else { tr("Recent folders", "최근 폴더") };
                         _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(head));
                     }
-                    let flags = if send_check(srcs, &keys, path, mv).is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
+                    let ok = match &picked {
+                        Ok(srcs) => send_check(srcs, &keys, path, mv).is_some(),
+                        Err(_) => items_to(&here, path),
+                    };
+                    let flags = if ok { MF_STRING } else { MF_STRING | MF_GRAYED };
                     _ = AppendMenuW(sub, flags, first + n, &HSTRING::from(folder_label(path)));
                 }
                 if !targets.is_empty() {
@@ -2117,14 +2134,6 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
                 _ = AppendMenuW(sub, MF_STRING, choose, &HSTRING::from(tr2(M_CHOOSE)));
                 _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(title));
             }
-        }
-        Err(why) => {
-            let text = match why {
-                Pick::TooMany => tr("Copy / move: more than 10,000 selected items — use Ctrl+C / Ctrl+V", "복사·이동: 선택이 10,000개를 넘습니다 — Ctrl+C / Ctrl+V를 쓰세요"),
-                Pick::Unreadable => tr("Copy / move: some selected items aren't regular files", "복사·이동: 일반 파일이 아닌 항목이 섞여 있습니다"),
-                Pick::Empty => tr("Copy / move: select files first", "복사·이동: 먼저 파일을 고르세요"),
-            };
-            _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(text));
         }
     }
     let others: Vec<(usize, HSTRING, String)> = items.iter().map(|(k, disp, path, t)| (*k, label(*k, *t, disp), path.clone())).collect();
@@ -2175,13 +2184,17 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
         (OpenPick::Elsewhere, picked) => {
             let sent = match (send_pick(p), picked) {
                 (Some(SendPick::To(mv, n)), Ok(srcs)) => targets.get(n).is_some_and(|(_, dst)| send_elsewhere(srcs, dst, mv)),
-                (Some(SendPick::Choose(mv)), Ok(srcs)) => {
+                (Some(SendPick::To(false, n)), Err(_)) if bare => targets.get(n).is_some_and(|(_, dst)| send_items(arr.as_ref(), &here, dst)),
+                (Some(SendPick::Choose(mv)), picked) if picked.is_ok() || (bare && !mv) => {
                     let owner = app(|a| a.main);
                     let sent = match choose_folder(owner, &here, mv) {
                         Ok(None) => true, // cancelled
                         // the picker opens at this folder: confirming it at once (or an Enter repeat) would
                         // copy a "- Copy" beside the originals
-                        Ok(Some(dst)) => !same_dir(&dst, &here) && send_elsewhere(srcs, &dst, mv),
+                        Ok(Some(dst)) => match picked {
+                            Ok(srcs) => !same_dir(&dst, &here) && send_elsewhere(srcs, &dst, mv),
+                            Err(_) => send_items(arr.as_ref(), &here, &dst),
+                        },
                         Err(_) => false,
                     };
                     focus_view(src);
@@ -2193,7 +2206,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
                 fail(Fail::SendCant, "");
             }
         }
-        (OpenPick::Send { mv, k }, Ok(srcs)) => {
+        (OpenPick::Send { mv, k }, picked) => {
             // only to the folder the menu showed, and only the whole selection it counted
             let shown = items.iter().find(|(i, ..)| *i == k).map(|(_, _, path, _)| path.clone());
             // a pane still on the last session's folder (the menu named that one) holds another in paths[k]: not there
@@ -2201,14 +2214,16 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
                 fail(Fail::SendChanged, "");
                 return;
             };
-            let sent = send_mode(&srcs, &dst, mv).is_some_and(|rename| start_copy(srcs, dst.clone(), rename, mv));
+            let sent = match picked {
+                Ok(srcs) => send_mode(&srcs, &dst, mv).is_some_and(|rename| start_copy(srcs, dst.clone(), rename, mv)),
+                Err(_) => bare && !mv && send_items(arr.as_ref(), &here, &dst),
+            };
             if sent {
                 app(|a| a.last_send = Some((mv, dst))); // the next ⇄ menu's "Again" row
             } else {
                 fail(Fail::SendCant, "");
             }
         }
-        (OpenPick::Send { .. }, Err(_)) => {}
         // the folder the row named (gone since, or not reachable: the copy says so, as any send)
         (OpenPick::Again, Ok(srcs)) => match again {
             Some((mv, true, dst)) if send_elsewhere(srcs, &dst, mv) => {}

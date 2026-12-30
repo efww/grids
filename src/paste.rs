@@ -5,6 +5,7 @@ use windows::Win32::System::Memory::GlobalSize;
 use windows::Win32::System::Power::{PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest};
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemServices::SFGAO_CANCOPY;
 use windows::Win32::System::Threading::{GetCurrentProcessId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
 use std::sync::atomic::{AtomicI32, AtomicIsize};
 
@@ -1058,13 +1059,20 @@ pub(crate) fn wait_text(n: usize) -> String {
     tr("Starts when the copy before it ends · {n} waiting", "앞의 복사가 끝나면 시작합니다 · 대기 {n}개").replace("{n}", &n.to_string())
 }
 
+// What a copy starts from: file paths, or items with no file path (on a phone or camera, inside a ZIP), each as its
+// whole PIDL's bytes. The latter are only ever copied.
+pub(crate) enum Srcs {
+    Paths(Vec<String>),
+    Items(Vec<Vec<u8>>),
+}
+
 // Copies (or, with `mv`, moves) `srcs` into `dst` on a worker thread. False = the thread didn't start.
 // Once it ends, cancelled in the progress window too (not after an error or a "No" before it starts), the main
 // window hears of it: WM_COPY_DONE. Sources gone
 // since they were picked (a clipboard list from earlier) are skipped and named there, not a failure of the rest.
 // One waiting behind another copy to the same disk says so on the status line.
 pub(crate) unsafe fn start_copy(srcs: Vec<String>, dst: String, rename: bool, mv: bool) -> bool {
-    match queue_copy(srcs, dst, rename, mv) {
+    match queue_copy(Srcs::Paths(srcs), dst, rename, mv) {
         None => false,
         Some(0) => true,
         Some(n) => {
@@ -1076,18 +1084,26 @@ pub(crate) unsafe fn start_copy(srcs: Vec<String>, dst: String, rename: bool, mv
 }
 
 // start_copy without a word: Some(jobs waiting, this one too; 0 = it starts now), None = the thread didn't start.
-pub(crate) unsafe fn queue_copy(srcs: Vec<String>, dst: String, rename: bool, mv: bool) -> Option<usize> {
+pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool) -> Option<usize> {
     let busy = Busy::new();
     // the worker can't use app(): the main window is taken here, on the UI thread
     let main = app(|x| x.main.0 as isize);
     // in line now, on the UI thread: the order asked is the order run
-    let turn = queue_key(&srcs, &dst, mv).map(Turn::take);
+    let paths = if let Srcs::Paths(p) = &srcs { &p[..] } else { &[] };
+    let turn = queue_key(paths, &dst, mv).map(Turn::take);
     let waits = turn_waits(turn.as_ref());
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
         // before CopyRun and the wait: an unanswered question holds no sleep off; Cancel or nothing left lets the
         // turn go at once (dropped with the closure)
-        let Some(srcs) = fat_check(srcs, &dst, mv) else { return };
+        let srcs = match srcs {
+            Srcs::Paths(p) => match fat_check(p, &dst, mv) {
+                Some(p) => Srcs::Paths(p),
+                None => return,
+            },
+            // shortcut: no FAT32 size check without paths (Windows' own error box comes instead), read the items' sizes if it matters
+            items => items,
+        };
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let (res, start) = {
             let _run = CopyRun::new(); // no idle sleep meanwhile (waiting too); let go before a failure waits on its message box
@@ -1140,7 +1156,7 @@ pub(crate) unsafe fn queue_copy(srcs: Vec<String>, dst: String, rename: bool, mv
 // Ok((aborted, handed over, not found, what the engine said of each)): aborted = done, but something was skipped
 // or cancelled on the way (a cancel in the progress window too); the count is of the sources the copy engine got,
 // the paths of the ones no longer found apart.
-pub(crate) unsafe fn run_copy(srcs: &[String], dst: &str, rename: bool, mv: bool) -> Result<(bool, usize, Vec<String>, Seen)> {
+pub(crate) unsafe fn run_copy(srcs: &Srcs, dst: &str, rename: bool, mv: bool) -> Result<(bool, usize, Vec<String>, Seen)> {
     let (op, n, missing, seen) = run_op_skip(srcs, dst, rename, mv)?;
     let aborted = seen.cancelled || op.is_some_and(|op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
     Ok((aborted, n, missing, seen))
@@ -1704,13 +1720,17 @@ pub(crate) fn split_missing<T>(srcs: &[String], mut probe: impl FnMut(&str) -> R
 
 // run_op, but a source no longer there is skipped (Explorer's "Skip" for an item it can't find) and handed back
 // by path with the count of the rest; none left: no operation at all (nothing to undo either). What the engine said
-// of each item comes back too; a cancel while it ran is not an error then, but marked in it.
-pub(crate) unsafe fn run_op_skip(srcs: &[String], dst: &str, rename: bool, mv: bool) -> Result<(Option<IFileOperation>, usize, Vec<String>, Seen)> {
+// of each item comes back too; a cancel while it ran is not an error then, but marked in it. PIDLs aren't looked up
+// for missing ones: one that no longer opens (the phone unplugged) fails the whole copy before it starts.
+pub(crate) unsafe fn run_op_skip(srcs: &Srcs, dst: &str, rename: bool, mv: bool) -> Result<(Option<IFileOperation>, usize, Vec<String>, Seen)> {
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
     let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD;
     op.SetOperationFlags(if rename { flags | FOF_RENAMEONCOLLISION } else { flags })?;
     let to: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dst), None)?;
-    let (items, missing) = split_missing(srcs, |s| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(s), None))?;
+    let (items, missing) = match srcs {
+        Srcs::Paths(p) => split_missing(p, |s| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(s), None))?,
+        Srcs::Items(ids) => (ids.iter().map(|id| SHCreateItemFromIDList::<IShellItem>(id.as_ptr() as *const ITEMIDLIST)).collect::<Result<Vec<_>>>()?, Vec::new()),
+    };
     if items.is_empty() {
         return Ok((None, 0, missing, Seen::default()));
     }
@@ -1722,7 +1742,12 @@ pub(crate) unsafe fn run_op_skip(srcs: &[String], dst: &str, rename: bool, mv: b
         }
     }
     // keyed the way the engine names items back, not as `srcs` is spelled (short names, case, a trailing \)
-    let tops = items.iter().map(|it| it.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p))).collect();
+    let tops = match srcs {
+        Srcs::Paths(_) => items.iter().map(|it| it.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p))).collect(),
+        // none judged, not even those among them with a path: "6 of 9 copied" would count the rest as arrived. So the
+        // words stop at "some skipped or cancelled", after a cancel of everything too
+        Srcs::Items(_) => vec![None; items.len()],
+    };
     let seen = Arc::new(Mutex::new(Seen::new(tops)));
     let sink: IFileOperationProgressSink = CopySink(seen.clone()).into();
     let cookie = op.Advise(&sink).ok(); // not heard: judged as before, by GetAnyOperationsAborted alone
@@ -1867,12 +1892,55 @@ pub(crate) fn again_row(last: Option<&(bool, String)>, here: &str, srcs: &[Strin
 // Starts the copy / move and says where in the status line. False = not sent (the caller beeps).
 pub(crate) unsafe fn send_elsewhere(srcs: Vec<String>, dst: &str, mv: bool) -> bool {
     let Some(rename) = send_check(&srcs, &src_keys(&srcs), dst, mv) else { return false };
-    let n = srcs.len().to_string();
+    let n = srcs.len();
+    send_now(Srcs::Paths(srcs), n, dst, rename, mv)
+}
+
+// An unreadable selection in folder `here` can still be copied: not the Recycle Bin's, and `copyable` (asked only
+// then: a phone may be slow to say). Empty or over SEND_MAX never.
+pub(crate) fn items_ok(why: &Pick, here: &str, copyable: impl FnOnce() -> bool) -> bool {
+    *why == Pick::Unreadable && !here.eq_ignore_ascii_case(RECYCLE_BIN) && copyable()
+}
+
+// Where such items can go from `here`: a folder on disk, not `here` nor inside it (a ZIP's own folders read as paths).
+pub(crate) fn items_to(here: &str, dst: &str) -> bool {
+    is_fs(dst) && !into_itself(&[dir_key(here)], dst)
+}
+
+// `dst` holds `here` but is no folder on disk: the ZIP `here` is inside, or a folder of that ZIP. The disk is asked
+// only when `dst` is above `here`.
+pub(crate) fn up_in_zip(here: &str, dst: &str, is_dir: impl FnOnce() -> bool) -> bool {
+    into_itself(&[dir_key(dst)], here) && !is_dir()
+}
+
+// Every item of the array can be copied. The answer is in the flags: a partial match is S_FALSE, no error.
+// ALLITEMS: without it Windows looks at the first 16 only.
+pub(crate) unsafe fn all_copyable(arr: &IShellItemArray) -> bool {
+    arr.GetAttributes(SIATTRIBFLAGS_AND | SIATTRIBFLAGS_ALLITEMS, SFGAO_CANCOPY).is_ok_and(|f| f.0 & SFGAO_CANCOPY.0 != 0)
+}
+
+// Every item of the array as its whole PIDL, or None: never a partial list.
+pub(crate) unsafe fn item_ids(arr: &IShellItemArray) -> Option<Vec<Vec<u8>>> {
+    (0..arr.GetCount().ok()?).map(|k| pidl_bytes(&arr.GetItemAt(k).ok()?)).collect()
+}
+
+// send_elsewhere for a selection with no file paths, copied only. False = nothing sent.
+pub(crate) unsafe fn send_items(arr: Option<&IShellItemArray>, here: &str, dst: &str) -> bool {
+    if !items_to(here, dst) || up_in_zip(here, dst, || std::path::Path::new(dst).is_dir()) {
+        return false;
+    }
+    let Some(ids) = arr.and_then(|a| item_ids(a)) else { return false };
+    let n = ids.len();
+    send_now(Srcs::Items(ids), n, dst, false, false)
+}
+
+// The checked `srcs` (`n` of them) on their way, said in the status line.
+unsafe fn send_now(srcs: Srcs, n: usize, dst: &str, rename: bool, mv: bool) -> bool {
     let Some(waits) = queue_copy(srcs, dst.to_string(), rename, mv) else { return false };
     app(|a| a.last_send = Some((mv, dst.to_string()))); // the ⇄ menu's "Again" row
     let text = if mv { tr("Moving {n} items to {to}", "{n}개 이동 시작 → {to}") } else { tr("Copying {n} items to {to}", "{n}개 복사 시작 → {to}") };
     // not "started" while it waits behind another copy to that disk
-    let text = if waits > 0 { wait_text(waits) } else { text.replace("{n}", &n).replace("{to}", &short_name(dst)) };
+    let text = if waits > 0 { wait_text(waits) } else { text.replace("{n}", &n.to_string()).replace("{to}", &short_name(dst)) };
     app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(3))));
     update_status();
     true
@@ -1917,6 +1985,46 @@ mod tests {
         let (mut opens, mut sleeps) = (0, 0);
         assert!(!retry_open(|| { opens += 1; false }, || sleeps += 1, 1));
         assert_eq!((opens, sleeps), (1, 0));
+    }
+
+    // Items with no file path: when the ⇄ menu offers their copy, and where to.
+    #[test]
+    fn items_without_paths() {
+        let phone = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#vid_04e8\SID-{10001}\DCIM";
+        for (why, here, can, want) in [
+            (Pick::Unreadable, phone, true, true),
+            (Pick::Unreadable, r"C:\x\a.zip", true, true),
+            (Pick::Unreadable, phone, false, false), // Control Panel and the like
+            (Pick::Unreadable, RECYCLE_BIN, true, false),
+            (Pick::Empty, phone, true, false),
+            (Pick::TooMany, phone, true, false),
+        ] {
+            assert_eq!(items_ok(&why, here, || can), want, "{why:?} {here} {can}");
+        }
+        // nothing is asked of the device unless the answer matters
+        assert!(!items_ok(&Pick::Empty, phone, || panic!()));
+        for (here, dst, want) in [
+            (phone, r"D:\Photos", true),
+            (phone, r"\\nas\share", true),
+            (phone, phone, false),
+            (phone, THIS_PC, false),
+            (r"C:\x\a.zip", r"C:\x", true),
+            (r"C:\x\a.zip", r"C:\x\a.zip2", true),
+            (r"C:\x\a.zip", r"c:\X\A.zip\", false),
+            (r"C:\x\a.zip", r"C:\x\a.zip\sub", false),
+        ] {
+            assert_eq!(items_to(here, dst), want, "{here} -> {dst}");
+        }
+        // up from inside a ZIP: a real folder is fine, the ZIP itself (a file) isn't
+        for (here, dst, dir, want) in [
+            (r"C:\x\a.zip\sub", r"c:\X\a.zip", false, true),
+            (r"C:\x\a.zip\sub\deep", r"C:\x\a.zip\sub", false, true),
+            (r"C:\x\a.zip\sub", r"C:\x", true, false),
+            (r"C:\x\a.zip\sub", r"C:\", true, false),
+        ] {
+            assert_eq!(up_in_zip(here, dst, || dir), want, "{here} -> {dst}");
+        }
+        assert!(!up_in_zip(phone, r"D:\Photos", || panic!())); // not above: the disk isn't asked
     }
 
     #[test]

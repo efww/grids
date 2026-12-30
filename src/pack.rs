@@ -517,6 +517,44 @@ mod tests {
         _ = std::fs::remove_dir_all(&root);
     }
 
+    // The ⇄ menu's copy of items with no file path (paste.rs), on what a real ZIP holds, read as the menu reads a
+    // selection: a phone can't be plugged in here. Into a new empty folder, so nothing asks. (Here for pack_job:
+    // Windows checks the CRCs that main.rs' hand-made ZIPs leave out.)
+    #[test]
+    fn zip_items_copied() {
+        let root = std::env::temp_dir().join(format!("grids_zip_items_{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(root.join("DCIM")).unwrap();
+        std::fs::write(root.join("메모.txt"), "가나다 hello").unwrap();
+        std::fs::write(root.join("DCIM").join("a.jpg"), b"not really a jpeg").unwrap();
+        let zip = pack_job(&[s(&root.join("메모.txt")), s(&root.join("DCIM"))], &s(&root), "Archive").ok().map(|c| root.join(c.name));
+        let (picked, can, copied) = unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let zip: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(s(&zip.unwrap())), None).unwrap();
+            let list: IEnumShellItems = zip.BindToHandler(None, &BHID_EnumItems).unwrap();
+            let mut kids = Vec::new();
+            loop {
+                let (mut one, mut n) = ([None], 0u32);
+                if list.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+                    break;
+                }
+                kids.push(pidl_bytes(one[0].as_ref().unwrap()).unwrap());
+            }
+            let ids: Vec<*const ITEMIDLIST> = kids.iter().map(|k| k.as_ptr() as *const ITEMIDLIST).collect();
+            let arr = SHCreateShellItemArrayFromIDLists(&ids).unwrap();
+            let copied = run_copy(&Srcs::Items(item_ids(&arr).unwrap()), &s(&out), false, false);
+            (sel_paths(Some(&arr)), all_copyable(&arr), copied.map(|(aborted, n, missing, seen)| (aborted, n, missing, seen.left())))
+        };
+        let got = (std::fs::read(out.join("메모.txt")).ok(), std::fs::read(out.join("DCIM").join("a.jpg")).ok());
+        _ = std::fs::remove_dir_all(&root);
+        assert_eq!((picked, can), (Err(Pick::Unreadable), true)); // the case the menu used to turn away
+        assert_eq!(copied.unwrap(), (false, 2, vec![], vec![]));
+        assert_eq!(got, (Some("가나다 hello".into()), Some(b"not really a jpeg".to_vec())));
+    }
+
     // Real files through pack_job: a ZIP name already there is kept, a locked file leaves no ZIP behind, a ZIP made
     // inside the picked folder doesn't hold itself, a junction alone packs nothing. Everything is read before the
     // folder goes, then asserted. PACK_STOP is never set here: it is global and would stop zip_round_trip too.
