@@ -85,6 +85,7 @@ pub(crate) const ID_UPDATES: usize = 1150; // view menu: check for updates
 pub(crate) const ID_STAR: usize = 1151; // view menu: star on GitHub
 pub(crate) const ID_TOUR: usize = 1152; // view menu: the getting started tour again
 pub(crate) const ID_VIEW_RESET: usize = 1191; // view menu: the view settings back as on a new install (window_ui.rs reset_view; 1190 is ID_COMPOSE)
+pub(crate) const ID_NEWS: usize = 1193; // view menu: this version's release page (window_ui.rs open_news; 1192 is ID_DOCCMP)
 pub(crate) const ID_TRAY: usize = 1153; // view menu: minimize to the notification area (tray.rs)
 pub(crate) const HOME: &str = "https://github.com/efww/grids";
 pub(crate) const ID_ACCENT: usize = 1400; // + preset index

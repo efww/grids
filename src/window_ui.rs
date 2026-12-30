@@ -777,6 +777,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_TRAY => toggle_said(ID_TRAY, false, || toggle_tray(h)),
                 ID_LANG => set_language(!KO.load(Ordering::Relaxed)),
                 ID_HELP => open_help(),
+                ID_NEWS => open_news(),
                 ID_WHATS => help_pick_start(),
                 ID_ABOUT => about(h),
                 ID_STAR => star_clicked(h),
@@ -1551,6 +1552,15 @@ pub(crate) unsafe fn come_here(main: HWND) {
 pub(crate) unsafe fn open_help() {
     let url = format!("{HOME}/blob/main/{}", tr("README.md", "README.ko.md"));
     ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+}
+
+// What changed in the running version: its release page on GitHub.
+unsafe fn open_news() {
+    let url = release_url(env!("CARGO_PKG_VERSION"));
+    let r = ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    if r.0 as isize <= 32 {
+        warn(tr("Couldn't open the release page in a web browser", "웹 브라우저로 릴리스 페이지를 열지 못함").into());
+    }
 }
 
 pub(crate) unsafe fn about(owner: HWND) {
@@ -4037,7 +4047,7 @@ pub(crate) const VIEW_BUTTONS: [(usize, &str, &str); 2] = [
     (ID_TB_LAYOUT as usize, "Change &layout…", "레이아웃 바꾸기(&L)…"),
     (ID_TB_THEME as usize, "Light / &dark theme", "라이트/다크 테마(&D)"),
 ];
-pub(crate) const VIEW_END: [(usize, &str, &str); 11] = [
+pub(crate) const VIEW_END: [(usize, &str, &str); 12] = [
     (ID_TOUR, "&Getting started tour", "처음 사용 안내(&G)"),
     (ID_VIEW_RESET, "Re&set view settings…", "보기 설정 처음으로(&S)…"),
     (ID_NOTES, "R&ecent notifications…\tCtrl+Shift+I", "최근 알림(&E)…\tCtrl+Shift+I"),
@@ -4046,6 +4056,7 @@ pub(crate) const VIEW_END: [(usize, &str, &str); 11] = [
     (ID_WHATS, "&Quick help: what's this?\tShift+F1", "이건 무엇인가요?(&Q)\tShift+F1"),
     (ID_KEYS, "Ke&yboard shortcuts\tCtrl+/", "단축키(&Y)\tCtrl+/"),
     (ID_HELP, "Help (&online)\tF1", "도움말 (온라인)(&O)\tF1"),
+    (ID_NEWS, "Wh&at's new in this version", "이번 버전에서 달라진 점(&A)"),
     (ID_UPDATES, "Check for &updates", "업데이트 확인(&U)"),
     (ID_ABOUT, "&About Grids", "Grids 정보(&A)"),
     (ID_STAR, "★ Sta&r Grids on GitHub", "★ GitHub에 별 주기(&R)"),

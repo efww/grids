@@ -46,6 +46,7 @@ static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new()); // tu
 static RESTART: OnceLock<UpRestart> = OnceLock::new(); // set once the new exe is in place: started when Grids exits
 static SKIP: Mutex<String> = Mutex::new(String::new()); // s.update_skip, for the thread
 static WATCH: Mutex<Option<(String, Instant)>> = Mutex::new(None); // just updated: the old one's event, and this start
+pub(crate) static UPDATED: AtomicBool = AtomicBool::new(false); // an update's first start, not said yet (start_tip_tick)
 static ROLLED: Mutex<Option<String>> = Mutex::new(None); // started again after this version failed to start
 static LAST: Mutex<Option<Instant>> = Mutex::new(None); // when the thread last asked GitHub
 
@@ -598,6 +599,24 @@ pub(crate) fn put_new(exe: &Path, data: &[u8]) -> std::result::Result<(), UpFail
 
 // ---------- UI side ----------
 
+/// A version's page on GitHub, with what changed in it.
+pub(crate) fn release_url(ver: &str) -> String {
+    format!("{HOME}/releases/tag/v{ver}")
+}
+
+/// The status line's note on an update's first start.
+pub(crate) fn updated_text(ver: &str, ko: bool) -> String {
+    match ko {
+        true => format!("Grids v{ver} 버전으로 업데이트했습니다 · 보기 메뉴(Alt) > 이번 버전에서 달라진 점"),
+        false => format!("Updated to Grids v{ver} · View menu (Alt) > What's new in this version"),
+    }
+}
+
+/// Whether this is an update's first start: watched by the old exe, and not the old one put back (rolled).
+fn just_updated(watched: bool, rolled: bool) -> bool {
+    watched && !rolled
+}
+
 /// At startup: the (hidden) button, and the thread that looks for releases.
 pub(crate) unsafe fn start_updates(main: HWND) {
     let b = child(main, w!("BUTTON"), PCWSTR(HSTRING::from(tr("Update", "업데이트")).as_ptr()), BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0), ID_TB_UPDATE, HFONT::default());
@@ -724,8 +743,8 @@ pub(crate) unsafe fn update_click() {
     let ko = KO.load(Ordering::Relaxed);
     let title = HSTRING::from(if ko { format!("Grids v{} 업데이트", r.ver) } else { format!("Grids v{} is available", r.ver) });
     let body = HSTRING::from(match ko {
-        true => format!("Grids를 재시작해 v{}로 업데이트합니다. 설정, 열린 폴더, 세션은 그대로 유지됩니다.", r.ver),
-        false => format!("Grids will restart to update to v{}. Your settings, open folders and sessions are kept.", r.ver),
+        true => format!("Grids를 재시작해 v{}로 업데이트합니다. 설정, 열린 폴더, 세션은 그대로 유지됩니다. 달라진 점은 업데이트 뒤 보기 메뉴에서 볼 수 있습니다.", r.ver),
+        false => format!("Grids will restart to update to v{}. Your settings, open folders and sessions are kept. After the update, see what's new from the View menu.", r.ver),
     });
     if !ask(main, &title, &body, tr("Restart", "재시작"), tr("Later", "나중에")) {
         return;
@@ -759,8 +778,7 @@ unsafe fn update_failed(f: UpFail) {
     });
     let (open, close) = (tr("Open release page", "릴리스 페이지 열기"), tr("Close", "닫기"));
     if ask(app(|a| a.main), &title, &body, open, close) {
-        let url = format!("{HOME}/releases/tag/v{ver}");
-        ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        ShellExecuteW(None, w!("open"), &HSTRING::from(release_url(&ver)), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
 }
 
@@ -796,12 +814,15 @@ pub(crate) fn take_update_env() {
         }
         v
     };
-    if let Some(name) = take(WATCH_VAR).filter(|n| n.starts_with(WATCH_EVENT)) {
+    let watch = take(WATCH_VAR).filter(|n| n.starts_with(WATCH_EVENT));
+    let rolled = take(ROLLED_VAR).filter(|v| parse_ver(v).is_some());
+    UPDATED.store(just_updated(watch.is_some(), rolled.is_some()), Ordering::Relaxed);
+    if let Some(name) = watch {
         if let Ok(mut w) = WATCH.lock() {
             *w = Some((name, Instant::now()));
         }
     }
-    if let Some(v) = take(ROLLED_VAR).filter(|v| parse_ver(v).is_some()) {
+    if let Some(v) = rolled {
         if let Ok(mut r) = ROLLED.lock() {
             *r = Some(v);
         }
@@ -1199,6 +1220,18 @@ mod tests {
         assert!(!roll_back(&exe, &sw.old, &hash, 1));
         assert_eq!((read(EXE), read("grids.old.exe")), (Some("new".into()), Some("edited".into())));
         _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // After an update: the note names the version and the menu item as the menu shows it, on that first start only.
+    #[test]
+    fn updated_note() {
+        let &(_, en, ko) = VIEW_END.iter().find(|v| v.0 == ID_NEWS).unwrap();
+        let (en, ko) = (en.replace('&', ""), ko.split("(&").next().unwrap());
+        assert_eq!(updated_text("0.7.11", false), format!("Updated to Grids v0.7.11 · View menu (Alt) > {en}"));
+        assert_eq!(updated_text("0.7.11", true), format!("Grids v0.7.11 버전으로 업데이트했습니다 · 보기 메뉴(Alt) > {ko}"));
+        assert_eq!(release_url("0.7.11"), "https://github.com/efww/grids/releases/tag/v0.7.11");
+        assert!(just_updated(true, false));
+        assert!(!just_updated(false, false) && !just_updated(false, true) && !just_updated(true, true));
     }
 
     #[test]

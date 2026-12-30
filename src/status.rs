@@ -1208,8 +1208,9 @@ pub(crate) fn key_used(action: usize) {
 // button shows for 8 seconds once Grids is in front (a minimized start: once first shown), every pane is open
 // (a pane's own start note, e.g. a gone folder, would cover it; as start_mark_tick), the getting started tour is closed, no "settings won't be kept" warning waits and no other note is up or waiting. Until then nothing
 // is used up. Read out like any note, kept in the recent notes. Outside app(): update_status follows.
+// The first start of an update says so instead (10 seconds, tips on or off, also when this start has no tip due).
 pub(crate) unsafe fn start_tip_tick() {
-    if !app(|a| a.start_tip_due) || !app_in_front() || !tour_hwnd().0.is_null() || SAVED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if !(app(|a| a.start_tip_due) || UPDATED.load(Ordering::Relaxed)) || !app_in_front() || !tour_hwnd().0.is_null() || SAVED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
         return;
     }
     let ko = KO.load(Ordering::Relaxed);
@@ -1221,6 +1222,11 @@ pub(crate) unsafe fn start_tip_tick() {
             return;
         }
         a.start_tip_due = false;
+        if UPDATED.swap(false, Ordering::Relaxed) {
+            a.note = Some((updated_text(env!("CARGO_PKG_VERSION"), ko), now + Duration::from_secs(10)));
+            a.lost = 0;
+            return;
+        }
         let here = TipNow { panes: a.s.panes(), tabs, slash };
         if let Some(i) = next_start_tip(&a.s.start_tips, a.s.key_tips, here) {
             a.s.start_tips[i] = START_SHOWN;
@@ -1815,6 +1821,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_KEYS => ("Every keyboard shortcut in one window", "모든 단축키를 한 창에 보여 줍니다"),
         ID_NOTES => ("The status line's last notes again, newest first; pick one to copy it", "지나간 상태줄 알림을 최근 순으로 다시 봅니다 (고르면 복사)"),
         ID_HELP => ("Grids' help page in your web browser", "웹 브라우저에서 Grids 도움말을 엽니다"),
+        ID_NEWS => ("Opens this version's release page in your web browser", "웹 브라우저에서 이 버전의 릴리스 페이지를 엽니다"),
         ID_WHATS => ("Click any part of Grids to see what it does and its keys", "Grids의 아무 곳이나 누르면 그곳의 기능과 단축키를 알려 줍니다"),
         ID_UPDATES => ("Looks for a newer Grids on GitHub; off, Grids uses no network", "GitHub에서 새 버전을 찾습니다 (끄면 네트워크를 안 씀)"),
         ID_ABOUT => ("Grids' version and license", "Grids 버전과 라이선스"),

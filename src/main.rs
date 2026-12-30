@@ -4632,7 +4632,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC];
+        let quiet = [ID_GATHER, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -4721,7 +4721,7 @@ mod tests {
                 assert_eq!(text.split("\n\n").next().unwrap().lines().count(), 1, "{text}");
             }
         }
-        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_EXT, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_UPDATES, ID_ABOUT, ID_STAR];
+        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_EXT, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
         for (id, en, _) in VIEW_TOP.iter().chain(&VIEW_END) {
             assert!(left.contains(id) != VIEW_RESET.iter().any(|r| r.0 == *id), "{en}: put back or left out?");
         }
