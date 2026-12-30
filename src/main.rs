@@ -8520,14 +8520,13 @@ mod tests { tr("in", "안") }
         let l = md_lines("# T\n\nsome **bold** `x`\n- a\n  - b\n> q\n```\ncode **\n```\n---");
         let styles: Vec<Style> = l.iter().map(|x| x.1).collect();
         use Style::*;
-        assert_eq!(styles, vec![H1, Plain, Plain, Bullet, Bullet, Quote, Mono, Quote]);
+        assert_eq!(styles, vec![H1, Plain, Plain, Bullet, Bullet, Quote, Mono, Rule]);
         assert_eq!((l[2].0.as_str(), l[3].0.as_str(), l[4].0.as_str(), l[6].0.as_str()), ("some bold x", "• a", "    • b", "code **"));
     }
 
     #[test]
     fn markdown_lines_more() {
         use Style::*;
-        let rule = "────────";
         let want: &[(&str, &str, Style)] = &[
             ("## 설치 ##", "설치", H2),
             ("### 셋", "셋", H3),
@@ -8539,12 +8538,12 @@ mod tests { tr("in", "안") }
             ("+ 더하기", "• 더하기", Bullet),
             ("    * 깊이", "        • 깊이", Bullet),
             (">붙은 인용", "붙은 인용", Quote),
-            ("***", rule, Quote),
-            ("___", rule, Quote),
-            ("* * *", rule, Quote),
-            ("- - -", rule, Quote),
-            ("--- ", rule, Quote),
-            ("\t_ _\t_", rule, Quote),
+            ("***", "", Rule),
+            ("___", "", Rule),
+            ("* * *", "", Rule),
+            ("- - -", "", Rule),
+            ("--- ", "", Rule),
+            ("\t_ _\t_", "", Rule),
             ("- -", "• -", Bullet),
             ("**", "**", Plain),
             ("* *", "• *", Bullet),
@@ -8581,6 +8580,45 @@ mod tests { tr("in", "안") }
             .map(|w| (w.1.to_string(), w.2))
             .collect();
         assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn markdown_tables() {
+        use Style::*;
+        let styles = |src: &str| md_lines(src).iter().map(|x| x.1).collect::<Vec<Style>>();
+        assert_eq!(styles("| a | b |\n|:--|--:|\n| 1 | 2 |\n|3|\n\nx | y"), vec![Head, Row, Row, Plain, Plain]);
+        assert_eq!(styles("a | b\n- | -\n1 | 2\nend"), vec![Head, Row, Plain]); // no outer bars
+        assert_eq!(styles("|a|\n|-|\n```\nx|y\n```"), vec![Head, Mono]); // a fence ends it
+        assert_eq!(styles("a | b\n1 | 2"), vec![Plain, Plain]); // no dashes under it
+        assert_eq!(styles("a | b\n---"), vec![Plain, Rule]);
+        assert_eq!(styles("a | b | c\n---|---"), vec![Plain, Plain]); // not as many cells
+        assert_eq!(styles("a | b\n---|:"), vec![Plain, Plain]);
+        assert_eq!(styles("|\n|"), vec![Plain, Plain]);
+        assert_eq!(styles("# a | b\n---|---"), vec![H1, Plain]);
+        assert_eq!(styles("```\n| a | b |\n|---|---|\n```"), vec![Mono, Mono]);
+        assert_eq!(md_lines("|**a**|b|\n|-|-|")[0].0, "|**a**|b|"); // as written: the cells are split later
+
+        assert_eq!(md_cells("| **이름** | 값 |"), ["이름", "값"]);
+        assert_eq!(md_cells("a|b"), ["a", "b"]);
+        assert_eq!(md_cells("| a || c |"), ["a", "", "c"]);
+        assert_eq!(md_cells(r"a \| b | c \|"), ["a | b", "c |"]);
+        assert_eq!(md_cells(r"| `x | y` | ``p`|`q`` | `m \| n` |"), ["x | y", "p`|`q", "m | n"]);
+        assert_eq!(md_cells("lone ` | b"), ["lone `", "b"]);
+        assert_eq!(md_row("|1|", 3), ["1", "", ""]);
+        assert_eq!(md_row("1|2|3|4", 2), ["1", "2"]);
+    }
+
+    #[test]
+    fn markdown_table_widths() {
+        assert_eq!(md_widths(&[50, 120, 80], 60, 400), [60, 120, 80]); // all fit
+        assert_eq!(md_widths(&[80, 900, 100], 60, 400), [80, 220, 100]); // only the wide one gives way
+        assert_eq!(md_widths(&[900, 80, 700], 60, 400), [160, 80, 160]);
+        assert_eq!(md_widths(&[900, 10, 10, 10], 60, 200), [50; 4]); // not even the least: evenly
+        for n in 1..200 {
+            let wants: Vec<i32> = (0..n).map(|k| k * 37 % 500).collect();
+            let w = md_widths(&wants, 60, 777);
+            assert!(w.len() == wants.len() && w.iter().sum::<i32>() <= 777, "{n}: {w:?}");
+        }
     }
 
     #[test]

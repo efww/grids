@@ -1346,6 +1346,9 @@ pub(crate) enum Style {
     H3,
     Bullet,
     Quote,
+    Rule, // a line across, no words
+    Head, // a table's first row, as written (md_cells splits it)
+    Row,
 }
 
 pub(crate) struct Line {
@@ -1354,22 +1357,30 @@ pub(crate) struct Line {
     pub(crate) y: i32,
     pub(crate) h: i32,
     pub(crate) no: usize, // source line number, for the code gutter
-    table: Option<(Vec<Vec<String>>, Vec<i32>)>,
+    w: i32,               // a markdown code line's width, px (0: not measured)
+    table: Option<(Vec<Vec<String>>, Vec<i32>)>, // rows and column widths; a markdown table is one Line a row
 }
 
-/// Markdown lines with their look: headings, bullets, quotes, rules, fenced code; one entry per source line
-/// (fence lines are left out). Code spans keep their text; paired bold marks are dropped, unpaired marks stay.
+/// Markdown lines with their look: headings, bullets, quotes, rules, tables, fenced code; one entry per source line
+/// (fence lines and the |---| line under a table's first row are left out). Code spans keep
+/// their text; paired bold marks are dropped, unpaired marks stay.
 pub(crate) fn md_lines(text: &str) -> Vec<(String, Style)> {
     let mut out = Vec::new();
-    let mut code = false;
-    for l in text.lines() {
+    let (mut code, mut table) = (false, false);
+    let mut lines = text.lines().peekable();
+    while let Some(l) = lines.next() {
         let t = l.trim_start();
         if t.starts_with("```") || t.starts_with("~~~") {
-            code = !code;
+            (code, table) = (!code, false);
             continue;
         }
         if code {
             out.push((l.to_string(), Style::Mono));
+            continue;
+        }
+        table &= t.contains('|');
+        if table {
+            out.push((l.to_string(), Style::Row));
             continue;
         }
         // An ATX heading's closing #s go only when a space comes before them ("# C#" keeps its #).
@@ -1381,7 +1392,7 @@ pub(crate) fn md_lines(text: &str) -> Vec<(String, Style)> {
         let h3 = t.strip_prefix("### ").or_else(|| t.strip_prefix("#### ")).or_else(|| t.strip_prefix("##### "));
         let item = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ "));
         let (text, style) = if md_rule(t) {
-            ("────────".into(), Style::Quote)
+            (String::new(), Style::Rule)
         } else if let Some(h) = h3 {
             (heading(h), Style::H3)
         } else if let Some(h) = t.strip_prefix("## ") {
@@ -1393,12 +1404,88 @@ pub(crate) fn md_lines(text: &str) -> Vec<(String, Style)> {
             (format!("{indent}• {}", md_inline(b)), Style::Bullet)
         } else if let Some(q) = t.strip_prefix("> ").or_else(|| t.strip_prefix('>')) {
             (md_inline(q), Style::Quote)
+        } else if t.contains('|') && lines.peek().is_some_and(|next| md_table(t, next)) {
+            lines.next();
+            table = true;
+            (l.to_string(), Style::Head)
         } else {
             (md_inline(l), Style::Plain)
         };
         out.push((text, style));
     }
     out
+}
+
+// A table starts here: the next line is only dashes (and alignment colons), with as many cells as this one.
+fn md_table(head: &str, next: &str) -> bool {
+    let dashes = |c: &String| {
+        let c = c.strip_prefix(':').unwrap_or(c);
+        let c = c.strip_suffix(':').unwrap_or(c);
+        !c.is_empty() && c.bytes().all(|b| b == b'-')
+    };
+    if !next.contains('|') {
+        return false;
+    }
+    let under = md_cells(next);
+    !under.is_empty() && under.iter().all(dashes) && under.len() == md_cells(head).len()
+}
+
+/// A markdown table row's cells, inline marks gone. The outer bars are optional; "\|" and a bar inside a code span
+/// don't split.
+pub(crate) fn md_cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let b = t.as_bytes();
+    let mut i = usize::from(t.starts_with('|'));
+    let mut from = i;
+    let mut out = Vec::new();
+    let cell = |a: usize, z: usize| md_inline(t[a..z].replace("\\|", "|").replace('\t', " ").trim());
+    while i < b.len() {
+        match b[i] {
+            b'\\' if b.get(i + 1) == Some(&b'|') => i += 2,
+            b'`' => {
+                let n = b[i..].iter().take_while(|&&x| x == b'`').count();
+                i = span_close(t, i + n, n).unwrap_or(i) + n;
+            }
+            b'|' => {
+                out.push(cell(from, i));
+                i += 1;
+                from = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if from < b.len() {
+        out.push(cell(from, b.len()));
+    }
+    out
+}
+
+/// A row under a head of `cols` cells: missing cells are empty, extra ones dropped.
+pub(crate) fn md_row(line: &str, cols: usize) -> Vec<String> {
+    let mut cells = md_cells(line);
+    cells.resize(cols, String::new());
+    cells
+}
+
+/// Column widths within `room`: each as wide as it wants (at least `least`); short of room, the widest give way
+/// first to one cap (as tab_rects does); when even the least don't fit, all share it evenly.
+pub(crate) fn md_widths(wants: &[i32], least: i32, room: i32) -> Vec<i32> {
+    let n = wants.len() as i32;
+    if least * n > room {
+        return vec![room / n; wants.len()];
+    }
+    let mut sorted: Vec<i32> = wants.iter().map(|&w| w.max(least)).collect();
+    sorted.sort_unstable();
+    let (mut left, mut cap) = (room, i32::MAX);
+    for (k, &w) in sorted.iter().enumerate() {
+        let rest = n - k as i32;
+        if w * rest > left {
+            cap = left / rest;
+            break;
+        }
+        left -= w;
+    }
+    wants.iter().map(|&w| w.max(least).min(cap)).collect()
 }
 
 // A thematic break: three or more of the same -, * or _, with any spaces or tabs between them.
@@ -1418,6 +1505,20 @@ fn md_rule(t: &str) -> bool {
     n >= 3
 }
 
+// Where the code span whose text starts at `open` closes: the next run of exactly n backticks.
+fn span_close(s: &str, open: usize, n: usize) -> Option<usize> {
+    let mut j = open;
+    while let Some(p) = s[j..].find('`') {
+        let at = j + p;
+        let m = s.as_bytes()[at..].iter().take_while(|&&x| x == b'`').count();
+        if m == n {
+            return Some(at);
+        }
+        j = at + m;
+    }
+    None
+}
+
 // Inline marks: a code span (a run of N backticks closed by exactly N) keeps its text as is and loses only the
 // backticks; ** and __ go when they pair up around text that neither starts nor ends with a space. Anything
 // unpaired (a lone backtick, "2 ** 3", a "______" blank to fill in) stays as written.
@@ -1430,18 +1531,7 @@ fn md_inline(s: &str) -> String {
         if c == b'`' {
             let n = b[i..].iter().take_while(|&&x| x == b'`').count();
             let open = i + n;
-            let mut j = open;
-            let mut close = None;
-            while let Some(p) = s[j..].find('`') {
-                let at = j + p;
-                let m = b[at..].iter().take_while(|&&x| x == b'`').count();
-                if m == n {
-                    close = Some(at);
-                    break;
-                }
-                j = at + m;
-            }
-            match close {
+            match span_close(s, open, n) {
                 Some(at) => {
                     out.push_str(&s[open..at]);
                     i = at + n;
@@ -1565,9 +1655,76 @@ fn style_font(st: Style, b: &BodyFont) -> HFONT {
         Style::Mono => b.styled[0],
         Style::H1 => b.styled[2],
         Style::H2 => b.styled[3],
-        Style::H3 => b.styled[1],
+        Style::H3 | Style::Head => b.styled[1],
         _ => b.base,
     }
+}
+
+const WRAP: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EXPANDTABS.0 | DT_EDITCONTROL.0);
+const BULLET: &str = "• ";
+const CODE_PAD: i32 = 12; // a code block's inner margin, left and right; half of it above and below
+const CELL_PAD: (i32, i32) = (8, 4); // a table cell's, sideways and up and down
+
+// Markdown's own spacing grows with the text size too.
+fn md_px(v: i32, b: &BodyFont, dpi: i32) -> i32 {
+    v * dpi * b.pct / 9600
+}
+
+// Where a markdown line's words start, and those words (a bullet is drawn apart, so wrapped lines stay right of
+// it). layout measures and paint_md draws with this one answer.
+unsafe fn md_words<'a>(dc: HDC, st: Style, t: &'a str, width: i32, b: &BodyFont, dpi: i32) -> (i32, &'a str) {
+    match st {
+        Style::Quote => (md_px(14, b, dpi), t),
+        Style::Mono => (md_px(CODE_PAD, b, dpi), t),
+        Style::Bullet => {
+            let (mark, words) = t.split_at(t.find(BULLET).map_or(0, |p| p + BULLET.len()));
+            (text_w(dc, mark, b.base).min(width / 2), words)
+        }
+        _ => (0, t),
+    }
+}
+
+unsafe fn wrapped_h(dc: HDC, s: &str, font: HFONT, width: i32) -> i32 {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        return 0; // see text()
+    }
+    let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
+    let old = SelectObject(dc, font.into());
+    DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_NOPREFIX | WRAP);
+    SelectObject(dc, old);
+    r.bottom - r.top
+}
+
+// A markdown table's rows (source line number, look, cells) as one Line each from y down, cells wrapped inside
+// their columns. A cell that fits on one line isn't measured again: long tables would open slowly.
+unsafe fn md_table_lines(dc: HDC, rows: Vec<(usize, Style, Vec<String>)>, mut y: i32, width: i32, b: &BodyFont, dpi: i32) -> Vec<Line> {
+    let (px, py) = (md_px(CELL_PAD.0, b, dpi), md_px(CELL_PAD.1, b, dpi));
+    let mut wants = vec![0; rows[0].2.len()];
+    let mut wide = Vec::with_capacity(rows.len());
+    for (_, st, cells) in &rows {
+        let ws: Vec<i32> = cells.iter().map(|c| text_w(dc, c, style_font(*st, b))).collect();
+        for (want, w) in wants.iter_mut().zip(&ws) {
+            *want = (*want).max(w + 2 * px + 1);
+        }
+        wide.push(ws);
+    }
+    let widths = md_widths(&wants, md_px(48, b, dpi) + 2 * px, width);
+    let mut out = Vec::with_capacity(rows.len());
+    for ((no, style, cells), ws) in rows.into_iter().zip(wide) {
+        let mut h = b.fh;
+        for ((c, w), col) in cells.iter().zip(ws).zip(&widths) {
+            let inner = col - 2 * px;
+            // text_w stops at 200 characters
+            if w > inner || c.chars().nth(200).is_some() {
+                h = h.max(wrapped_h(dc, c, style_font(style, b), inner));
+            }
+        }
+        h += 2 * py + 1;
+        out.push(Line { text: String::new(), style, y, h, no, w: 0, table: Some((vec![cells], widths.clone())) });
+        y += h;
+    }
+    out
 }
 
 // Heights of every line at this width, measured once per item and width; painting then draws only what shows.
@@ -1581,11 +1738,12 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b:
         TextKind::Plain => text.lines().map(|l| (l.to_string(), Style::Plain)).collect(),
         TextKind::Document => text.lines().map(|l| (l.to_string(), Style::Plain)).collect(),
     };
+    let md = kind == TextKind::Markdown;
     let mut y = 0;
     let capped = src.len() > TEXT_LINES;
     let mut lines = Vec::with_capacity(src.len().min(TEXT_LINES));
     let mut source = src.into_iter().take(TEXT_LINES).enumerate().peekable();
-    while let Some((no, (t, st))) = source.next() {
+    while let Some((no, (mut t, mut st))) = source.next() {
         if kind == TextKind::Document && t.starts_with("| ") {
             let mut rows = Vec::new();
             rows.push(table_cells(&t));
@@ -1606,21 +1764,46 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b:
             }
             let rh = b.fh + scale(8);
             let h = rh * rows.len() as i32;
-            lines.push(Line { text: String::new(), style: st, y, h, no: no + 1, table: Some((rows, widths)) });
+            lines.push(Line { text: String::new(), style: st, y, h, no: no + 1, w: 0, table: Some((rows, widths)) });
             y += h;
             continue;
         }
+        if matches!(st, Style::Head | Style::Row) {
+            let cells = md_cells(&t);
+            let cols = cells.len();
+            // so many columns that a cell holds only a letter or two: the rows stay text, those below come here too
+            if st == Style::Head && width / cols.max(1) as i32 - 2 * md_px(CELL_PAD.0, b, dpi) >= md_px(24, b, dpi) {
+                let mut rows = vec![(no + 1, st, cells)];
+                while let Some((no, (line, st))) = source.next_if(|(_, (_, st))| *st == Style::Row) {
+                    rows.push((no + 1, st, md_row(&line, cols)));
+                }
+                lines.extend(md_table_lines(dc, rows, y, width, b, dpi));
+                y = lines.last().map_or(y, |l: &Line| l.y + l.h);
+                continue;
+            }
+            (t, st) = (md_inline(&t), Style::Plain);
+        }
+        let (inset, words) = if md { md_words(dc, st, &t, width, b, dpi) } else { (0, t.as_str()) };
         let old = SelectObject(dc, style_font(st, b).into());
         let mut tm = TEXTMETRICW::default();
         _ = GetTextMetricsW(dc, &mut tm);
         let lh = tm.tmHeight + tm.tmExternalLeading;
-        let h = if st == Style::Mono || t.is_empty() {
+        let mut w = 0;
+        let h = if st == Style::Mono && md {
+            let mut u: Vec<u16> = t.encode_utf16().collect();
+            if !u.is_empty() {
+                let mut r = RECT::default();
+                DrawTextW(dc, &mut u, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_EXPANDTABS | DT_NOPREFIX);
+                w = r.right - r.left;
+            }
+            // the block's margins belong to its first and last line
+            let starts = lines.last().is_none_or(|l: &Line| l.style != Style::Mono);
+            let ends = source.peek().is_none_or(|(_, (_, st))| *st != Style::Mono);
+            lh + md_px(CODE_PAD, b, dpi) / 2 * (starts as i32 + ends as i32)
+        } else if st == Style::Mono {
             lh
         } else {
-            let mut w: Vec<u16> = t.encode_utf16().collect();
-            let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
-            DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_EXPANDTABS | DT_NOPREFIX | DT_EDITCONTROL);
-            (r.bottom - r.top).max(lh)
+            wrapped_h(dc, words, style_font(st, b), width - inset).max(lh)
         };
         SelectObject(dc, old);
         y += match st {
@@ -1628,7 +1811,7 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b:
             Style::H3 => lh / 3,
             _ => 0,
         };
-        lines.push(Line { text: t, style: st, y, h, no: no + 1, table: None });
+        lines.push(Line { text: t, style: st, y, h, no: no + 1, w, table: None });
         y += h + if matches!(st, Style::H1 | Style::H2) { dpi / 24 } else { 0 };
     }
     view(|v| v.layout = Some((gen, width, lines, y, capped)));
@@ -1766,6 +1949,14 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
     if kind == TextKind::Document {
         view(|v| v.x = v.x.clamp(0, (full - (area.right - area.left)).max(0)));
     }
+    let md = kind == TextKind::Markdown;
+    if md {
+        // no further than the longest code line's end, or its plate would be left empty
+        view(|v| {
+            let long = v.layout.as_ref().and_then(|l| l.2.iter().map(|l| l.w).max()).unwrap_or(0);
+            v.x = v.x.clamp(0, (long + 2 * md_px(CODE_PAD, &b, dpi) - width).max(0));
+        });
+    }
     let (sy, sx) = view(|v| (v.y, v.x));
     clip(dc, area, || {
         if let (Some(p), Some((w, h))) = (pic, pic_size) {
@@ -1777,8 +1968,14 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
         view(|v| {
             let Some((_, _, lines, ..)) = v.layout.as_ref() else { return };
             let first = lines.partition_point(|l| l.y + l.h < sy);
-            for l in lines[first..].iter().take_while(|l| l.y - sy < area.bottom - area.top) {
+            for (i, l) in lines.iter().enumerate().skip(first).take_while(|(_, l)| l.y - sy < area.bottom - area.top) {
                 let top = area.top + l.y - sy;
+                if md {
+                    let mono = |i: usize| lines.get(i).is_some_and(|l| l.style == Style::Mono);
+                    let edges = (i == 0 || !mono(i - 1), !mono(i + 1));
+                    paint_md(dc, RECT { left: area.left, top, right: area.left + width, bottom: top + l.h }, l, edges, sx, &b, dpi);
+                    continue;
+                }
                 if let Some((rows, widths)) = &l.table {
                     let first = ((area.top - top).max(0) / rh) as usize;
                     let shown = ((area.bottom - area.top) / rh + 2) as usize;
@@ -1806,14 +2003,10 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
                     text_flags(dc, g, &l.no.to_string(), b.styled[0], pal().sub, DT_RIGHT | DT_SINGLELINE);
                 }
                 let mono = l.style == Style::Mono;
-                let (ink, fnt) = match l.style {
-                    Style::Quote => (pal().sub, b.base),
-                    st => (pal().text, style_font(st, &b)),
-                };
                 let left = area.left + gutter - if mono { sx } else { 0 };
                 let r = RECT { left, top, right: if mono { left + 100_000 } else { area.right - s(8) }, bottom: top + l.h };
-                let flags = if mono { DT_SINGLELINE | DT_EXPANDTABS } else { DT_WORDBREAK | DT_EXPANDTABS | DT_EDITCONTROL };
-                text_flags(dc, r, &l.text, fnt, ink, flags);
+                let flags = if mono { DT_SINGLELINE | DT_EXPANDTABS } else { WRAP };
+                text_flags(dc, r, &l.text, style_font(l.style, &b), pal().text, flags);
             }
         });
         if cut || capped {
@@ -1824,6 +2017,69 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
             text_flags(dc, r, &note, font, pal().sub, DT_SINGLELINE);
         }
     });
+}
+
+// One markdown line in its box r, as layout measured it. edges: a code line is its block's first / last;
+// sx: how far code is scrolled sideways (its plate stays).
+unsafe fn paint_md(dc: HDC, r: RECT, l: &Line, edges: (bool, bool), sx: i32, b: &BodyFont, dpi: i32) {
+    let font = style_font(l.style, b);
+    let line = pal().line;
+    if let Some((rows, widths)) = &l.table {
+        let head = l.style == Style::Head;
+        let (px, py) = (md_px(CELL_PAD.0, b, dpi), md_px(CELL_PAD.1, b, dpi));
+        let row = RECT { right: r.left + widths.iter().sum::<i32>(), ..r };
+        if head {
+            fill(dc, row, pal().pill);
+            fill(dc, RECT { bottom: row.top + 1, ..row }, line);
+        }
+        fill(dc, RECT { top: row.bottom - 1, ..row }, line);
+        fill(dc, RECT { right: row.left + 1, ..row }, line);
+        let mut x = row.left;
+        for (cell, w) in rows.iter().flatten().zip(widths) {
+            let number = !head && cell.replace(',', "").parse::<f64>().is_ok(); // as paint_table
+            let c = RECT { left: x + px, top: row.top + py, right: x + w - px, bottom: row.bottom };
+            text_flags(dc, c, cell, font, pal().text, WRAP | if number { DT_RIGHT } else { DT_LEFT });
+            x += w;
+            fill(dc, RECT { left: x - 1, right: x, ..row }, line);
+        }
+        return;
+    }
+    let (inset, words) = md_words(dc, l.style, &l.text, r.right - r.left, b, dpi);
+    let at = RECT { left: r.left + inset, ..r };
+    match l.style {
+        Style::Rule => {
+            let y = (r.top + r.bottom) / 2;
+            fill(dc, RECT { top: y, bottom: y + 1, ..r }, line);
+        }
+        Style::Mono => {
+            fill(dc, r, pal().pill);
+            fill(dc, RECT { right: r.left + 1, ..r }, line);
+            fill(dc, RECT { left: r.right - 1, ..r }, line);
+            if edges.0 {
+                fill(dc, RECT { bottom: r.top + 1, ..r }, line);
+            }
+            if edges.1 {
+                fill(dc, RECT { top: r.bottom - 1, ..r }, line);
+            }
+            let saved = SaveDC(dc);
+            IntersectClipRect(dc, r.left + 1, r.top, r.right - 1, r.bottom);
+            let top = r.top + if edges.0 { md_px(CODE_PAD, b, dpi) / 2 } else { 0 };
+            let left = at.left - sx;
+            text_flags(dc, RECT { left, top, right: left + 100_000, ..r }, words, font, pal().text, DT_SINGLELINE | DT_EXPANDTABS);
+            _ = RestoreDC(dc, saved);
+        }
+        Style::Quote => {
+            fill(dc, RECT { right: r.left + md_px(3, b, dpi).max(1), ..r }, line);
+            text_flags(dc, at, words, font, pal().sub, WRAP);
+        }
+        _ => {
+            if l.style == Style::Bullet {
+                let mark = RECT { left: at.left - text_w(dc, BULLET, font), ..r };
+                text_flags(dc, mark, BULLET, font, pal().text, DT_SINGLELINE);
+            }
+            text_flags(dc, at, words, font, pal().text, WRAP);
+        }
+    }
 }
 
 // A grid: column widths from the first rows' text, the first row as a header, scrolled both ways.
