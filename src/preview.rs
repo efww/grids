@@ -222,10 +222,27 @@ pub(crate) unsafe fn online(req: &PeekReq) -> Option<WIN32_FIND_DATAW> {
 
 /// The folder-listing entry of `path` when it is online-only, asked or not.
 unsafe fn listed_online(path: &str) -> Option<WIN32_FIND_DATAW> {
+    listed(path).filter(|d| cloud_only(d.dwFileAttributes))
+}
+
+unsafe fn listed(path: &str) -> Option<WIN32_FIND_DATAW> {
     let mut d = WIN32_FIND_DATAW::default();
     let found = FindFirstFileW(&HSTRING::from(long_path(path)), &mut d).ok()?;
     _ = FindClose(found);
-    cloud_only(d.dwFileAttributes).then_some(d)
+    Some(d)
+}
+
+/// What tells a kept picture's file has changed, from the folder listing (the file is never opened). None: no such
+/// file, a folder, or an online-only file.
+pub(crate) unsafe fn pic_stamp(path: &str) -> Option<PicStamp> {
+    let d = listed(path).filter(|d| d.dwFileAttributes & 0x10 == 0 && !cloud_only(d.dwFileAttributes))?;
+    Some(((d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64, ft_u64(d.ftLastWriteTime)))
+}
+
+/// Pictures F3 keeps and makes ahead: not GIFs, which may play.
+pub(crate) fn still_pic(path: &str) -> bool {
+    let e = ext_of(path);
+    e != "gif" && PICS.contains(&e.as_str())
 }
 
 /// A path past MAX_PATH with the \\?\ prefix, so Win32 still finds it; a shorter one as it is.

@@ -3347,7 +3347,7 @@ mod tests {
         let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false });
         let pix = || Peeked { body: Body::Pic(Pix { w: 1, h: 1, bgra: vec![0; 4] }), icon: -1, meta: Vec::new(), cloud: false };
         let card = || Peeked { body: Body::Card { icon: None, rows: Vec::new() }, icon: -1, meta: Vec::new(), cloud: false };
-        let mut j = PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() };
+        let mut j = PeekJob::new();
         j.want(req("a"));
         let a = j.gen;
         j.want(req("b")); // arrow pressed before a's picture came
@@ -8418,7 +8418,7 @@ mod tests { tr("in", "안") }
         let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false });
         let card = || Peeked { body: Body::Card { icon: None, rows: Vec::new() }, icon: -1, meta: Vec::new(), cloud: false };
         let pages = || Peeked { body: Body::Pages { pages: Vec::new(), total: 3, all: 3 }, icon: -1, meta: Vec::new(), cloud: false };
-        let mut j = PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() };
+        let mut j = PeekJob::new();
         j.want(req("a"));
         let a = j.gen;
         j.want(req("b"));
@@ -8437,7 +8437,7 @@ mod tests { tr("in", "안") }
             Some(Peeked { body: Body::Pic(p), .. }) => Some(p.bgra[0]),
             _ => None,
         };
-        let mut j = PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() };
+        let mut j = PeekJob::new();
         j.want(None);
         let old = j.gen;
         assert!(!j.swap_pic(old, pic(1)) && j.done.is_none()); // nothing up yet
@@ -8447,6 +8447,117 @@ mod tests { tr("in", "안") }
         assert!(j.publish(j.gen, made(Body::Pic(pic(3)))));
         assert!(!j.swap_pic(old, pic(4))); // left already
         assert_eq!(first(&j), Some(3));
+    }
+
+    // F3's kept pictures: at most KEPT_MAX, the neighbours make room last, a step onto one shows it at once.
+    #[test]
+    fn peek_keeps_pictures() {
+        let req = |p: &str| PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false };
+        let made = |v: u8| Peeked { body: Body::Pic(Pix { w: 1, h: 1, bgra: vec![v; 4] }), icon: -1, meta: Vec::new(), cloud: false };
+        let kept = |p: &str, v: u8| Kept { path: p.into(), w: 10, h: 10, stamp: (v as u64, 1), made: made(v) };
+        let up = |j: &PeekJob| match &j.done {
+            Some(Peeked { body: Body::Pic(p), .. }) => Some(p.bgra[0]),
+            _ => None,
+        };
+        let names = |j: &PeekJob| j.kept.iter().map(|k| k.path.clone()).collect::<Vec<_>>();
+        let list = |ps: &[&str]| ps.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let mut j = PeekJob::new();
+        j.want(Some(req("b")));
+        assert!(j.publish(j.gen, made(2)));
+        j.stamp = Some((2, 1));
+        j.look_ahead(j.gen, list(&["c", "b", "a"])); // never the one shown
+        assert_eq!(j.ahead, ["c", "a"]);
+        assert!(j.made_ahead(kept("c", 3)).is_none() && j.made_ahead(kept("a", 1)).is_none());
+        j.want(Some(req("c")));
+        assert!(up(&j) == Some(3) && j.stamp == Some((3, 1)) && j.ahead.is_empty()); // at once; the old neighbours are off
+        assert_eq!(names(&j), ["a", "b"]); // the one left is kept, the one shown moved out
+        // b, a neighbour kept already, isn't made again and outlives the others
+        j.look_ahead(j.gen, list(&["d", "b"]));
+        assert_eq!(j.ahead, ["d"]);
+        assert!(j.made_ahead(kept("d", 4)).is_none() && j.made_ahead(kept("x", 9)).is_none());
+        assert_eq!(names(&j), ["b", "d", "x"]);
+        j.look_ahead(j.gen, list(&["b"]));
+        assert_eq!(names(&j), ["d", "x", "b"]);
+        j.look_ahead(j.gen - 1, list(&["z"])); // an item left already
+        assert!(j.ahead.is_empty());
+        // another size, or a download asked for: made anew
+        j.want(Some(PeekReq { w: 20, ..req("b") }));
+        assert!(j.done.is_none());
+        j.want(Some(PeekReq { fetch: true, ..req("b") }));
+        assert!(j.done.is_none());
+        // stepped onto while it was being made, in a popup opened since: up as soon as it is, and that popup is told
+        j.want(Some(PeekReq { hwnd: 7, ..req("e") }));
+        assert_eq!(j.made_ahead(kept("e", 5)), Some((j.gen, 7)));
+        assert_eq!(up(&j), Some(5));
+        // the file is the same, then changed: that picture isn't kept, so asking again makes it anew
+        assert!(!j.stale(j.gen, Some((5, 1))) && !j.stale(j.gen - 1, None));
+        assert!(j.stale(j.gen, Some((5, 2))));
+        j.want(Some(req("e")));
+        assert!(j.done.is_none() && !names(&j).contains(&"e".to_string()));
+        // closed: nothing stays, and one still being made then is dropped
+        assert!(!j.kept.is_empty());
+        j.want(None);
+        assert!(j.kept.is_empty() && j.made_ahead(kept("f", 6)).is_none() && j.kept.is_empty());
+    }
+
+    #[test]
+    fn peek_ahead_only_still_pictures_here() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE};
+        assert!(worth_ahead(r"C:\p\a.jpg", r"c:\p\B.HEIC") && worth_ahead(r"\\nas\p\a.jpg", r"\\NAS\p\b.cr2"));
+        for other in [r"C:\p\b.gif", r"C:\p\b.mp4", r"C:\p\b.txt", r"D:\p\b.jpg", r"\\nas\p\b.jpg"] {
+            assert!(!worth_ahead(r"C:\p\a.jpg", other), "{other}");
+        }
+        let d = std::env::temp_dir().join(format!("grids-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.jpg");
+        std::fs::write(&f, "12345").unwrap();
+        let path = f.to_string_lossy().into_owned();
+        unsafe {
+            let first = pic_stamp(&path);
+            assert_eq!(first.map(|s| s.0), Some(5));
+            std::fs::write(&f, "123456").unwrap();
+            assert!(pic_stamp(&path).is_some_and(|s| Some(s) != first), "a changed file reads differently");
+            SetFileAttributesW(&HSTRING::from(path.as_str()), FILE_ATTRIBUTE_OFFLINE).unwrap();
+            assert!(pic_stamp(&path).is_none(), "online-only: never read ahead");
+            SetFileAttributesW(&HSTRING::from(path.as_str()), FILE_ATTRIBUTE_NORMAL).unwrap();
+            assert!(pic_stamp(&d.to_string_lossy()).is_none(), "a folder");
+        }
+        _ = std::fs::remove_dir_all(&d);
+    }
+
+    // The worker: the item asked for, then its zoom, then the neighbours one at a time; a new item goes before the
+    // neighbour still waiting, and one that panics is not tried again.
+    #[test]
+    fn peek_ahead_goes_last() {
+        static JOB: Mutex<PeekJob> = Mutex::new(PeekJob::new());
+        static WAKE: Condvar = Condvar::new();
+        static QUIT: AtomicBool = AtomicBool::new(false);
+        static RELAY: WorkerRelay = WorkerRelay::new();
+        fn nop(_: usize) {}
+        let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: true });
+        let served = RefCell::new(Vec::new());
+        assert!(RELAY.ensure_at(0, Some(None), nop));
+        {
+            let mut j = JOB.lock().unwrap();
+            j.want(req("a"));
+            let z = Sharp { gen: j.gen, pdf: false, pages: vec![0], w: 20, h: 20 };
+            j.want_sharp(Some(z));
+            j.ahead = vec!["boom".into(), "c".into(), "never".into()];
+        }
+        let serve = |gen: Option<usize>, zoom: Option<(u64, Sharp)>, r: &PeekReq, _: &dyn Fn() -> bool| {
+            served.borrow_mut().push((r.path.clone(), gen.is_some(), zoom.is_some(), r.fetch));
+            let mut j = JOB.lock().unwrap_or_else(|e| e.into_inner());
+            match r.path.as_str() {
+                "boom" => panic!("test: a neighbour fails"),
+                "c" => j.want(req("d")), // stepped on meanwhile
+                "d" => QUIT.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+        };
+        peek_loop(&JOB, &WAKE, &QUIT, &RELAY, 1, serve, |_, _| panic!("a neighbour that failed shows no card"));
+        // path, a new item, a zoom, may download
+        let want = [("a", true, false, true), ("a", false, true, true), ("boom", false, false, false), ("c", false, false, false), ("d", true, false, true)];
+        assert_eq!(*served.borrow(), want.map(|(p, g, z, f)| (p.to_string(), g, z, f)));
     }
 
     #[test]
@@ -8531,7 +8642,7 @@ mod tests { tr("in", "안") }
     #[test]
     fn peek_worker_survives_panic() {
         use std::sync::mpsc;
-        static JOB: Mutex<PeekJob> = Mutex::new(PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() });
+        static JOB: Mutex<PeekJob> = Mutex::new(PeekJob::new());
         static WAKE: Condvar = Condvar::new();
         static QUIT: AtomicBool = AtomicBool::new(false);
         let lock = || JOB.lock().unwrap_or_else(|e| e.into_inner());
@@ -8597,7 +8708,7 @@ mod tests { tr("in", "안") }
     // answers; the worker left behind publishes nothing and ends.
     #[test]
     fn peek_relay_leaves_a_hung_share_behind() {
-        static JOB: Mutex<PeekJob> = Mutex::new(PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() });
+        static JOB: Mutex<PeekJob> = Mutex::new(PeekJob::new());
         static WAKE: Condvar = Condvar::new();
         static QUIT: AtomicBool = AtomicBool::new(false);
         static RELAY: WorkerRelay = WorkerRelay::new();

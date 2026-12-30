@@ -28,6 +28,28 @@ pub(crate) struct PeekJob {
     pub(crate) zoom: Option<(u64, Sharp)>, // sharper pictures wanted for the zoom on screen (seq, what)
     pub(crate) zseq: u64,                  // moves on every zoom request; older results are dropped
     pub(crate) sharp: Vec<(u32, Pix)>,     // (page, picture) rendered for the zoom; layout stays on the fitted ones
+    pub(crate) stamp: Option<PicStamp>,    // of the picture in done when it may be kept, None = made anew each time
+    pub(crate) kept: Vec<Kept>,            // the picture just left and the neighbours', at most KEPT_MAX, oldest first
+    pub(crate) ahead: Vec<String>,         // neighbours still to make while nothing else is asked
+}
+
+pub(crate) type PicStamp = (u64, u64); // size, last write time
+
+// A finished picture at w x h, moved to PeekJob::done when its file is stepped onto. stamp: read before the picture.
+pub(crate) struct Kept {
+    pub(crate) path: String,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+    pub(crate) stamp: PicStamp,
+    pub(crate) made: Peeked,
+}
+
+pub(crate) const KEPT_MAX: usize = 3; // about 15 MB each at 200 % scaling
+
+impl Kept {
+    fn fits(&self, r: &PeekReq) -> bool {
+        !r.plain && !r.fetch && self.path == r.path && (self.w, self.h) == (r.w, r.h)
+    }
 }
 
 // The picture, or the PDF pages in view, again at w x h: zoomed in, the fitted ones would only be enlarged.
@@ -48,9 +70,63 @@ pub(crate) struct Peeked {
 }
 
 impl PeekJob {
+    pub(crate) const fn new() -> Self {
+        PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new(), stamp: None, kept: Vec::new(), ahead: Vec::new() }
+    }
+
+    // A kept picture of the new item is up (done) at once; the one left is kept in its place. None (closed) keeps nothing.
     pub(crate) fn want(&mut self, req: Option<PeekReq>) {
-        (self.gen, self.req, self.done, self.zoom) = (self.gen + 1, req, None, None);
+        // out first: keeping the one left may drop the oldest
+        let hit = req.as_ref().and_then(|r| self.kept.iter().position(|k| k.fits(r))).map(|i| self.kept.remove(i));
+        if let (Some(r), Some(made), Some(stamp)) = (self.req.take(), self.done.take(), self.stamp.take()) {
+            self.keep(Kept { path: r.path, w: r.w, h: r.h, stamp, made });
+        }
+        if req.is_none() {
+            self.kept.clear();
+        }
+        (self.done, self.stamp) = hit.map_or((None, None), |k| (Some(k.made), Some(k.stamp)));
+        (self.gen, self.req, self.zoom) = (self.gen + 1, req, None);
         self.sharp.clear();
+        self.ahead.clear();
+    }
+
+    fn keep(&mut self, k: Kept) {
+        self.kept.retain(|o| o.path != k.path);
+        self.kept.push(k);
+        if self.kept.len() > KEPT_MAX {
+            self.kept.remove(0);
+        }
+    }
+
+    // The neighbours of the item shown, to make once the worker is free: those not kept yet, in this order. Never the
+    // item itself: after a rename the pane's focus may be on another file for a moment.
+    pub(crate) fn look_ahead(&mut self, gen: usize, mut paths: Vec<String>) {
+        let Some(r) = self.req.as_ref().filter(|_| self.gen == gen) else { return };
+        self.kept.sort_by_key(|k| paths.contains(&k.path)); // the neighbours kept already make room last
+        paths.retain(|p| *p != r.path && !self.kept.iter().any(|k| k.path == *p && (k.w, k.h) == (r.w, r.h)));
+        self.ahead = paths;
+    }
+
+    // A picture made ahead. Its file was stepped onto meanwhile: up now, Some((gen, popup)) to tell; that popup may
+    // have been opened since. Dropped once closed.
+    pub(crate) fn made_ahead(&mut self, k: Kept) -> Option<(usize, isize)> {
+        let r = self.req.as_ref()?;
+        if self.done.is_none() && k.fits(r) {
+            (self.done, self.stamp) = (Some(k.made), Some(k.stamp));
+            return Some((self.gen, r.hwnd));
+        }
+        self.keep(k);
+        None
+    }
+
+    // The file of the kept picture shown reads `now`. True = not what the picture was made of: it is made again, and
+    // this one isn't kept.
+    pub(crate) fn stale(&mut self, gen: usize, now: Option<PicStamp>) -> bool {
+        let old = self.gen == gen && self.stamp != now;
+        if old {
+            self.stamp = None;
+        }
+        old
     }
 
     pub(crate) fn want_sharp(&mut self, z: Option<Sharp>) {
@@ -100,7 +176,7 @@ impl PeekJob {
     }
 }
 
-pub(crate) static PEEK: Mutex<PeekJob> = Mutex::new(PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() });
+pub(crate) static PEEK: Mutex<PeekJob> = Mutex::new(PeekJob::new());
 pub(crate) static PEEK_WAKE: Condvar = Condvar::new();
 
 pub(crate) fn peek_job() -> std::sync::MutexGuard<'static, PeekJob> {
@@ -108,11 +184,18 @@ pub(crate) fn peek_job() -> std::sync::MutexGuard<'static, PeekJob> {
 }
 
 pub(crate) fn want_peek(req: Option<PeekReq>) {
-    let vol = req.as_ref().map(|r| vol_key(&r.path));
-    peek_job().want(req);
-    if vol.is_some() {
+    let to = req.as_ref().map(|r| (vol_key(&r.path), r.hwnd));
+    let (gen, up) = {
+        let mut j = peek_job();
+        j.want(req);
+        (j.gen, j.done.is_some())
+    };
+    if let Some((vol, hwnd)) = to {
+        if up {
+            unsafe { _ = PostMessageW(Some(HWND(hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(0)) };
+        }
         // the first worker, or a fresh one in place of one stuck on another drive or share
-        PEEK_RELAY.ensure(vol, peek_worker);
+        PEEK_RELAY.ensure(Some(vol), peek_worker);
         PEEK_WAKE.notify_one();
     }
 }
@@ -144,14 +227,15 @@ pub(crate) fn peek_worker(me: usize) {
         match (gen, zoom) {
             (Some(gen), _) => peek_item(gen, req, mine),
             (None, Some((seq, z))) => sharpen(seq, z, req, mine),
-            _ => {}
+            (None, None) => make_ahead(req, mine),
         }
     };
     let tell = |gen: usize, req: &PeekReq| unsafe { _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(0)) };
     peek_loop(&PEEK, &PEEK_WAKE, &STAY, &PEEK_RELAY, me, serve, tell);
 }
 
-// A new item goes first; a zoom's sharper pictures are made for the item already shown. One request that
+// A new item goes first; a zoom's sharper pictures are made for the item already shown; with neither asked, the
+// neighbours' pictures one at a time (serve gets no gen and no zoom, req is the neighbour's). One request that
 // panics (a parser's bug on an odd file) ends only that request: its item gets the "can't preview" card and
 // the next item is made as usual. Returns once quit is set (under the lock) and the worker is woken.
 // A request on a drive or share a left-behind worker hangs on waits (its zoom kept) until that one is back.
@@ -180,13 +264,18 @@ pub(crate) fn peek_loop(
                 // blocked() is a fresh worker's first relay call: it waits for the relay to name it the owner
                 let r = j.req.clone();
                 if !r.as_ref().is_some_and(|r| relay.blocked(&vol_key(&r.path))) {
-                    let z = j.zoom.take();
                     if let Some(r) = r {
+                        // a zoom of a kept picture may be waiting already: it stays for the next round
                         if j.gen != seen {
                             break (Some(j.gen), r, None);
                         }
-                        if z.is_some() {
-                            break (None, r, z);
+                        if let Some(z) = j.zoom.take() {
+                            break (None, r, Some(z));
+                        }
+                        // off the list first: one that fails is not tried again
+                        if !j.ahead.is_empty() {
+                            let path = j.ahead.remove(0);
+                            break (None, PeekReq { path, plain: false, fetch: false, ..r }, None);
                         }
                     }
                 }
@@ -214,7 +303,20 @@ pub(crate) fn peek_loop(
 }
 
 unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
+    let up = {
+        let j = peek_job();
+        j.gen == gen && j.done.is_some()
+    };
+    // a kept picture is up: only whether its file is still the same
+    if up {
+        let now = pic_stamp(&req.path);
+        if mine() && peek_job().stale(gen, now) {
+            _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(2));
+        }
+        return;
+    }
     let t = Instant::now();
+    let stamp = if still_pic(&req.path) { pic_stamp(&req.path) } else { None }; // before the picture is read
     // one look at the folder listing decides both the body and the header line
     let online = online(req);
     let body = content_of(req, online.as_ref());
@@ -224,6 +326,7 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
     if crate::hwpdoc::is_hwp(&req.path) {
         crate::hwpdoc::log(format!("F3 content {tc}ms meta {}ms", t.elapsed().as_millis() - tc));
     }
+    let stamp = stamp.filter(|_| matches!(body, Body::Pic(_)) && !cloud);
     let more = match &body {
         // only up to total (at most PDF_MAX), never all of a long document
         Body::Pages { pages, total, .. } if (pages.len() as u32) < *total => Some(*total),
@@ -237,7 +340,11 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
     // a worker left behind posts nothing: the fresh one makes this item again
     let up = {
         let mut j = peek_job();
-        mine() && j.publish(gen, Peeked { body, icon, meta, cloud })
+        let up = mine() && j.publish(gen, Peeked { body, icon, meta, cloud });
+        if up {
+            j.stamp = stamp;
+        }
+        up
     };
     if up {
         tell();
@@ -263,6 +370,24 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
         if let Some(size) = gif {
             play_gif(gen, req, size, mine);
         }
+    }
+}
+
+// A neighbour's picture, kept for when it is stepped onto. An online-only file has no stamp: never read here.
+unsafe fn make_ahead(req: &PeekReq, mine: &dyn Fn() -> bool) {
+    let Some(stamp) = pic_stamp(&req.path) else { return };
+    let body = content_of(req, None);
+    if !matches!(body, Body::Pic(_)) {
+        return;
+    }
+    let (icon, meta) = meta(&req.path, &body, None);
+    let k = Kept { path: req.path.clone(), w: req.w, h: req.h, stamp, made: Peeked { body, icon, meta, cloud: false } };
+    let up = {
+        let mut j = peek_job();
+        if mine() { j.made_ahead(k) } else { None }
+    };
+    if let Some((gen, hwnd)) = up {
+        _ = PostMessageW(Some(HWND(hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(0));
     }
 }
 
@@ -417,6 +542,8 @@ pub(crate) struct PeekView {
     pub(crate) busy: bool, // the shell's own dialogs are up: going inactive doesn't close the preview
     pub(crate) settle: i32, // timer ticks waited for the shell's progress window to go
     pub(crate) said: Option<String>, // what a screen reader was last told for the item shown (None: a new item)
+    pub(crate) back: bool,   // the last step went to the previous file: that side is made ahead first
+    pub(crate) ahead: usize, // generation whose neighbours were asked for
     pub(crate) picking: bool, // Insert / Ctrl+Space was used: moving on keeps the pane's selection, which is the picks
 }
 
@@ -585,18 +712,49 @@ unsafe fn ask(req: Option<PeekReq>) {
     _ = InvalidateRect(Some(h), None, false);
 }
 
+// The item next to `cur` in the view's own order: only a real neighbour (S_OK, in range).
+unsafe fn beside(fv: &IFolderView2, cur: i32, prev: bool) -> Option<i32> {
+    let mut k = -1;
+    let hr = (Interface::vtable(fv).GetVisibleItem)(Interface::as_raw(fv), cur, prev.into(), &mut k);
+    (hr == S_OK && (0..fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0)).contains(&k)).then_some(k)
+}
+
+/// Whether a neighbour of `cur` is made ahead: a still picture on the same drive or share.
+pub(crate) fn worth_ahead(cur: &str, path: &str) -> bool {
+    still_pic(path) && vol_key(path) == vol_key(cur)
+}
+
+// A picture is up: the ones a step away are asked for, once per item, the way the user goes first. Not under Windows
+// energy saver (as net_tick last read it).
+unsafe fn look_ahead(gen: usize) {
+    let cur = {
+        let j = peek_job();
+        match (&j.done, &j.req) {
+            (Some(Peeked { body: Body::Pic(_), .. }), Some(r)) if j.gen == gen => r.path.clone(),
+            _ => return,
+        }
+    };
+    if view(|v| std::mem::replace(&mut v.ahead, gen)) == gen || app(|a| a.saver) == Some(true) {
+        return;
+    }
+    let Some(fv) = view_of::<IFolderView2>(app(|a| a.peek_pane)) else { return };
+    let (at, back) = (fv.GetFocusedItem().unwrap_or(-1), view(|v| v.back));
+    let path = |prev| item_path(&fv.GetItem::<IShellItem>(beside(&fv, at, prev)?).ok()?);
+    let paths = [back, !back].into_iter().filter_map(path).filter(|p| worth_ahead(&cur, p)).collect();
+    peek_job().look_ahead(gen, paths);
+    PEEK_WAKE.notify_one();
+}
+
 // Next / previous in the view's own order. Only a real neighbour (S_OK, in range) that got selected moves it
 // (while picking: that got the focus, its selection as it was). Whether it moved.
 pub(crate) unsafe fn step_peek(prev: bool) -> bool {
     close_rename();
     let Some(fv) = view_of::<IFolderView2>(app(|a| a.peek_pane)) else { return false };
     let cur = fv.GetFocusedItem().unwrap_or(-1);
-    let mut next = -1;
-    let hr = (Interface::vtable(&fv).GetVisibleItem)(Interface::as_raw(&fv), cur, prev.into(), &mut next);
-    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
-    let flags = || if view(|v| v.picking) { is_selected(&fv, next).map(|s| move_flags(Some(s))) } else { Some(move_flags(None)) };
-    let moved = hr == S_OK && (0..n).contains(&next) && flags().is_some_and(|f| fv.SelectItem(next, f).is_ok());
+    let flags = |next| if view(|v| v.picking) { is_selected(&fv, next).map(|s| move_flags(Some(s))) } else { Some(move_flags(None)) };
+    let moved = beside(&fv, cur, prev).is_some_and(|next| flags(next).is_some_and(|f| fv.SelectItem(next, f).is_ok()));
     if moved {
+        view(|v| v.back = prev);
         load_peek(false);
     }
     refocus();
@@ -753,12 +911,7 @@ unsafe fn delete_peek(h: HWND, permanent: bool) {
     };
     // the neighbour by its ID, not its position: the list may or may not have dropped the deleted one yet
     let cur = fv.GetFocusedItem().unwrap_or(-1);
-    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
-    let near = |prev: bool| {
-        let mut k = -1;
-        let hr = (Interface::vtable(&fv).GetVisibleItem)(Interface::as_raw(&fv), cur, prev.into(), &mut k);
-        (hr == S_OK && (0..n).contains(&k)).then(|| fv.Item(k).ok()).flatten()
-    };
+    let near = |prev: bool| beside(&fv, cur, prev).and_then(|k| fv.Item(k).ok());
     let next = near(false).or_else(|| near(true));
     // while picking the neighbour stays picked or not, and so do the others
     let keep = next.filter(|_| view(|v| v.picking)).map(|p| fv.GetSelectionState(p).is_ok_and(|s| s & SVSI_SELECT.0 as u32 != 0));
@@ -2597,10 +2750,17 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_ERASEBKGND => return LRESULT(1),
             // only a GIF's next frame: nothing new to host or to say
             WM_PEEK_DONE if lp.0 == 1 => _ = InvalidateRect(Some(h), Some(&geo_of(h).stage), false),
+            // the kept picture's file has changed since: made again
+            WM_PEEK_DONE if lp.0 == 2 => {
+                if peek_job().gen == wp.0 {
+                    ask_again(false, false);
+                }
+            }
             WM_PEEK_DONE => {
                 start_handler(h, wp.0);
                 _ = InvalidateRect(Some(h), None, false);
                 say_peek(h, wp.0);
+                look_ahead(wp.0);
             }
             WM_PEEK_HOSTED => handler_ready(h, wp.0, lp.0 != 0),
             WM_MOUSEMOVE if view(|v| v.drag.is_some()) => drag_to(h, lp),
@@ -2701,7 +2861,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 unload_handler();
                 want_peek(None);
-                view(|v| (v.layout, v.y, v.x, v.said) = (None, 0, 0, None));
+                view(|v| (v.layout, v.y, v.x, v.said, v.back) = (None, 0, 0, None, false));
                 let key = app(|a| {
                     a.peek = HWND::default();
                     a.peek_key.take()
