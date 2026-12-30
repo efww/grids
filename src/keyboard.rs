@@ -443,6 +443,8 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         }
         KeyRoute::Mark => mark_and_next(a),
         KeyRoute::NextSel(dir) => step_selected(a, dir),
+        // held, it goes on group by group
+        KeyRoute::Edge(dir, extend) => step_edge(a, dir, extend),
         KeyRoute::Sort(kind) => {
             if !repeat {
                 sort_by(a, kind);
@@ -872,6 +874,7 @@ pub(crate) enum KeyRoute {
     OpenTabs(bool),
     Mark,
     NextSel(i32),
+    Edge(i32, bool),
     Sort(usize),
     View(usize),
     CopyPaths,
@@ -1054,6 +1057,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // F8 / Shift+F8: the focus on to the next / previous selected item, the selection kept (VS Code's next / previous
         // problem); held, it auto-repeats. Ctrl+F8 / Alt+F8 stay the view's.
         VK_F8 if !ctrl && !alt && list() => NextSel(if shift { -1 } else { 1 }),
+        // Alt+End / Alt+Home: on to where the sorted value changes (the next date, first letter …; Excel's Ctrl+arrows),
+        // with Shift the items up to there selected too; held, it auto-repeats
+        k @ (VK_HOME | VK_END) if alt && !ctrl && list() => Edge(if k == VK_END { 1 } else { -1 }, shift),
         // sort the list by name / date modified / size; again: the other way round (F4 stays the address bar's)
         k @ (VK_F3 | VK_F5 | VK_F6) if ctrl && !shift && !alt && list() => Sort(match k {
             VK_F3 => 0,

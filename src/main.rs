@@ -5066,6 +5066,7 @@ mod tests {
             (format!("HAVE_CAP={HAVE_CAP}"), "- **Files already in another pane**", format!("past {} items", commas(HAVE_CAP as u64)), "- **다른 패널에 이미 있는 파일**", format!("항목이 {}개를 넘거나", commas(HAVE_CAP as u64))),
             (format!("SEND_MAX={send}"), dup_en, format!("Up to {} items. Like", commas(send)), dup_ko, format!("{}개까지. Directory", commas(send))),
             (format!("SEND_MAX={send}"), "| F8 / Shift+F8 |", format!("more than {} items", commas(send)), "| F8 / Shift+F8 |", format!("{} 개를 넘는", man(send))),
+            (format!("SEND_MAX={send}"), "| Alt+End / Alt+Home |", format!("more than {} items", commas(send)), "| Alt+End / Alt+Home |", format!("{} 개를 넘는", man(send))),
             (format!("UNPACK_MAX={UNPACK_MAX}"), "- **Unpack archives**", format!("Up to {UNPACK_MAX} archives at once"), "- **압축 파일 풀기**", format!("한 번에 {UNPACK_MAX}개까지")),
             (format!("HASH_MAX={HASH_MAX}"), "- **Checksum check**", format!("(up to {HASH_MAX})"), "- **체크섬 확인**", format!("(최대 {HASH_MAX}개)")),
             (format!("TRAY_FAVS={TRAY_FAVS}"), "- **Minimize to the notification area**", format!("one of up to {TRAY_FAVS} favourite folders"), "- **최소화하면 알림 영역으로**", format!("즐겨찾기 폴더 {TRAY_FAVS}개까지")),
@@ -5183,6 +5184,8 @@ mod tests {
                 "| Alt+PgDn / Alt+PgUp |", "폴더 4/12", paint::sibling_note(true, 3, 12, false, r"C:\Users\me\Photos"), START),
             ("sel_step_note", "| F8 / Shift+F8 |", "Selected 3/12 · name", select_pattern::sel_step_note(false, 3, 12, "name", false, false),
                 "| F8 / Shift+F8 |", "선택 3/12 · 이름", select_pattern::sel_step_note(true, 3, 12, "이름", false, false), START),
+            ("edge_note", "| Alt+End / Alt+Home |", "2026-12-29 · 38/412", select_pattern::edge_note(false, &select_pattern::EdgeKey::Day(2026, 12, 29), false, 38, 412),
+                "| Alt+End / Alt+Home |", "2026-12-29 · 38/412", select_pattern::edge_note(true, &select_pattern::EdgeKey::Day(2026, 12, 29), false, 38, 412), START),
             ("only_sel_text", "| Ctrl+Shift+X |", "Showing only the 12 selected · Ctrl+Shift+X shows all", select_pattern::only_sel_text(false, 12),
                 "| Ctrl+Shift+X |", "선택한 12개만 보는 중 · Ctrl+Shift+X로 모두 보기", select_pattern::only_sel_text(true, 12), START),
             ("doing_text", "- **Fast permanent delete**", "Deleting for good 2/5 · node_modules · 12345 files gone · Ctrl+Shift+Del again stops", fastdel::doing_text(false, 2, 5, "node_modules", 12345, false),
@@ -8725,6 +8728,8 @@ mod tests { tr("in", "안") }
             "Del" => VK_DELETE,
             "PgDn" => VK_NEXT,
             "PgUp" => VK_PRIOR,
+            "Home" => VK_HOME,
+            "End" => VK_END,
             "←" => VK_LEFT,
             "→" => VK_RIGHT,
             "↑" => VK_UP,
@@ -8890,6 +8895,11 @@ mod tests { tr("in", "안") }
         assert_eq!((l("Ctrl+Insert"), l("Ctrl+Num+")), (Shell, Shell));
         // F8 / Shift+F8: the list's step through the selection; the boxes keep theirs, Ctrl+F8 stays the view's
         assert_eq!((l("F8"), l("Shift+F8"), route("addr", "F8"), l("Ctrl+F8")), (NextSel(1), NextSel(-1), BoxKey, Shell));
+        // Alt+End / Alt+Home, with Shift too: the list's jump between groups; the boxes and a rename box keep theirs,
+        // End alone, Shift+End and Ctrl+End stay the view's
+        assert_eq!((l("Alt+End"), l("Alt+Home"), l("Alt+Shift+End"), l("Alt+Shift+Home")), (Edge(1, false), Edge(-1, false), Edge(1, true), Edge(-1, true)));
+        assert_eq!((route("addr", "Alt+End"), route("filter", "Alt+Shift+Home"), route("rename", "Alt+Home")), (BoxKey, BoxKey, Shell));
+        assert_eq!((l("End"), l("Shift+End"), l("Ctrl+End")), (Shell, Shell, Shell));
         // Num/: the list's; the boxes type a '/', Ctrl+Num/ stays the view's
         assert_eq!((l("Num/"), l("Shift+Num/"), route("addr", "Num/"), l("Ctrl+Num/")), (RestoreSel, RestoreSel, BoxKey, Shell));
         // Ctrl+Shift+X: the list's; the boxes and a rename box keep theirs, Ctrl+X stays the view's cut

@@ -590,6 +590,8 @@ Num/\tRestore the earlier selection in this folder: the items selected before a 
 Shift+F2\tCompare with another pane's folder: the files only on one side or newer there are selected in both panes (by name, size and date modified; then Ctrl+M, C copies them; also I in the ⇄ menu)\n\
 Insert\tSelect or deselect the focused item and move to the next (hold to mark several in a row)\n\
 F8 / Shift+F8\tGo to the next / previous selected item without changing the selection, to check what a compare, a pattern or duplicate search picked (the status line shows 3/12 and its name; at the end it goes round)\n\
+Alt+End / Alt+Home\tJump to where the sorted value changes: the next date, first letter, size range or type, or the first file after the folders / back to the start of this group, then of the one before (the status line shows the group and the place)\n\
+Alt+Shift+End / Alt+Shift+Home\tAdd everything from here to the end / start of the group to the selection (again: the next / previous group too)\n\
 Ctrl+Shift+X\tShow only the selected items, the rest hidden for now, to see at a glance what a compare, a pattern or duplicate search picked (again, or going to another folder: all of them)\n\
 Ctrl+Shift+Del\tDelete the selected items for good, without the Recycle Bin: much faster than Explorer for folders of many thousand files such as node_modules (asks first; press again to stop; can't be undone)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\tSort by name / date modified / size (again: reverse; the pane keeps it)\n\
@@ -697,6 +699,8 @@ Num/\t이 폴더의 이전 선택 되살리기: 잘못 누른 클릭·Esc·다�
 Shift+F2\t다른 패널 폴더와 비교: 한쪽에만 있거나 더 새 파일을 양쪽 패널에서 선택 (이름·크기·수정한 날짜 기준, 이어서 Ctrl+M, C로 복사, ⇄ 메뉴 I도 같음)\n\
 Insert\t포커스한 항목 선택·해제 후 다음 항목으로 (누르고 있으면 연달아 선택)\n\
 F8 / Shift+F8\t선택은 그대로 둔 채 다음 / 이전 선택 항목으로 가기: 비교·패턴·중복 찾기로 고른 항목을 하나씩 확인 (상태줄에 3/12와 이름 표시, 끝에서는 반대쪽 끝으로)\n\
+Alt+End / Alt+Home\t정렬 기준이 바뀌는 자리로 건너뛰기: 다음 날짜·첫 글자·크기대·유형, 폴더 다음 첫 파일로 / 지금 묶음의 처음, 이어서 앞 묶음의 처음으로 (상태줄에 묶음과 위치 표시)\n\
+Alt+Shift+End / Alt+Shift+Home\t지금 항목부터 묶음의 끝 / 처음까지 선택에 더하기 (다시 누르면 다음 / 앞 묶음까지)\n\
 Ctrl+Shift+X\t선택한 항목만 남기고 나머지는 잠시 숨기기: 비교·패턴·중복 찾기로 고른 것을 한눈에 확인 (다시 누르거나 다른 폴더로 가면 모두 보기)\n\
 Ctrl+Shift+Del\t선택한 항목을 휴지통 없이 영구 삭제: node_modules처럼 파일이 수만 개인 폴더를 탐색기보다 훨씬 빨리 지움 (먼저 물어봄, 다시 누르면 중지, 되돌릴 수 없음)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\t이름 / 수정한 날짜 / 크기순 정렬 (다시 누르면 반대 순서, 패널이 기억)\n\

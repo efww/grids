@@ -3610,24 +3610,26 @@ pub(crate) const SORT_KEYS: [(PROPERTYKEY, i32, [&str; 2], [&str; 2]); 3] = {
     ]
 };
 
+// The column a list is sorted by first, and its direction. Ok(None) is a list with no sort column; Err is a failed
+// query (not the same thing: beep, change nothing).
+pub(crate) unsafe fn top_sort(fv: &IFolderView2) -> windows::core::Result<Option<(PROPERTYKEY, i32)>> {
+    let mut s = vec![SORTCOLUMN::default(); fv.GetSortColumnCount()?.max(0) as usize];
+    if !s.is_empty() {
+        fv.GetSortColumns(&mut s)?;
+    }
+    Ok(s.first().map(|c| (c.propkey, c.direction.0)))
+}
+
 // Sorts pane i's list by SORT_KEYS[kind]; the pane keeps it in its columns (also while they settle, when
 // save_view doesn't read them). A place without that column (or no view) only beeps.
 pub(crate) unsafe fn sort_by(i: usize, kind: usize) {
     let (key, first, note_first, note_other) = SORT_KEYS[kind];
-    // Ok(None) is a list with no sort column; Err is a failed query (not the same thing: beep, change nothing).
-    let top = |fv: &IFolderView2| -> windows::core::Result<Option<(PROPERTYKEY, i32)>> {
-        let mut s = vec![SORTCOLUMN::default(); fv.GetSortColumnCount()?.max(0) as usize];
-        if !s.is_empty() {
-            fv.GetSortColumns(&mut s)?;
-        }
-        Ok(s.first().map(|c| (c.propkey, c.direction.0)))
-    };
-    let Some((fv, cur)) = view_of::<IFolderView2>(i).and_then(|fv| top(&fv).ok().map(|c| (fv, c))) else {
+    let Some((fv, cur)) = view_of::<IFolderView2>(i).and_then(|fv| top_sort(&fv).ok().map(|c| (fv, c))) else {
         fail(Fail::SortHere, "");
         return;
     };
     let dir = sort_next(cur, key, first);
-    if fv.SetSortColumns(&[SORTCOLUMN { propkey: key, direction: SORTDIRECTION(dir) }]).is_err() || top(&fv).ok() != Some(Some((key, dir))) {
+    if fv.SetSortColumns(&[SORTCOLUMN { propkey: key, direction: SORTDIRECTION(dir) }]).is_err() || top_sort(&fv).ok() != Some(Some((key, dir))) {
         fail(Fail::SortHere, "");
         return;
     }

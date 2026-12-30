@@ -1184,6 +1184,25 @@ pub(crate) fn sel_step_note(ko: bool, k: usize, n: usize, name: &str, wrapped: b
     if ko { format!("선택 {k}/{n} · {name}{tail}") } else { format!("Selected {k}/{n} · {name}{tail}") }
 }
 
+// The view's `n` items in the list's own order (groups, sort); each item once at most, never more than n steps. A
+// collapsed group's items are not in it.
+unsafe fn view_order(fv: &IFolderView2, n: i32) -> Vec<i32> {
+    let visible_after = |k: i32| {
+        let mut next = -1;
+        let hr = (Interface::vtable(fv).GetVisibleItem)(Interface::as_raw(fv), k, false.into(), &mut next);
+        (hr == S_OK && (0..n).contains(&next)).then_some(next)
+    };
+    let mut seen = vec![false; n as usize];
+    let mut order = Vec::with_capacity(n as usize);
+    let mut at = -1;
+    while let Some(k) = visible_after(at).filter(|&k| !seen[k as usize]) {
+        seen[k as usize] = true;
+        order.push(k);
+        at = k;
+    }
+    order
+}
+
 // F8 / Shift+F8 in pane i: the focus goes to the next / previous selected item in the order the list shows them,
 // round the end to the other one, and it is scrolled into view; no item's selection changes.
 pub(crate) unsafe fn step_selected(i: usize, dir: i32) {
@@ -1197,20 +1216,7 @@ pub(crate) unsafe fn step_selected(i: usize, dir: i32) {
     if n as u32 > SEND_MAX {
         return warn(tr("Too many items to step through the selection (over 10,000)", "항목이 너무 많아 선택 항목 사이를 건너갈 수 없음 (1만 개 초과)").into());
     }
-    // the list's own order (groups, sort); each item once at most, never more than n steps
-    let visible_after = |k: i32| {
-        let mut next = -1;
-        let hr = (Interface::vtable(&fv).GetVisibleItem)(Interface::as_raw(&fv), k, false.into(), &mut next);
-        (hr == S_OK && (0..n).contains(&next)).then_some(next)
-    };
-    let mut seen = vec![false; n as usize];
-    let mut order = Vec::with_capacity(n as usize);
-    let mut at = -1;
-    while let Some(k) = visible_after(at).filter(|&k| !seen[k as usize]) {
-        seen[k as usize] = true;
-        order.push(k);
-        at = k;
-    }
+    let mut order = view_order(&fv, n);
     let pick = |order: &[i32]| -> Vec<usize> { order.iter().enumerate().filter(|&(_, &k)| is_selected(&fv, k) == Some(true)).map(|(p, _)| p).collect() };
     let mut sel_pos = pick(&order);
     // a collapsed group or a walk cut short: the index order, so the count agrees with the status line's
@@ -1227,6 +1233,179 @@ pub(crate) unsafe fn step_selected(i: usize, dir: i32) {
     }
     let name = fv.GetItem::<IShellItem>(k).and_then(|it| it.GetDisplayName(SIGDN_NORMALDISPLAY)).map(|p| pwstr(p)).unwrap_or_default();
     set_note(sel_step_note(KO.load(Ordering::Relaxed), j + 1, sel_pos.len(), &name, wrapped, dir < 0));
+}
+
+// ---------- Alt+End / Alt+Home: on to where the sorted value changes (Excel's Ctrl+arrows), Shift: selecting up to there ----------
+
+// What the list's sort column says of a file.
+pub(crate) enum EdgeVal {
+    Name(String),          // as shown
+    Day(Option<[u16; 6]>), // local_date's
+    Size(Option<u64>),
+    Kind(Option<String>), // the Type column's text
+    Other,                // no sort column, or one of another kind: files are one group
+}
+
+// The group an item is in: neighbours with the same one are passed over together.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EdgeKey {
+    Folder,
+    File,
+    Letter(char),
+    Digit,
+    Sign,
+    Day(u16, u16, u16),
+    Size(usize), // into EDGE_SIZES
+    Kind(String),
+    Unknown, // not read
+}
+
+// Size ranges: below this many bytes, English, Korean.
+const EDGE_SIZES: [(u64, &str, &str); 4] = [
+    (1 << 20, "under 1 MB", "1MB 미만"),
+    (100 << 20, "1–100 MB", "1–100MB"),
+    (1 << 30, "100 MB–1 GB", "100MB–1GB"),
+    (u64::MAX, "1 GB or more", "1GB 이상"),
+];
+
+pub(crate) fn edge_key(folder: bool, val: EdgeVal) -> EdgeKey {
+    if folder {
+        return EdgeKey::Folder;
+    }
+    match val {
+        EdgeVal::Name(n) => match n.chars().next() {
+            None => EdgeKey::Unknown,
+            Some(c) if c.is_ascii_digit() => EdgeKey::Digit,
+            Some(c) if c.is_ascii_alphabetic() => EdgeKey::Letter(c.to_ascii_uppercase()),
+            Some(c @ 'ㄱ'..='ㅎ') => EdgeKey::Letter(c),
+            Some(c) => crate::quickfind::initial_of(c).map_or(EdgeKey::Sign, EdgeKey::Letter),
+        },
+        // no date there (a photo without one), or not a date column at all
+        EdgeVal::Day(None | Some([0, ..])) | EdgeVal::Other => EdgeKey::File,
+        EdgeVal::Day(Some([y, m, d, ..])) => EdgeKey::Day(y, m, d),
+        EdgeVal::Size(s) => s.map_or(EdgeKey::Unknown, |s| EdgeKey::Size(EDGE_SIZES.iter().position(|e| s < e.0).unwrap_or(EDGE_SIZES.len() - 1))),
+        EdgeVal::Kind(t) => t.filter(|t| !t.is_empty()).map_or(EdgeKey::Unknown, EdgeKey::Kind),
+    }
+}
+
+// Where the key goes among `n` items from place `cur` (None: from the first), `key` giving a place's group. End
+// (dir 1): the next group's first item, in the last group its last. Home (-1): this group's first item, from there
+// the group before's. `extend` (Shift): End to this group's last item, from there the next group's.
+pub(crate) fn edge_step(n: usize, cur: Option<usize>, dir: i32, extend: bool, key: impl Fn(usize) -> EdgeKey) -> Option<usize> {
+    let last = n.checked_sub(1)?;
+    let cur = cur.unwrap_or(0).min(last);
+    let next = |p: usize| p.checked_add_signed(dir as isize).filter(|&q| q <= last);
+    let run_end = |from: usize| {
+        let (k, mut p) = (key(from), from);
+        while let Some(q) = next(p).filter(|&q| key(q) == k) {
+            p = q;
+        }
+        p
+    };
+    let end = run_end(cur);
+    if dir > 0 && !extend {
+        return Some((end + 1).min(last));
+    }
+    Some(if end == cur { next(cur).map_or(cur, run_end) } else { end })
+}
+
+fn edge_what(key: &EdgeKey, ko: bool) -> String {
+    let t = |en: &str, kr: &str| if ko { kr } else { en }.to_string();
+    match key {
+        EdgeKey::Folder => t("folders", "폴더"),
+        EdgeKey::File => t("files", "파일"),
+        EdgeKey::Letter(c) => c.to_string(),
+        EdgeKey::Digit => "0–9".into(),
+        EdgeKey::Sign => t("other characters", "기타 문자"),
+        EdgeKey::Day(y, m, d) => format!("{y:04}-{m:02}-{d:02}"),
+        EdgeKey::Size(b) => t(EDGE_SIZES[*b].1, EDGE_SIZES[*b].2),
+        EdgeKey::Kind(k) => k.clone(),
+        EdgeKey::Unknown => t("unknown", "알 수 없음"),
+    }
+}
+
+/// The status line after Alt+End / Alt+Home: the group reached and the place, the `k`th (from 1) of `n`;
+/// `first_file`: the first file after the folders.
+pub(crate) fn edge_note(ko: bool, key: &EdgeKey, first_file: bool, k: usize, n: usize) -> String {
+    let start = if ko { "파일 시작" } else { "Files start" };
+    let what = match (first_file, key) {
+        (false, _) => edge_what(key, ko),
+        (true, EdgeKey::File) => start.to_string(),
+        (true, _) => format!("{start} · {}", edge_what(key, ko)),
+    };
+    format!("{what} · {k}/{n}")
+}
+
+/// The status line after Alt+Shift+End / Alt+Shift+Home: `n` items more selected.
+pub(crate) fn edge_sel_note(ko: bool, key: &EdgeKey, n: usize) -> String {
+    let what = edge_what(key, ko);
+    if ko { format!("{what} {n}개 선택에 더함") } else { format!("Added {n} to the selection · {what}") }
+}
+
+// The column holds dates (modified, created, taken, a photo folder's "Date"), by the property system's own schema: no file is opened.
+unsafe fn date_column(c: &PROPERTYKEY) -> bool {
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyDescription, PSGetPropertyDescription};
+    let mut p = std::ptr::null_mut();
+    if PSGetPropertyDescription(c, &IPropertyDescription::IID, &mut p).is_err() || p.is_null() {
+        return false;
+    }
+    IPropertyDescription::from_raw(p).GetPropertyType().is_ok_and(|t| t == windows::Win32::System::Variant::VT_FILETIME.0)
+}
+
+// Item k's group in a list sorted by `sort`; `dated`: that is a date column.
+unsafe fn edge_key_at(fv: &IFolderView2, k: i32, sort: Option<PROPERTYKEY>, dated: bool) -> EdgeKey {
+    use windows::Win32::Storage::EnhancedStorage::{PKEY_ItemNameDisplay, PKEY_ItemTypeText, PKEY_Size};
+    let Ok(it) = fv.GetItem::<IShellItem2>(k) else { return EdgeKey::Unknown };
+    if real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).unwrap_or_default().0) {
+        return EdgeKey::Folder;
+    }
+    let val = match sort {
+        None => EdgeVal::Other,
+        Some(c) if c == PKEY_ItemNameDisplay => EdgeVal::Name(it.GetDisplayName(SIGDN_NORMALDISPLAY).map(|p| pwstr(p)).unwrap_or_default()),
+        Some(c) if c == PKEY_Size => EdgeVal::Size(it.GetUInt64(&c).ok()),
+        Some(c) if c == PKEY_ItemTypeText => EdgeVal::Kind(it.GetString(&c).ok().map(|p| pwstr(p))),
+        // title, artist, dimensions …: not read, that would open every file left in the list
+        Some(_) if !dated => EdgeVal::Other,
+        Some(c) => EdgeVal::Day(it.GetFileTime(&c).ok().map(crate::listing::filetime_u64).filter(|&t| t != 0).map(local_date)),
+    };
+    edge_key(false, val)
+}
+
+// Alt+End (dir 1) / Alt+Home (-1) in pane i: the item there alone selected, focused and scrolled into view. `extend`
+// (Shift): the items from the focus to there added to the selection.
+pub(crate) unsafe fn step_edge(i: usize, dir: i32, extend: bool) {
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+    if n as u32 > SEND_MAX {
+        return warn(tr("Too many items to jump between groups (over 10,000)", "항목이 너무 많아 묶음 사이를 건너뛸 수 없음 (1만 개 초과)").into());
+    }
+    let Ok(sort) = crate::nav::top_sort(&fv) else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    let order = view_order(&fv, n);
+    let sort = sort.map(|s| s.0);
+    let dated = sort.is_some_and(|c| date_column(&c));
+    let key = |p: usize| edge_key_at(&fv, order[p], sort, dated);
+    let cur = fv.GetFocusedItem().ok().and_then(|c| order.iter().position(|&k| k == c));
+    let Some(to) = edge_step(order.len(), cur, dir, extend, key) else { return };
+    let (at, ko) = (key(to), KO.load(Ordering::Relaxed));
+    if !extend {
+        if fv.SelectItem(order[to], (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32).is_ok() {
+            let first_file = to > 0 && at != EdgeKey::Folder && key(to - 1) == EdgeKey::Folder;
+            set_note(edge_note(ko, &at, first_file, to + 1, order.len()));
+        }
+        return;
+    }
+    let from = cur.unwrap_or(0);
+    let add = |k: i32| is_selected(&fv, k) == Some(false) && fv.SelectItem(k, SVSI_SELECT.0 as u32).is_ok();
+    _ = fv.SetRedraw(false);
+    let added = order[from.min(to)..=from.max(to)].iter().filter(|&&k| add(k)).count();
+    _ = fv.SetRedraw(true);
+    // no DESELECTOTHERS: the rest of the selection stays
+    if fv.SelectItem(order[to], (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32).is_ok() {
+        set_note(edge_sel_note(ko, &at, added));
+    }
 }
 
 // ---------- Shift+F2: the files that differ from another pane's, selected on both sides ----------
@@ -1580,6 +1759,61 @@ mod tests {
         assert_eq!(sel_step_note(false, 3, 12, "a.txt", false, false), "Selected 3/12 · a.txt");
         assert_eq!(sel_step_note(true, 1, 12, "a.txt", true, false), "선택 1/12 · a.txt · 처음으로");
         assert_eq!(sel_step_note(false, 12, 12, "a.txt", true, true), "Selected 12/12 · a.txt · round to the last");
+    }
+
+    // Alt+End / Alt+Home: which group an item is in, by the sort column.
+    #[test]
+    fn edge_groups() {
+        use EdgeKey::*;
+        let name = |n: &str| edge_key(false, EdgeVal::Name(n.into()));
+        assert_eq!([name("보고서.hwp"), name("비용"), name("ㅂ"), name("까치")], [Letter('ㅂ'), Letter('ㅂ'), Letter('ㅂ'), Letter('ㄲ')]);
+        assert_eq!([name("apple"), name("Axe"), name("1.txt"), name("99")], [Letter('A'), Letter('A'), Digit, Digit]);
+        assert_eq!([name("_x"), name("(1)"), name("漢字"), name("")], [Sign, Sign, Sign, Unknown]);
+        let size = |s: u64| edge_key(false, EdgeVal::Size(Some(s)));
+        assert_eq!([size(0), size((1 << 20) - 1), size(1 << 20), size((100 << 20) - 1)], [Size(0), Size(0), Size(1), Size(1)]);
+        assert_eq!([size(100 << 20), size((1 << 30) - 1), size(1 << 30), size(u64::MAX)], [Size(2), Size(2), Size(3), Size(3)]);
+        assert_eq!(edge_key(false, EdgeVal::Size(None)), Unknown);
+        // the day turns at local midnight: 15:00 UTC in a zone 9 hours ahead
+        const MIDNIGHT: u64 = (155_000 * 24 + 15) * HOUR;
+        let zone = windows::Win32::System::Time::TIME_ZONE_INFORMATION { Bias: -540, ..Default::default() };
+        let day = |t: u64| edge_key(false, EdgeVal::Day(Some(crate::rename::local_date_in(t, Some(&zone)))));
+        assert!(matches!(day(MIDNIGHT), Day(..)) && day(MIDNIGHT) == day(MIDNIGHT + 24 * HOUR - 1));
+        assert!(day(MIDNIGHT) != day(MIDNIGHT - 1) && day(MIDNIGHT) != day(MIDNIGHT + 24 * HOUR));
+        assert_eq!([edge_key(false, EdgeVal::Day(None)), edge_key(false, EdgeVal::Day(Some([0; 6]))), edge_key(false, EdgeVal::Other)], [File, File, File]);
+        assert_eq!([edge_key(false, EdgeVal::Kind(Some("PDF".into()))), edge_key(false, EdgeVal::Kind(Some(String::new())))], [Kind("PDF".into()), Unknown]);
+        // a folder is a folder whatever the column
+        assert_eq!([edge_key(true, EdgeVal::Name("a".into())), edge_key(true, EdgeVal::Size(None))], [Folder, Folder]);
+    }
+
+    #[test]
+    fn edge_steps() {
+        let step = |s: &str, cur: Option<usize>, dir: i32, extend: bool| {
+            let v: Vec<char> = s.chars().collect();
+            edge_step(v.len(), cur, dir, extend, |p| EdgeKey::Letter(v[p]))
+        };
+        let s = "AABBBC";
+        // End: the next group's first, in the last group its last
+        assert_eq!([step(s, Some(0), 1, false), step(s, Some(3), 1, false), step(s, Some(5), 1, false)], [Some(2), Some(5), Some(5)]);
+        // Home: this group's first, from there the one before's
+        assert_eq!([step(s, Some(4), -1, false), step(s, Some(2), -1, false), step(s, Some(0), -1, false)], [Some(2), Some(0), Some(0)]);
+        // Shift+End: this group's last, from there the next one's; Shift+Home as Home
+        assert_eq!([step(s, Some(2), 1, true), step(s, Some(4), 1, true), step(s, Some(1), 1, true), step(s, Some(5), 1, true)], [Some(4), Some(5), Some(4), Some(5)]);
+        assert_eq!([step(s, Some(4), -1, true), step(s, Some(2), -1, true)], [Some(2), Some(0)]);
+        // the other way round (Z→A), one group, no focus, an empty list
+        assert_eq!([step("CBBA", Some(0), 1, false), step("CBBA", Some(3), -1, false)], [Some(1), Some(1)]);
+        assert_eq!([step("AAA", Some(1), 1, false), step("AAA", Some(1), -1, false)], [Some(2), Some(0)]);
+        assert_eq!([step(s, None, 1, false), step(s, None, -1, false), step(s, None, 1, true)], [Some(2), Some(0), Some(1)]);
+        assert_eq!([step("", None, 1, false), step("", Some(3), -1, true)], [None, None]);
+    }
+
+    #[test]
+    fn edge_notes() {
+        assert_eq!(edge_note(true, &EdgeKey::Day(2026, 12, 9), false, 38, 412), "2026-12-09 · 38/412");
+        assert_eq!(edge_note(true, &EdgeKey::Letter('ㅂ'), true, 120, 412), "파일 시작 · ㅂ · 120/412");
+        assert_eq!(edge_note(false, &EdgeKey::File, true, 7, 90), "Files start · 7/90");
+        assert_eq!(edge_note(false, &EdgeKey::Size(1), false, 7, 90), "1–100 MB · 7/90");
+        assert_eq!(edge_sel_note(true, &EdgeKey::Letter('ㅂ'), 23), "ㅂ 23개 선택에 더함");
+        assert_eq!(edge_sel_note(false, &EdgeKey::Folder, 3), "Added 3 to the selection · folders");
     }
 
     #[test]

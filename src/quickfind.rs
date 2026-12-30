@@ -32,6 +32,14 @@ const JOINED: [(char, &str); 11] = [
     ('ㅄ', "ㅂㅅ"),
 ];
 
+/// A Korean syllable's first consonant: 보 → ㅂ.
+pub(crate) fn initial_of(c: char) -> Option<char> {
+    if !('가'..='힣').contains(&c) {
+        return None;
+    }
+    INITIALS.chars().nth((c as usize - 0xAC00) / 588)
+}
+
 fn has_initial(s: &str) -> bool {
     s.contains(|c| ('ㄱ'..='ㅎ').contains(&c))
 }
@@ -52,7 +60,7 @@ pub(crate) fn name_has(hay: &str, word: &str) -> bool {
             None => want.push(c),
         }
     }
-    let fits = |c: char, w: char| c == w || ('가'..='힣').contains(&c) && INITIALS.chars().nth((c as usize - 0xAC00) / 588) == Some(w);
+    let fits = |c: char, w: char| c == w || initial_of(c) == Some(w);
     hay.char_indices().any(|(at, _)| {
         let mut rest = hay[at..].chars();
         want.chars().all(|w| rest.next().is_some_and(|c| fits(c, w)))

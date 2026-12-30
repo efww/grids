@@ -64,7 +64,7 @@ unsafe fn beep() {
     _ = MessageBeep(MB_ICONWARNING);
 }
 
-fn filetime_u64(ft: FILETIME) -> u64 {
+pub(crate) fn filetime_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
 }
 
