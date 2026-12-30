@@ -2487,6 +2487,7 @@ pub(crate) enum GoTarget {
     Known(&'static GUID),
     Place(&'static str), // a parsing name, as on_nav records it (a.s.paths)
     Temp,
+    OpenDocs,    // not a folder: a second menu of the documents other apps have open now
     RecentFiles, // not a folder: a second menu of the files other apps opened lately
     NewFiles,    // not a folder: a second menu of the files that came into Downloads and Screenshots last
     RunningApps, // not a folder: a second menu of the apps open on the taskbar, each shown in its program's folder
@@ -2495,7 +2496,7 @@ pub(crate) enum GoTarget {
 
 pub(crate) fn go_targets(ko: bool) -> Vec<Option<(&'static str, GoTarget)>> {
     use GoTarget::*;
-    let rows: [Option<(&str, &str, GoTarget)>; 18] = [
+    let rows: [Option<(&str, &str, GoTarget)>; 19] = [
         Some(("&Home", "홈(&H)", Known(&FOLDERID_Profile))),
         Some(("&Desktop", "바탕 화면(&D)", Known(&FOLDERID_Desktop))),
         Some(("D&ocuments", "문서(&O)", Known(&FOLDERID_Documents))),
@@ -2510,6 +2511,7 @@ pub(crate) fn go_targets(ko: bool) -> Vec<Option<(&'static str, GoTarget)>> {
         Some(("&Temporary folder", "임시 폴더(&T)", Temp)),
         Some(("&AppData", "AppData(&A)", Known(&FOLDERID_RoamingAppData))),
         None,
+        Some(("Docum&ents open in other apps", "다른 앱에 열린 문서(&E)", OpenDocs)),
         Some(("Recent &files", "최근 파일(&F)", RecentFiles)),
         Some(("&New downloads and screenshots", "새로 받은 파일·캡처(&N)", NewFiles)),
         Some(("Running app&s", "실행 중인 앱(&S)", RunningApps)),
@@ -2562,7 +2564,7 @@ unsafe fn go_path(t: GoTarget) -> Option<String> {
     match t {
         GoTarget::Place(p) => Some(p.to_string()),
         GoTarget::Temp => Some(go_trim(&std::env::temp_dir().to_string_lossy())).filter(|p| !p.is_empty()),
-        GoTarget::RecentFiles | GoTarget::NewFiles | GoTarget::RunningApps | GoTarget::WinFolders => None,
+        GoTarget::OpenDocs | GoTarget::RecentFiles | GoTarget::NewFiles | GoTarget::RunningApps | GoTarget::WinFolders => None,
         // DONT_VERIFY: a folder moved to a share or OneDrive is not probed (no wait); a missing one beeps when picked
         GoTarget::Known(id) => {
             let p = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
@@ -2661,8 +2663,8 @@ pub(crate) fn expand_vars(file: &str, var: impl Fn(&str) -> Option<String>) -> S
 
 // Set while the Ctrl+G menu is open, for its WM_MENUCHAR (Ctrl still held while the letter is typed).
 static GO_OPEN: AtomicBool = AtomicBool::new(false);
-// Set while one of its second menus is open, to the control code of the letter that opened it (recent files,
-// Ctrl+G, F: 0x06; new files, N: 0x0E; running apps, S: 0x13; Windows folders, W: 0x17): that Ctrl+letter still held repeats there; 0 when none is open.
+// Set while one of its second menus is open, to the control code of the letter that opened it (open documents,
+// Ctrl+G, E: 0x05; recent files, F: 0x06; new files, N: 0x0E; running apps, S: 0x13; Windows folders, W: 0x17): that Ctrl+letter still held repeats there; 0 when none is open.
 static SUB_OPEN: AtomicU32 = AtomicU32::new(0);
 
 // The pane window's WM_MENUCHAR while the Ctrl+G menu is open: Ctrl+letter picks as the letter alone would.
@@ -2704,6 +2706,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
         .iter()
         .map(|r| match r {
             Some((_, GoTarget::Known(id))) => known_icon(id),
+            Some((_, GoTarget::OpenDocs)) => type_icon("a.docx", false), // not the Documents row's icon again
             Some((_, GoTarget::RecentFiles)) => known_icon(&FOLDERID_Recent), // Explorer's Recent Items clock
             Some((_, GoTarget::NewFiles)) => known_icon(&FOLDERID_Downloads),
             Some((_, GoTarget::WinFolders)) => known_icon(&FOLDERID_Windows),
@@ -2719,7 +2722,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
             continue;
         };
         let here_too = paths[k].as_ref().is_some_and(|p| same_dir(p, &here));
-        let recent = matches!(r, Some((_, GoTarget::RecentFiles | GoTarget::NewFiles | GoTarget::RunningApps | GoTarget::WinFolders)));
+        let recent = matches!(r, Some((_, GoTarget::OpenDocs | GoTarget::RecentFiles | GoTarget::NewFiles | GoTarget::RunningApps | GoTarget::WinFolders)));
         let flags = match &paths[k] {
             None if recent => MF_STRING,
             None => MF_STRING | MF_GRAYED,
@@ -2747,6 +2750,7 @@ pub(crate) unsafe fn go_menu(i: usize) {
     _ = DestroyMenu(menu);
     // a second menu opens in the same place, as a submenu would
     match rows.get((pick as usize).wrapping_sub(1)) {
+        Some(Some((_, GoTarget::OpenDocs))) => return open_docs_menu(i, h, rc.left, rc.bottom),
         Some(Some((_, GoTarget::RecentFiles))) => return recent_files_menu(i, h, rc.left, rc.bottom),
         Some(Some((_, GoTarget::NewFiles))) => return new_files_menu(i, h, rc.left, rc.bottom),
         Some(Some((_, GoTarget::RunningApps))) => return running_apps_menu(i, h, rc.left, rc.bottom),
@@ -2906,6 +2910,130 @@ unsafe fn recent_files_menu(i: usize, h: HWND, x: i32, y: i32) {
         tr("Windows isn't keeping recent files", "Windows에서 최근 파일 기록이 꺼져 있음")
     };
     files_menu(i, h, x, y, &rows, note, 0x06);
+}
+
+// ---------- Ctrl+G, E: documents open in other apps (macOS' title bar document icon, Listary's open items) ----------
+
+// A path from the running object table to list: on a drive or a share, with an extension; not Office's lock files
+// (~$…), templates and add-ins, nor what an app keeps open for itself under `appdata`\Microsoft (PERSONAL.XLSB).
+pub(crate) fn open_doc_ok(path: &str, appdata: &str) -> bool {
+    const OWN: [&str; 13] = ["dot", "dotx", "dotm", "xlt", "xltx", "xltm", "xla", "xlam", "pot", "potx", "potm", "ppa", "ppam"];
+    let Some((_, name)) = split_file(path) else { return false };
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    let own_dir = format!("{}\\microsoft\\", appdata.trim_end_matches('\\').to_lowercase());
+    is_fs(path)
+        && !path.starts_with(r"\\?\")
+        && !path.starts_with(r"\\.\")
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && !name.starts_with("~$")
+        && !OWN.iter().any(|o| ext.eq_ignore_ascii_case(o))
+        && (appdata.is_empty() || !path.to_lowercase().starts_with(&own_dir))
+}
+
+// Where a OneDrive / SharePoint address may be on this PC, by the synced folders `roots` (address, local folder):
+// the longest address it is under, compared by whole parts in any case. The caller checks which one is there.
+pub(crate) fn cloud_local(url: &str, roots: &[(String, String)]) -> Vec<String> {
+    // each part decoded on its own, so a %2F can't pass for a separator
+    let parts = |u: &str| u.trim_end_matches('/').split('/').map(percent_decode).collect::<Option<Vec<String>>>();
+    let Some(u) = parts(url.split(['?', '#']).next().unwrap_or("")) else { return Vec::new() };
+    let under = |r: &[String]| r.len() < u.len() && r.iter().zip(&u).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+    let found = roots
+        .iter()
+        .filter(|(ns, dir)| !ns.is_empty() && !dir.is_empty())
+        .filter_map(|(ns, dir)| Some((parts(ns)?, dir)))
+        .filter(|(ns, _)| under(ns))
+        .max_by_key(|(ns, _)| ns.len());
+    let Some((ns, dir)) = found else { return Vec::new() };
+    let rest = &u[ns.len()..];
+    if rest.iter().any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['\\', '/', ':'])) {
+        return Vec::new();
+    }
+    let at = |p: &[String]| format!("{}\\{}", dir.trim_end_matches(['\\', '/']), p.join("\\"));
+    let mut out = vec![at(rest)];
+    // a personal OneDrive registered by its host alone: its addresses have the account number first, its folder doesn't
+    let personal = ns.len() == 3 && ns[2].eq_ignore_ascii_case("d.docs.live.net");
+    if personal && rest.len() > 1 && rest[0].bytes().all(|b| b.is_ascii_hexdigit()) {
+        out.push(at(&rest[1..]));
+    }
+    out
+}
+
+// The folders OneDrive syncs, as cloud_local takes them. One synced from inside a library (IsFolderScope) is left
+// out: its address is the library's, so a file of the same name elsewhere in it could be taken for the open one.
+unsafe fn cloud_roots() -> Vec<(String, String)> {
+    const KEY: &str = r"Software\SyncEngines\Providers\OneDrive";
+    hkcu_subkeys(KEY)
+        .iter()
+        .map(|k| format!(r"{KEY}\{k}"))
+        .filter(|k| cloud_dword(k, "IsFolderScope") != Some(1))
+        .filter_map(|k| Some((shellx::reg_text(&k, Some("UrlNamespace"))?, shellx::reg_text(&k, Some("MountPoint"))?)))
+        .collect()
+}
+
+// The name a running object is registered by, only when that is a file or a web address. The object itself is never
+// asked for (GetObject, BindToObject): that would wait on its app.
+unsafe fn running_name(m: &IMoniker) -> Option<String> {
+    const FILE_OR_URL: [u32; 2] = [2, 6]; // MKSYS_FILEMONIKER, MKSYS_URLMONIKER
+    if !FILE_OR_URL.contains(&m.IsSystemMoniker().ok()?) {
+        return None;
+    }
+    let p = m.GetDisplayName(&CreateBindCtx(0).ok()?, None).ok()?;
+    let s = p.to_string().ok();
+    CoTaskMemFree(Some(p.0 as _));
+    s
+}
+
+// Sends the path of each document in Windows' running object table (at most 500 entries looked at).
+unsafe fn send_open_docs(tx: &std::sync::mpsc::Sender<String>) -> Result<()> {
+    let (roots, appdata) = (cloud_roots(), std::env::var("APPDATA").unwrap_or_default());
+    let list = GetRunningObjectTable(0)?.EnumRunning()?;
+    for _ in 0..500 {
+        let mut m = [None];
+        // only S_FALSE is the end: an entry that fails to come out leaves `m` empty and is skipped below
+        if list.Next(&mut m, None) == S_FALSE {
+            break;
+        }
+        let Some(name) = m[0].as_ref().and_then(|m| running_name(m)) else { continue };
+        let web = name.get(..8).is_some_and(|h| h.eq_ignore_ascii_case("https://"));
+        // attributes only, on a local drive only: nothing is downloaded, no server is waited on
+        let path = if web { cloud_local(&name, &roots).into_iter().find(|p| on_local_drive(p) && Path::new(p).is_file()) } else { Some(name) };
+        if let Some(p) = path.filter(|p| open_doc_ok(p, &appdata)) {
+            _ = tx.send(p);
+        }
+    }
+    Ok(())
+}
+
+// The documents apps have open now, by name (the table has no order of its own). On a thread, waited for 1 s at most:
+// an app that registered a moniker of its own and hangs would hold IsSystemMoniker; what came before it is kept.
+fn open_docs() -> Vec<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        _ = send_open_docs(&tx);
+        drop(tx); // the list is whole: no waiting for COM to close down
+        if com {
+            CoUninitialize();
+        }
+    });
+    let end = Instant::now() + Duration::from_secs(1);
+    let mut found: Vec<String> = std::iter::from_fn(|| rx.recv_timeout(end.saturating_duration_since(Instant::now())).ok()).collect();
+    found.sort_by_cached_key(|p| (split_file(p).map(|f| f.1.to_lowercase()), p.to_lowercase()));
+    recent_keep(found.into_iter().map(|p| (p, false)).collect(), RECENT_KEEP)
+}
+
+// Ctrl+G, E: the picked document is shown selected in its folder in pane i.
+unsafe fn open_docs_menu(i: usize, h: HWND, x: i32, y: i32) {
+    let rows: Vec<(String, String, i32)> = open_docs()
+        .into_iter()
+        .filter_map(|p| {
+            let label = recent_label(&p)?;
+            let icon = type_icon(&split_file(&p)?.1, false); // by its type only: no disk access
+            Some((label, p, icon))
+        })
+        .collect();
+    files_menu(i, h, x, y, &rows, tr("(No open documents with a known location)", "(위치를 알 수 있는 열린 문서 없음)"), 0x05);
 }
 
 // ---------- Ctrl+G, N: new downloads and screenshots (the Dock's Downloads stack, a browser's download list) ----------
@@ -5431,6 +5559,32 @@ pub(crate) unsafe fn name(pidl: *const ITEMIDLIST, kind: SIGDN) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Ctrl+G, E: a file registered as open (as Word does) is listed until it is taken back.
+    #[test]
+    fn open_docs_from_running_table() {
+        struct Entry(IRunningObjectTable, u32);
+        impl Drop for Entry {
+            fn drop(&mut self) {
+                _ = unsafe { self.0.Revoke(self.1) }; // also when an assert fails
+            }
+        }
+        unsafe {
+            _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // in long names, as COM names it back (TEMP may be C:\Users\RUNNER~1\…)
+            let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().to_string_lossy().into_owned();
+            let path = format!(r"{}\!grids open {}.docx", dir.trim_start_matches(r"\\?\"), std::process::id());
+            let listed = || open_docs().iter().any(|p| same_dir(p, &path));
+            assert!(!listed());
+            let m = CreateFileMoniker(&HSTRING::from(path.as_str())).unwrap();
+            let rot = GetRunningObjectTable(0).unwrap();
+            let id = rot.Register(ROTFLAGS_REGISTRATIONKEEPSALIVE, &m, &m).unwrap(); // the moniker stands in for the document
+            let entry = Entry(rot, id);
+            assert!(listed(), "{path} not in {:?}", open_docs());
+            drop(entry);
+            assert!(!listed());
+        }
+    }
 
     #[test]
     fn menu_breaks_at_groups() {

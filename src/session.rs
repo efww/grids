@@ -1481,7 +1481,7 @@ pub(crate) fn search_query(path: &str) -> Option<&str> {
 }
 
 // %XX undone; None when that isn't valid UTF-8 ("%FF").
-fn percent_decode(s: &str) -> Option<String> {
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
     while i < b.len() {
         let hex = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok());

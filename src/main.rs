@@ -4238,6 +4238,9 @@ mod tests {
         assert!(places.contains(&GoTarget::Place(THIS_PC)) && places.contains(&GoTarget::Place(RECYCLE_BIN)));
         // F (Ctrl+F) is the recent files row, the second menu
         for rows in [&en, &ko] {
+            // E (Ctrl+E) is the documents open in other apps row, a second menu too
+            assert!(go_pick_char(rows, 0x05, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::OpenDocs)));
+            assert!(go_pick_char(rows, 'e' as u16, false).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::OpenDocs)));
             assert!(go_pick_char(rows, 0x06, true).is_some_and(|k| rows[k].is_some_and(|r| r.1 == GoTarget::RecentFiles)));
             assert_eq!(at(rows, 'f' as u16), Some('F'));
             // N (Ctrl+N) is the new downloads and screenshots row, a second menu too
@@ -4394,6 +4397,59 @@ mod tests {
         assert_eq!(mid_cut("abcdefghij", 5), "ab…ij");
         assert_eq!(mid_cut("가나다라마바", 4), "가나…바");
         assert_eq!(mid_cut("short", 60), "short");
+    }
+
+    // Ctrl+G, E: documents only, not lock files, templates, add-ins or what Office keeps open for itself.
+    #[test]
+    fn open_doc_paths() {
+        let appdata = r"C:\Users\me\AppData\Roaming";
+        for (p, ok) in [
+            (r"C:\Work\plan.docx", true),
+            (r"\\nas\share\표.xlsx", true),
+            (r"C:\Users\me\AppData\Roaming\Other\a.txt", true),
+            (r"C:\Users\me\AppData\Roaming\MicrosoftX\a.txt", true),
+            (r"c:\users\me\appdata\roaming\microsoft\Excel\XLSTART\PERSONAL.XLSB", false),
+            (r"C:\Work\~$plan.docx", false),
+            (r"C:\Work\letter.DOTM", false),
+            (r"C:\Work\tools.xlam", false),
+            (r"C:\Work\tools.ppam", false),
+            (r"C:\Work\noext", false),
+            (r"C:\Work\.docx", false),
+            (r"C:\Work\a.", false),
+            (r"\\?\C:\Work\a.docx", false),
+            ("Document1", false),
+            ("https://x.sharepoint.com/a.docx", false),
+        ] {
+            assert_eq!(open_doc_ok(p, appdata), ok, "{p}");
+        }
+        assert!(open_doc_ok(r"C:\microsoft\a.docx", "")); // no %APPDATA%: nothing left out by it
+    }
+
+    // A OneDrive / SharePoint address → its place on this PC: whole parts in any case, the longest synced folder.
+    #[test]
+    fn cloud_address_to_local() {
+        let r = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let roots = [
+            r("https://co.sharepoint.com/sites/Team/Shared Documents/", r"C:\Co\Team\"),
+            r("https://co.sharepoint.com/sites/Team/Shared%20Documents/Deep", r"D:\Deep"),
+            r("https://co-my.sharepoint.com/personal/me/Documents", r"C:\Users\me\OneDrive - Co"),
+            r("https://d.docs.live.net", r"C:\Users\me\OneDrive"),
+            r("", r"C:\None"),
+        ];
+        let none: [&str; 0] = [];
+        let at = |u: &str| cloud_local(u, &roots);
+        assert_eq!(at("https://co.sharepoint.com/sites/team/Shared%20Documents/%EB%B3%B4%EA%B3%A0.docx?web=1#x"), [r"C:\Co\Team\보고.docx"]);
+        assert_eq!(at("https://co.sharepoint.com/sites/Team/Shared Documents/deep/a/b.xlsx"), [r"D:\Deep\a\b.xlsx"]); // the longest
+        assert_eq!(at("https://co.sharepoint.com/sites/Team/Shared%20Documents/Deeper/b.xlsx"), [r"C:\Co\Team\Deeper\b.xlsx"]); // not "Deep"
+        assert_eq!(at("https://co-my.sharepoint.com/personal/me/Documents2/a.docx"), none);
+        assert_eq!(at("https://co-my.sharepoint.com/personal/me/Documents"), none); // the folder itself
+        // only a personal OneDrive drops the account number
+        assert_eq!(at("https://d.docs.live.net/12ab34cd/Docs/a.docx"), [r"C:\Users\me\OneDrive\12ab34cd\Docs\a.docx", r"C:\Users\me\OneDrive\Docs\a.docx"]);
+        assert_eq!(at("https://co-my.sharepoint.com/personal/me/Documents/12ab/a.docx"), [r"C:\Users\me\OneDrive - Co\12ab\a.docx"]);
+        for bad in ["../a.docx", "%2e%2e/a.docx", "x%5C..%5Ca.docx", "x%2Fa.docx", "x//a.docx", "%FF.docx", "a.docx:s"] {
+            assert_eq!(at(&format!("https://co-my.sharepoint.com/personal/me/Documents/{bad}")), none, "{bad}");
+        }
+        assert_eq!(cloud_local("https://co.sharepoint.com/a.docx", &[]), none);
     }
 
     // Ctrl+G, N: folders, hidden and system files and downloads still coming in left out; the row says how long ago.
@@ -5071,7 +5127,7 @@ mod tests {
         };
         let pair = |r: Option<(&'static str, GoTarget)>, k: Option<(&'static str, GoTarget)>| Some((r?.0, k?.0));
         let go: Vec<(&str, &str)> = go_targets(false).into_iter().zip(go_targets(true)).filter_map(|(e, k)| pair(e, k)).collect();
-        assert_eq!(go.len(), 15);
+        assert_eq!(go.len(), 16);
         let go: Vec<(&str, &str)> = go.into_iter().chain(WIN_FOLDERS.iter().map(|f| (f.0, f.1))).collect(); // Ctrl+G, W's rows too
         let mut kinds: Vec<(&str, &str)> = FILE_KINDS.iter().map(|k| (k.0, k.1)).collect();
         kinds.extend([SAME_TYPE_ITEM, SEARCH_ITEM, CLEAR_FILTER_ITEM]);

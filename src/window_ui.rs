@@ -3201,7 +3201,7 @@ unsafe fn reg_text(root: windows::Win32::System::Registry::HKEY, key: &str, name
     Some(String::from_utf16_lossy(&buf[..(n as usize / 2).min(1024)]).trim_end_matches('\0').to_string())
 }
 
-unsafe fn cloud_dword(key: &str, name: &str) -> Option<u32> {
+pub(crate) unsafe fn cloud_dword(key: &str, name: &str) -> Option<u32> {
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let (mut v, mut n) = (0u32, 4u32);
     RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut n)).ok().ok()?;
@@ -3214,7 +3214,7 @@ unsafe fn cloud_regs() -> Vec<CloudReg> {
 }
 
 // The names of the keys right under an HKCU key (at most 64); none when it isn't there.
-unsafe fn hkcu_subkeys(path: &str) -> Vec<String> {
+pub(crate) unsafe fn hkcu_subkeys(path: &str) -> Vec<String> {
     use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ};
     let mut k = HKEY::default();
     if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_READ, &mut k).is_err() {
