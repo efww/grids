@@ -4,12 +4,13 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 
 // ---------- folder usage: Ctrl+Shift+U, or the ⇄ menu ----------
 // What takes up the space in a folder (ncdu, WinDirStat, TreeSize): its items biggest first, with a bar and a share
-// of the whole, filled in while one worker sums the subfolders (dir_bytes, as the status line's folder size). → goes
+// of the whole, filled in while one worker sums the subfolders (usage_walk, by the status line's rules). → goes
 // into a folder, ← back up, Enter selects the item in the pane. Nothing is changed on disk from here.
 
 pub(crate) const ID_USAGE: usize = 1139; // ⇄ menu
 pub(crate) const WM_USAGE: u32 = WM_APP + 57; // to main from the worker: wParam = gen; the rows stay in JOB
 const USAGE_MAX: usize = 2000; // rows listed; the smallest of the rest go into one "n more" row
+const USAGE_KNOWN: usize = 50_000; // sizes kept; past it only the rows' and those of the folders right in a row
 const USAGE_EVERY: Duration = Duration::from_millis(150); // the window is told at most this often while counting
 const RH: i32 = 26; // row height at 96 dpi; 16 rows on screen, fewer on a short screen
 
@@ -134,7 +135,7 @@ pub(crate) fn usage_hung(blocked: bool, busy_ms: Option<u64>) -> bool {
 }
 
 /// A folder's own items: files with their size, folders to be summed, links and junctions as 0 bytes (not
-/// followed, as dir_bytes). None: the folder can't be read, or `stop`.
+/// followed, as usage_walk). None: the folder can't be read, or `stop`.
 pub(crate) fn usage_entries(dir: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<URow>> {
     let mut rows = Vec::new();
     for e in std::fs::read_dir(dir).ok()? {
@@ -151,13 +152,101 @@ pub(crate) fn usage_entries(dir: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<U
     Some(rows)
 }
 
-/// Sums the folder rows not done yet, one after another; `update(k, bytes, done, partial)` as each goes.
-/// False: `stop` turned true.
-pub(crate) fn usage_fill(dir: &Path, rows: &mut [URow], stop: &dyn Fn() -> bool, paused: &dyn Fn() -> bool, update: &mut dyn FnMut(usize, u64, bool, bool)) -> bool {
+// Sizes counted while the window is open: path (lower case, as usage_child makes it) -> (bytes, partial).
+type Known = BTreeMap<String, (u64, bool)>;
+
+/// The folder rows whose size is known already are done.
+fn usage_recall(dir: &str, rows: &mut [URow], known: &Known) {
+    for r in rows.iter_mut().filter(|r| r.folder) {
+        if let Some(&(b, p)) = known.get(&usage_child(dir, &r.name).to_lowercase()) {
+            (r.bytes, r.done, r.partial) = (b, true, p);
+        }
+    }
+}
+
+/// Keeps a deeper folder's size while there is room; one right in a row (`near`) always: → shows it next.
+fn usage_keep(known: &mut Known, key: String, bytes: u64, near: bool, max: usize) {
+    if near || known.len() < max { known.insert(key, (bytes, false)); }
+}
+
+/// Bytes under `root` and whether some part couldn't be read, by dir_bytes_cloud's rules (links and junctions not
+/// followed, `stop` and `paused` looked at before each folder and entry, None = stopped). Each folder below `root`
+/// read whole goes to `note(key, bytes, right in root)` as it ends; one that `known` has is added without reading it.
+fn usage_walk(root: PathBuf, stop: &dyn Fn() -> bool, paused: &dyn Fn() -> bool, known: &dyn Fn(&str) -> Option<(u64, bool)>, note: &mut dyn FnMut(String, u64, bool), progress: &mut dyn FnMut(u64, bool)) -> Option<(u64, bool)> {
+    let go = || {
+        while paused() && !stop() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        !stop()
+    };
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    match std::fs::symlink_metadata(&root) {
+        Ok(m) if m.is_dir() => {}
+        Ok(m) => return Some((if m.is_file() { m.len() } else { 0 }, false)),
+        Err(_) => return Some((0, true)),
+    }
+    let (mut sum, mut bad, mut n, mut last) = (0u64, 0usize, 0usize, Instant::now()); // bad: parts not read
+    // the folders gone into: path, subfolders still to do, then sum and bad as they were on the way in
+    let mut stack: Vec<(PathBuf, Vec<PathBuf>, u64, usize)> = Vec::new();
+    let mut next = Some(root);
+    loop {
+        if let Some(dir) = next.take() {
+            if !go() { return None }
+            let (from, was, mut subs) = (sum, bad, Vec::new());
+            // read to its end before going deeper: no handle stays open per level
+            match std::fs::read_dir(&dir) {
+                Err(_) => bad += 1,
+                Ok(rd) => {
+                    for e in rd {
+                        if !go() { return None }
+                        let Ok(e) = e else {
+                            bad += 1;
+                            continue;
+                        };
+                        match e.file_type() {
+                            Ok(t) if t.is_dir() => {
+                                let p = e.path();
+                                if let Some((b, partial)) = known(&key(&p)) {
+                                    sum += b;
+                                    bad += partial as usize;
+                                } else {
+                                    subs.push(p);
+                                }
+                            }
+                            Ok(t) if t.is_file() => match e.metadata() {
+                                Ok(m) => sum += m.len(),
+                                Err(_) => bad += 1,
+                            },
+                            Ok(_) => {} // a link or junction
+                            Err(_) => bad += 1,
+                        }
+                        n += 1;
+                        if n % 2000 == 0 || last.elapsed().as_millis() >= 200 {
+                            progress(sum, bad > 0);
+                            last = Instant::now();
+                        }
+                    }
+                }
+            }
+            stack.push((dir, subs, from, was));
+        }
+        let Some((dir, mut subs, from, was)) = stack.pop() else { return Some((sum, bad > 0)) };
+        next = subs.pop();
+        if next.is_some() {
+            stack.push((dir, subs, from, was));
+        } else if bad == was && !stack.is_empty() {
+            note(key(&dir), sum - from, stack.len() == 1);
+        }
+    }
+}
+
+/// Sums the folder rows not done yet, one after another; `update(k, bytes, done, partial)` as each goes, `known` and
+/// `note` as in usage_walk. False: `stop` turned true.
+fn usage_fill(dir: &str, rows: &mut [URow], stop: &dyn Fn() -> bool, paused: &dyn Fn() -> bool, known: &dyn Fn(&str) -> Option<(u64, bool)>, note: &mut dyn FnMut(String, u64, bool), update: &mut dyn FnMut(usize, u64, bool, bool)) -> bool {
     for k in 0..rows.len() {
         if !rows[k].folder || rows[k].done { continue }
         let mut progress = |b, p| update(k, b, false, p);
-        let Some((b, p)) = dir_bytes(&dir.join(&rows[k].name), stop, paused, &mut progress) else { return false };
+        let Some((b, p)) = usage_walk(usage_child(dir, &rows[k].name).into(), stop, paused, known, note, &mut progress) else { return false };
         (rows[k].bytes, rows[k].done, rows[k].partial) = (b, true, p);
         update(k, b, true, p);
     }
@@ -166,8 +255,8 @@ pub(crate) fn usage_fill(dir: &Path, rows: &mut [URow], stop: &dyn Fn() -> bool,
 
 // ---------- the worker ----------
 
-// known: folders summed while the window is open, path (lower case) -> (bytes, partial); told: the last WM_USAGE sent
-struct UsageJob { gen: usize, dir: String, main: usize, rows: Vec<URow>, done: bool, failed: bool, known: BTreeMap<String, (u64, bool)>, told: Option<Instant> }
+// known: the rows summed while the window is open and the folders under them; told: the last WM_USAGE sent
+struct UsageJob { gen: usize, dir: String, main: usize, rows: Vec<URow>, done: bool, failed: bool, known: Known, told: Option<Instant> }
 
 static JOB: Mutex<UsageJob> = Mutex::new(UsageJob { gen: 0, dir: String::new(), main: 0, rows: Vec::new(), done: false, failed: false, known: BTreeMap::new(), told: None });
 static WAKE: Condvar = Condvar::new();
@@ -258,14 +347,9 @@ pub(crate) fn usage_worker(me: usize) {
             continue;
         };
         let key = |name: &str| usage_child(&dir, name).to_lowercase();
-        let known = job().known.clone();
-        for r in rows.iter_mut().filter(|r| r.folder) {
-            if let Some(&(b, p)) = known.get(&key(&r.name)) {
-                (r.bytes, r.done, r.partial) = (b, true, p);
-            }
-        }
+        usage_recall(&dir, &mut rows, &job().known);
         publish(me, gen, true, |j| j.rows = rows.clone());
-        // a copy only pauses the walk (dir_bytes), as for the status line's folder size
+        // a copy only pauses the walk (usage_walk), as for the status line's folder size
         let paused = || COPYING.load(Ordering::Relaxed) > 0;
         let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
         let mut update = |k: usize, b, done, p| {
@@ -276,7 +360,14 @@ pub(crate) fn usage_worker(me: usize) {
                 if done { j.known.insert(key(&names[k]), (b, p)); }
             })
         };
-        let filled = usage_fill(Path::new(&dir), &mut rows, &stop, &paused, &mut update);
+        let known = |k: &str| job().known.get(k).copied();
+        // publish's check: a folder ending late must not come back once the window closed and forgot the sizes.
+        // No row changed, so the window isn't told.
+        let mut note = |k, b, near| {
+            let mut j = job();
+            if j.gen == gen && USAGE_RELAY.alive(me) { usage_keep(&mut j.known, k, b, near, USAGE_KNOWN) }
+        };
+        let filled = usage_fill(&dir, &mut rows, &stop, &paused, &known, &mut note, &mut update);
         if !USAGE_RELAY.done(me, &vol) {
             wake_owner(&JOB, &WAKE);
             return;
@@ -746,15 +837,91 @@ mod tests {
         std::fs::create_dir_all(root.join("empty")).unwrap();
         let mut rows = usage_entries(&root, &|| false).unwrap();
         let mut finished = Vec::new();
-        assert!(usage_fill(&root, &mut rows, &|| false, &|| false, &mut |k, b, done, _| finished.extend(done.then_some((k, b)))));
+        let dir = root.to_str().unwrap();
+        assert!(usage_fill(dir, &mut rows, &|| false, &|| false, &|_| None, &mut |_, _, _| {}, &mut |k, b, done, _| finished.extend(done.then_some((k, b)))));
         let l = usage_list(rows.clone(), USAGE_MAX);
         let got: Vec<(&str, u64, bool, bool)> = l.iter().map(|r| (r.name.as_str(), r.bytes, r.folder, r.done)).collect();
         assert_eq!(got, [("sub", 12, true, true), ("a.bin", 10, false, true), ("empty", 0, true, true)]);
         assert_eq!(finished.len(), 2);
-        assert!(usage_fill(&root, &mut rows, &|| true, &|| false, &mut |_, _, _, _| panic!("done already")));
+        assert!(usage_fill(dir, &mut rows, &|| true, &|| false, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| panic!("done already")));
         let mut fresh = usage_entries(&root, &|| false).unwrap();
-        assert!(!usage_fill(&root, &mut fresh, &|| true, &|| false, &mut |_, _, _, _| {})); // stopped
+        assert!(!usage_fill(dir, &mut fresh, &|| true, &|| false, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| {})); // stopped
         assert!(usage_entries(&root.join("gone"), &|| false).is_none());
+        _ = std::fs::remove_dir_all(root);
+    }
+
+    // The rows of `dir` as the worker fills them, with `known` in place of the job's and room for `max` sizes.
+    fn count(dir: &Path, known: &RefCell<Known>, max: usize, stop: &dyn Fn() -> bool) -> Option<Vec<URow>> {
+        let (mut rows, dir) = (usage_entries(dir, &|| false).unwrap(), dir.to_str().unwrap());
+        usage_recall(dir, &mut rows, &known.borrow());
+        let look = |k: &str| known.borrow().get(k).copied();
+        let mut note = |k, b, near| usage_keep(&mut known.borrow_mut(), k, b, near, max);
+        usage_fill(dir, &mut rows, stop, &|| false, &look, &mut note, &mut |_, _, _, _| {}).then_some(rows)
+    }
+
+    // Folders counted once aren't read again: going into one, after a stop midway, and past the cap.
+    #[test]
+    fn usage_known_folders() {
+        let root = std::env::temp_dir().join(format!("grids_usage_Known_{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        for (p, n) in [(r"Top\a.bin", 1), (r"Top\One\b.bin", 20), (r"Top\One\Deep\c.bin", 300), (r"Top\Two\d.bin", 4000), (r"Top\Two\In\More\e.bin", 50000)] {
+            let f = root.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, vec![0u8; n]).unwrap();
+        }
+        // a junction back up is neither followed nor kept
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(root.join(r"Top\One\loop")).arg(&root).output();
+        assert!(made.is_ok_and(|o| o.status.success()));
+        let key = |p: &str| root.join(p).to_str().unwrap().to_lowercase();
+        let (never, top) = (|| false, root.join("Top"));
+        let whole = dir_bytes(&top, &never, &never, &mut |_, _| {}).unwrap();
+        assert_eq!(whole, (54321, false));
+
+        // the whole tree once: the same sum, and every folder below the row is kept
+        let known = RefCell::new(Known::new());
+        let rows = count(&root, &known, 100, &never).unwrap();
+        assert_eq!((rows.len(), rows[0].bytes, rows[0].done, rows[0].partial), (1, whole.0, true, false));
+        let all: Known = [(r"Top\One", 320), (r"Top\One\Deep", 300), (r"Top\Two", 54000), (r"Top\Two\In", 50000), (r"Top\Two\In\More", 50000)]
+            .into_iter()
+            .map(|(p, b)| (key(p), (b, false)))
+            .collect();
+        assert_eq!(*known.borrow(), all);
+        // into it: every folder is done before anything is walked
+        for d in ["Top", r"Top\One", r"Top\Two", r"Top\Two\In"] {
+            let mut rows = usage_entries(&root.join(d), &never).unwrap();
+            usage_recall(root.join(d).to_str().unwrap(), &mut rows, &known.borrow());
+            assert!(rows.iter().all(|r| r.done), "{d}");
+        }
+
+        // past the cap: only the folders right in the row are kept, the sum stays right
+        let few = RefCell::new(Known::new());
+        assert_eq!(count(&root, &few, 0, &never).unwrap()[0].bytes, whole.0);
+        assert_eq!(few.borrow().keys().cloned().collect::<Vec<_>>(), [key(r"Top\One"), key(r"Top\Two")]);
+
+        // stopped once some folder has ended: it stays known and isn't read again (a file added to it goes unseen)
+        let part = RefCell::new(Known::new());
+        assert!(count(&root, &part, 100, &|| !part.borrow().is_empty()).is_none());
+        let ended: Vec<String> = part.borrow().keys().cloned().collect();
+        assert!(!ended.is_empty() && ended.len() < all.len(), "{ended:?}");
+        std::fs::write(Path::new(&ended[0]).join("new.bin"), [0u8; 7]).unwrap();
+        assert_eq!(count(&root, &part, 100, &never).unwrap()[0].bytes, whole.0);
+        assert_eq!(count(&root, &RefCell::new(Known::new()), 100, &never).unwrap()[0].bytes, whole.0 + 7);
+
+        // a known size that was partial makes the sum partial too
+        let half = |k: &str| (k == key(r"Top\One")).then_some((5, true));
+        assert_eq!(usage_walk(top.clone(), &never, &never, &half, &mut |_, _, _| {}, &mut |_, _| {}).map(|r| r.1), Some(true));
+        // a folder gone once it was listed can't be read: it and those above it are partial and not kept, the rest is
+        let mut kept = Vec::new();
+        let gone = |k: &str| {
+            if k == key(r"Top\Two\In") { std::fs::remove_dir_all(root.join(r"Top\Two\In")).unwrap() }
+            None
+        };
+        assert_eq!(usage_walk(top.clone(), &never, &never, &gone, &mut |k, _, _| kept.push(k), &mut |_, _| {}).map(|r| r.1), Some(true));
+        kept.sort();
+        assert_eq!(kept, [key(r"Top\One"), key(r"Top\One\Deep")]);
+        // the row itself gone, or a file by now
+        let at = |p: PathBuf| usage_walk(p, &never, &never, &|_| None, &mut |_, _, _| {}, &mut |_, _| {});
+        assert_eq!((at(root.join("gone")), at(top.join("a.bin"))), (Some((0, true)), Some((1, false))));
         _ = std::fs::remove_dir_all(root);
     }
 }

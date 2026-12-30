@@ -883,6 +883,8 @@ pub(crate) unsafe fn disk_done() {
 // Bytes under `root`, not following links or junctions. Unreadable parts set the flag and are skipped.
 // None = `stop` turned true. Checked before each directory read and each entry, also while `paused`;
 // a single read_dir/metadata call that hangs (a dead share) still has to return first.
+// Only the tests ask for it: the usage window has its own walk (usage_walk), held to the same sums.
+#[cfg(test)]
 pub(crate) fn dir_bytes(root: &Path, stop: &dyn Fn() -> bool, paused: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, bool)) -> Option<(u64, bool)> {
     dir_bytes_cloud(root, stop, paused, progress).map(|(b, q, _)| (b, q))
 }
