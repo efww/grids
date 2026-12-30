@@ -631,7 +631,7 @@ F2, Del, Ctrl+C/X/V, F5\tSame as Explorer\n\
 F2\tWhile renaming in a pane: select the name without its extension → the whole name → only the extension, in turn (a folder, or a name whose extension isn't shown, keeps the whole name)\n\
 # Find and preview\n\
 Ctrl+F\tFilter (*.pdf;*.txt or part of a name; Korean initial consonants also match; folders always show)\n\
-/\tQuick find in the file list: type any part of a name (several words: all of them; Korean initial consonants also match) and the focus goes to that item, the list as it is; ↓ or F3 / ↑ or Shift+F3 next / previous match (the count shows 3/12), Enter stays there, Esc goes back to where you were\n\
+/\tQuick find in the file list: type any part of a name (several words: all of them; Korean initial consonants also match) and the focus goes to that item, the list as it is; ↓ or F3 / ↑ or Shift+F3 next / previous match (the count shows 3/12); Insert or Ctrl+Space picks the item found (again: takes it out), then type the next name to add to it (✓ 2); Enter stays there with the picks selected (an item only found isn't one), Esc goes back to where you were, the picks undone\n\
 ↓ / ↑ in the filter\t↓: to the list, the first item whose name matches selected (folders that only stay for browsing are passed over); ↑: the filters used before, newest first (kept across restarts)\n\
 Alt+↓ in the filter\tFile types: pictures, videos, documents ... (or click the filter's icon)\n\
 Ctrl+Enter in the filter\tPut what is typed in the name filter of every open pane at once; with the filter empty, clear them all (Ctrl+F, Del, Ctrl+Enter)\n\
@@ -744,7 +744,7 @@ F2, Del, Ctrl+C/X/V, F5\t탐색기와 동일\n\
 F2\t패널에서 이름 바꾸는 중: 누를 때마다 확장명 뺀 이름 → 이름 전체 → 확장명만 차례로 선택 (폴더나 확장명이 안 보이는 이름은 전체 선택 그대로)\n\
 # 찾기·미리보기\n\
 Ctrl+F\t필터 (*.pdf;*.txt 또는 이름 일부, 초성도 됨: ㅂㄱㅅ → 보고서, 폴더는 항상 표시)\n\
-/\t파일 목록에서 빠른 찾기: 이름의 아무 부분이나 치면(낱말 여러 개는 모두 든 것, 초성도 됨: ㅂㄱㅅ → 보고서) 목록은 그대로 둔 채 그 항목으로 포커스가 감, ↓ 또는 F3 / ↑ 또는 Shift+F3 다음 / 이전 일치 항목(개수 3/12 표시), Enter는 그 자리에 머물기, Esc는 원래 자리로\n\
+/\t파일 목록에서 빠른 찾기: 이름의 아무 부분이나 치면(낱말 여러 개는 모두 든 것, 초성도 됨: ㅂㄱㅅ → 보고서) 목록은 그대로 둔 채 그 항목으로 포커스가 감, ↓ 또는 F3 / ↑ 또는 Shift+F3 다음 / 이전 일치 항목(개수 3/12 표시), Insert 또는 Ctrl+Space는 찾은 항목 골라 담기(한 번 더 누르면 빼기), 이어서 다음 이름을 치며 더 담음(✓ 2 표시), Enter는 고른 것을 선택한 채 그 자리에 머물기(찾기만 한 항목은 안 들어감), Esc는 고른 것을 취소하고 원래 자리로\n\
 필터 칸에서 ↓ / ↑\t↓는 이름이 맞는 첫 항목을 선택하며 목록으로 (둘러보라고 남겨 둔 폴더는 건너뜀), ↑는 전에 쓴 필터를 최근 것부터 다시 채움 (다시 켜도 남음)\n\
 필터 칸에서 Alt+↓\t파일 종류: 사진·동영상·문서 … (필터 칸 아이콘 클릭도 가능)\n\
 필터 칸에서 Ctrl+Enter\t친 이름 필터를 열린 모든 패널에 한 번에 걸기, 칸이 비어 있으면 모두 지우기 (Ctrl+F, Del, Ctrl+Enter)\n\

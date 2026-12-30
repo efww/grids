@@ -6,6 +6,7 @@ use windows::Win32::UI::Controls::EM_SETCUEBANNER;
 // own type-to-find only matches a name's start, within a second of the last key; the Ctrl+F filter hides the rest and
 // Num+ selects every match. This box only moves the focus: ↓ / F3 the next match, ↑ / Shift+F3 the one before (both
 // wrap), Enter stays there, Esc goes back to the focus and selection it had. Names are read once on opening.
+// Insert / Ctrl+Space (Total Commander's Insert, fzf's Tab) picks the item found: from then on moving keeps the picks.
 
 const QF_MAX: usize = SEND_MAX as usize; // items looked in, as bulk_select's limit
 
@@ -118,6 +119,25 @@ pub(crate) fn qf_count(found: Option<(usize, usize, usize)>, typed: bool, capped
     }
 }
 
+/// Before that count while picking: how many are selected in the pane, "✓ 3 · 2/5".
+pub(crate) fn qf_picked(picks: Option<u32>, count: String) -> String {
+    match picks {
+        Some(n) if count.is_empty() => format!("✓ {}", sel_count(n)),
+        Some(n) => format!("✓ {} · {count}", sel_count(n)),
+        None => count,
+    }
+}
+
+/// Whether the first pick brings back what was selected on opening: not the focused item alone, which got selected by
+/// moving to it, not by hand.
+pub(crate) fn keep_sel(sel: &[String], focus: Option<&str>) -> bool {
+    match sel {
+        [] => false,
+        [one] => focus != Some(one.as_str()),
+        _ => true,
+    }
+}
+
 pub(crate) struct QfGeo {
     pub(crate) h: i32,
     pub(crate) label: RECT,
@@ -126,13 +146,14 @@ pub(crate) struct QfGeo {
     pub(crate) info: RECT,
 }
 
-// `w` wide: the label, a field of 180 DIP at most (90 at least), then the count and the name found.
-pub(crate) fn qf_geo(label_w: i32, fh: i32, dpi: i32, w: i32) -> QfGeo {
+// `w` wide: the label, a field of 180 DIP at most (90 at least), then the count and the name found. Picking: a narrow
+// box's field gives way, so the name still fits after the longer count.
+pub(crate) fn qf_geo(label_w: i32, fh: i32, dpi: i32, w: i32, picking: bool) -> QfGeo {
     let s = |v: i32| v * dpi / 96;
     let h = s(32).max(fh + s(14));
     let label = RECT { left: s(12), top: 0, right: s(12) + label_w, bottom: h };
     let fl = label.right + s(10);
-    let fw = s(180).min(w - fl - s(90)).max(s(90));
+    let fw = s(180).min(w - fl - s(if picking { 150 } else { 90 })).max(s(90));
     let field = RECT { left: fl, top: s(5), right: fl + fw, bottom: h - s(5) };
     let top = (h - fh) / 2;
     let edit = RECT { left: field.left + s(8), top, right: field.right - s(8), bottom: top + fh };
@@ -145,6 +166,7 @@ struct Qf {
     h: HWND,
     edit: HWND,
     w: i32,
+    label_w: i32,
     pane: usize,
     path: String,
     count: usize,       // the view's ItemCount when the names were read
@@ -158,6 +180,9 @@ struct Qf {
     sel: Vec<String>,        // parsing names selected on opening
     focus: Option<String>,   // and the one focused
     said: String,            // the last result read out
+    picking: bool,           // Insert / Ctrl+Space was used: moving on keeps the pane's selection, which is the picks
+    picks: u32,              // while picking: how many are selected
+    on: bool,                // ... and whether the item found is one of them
 }
 
 thread_local! {
@@ -193,8 +218,9 @@ unsafe fn read_names(fv: &IFolderView2) -> (usize, Vec<String>, Vec<String>) {
 unsafe fn reread(fv: &IFolderView2) {
     let (n, disp, parse) = read_names(fv);
     qf(|s| {
-        let was = s.cur.and_then(|k| s.parse.get(k).cloned());
-        s.cur = was.and_then(|p| parse.iter().position(|x| *x == p));
+        let was = s.cur.and_then(|k| Some((k, s.parse.get(k)?)));
+        // still in its place: that one, not another of the same name (search results)
+        s.cur = was.and_then(|(k, p)| if parse.get(k) == Some(p) { Some(k) } else { parse.iter().position(|x| x == p) });
         s.start = s.start.min(parse.len().saturating_sub(1));
         s.hay = disp.iter().zip(&parse).map(|(d, p)| qf_hay(d, p)).collect();
         (s.count, s.disp, s.parse) = (n, disp, parse);
@@ -251,7 +277,7 @@ pub(crate) unsafe fn open_quickfind(i: usize) {
     _ = GetTextExtentPoint32W(dc, &label().encode_utf16().collect::<Vec<_>>(), &mut sz);
     SelectObject(dc, old);
     ReleaseDC(None, dc);
-    let g = qf_geo(sz.cx, fh, dpi, w);
+    let g = qf_geo(sz.cx, fh, dpi, w, false);
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     _ = GetMonitorInfoW(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST), &mut mi);
     let at = fit(RECT { left: rc.left, top: rc.bottom - g.h, right: rc.left + w, bottom: rc.bottom }, mi.rcWork);
@@ -261,20 +287,25 @@ pub(crate) unsafe fn open_quickfind(i: usize) {
     };
     popup_chrome(h);
     let hay = disp.iter().zip(&parse).map(|(d, p)| qf_hay(d, p)).collect();
-    qf(|x| *x = Qf { h, w, pane: i, path, count: n, hay, disp, parse, start, sel, focus, ..Qf::default() });
+    qf(|x| *x = Qf { h, w, label_w: sz.cx, pane: i, path, count: n, hay, disp, parse, start, sel, focus, ..Qf::default() });
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), 1, font);
     _ = MoveWindow(edit, g.edit.left, g.edit.top, g.edit.right - g.edit.left, g.edit.bottom - g.edit.top, false);
     let cue = HSTRING::from(tr("Part of a name", "이름 일부"));
     SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
     // taken off in WM_DESTROY, however the box goes
     a11y_name(edit, Some(&if KO.load(Ordering::Relaxed) { format!("패널 {} 빠른 찾기", i + 1) } else { format!("Pane {} quick find", i + 1) }));
-    a11y_desc(edit, Some(tr("↓ or F3 next match · ↑ or Shift+F3 previous · Enter stay there · Esc go back", "↓ 또는 F3 다음 일치 · ↑ 또는 Shift+F3 이전 · Enter 그 자리에 · Esc 되돌리기")));
+    let keys = tr(
+        "↓ or F3 next match · ↑ or Shift+F3 previous · Insert or Ctrl+Space pick it, then type the next name · Enter stay there, picks kept · Esc go back, picks undone",
+        "↓ 또는 F3 다음 일치 · ↑ 또는 Shift+F3 이전 · Insert 또는 Ctrl+Space 골라 담고 다음 이름 치기 · Enter 그 자리에, 고른 것 유지 · Esc 되돌리기, 고른 것 취소",
+    );
+    a11y_desc(edit, Some(keys));
     qf(|x| x.edit = edit);
     _ = SetFocus(Some(edit));
 }
 
 // Typing (dir 0, from the item found, else the one focused on opening), ↓ / F3 (1), ↑ / Shift+F3 (-1): the match is
-// focused and selected alone, shown, and read out. Names gone stale are read again first; the folder left: it closes.
+// focused and selected alone (while picking: only focused, every item's selection as it was), shown, and read out.
+// Names gone stale are read again first; the folder left: it closes.
 unsafe fn qf_run(dir: i32) {
     let (h, edit) = qf(|s| (s.h, s.edit));
     if h.0.is_null() {
@@ -290,27 +321,102 @@ unsafe fn qf_run(dir: i32) {
     }
     qf(|s| s.found = found);
     if let Some((k, _, _)) = found {
-        let flags = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0;
-        if fv.SelectItem(k as i32, flags as u32).is_ok() {
+        let picking = qf(|s| s.picking);
+        let on = if picking { is_selected(&fv, k as i32) } else { None };
+        // picking and its state can't be read: not moved to, that could undo a pick
+        if on.is_some() == picking && fv.SelectItem(k as i32, move_flags(on)).is_ok() {
             qf(|s| (s.cur, s.moved) = (Some(k), true));
         }
+        let picks = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0) as u32;
+        qf(|s| (s.on, s.picks) = (on == Some(true), picks));
     } else if dir != 0 && !q.trim().is_empty() {
         _ = MessageBeep(MB_ICONWARNING);
     }
     _ = InvalidateRect(Some(h), None, false);
-    let ko = KO.load(Ordering::Relaxed);
-    let line = qf(|s| {
-        let count = qf_count(found, !q.trim().is_empty(), s.count > QF_MAX, ko);
-        match found.and_then(|f| s.disp.get(f.0)) {
-            Some(name) => format!("{count} · {name}"),
-            None => count,
-        }
-    });
+    let line = qf_line(!q.trim().is_empty());
     // each new result once (a step to the only match again is read again: dir != 0)
     if !line.is_empty() && (dir != 0 || qf(|s| s.said != line)) {
         qf(|s| s.said = line.clone());
         say_only(&line);
     }
+}
+
+// The result as read out: the count, the name found, and "Selected" when that one is picked.
+fn qf_line(typed: bool) -> String {
+    let ko = KO.load(Ordering::Relaxed);
+    qf(|s| {
+        let count = qf_count(s.found, typed, s.count > QF_MAX, ko);
+        match s.found.and_then(|f| s.disp.get(f.0)) {
+            Some(name) if s.picking && s.on => format!("{count} · {name}, {}", if ko { "선택됨" } else { "Selected" }),
+            Some(name) => format!("{count} · {name}"),
+            None => count,
+        }
+    })
+}
+
+// Insert / Ctrl+Space: the item found in or out of the pane's selection, and what is typed selected so the next name
+// replaces it. The first one brings back what was selected on opening (keep_sel).
+unsafe fn qf_pick() {
+    let (h, edit) = qf(|s| (s.h, s.edit));
+    // A Korean syllable still being composed is finished first. The pick goes on all the same: it takes the item
+    // already found, not the text, and the text's selection is posted, so it comes after the syllable.
+    ime_finish(edit);
+    let Some(fv) = qf_view() else { return qf_close(false) };
+    let shown = || qf(|s| s.found.map(|f| f.0).filter(|&k| s.cur == Some(k)));
+    let Some(k) = shown() else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    let (picking, back) = qf(|s| (s.picking, !s.picking && keep_sel(&s.sel, s.focus.as_deref())));
+    if back || !fresh(&fv, Some(k)) {
+        reread(&fv);
+        let q = text_of(edit);
+        qf(|s| s.found = s.cur.and_then(|k| quick_find(&s.hay, &q, k, 0)));
+    }
+    let Some(k) = shown() else {
+        // the item is gone: on to another match, for the next press to pick
+        _ = MessageBeep(MB_ICONWARNING);
+        return qf_run(0);
+    };
+    let count = || fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0);
+    let to = is_selected(&fv, k as i32).map(|sel| pick_to(picking, sel, count()));
+    let Some(on) = to.filter(|&on| fv.SelectItem(k as i32, ins_flags(!on, false).0).is_ok()) else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    if back {
+        _ = fv.SetRedraw(false);
+        for k in sel_now() {
+            _ = fv.SelectItem(k as i32, SVSI_SELECT.0 as u32);
+        }
+        _ = fv.SetRedraw(true);
+    }
+    let picks = count() as u32;
+    let (w, label_w) = qf(|s| {
+        (s.picking, s.on, s.picks) = (true, on, picks);
+        (s.w, s.label_w)
+    });
+    if !picking {
+        let (fh, dpi) = app(|a| (a.fh, a.dpi));
+        let r = qf_geo(label_w, fh, dpi, w, true).edit;
+        _ = MoveWindow(edit, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
+    }
+    _ = PostMessageW(Some(edit), EM_SETSEL, WPARAM(0), LPARAM(-1));
+    _ = InvalidateRect(Some(h), None, false);
+    // kept in step, or the syllable's late EN_CHANGE would read the item again
+    let line = qf_line(true);
+    qf(|s| s.said = line);
+    say_only(&pick_speech(on, picks, KO.load(Ordering::Relaxed)));
+}
+
+// Where the items selected on opening are in the names just read again, in ascending order.
+fn sel_now() -> Vec<usize> {
+    qf(|s| {
+        let at: std::collections::HashMap<&str, usize> = s.parse.iter().enumerate().map(|(k, p)| (p.as_str(), k)).collect();
+        let mut ks: Vec<usize> = s.sel.iter().filter_map(|p| at.get(p.as_str()).copied()).collect();
+        ks.sort_unstable();
+        ks
+    })
 }
 
 // The focus and selection the list had on opening, by name (the items may have moved meanwhile).
@@ -321,12 +427,9 @@ unsafe fn qf_restore() {
     let Some(fv) = qf_view() else { return };
     // always read again: the same count can hide items renamed or reordered, and stale indexes select the wrong ones
     reread(&fv);
-    let (ks, focus) = qf(|s| {
-        let at: std::collections::HashMap<&str, usize> = s.parse.iter().enumerate().map(|(k, p)| (p.as_str(), k)).collect();
-        let mut ks: Vec<usize> = s.sel.iter().filter_map(|p| at.get(p.as_str()).copied()).collect();
-        ks.sort_unstable();
-        (ks, s.focus.as_ref().and_then(|p| at.get(p.as_str()).copied()))
-    });
+    let ks = sel_now();
+    // rposition: of two items with one name, the one sel_now takes
+    let focus = qf(|s| s.focus.as_ref().and_then(|p| s.parse.iter().rposition(|x| x == p)));
     let Some(first) = focus.or(ks.first().copied()).or(qf(|s| s.cur)) else { return };
     let mine = if ks.binary_search(&first).is_ok() { SVSI_SELECT.0 } else { 0 };
     _ = fv.SetRedraw(false);
@@ -340,7 +443,7 @@ unsafe fn qf_restore() {
 // Enter (back: false) and Esc (back: true, the old focus and selection put back) go to the list; the box taken away
 // by anything else (a click elsewhere, the folder left) closes quietly with no focus change.
 pub(crate) unsafe fn qf_close(back: bool) {
-    let (h, i) = qf(|s| (s.h, s.pane));
+    let (h, i, picking) = qf(|s| (s.h, s.pane, s.picking));
     if h.0.is_null() {
         return;
     }
@@ -350,6 +453,10 @@ pub(crate) unsafe fn qf_close(back: bool) {
     _ = DestroyWindow(h);
     if app(|a| i < a.s.panes()) {
         focus_view(i);
+        // said, since the preview's Esc keeps its picks
+        if back && picking {
+            say_only(tr("Picks undone", "고른 것 취소함"));
+        }
     }
 }
 
@@ -362,8 +469,8 @@ pub(crate) unsafe fn qf_gone(i: Option<usize>) {
     }
 }
 
-/// Keys in the box: ↓ / F3, ↑ / Shift+F3, Enter, Esc (Tab does nothing); the rest is typing, no pane shortcut acts
-/// behind it. None: not the box's key, key() goes on.
+/// Keys in the box: ↓ / F3, ↑ / Shift+F3, Insert / Ctrl+Space, Enter, Esc (Tab does nothing); the rest is typing
+/// (Shift+Insert and Ctrl+Insert too), no pane shortcut acts behind it. None: not the box's key, key() goes on.
 pub(crate) unsafe fn qf_key(m: &MSG) -> Option<bool> {
     let (h, edit) = qf(|s| (s.h, s.edit));
     if h.0.is_null() || !(m.hwnd == edit || m.hwnd == h) {
@@ -371,7 +478,8 @@ pub(crate) unsafe fn qf_key(m: &MSG) -> Option<bool> {
     }
     let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
-    match VIRTUAL_KEY(m.wParam.0 as u16) {
+    let vk = VIRTUAL_KEY(m.wParam.0 as u16);
+    match vk {
         VK_ESCAPE => qf_close(true),
         // its repeats must not open the item found
         VK_RETURN if !alt => {
@@ -381,6 +489,12 @@ pub(crate) unsafe fn qf_key(m: &MSG) -> Option<bool> {
         VK_DOWN if !ctrl && !alt => qf_run(1),
         VK_UP if !ctrl && !alt => qf_run(-1),
         VK_F3 if !ctrl && !alt => qf_run(if shift { -1 } else { 1 }),
+        VK_INSERT | VK_SPACE if !shift && !alt && ctrl == (vk == VK_SPACE) => {
+            // held down it acts once: a repeat would undo the pick
+            if m.lParam.0 & (1 << 30) == 0 {
+                qf_pick();
+            }
+        }
         VK_TAB => {}
         _ => return Some(false),
     }
@@ -391,13 +505,13 @@ unsafe fn qf_paint(h: HWND) {
     let (font, fh, dpi) = app(|a| (a.font, a.fh, a.dpi));
     let typed = !text_of(qf(|s| s.edit)).trim().is_empty();
     let (w, found, capped, name) = qf(|s| (s.w, s.found, s.count > QF_MAX, s.found.and_then(|f| s.disp.get(f.0).cloned()).unwrap_or_default()));
-    let ko = KO.load(Ordering::Relaxed);
-    let count = qf_count(found, typed, capped, ko);
+    let (picks, on) = qf(|s| (s.picking.then_some(s.picks), s.picking && s.on));
+    let count = qf_picked(picks, qf_count(found, typed, capped, KO.load(Ordering::Relaxed)));
     buffered(h, |dc, rc| {
         let mut sz = SIZE::default();
         let old = SelectObject(dc, font.into());
         _ = GetTextExtentPoint32W(dc, &label().encode_utf16().collect::<Vec<_>>(), &mut sz);
-        let g = qf_geo(sz.cx, fh, dpi, w);
+        let g = qf_geo(sz.cx, fh, dpi, w, picks.is_some());
         _ = GetTextExtentPoint32W(dc, &count.encode_utf16().collect::<Vec<_>>(), &mut sz);
         SelectObject(dc, old);
         fill(dc, rc, pal().card);
@@ -406,11 +520,12 @@ unsafe fn qf_paint(h: HWND) {
         fill(dc, g.field, pal().pill);
         let ink = if found.is_none() && typed { pal().warn } else { pal().text };
         text(dc, g.info, &count, font, ink, DT_LEFT);
-        // the name found beside its count: the list's selection is drawn faint while the box has the focus
+        // the name found beside its count: the list's selection is drawn faint while the box has the focus; ✓: picked
         let s = |v: i32| v * dpi / 96;
         let rest = RECT { left: g.info.left + sz.cx + s(8), ..g.info };
         if !name.is_empty() && rest.left + s(24) < rest.right {
-            text(dc, rest, &name, font, pal().sub, DT_LEFT);
+            let (name, ink) = if on { (format!("✓ {name}"), pal().text) } else { (name, pal().sub) };
+            text(dc, rest, &name, font, ink, DT_LEFT);
         }
     });
 }
@@ -577,7 +692,31 @@ mod tests {
         assert_eq!(qf_count(Some((0, 1, 2)), true, true, false), "1/2 · first 10,000");
         assert_eq!(qf_count(Some((0, 1, 2)), true, true, true), "1/2 · 앞 1만 개");
         // the field keeps 90 DIP and the count room in a narrow pane; never wider than the box
-        let g = qf_geo(40, 16, 96, 300);
-        assert!(g.field.right - g.field.left >= 90 && g.info.right <= 300 && g.info.left > g.field.right);
+        for picking in [false, true] {
+            let g = qf_geo(40, 16, 96, 300, picking);
+            assert!(g.field.right - g.field.left >= 90 && g.info.right <= 300 && g.info.left > g.field.right);
+        }
+        // picking: more room for the name in a narrow box, a wide one stays as it was
+        let info = |w, picking| qf_geo(40, 16, 96, w, picking).info.left;
+        assert!(info(300, true) < info(300, false) && info(460, true) == info(460, false));
+    }
+
+    #[test]
+    fn quick_find_picks() {
+        let count = |picks, found, typed, ko| qf_picked(picks, qf_count(found, typed, false, ko));
+        for ko in [false, true] {
+            assert_eq!(count(None, Some((7, 2, 5)), true, ko), "2/5"); // before the first pick
+            assert_eq!(count(Some(3), Some((7, 2, 5)), true, ko), "✓ 3 · 2/5");
+            assert_eq!(count(Some(3), None, false, ko), "✓ 3");
+            assert_eq!(count(None, None, false, ko), "");
+        }
+        assert_eq!(count(Some(0), None, true, false), "✓ 0 · No match");
+        assert_eq!(count(Some(2), None, true, true), "✓ 2 · 없음");
+        // what was selected on opening comes back with the first pick, unless it was only the focused item
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!keep_sel(&[], Some("a")) && !keep_sel(&[], None));
+        assert!(!keep_sel(&v(&["a"]), Some("a")));
+        assert!(keep_sel(&v(&["b"]), Some("a")) && keep_sel(&v(&["b"]), None));
+        assert!(keep_sel(&v(&["a", "b"]), Some("a")));
     }
 }
