@@ -11,7 +11,8 @@ use windows::Win32::UI::Controls::{TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CL
 // never piles up threads; HASH_GEN moves on with every new request or "stop", and an older run notices within
 // 1 MiB (or one file) and quits. One hung on a dead share is left behind by HASH_RELAY once a request for another
 // drive waits. The clipboard is read once when the item is picked, written only by the result box's Copy.
-// A lone hash on the clipboard is checked only when one file is selected; a "hash  name" list is checked by name.
+// A lone hash on the clipboard is checked only when one file is selected; a "hash  name" list is checked by name,
+// and a file it doesn't name (a download saved as "setup (1).iso") by value, the result box giving the listed name.
 
 pub(crate) const ID_HASH: usize = 1132;
 pub(crate) const WM_HASH: u32 = WM_APP + 50; // wParam = gen, lParam = 1 finished / 0 progress
@@ -41,13 +42,15 @@ pub(crate) enum Got {
 pub(crate) enum Mark {
     Same,
     Differs,
-    NotListed, // the clipboard list has no line for this name
+    Renamed,   // the list has no line for this name, but gives this value under another one: a match
+    NotListed, // the clipboard list has neither this name nor this value
     Unsure,    // could not be checked (read failed, online only, or the list gives that name two values)
     Clash,     // another selected file has the same name, so a "hash  name" line can't tell them apart
     Plain,     // nothing on the clipboard to check against
 }
 
-// What the clipboard holds: "hash  name" lines (also "hash *name", "SHA256 (name) = hash"), else bare 64-hex tokens.
+// What the clipboard holds: "hash  name" lines (also "hash *name", "SHA256 (name) = hash", PowerShell Get-FileHash's
+// "SHA256  hash  path"), else bare 64-hex tokens.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct ClipSums {
     pub(crate) named: Vec<(String, String)>, // (hash, file name without folders)
@@ -62,11 +65,18 @@ pub(crate) fn base_name(s: &str) -> &str {
     s.rsplit(['/', '\\']).next().unwrap_or(s)
 }
 
+// A row of PowerShell's Get-FileHash table. None if the console's width cut the path short: its end isn't the name.
+fn ps_row(l: &str) -> Option<(&str, &str)> {
+    let rest = l.strip_prefix("SHA256").filter(|r| r.starts_with(char::is_whitespace))?;
+    let (h, path) = rest.trim_start().split_once(char::is_whitespace)?;
+    (path.contains(['/', '\\']) && !path.ends_with("...") && !path.ends_with('…')).then_some((h, path.trim_start()))
+}
+
 pub(crate) fn clip_hashes(text: &str) -> ClipSums {
     let mut out = ClipSums::default();
     for l in text.lines().map(str::trim) {
         let bsd = l.strip_prefix("SHA256 (").or_else(|| l.strip_prefix("SHA2-256 (")).and_then(|r| r.rsplit_once(") = "));
-        let named = bsd.map(|(n, h)| (h.trim(), n)).or_else(|| l.split_once(char::is_whitespace).map(|(h, n)| (h, n.trim().trim_start_matches('*'))));
+        let named = bsd.map(|(n, h)| (h.trim(), n)).or_else(|| ps_row(l)).or_else(|| l.split_once(char::is_whitespace).map(|(h, n)| (h, n.trim().trim_start_matches('*'))));
         match named {
             Some((h, n)) if is_sha(h) && !n.is_empty() => {
                 out.named.push((h.to_ascii_lowercase(), base_name(n.trim_start_matches("./")).to_string()));
@@ -79,6 +89,11 @@ pub(crate) fn clip_hashes(text: &str) -> ClipSums {
         }
     }
     out
+}
+
+// The (first) name the clipboard list gives this value.
+fn listed_as<'a>(clip: &'a ClipSums, sum: &str) -> Option<&'a str> {
+    clip.named.iter().find(|(h, _)| h == sum).map(|(_, n)| n.as_str())
 }
 
 // names: the selected files' names, rows: what the worker got for each.
@@ -94,7 +109,11 @@ pub(crate) fn marks(names: &[String], rows: &[Got], clip: &ClipSums) -> Vec<Mark
                     let mut v: Vec<&str> = clip.named.iter().filter(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(h, _)| h.as_str()).collect();
                     v.dedup();
                     if v.is_empty() {
-                        return Mark::NotListed;
+                        return match got {
+                            Got::Sum(s) if listed_as(clip, s).is_some() => Mark::Renamed,
+                            Got::Sum(s) if clip.lone.contains(s) => Mark::Same, // e.g. a table row whose path was cut short
+                            _ => Mark::NotListed,
+                        };
                     }
                     if v.iter().any(|h| *h != v[0]) {
                         return Mark::Unsure; // the list gives this name two different values
@@ -119,7 +138,7 @@ pub(crate) fn marks(names: &[String], rows: &[Got], clip: &ClipSums) -> Vec<Mark
 pub(crate) fn verdict(names: &[String], marks: &[Mark]) -> String {
     let n = names.len();
     let count = |m: Mark| marks.iter().filter(|&&x| x == m).count();
-    let (same, bad) = (count(Mark::Same), count(Mark::Differs));
+    let (same, bad) = (count(Mark::Same) + count(Mark::Renamed), count(Mark::Differs));
     let one = |en: &'static str, ko: &'static str| format!("{}: {}", tr(en, ko), names.first().map(String::as_str).unwrap_or(""));
     let many = |en: &'static str, ko: &'static str, k: usize| tr(en, ko).replace("{k}", &k.to_string()).replace("{n}", &n.to_string());
     if count(Mark::Plain) == n {
@@ -473,12 +492,13 @@ unsafe fn show_result(h: HWND, paths: &[String], rows: &[Got], clip: &str, held:
     let mut body: Vec<String> = Vec::new();
     for ((name, got), m) in names.iter().zip(rows).zip(&ms) {
         let tag = match m {
-            Mark::Same => "✓ ",
+            Mark::Same | Mark::Renamed => "✓ ",
             Mark::Differs => "✗ ",
             Mark::Unsure | Mark::Clash => "? ",
             _ => "",
         };
         let extra = match (m, got) {
+            (Mark::Renamed, Got::Sum(s)) => format!("  ({})", tr("listed as {n}", "목록의 이름: {n}").replace("{n}", listed_as(&clip, s).unwrap_or(""))),
             (Mark::NotListed, _) => format!("  ({})", tr("not on the clipboard", "클립보드 목록에 없음")),
             (Mark::Clash, _) => format!("  ({})", tr("another selected file has the same name, can't be checked by name", "같은 이름의 파일이 함께 선택되어 이름으로 대조할 수 없음")),
             (Mark::Unsure, Got::Sum(_)) => format!("  ({})", tr("the clipboard gives this name two values", "클립보드 목록에 이 이름이 다른 값으로 두 번 있음")),
@@ -503,7 +523,7 @@ unsafe fn show_result(h: HWND, paths: &[String], rows: &[Got], clip: &str, held:
     let (title, head_h, body_h) = (HSTRING::from("Grids — SHA-256"), HSTRING::from(head.as_str()), HSTRING::from(body.join("\n")));
     let label = HSTRING::from(tr("Copy", "복사"));
     let button = [TASKDIALOG_BUTTON { nButtonID: BTN_COPY, pszButtonText: PCWSTR(label.as_ptr()) }];
-    let good = ms.iter().all(|m| matches!(m, Mark::Same | Mark::Plain)) && n == rows.len() && held.is_none();
+    let good = ms.iter().all(|m| matches!(m, Mark::Same | Mark::Renamed | Mark::Plain)) && n == rows.len() && held.is_none();
     let mut cfg = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: h,
@@ -569,6 +589,21 @@ mod tests {
         assert_eq!(clip_hashes(&format!("{ABC}{ABC}")), ClipSums::default()); // a SHA-512-sized run is not a SHA-256
         assert_eq!(clip_hashes(&ABC[..63]), ClipSums::default());
         assert_eq!(clip_hashes(""), ClipSums::default());
+        // PowerShell's Get-FileHash table: named by the path's last part, except where the path was cut short
+        let table = [
+            "",
+            "Algorithm       Hash                                                                   Path",
+            "---------       ----                                                                   ----",
+            &format!(r"SHA256          {up}       C:\My Files\a b.iso"),
+            &format!(r"SHA256          {EMPTY}       C:\Users\Public\Downl..."),
+        ];
+        assert_eq!(clip_hashes(&table.join("\r\n")), ClipSums { named: vec![(ABC.into(), "a b.iso".into())], lone: vec![EMPTY.into()] });
+        let bare = ClipSums { named: vec![], lone: vec![ABC.into()] };
+        assert_eq!(clip_hashes(&format!(r"SHA256  {up}  C:\Users\Pub…")), bare);
+        // no name after it, certutil's two lines, and a plain "hash  name" line ending in dots: as ever
+        assert_eq!(clip_hashes(&format!("SHA256 {up}")), bare);
+        assert_eq!(clip_hashes(&format!("SHA256 hash of C:\\x\\a.iso:\r\n{ABC}\r\n")), bare);
+        assert_eq!(clip_hashes(&format!("{ABC}  notes...")).named, [(ABC.to_string(), "notes...".to_string())]);
     }
 
     #[test]
@@ -586,10 +621,30 @@ mod tests {
         let two = vec!["a.bin".to_string(), "b.bin".to_string()];
         assert_eq!(marks(&two, &[Got::Sum(ABC.into()), Got::Sum(EMPTY.into())], &lone), [Mark::Plain, Mark::Plain]);
         assert_eq!(verdict(&two, &[Mark::Plain, Mark::Plain]), "Checksums of 2 files");
-        // the same hash under another name is not a match
-        let other = clip_hashes(&format!("{ABC}  other.iso"));
-        assert_eq!(marks(&one, &[Got::Sum(ABC.into())], &other), [Mark::NotListed]);
+        // the same hash under another name is a match, and that name (the first one) can be told
+        let other = clip_hashes(&format!("{ABC}  other.iso\n{ABC}  again.iso"));
+        assert_eq!(marks(&one, &[Got::Sum(ABC.into())], &other), [Mark::Renamed]);
+        assert_eq!(listed_as(&other, ABC), Some("other.iso"));
+        assert_eq!(verdict(&one, &[Mark::Renamed]), "✓ Same as the clipboard's SHA-256: setup.iso");
+        // neither the name nor the value is there, or the file could not be read
+        assert_eq!(marks(&one, &[Got::Sum(EMPTY.into())], &other), [Mark::NotListed]);
+        assert_eq!(marks(&one, &[Got::Skip(Why::Locked)], &other), [Mark::NotListed]);
+        assert_eq!(listed_as(&other, EMPTY), None);
         assert_eq!(verdict(&one, &[Mark::NotListed]), "✗ No file matches the clipboard's values");
+        // a listed name goes by its own line, even if the value stands under another name
+        let swapped = clip_hashes(&format!("{EMPTY}  setup.iso\n{ABC}  other.iso"));
+        assert_eq!(marks(&one, &[Got::Sum(ABC.into())], &swapped), [Mark::Differs]);
+        // several files, one of them renamed
+        let list = clip_hashes(&format!("{ABC}  a.bin\n{EMPTY}  old.bin"));
+        let ms = marks(&two, &[Got::Sum(ABC.into()), Got::Sum(EMPTY.into())], &list);
+        assert_eq!(ms, [Mark::Same, Mark::Renamed]);
+        assert_eq!(verdict(&two, &ms), "✓ All 2 files match the clipboard's values");
+        assert!(verdict(&two, &[Mark::Differs, Mark::Renamed]).starts_with("✗ 1 of 2"));
+        assert!(verdict(&two, &[Mark::NotListed, Mark::Renamed]).starts_with("✓ 1 of 2"));
+        // a Get-FileHash table with one path cut short: that row's value still counts, with no name to tell
+        let cut = clip_hashes(&format!("SHA256  {ABC}  C:\\x\\a.bin\nSHA256  {EMPTY}  C:\\x\\long..."));
+        assert_eq!(marks(&two, &[Got::Sum(ABC.into()), Got::Sum(EMPTY.into())], &cut), [Mark::Same, Mark::Same]);
+        assert_eq!(marks(&two, &[Got::Sum(ABC.into()), Got::Sum("0".repeat(64))], &cut), [Mark::Same, Mark::NotListed]);
         // one name, two values in the list: can't say
         let clash = clip_hashes(&format!("{ABC}  setup.iso\n{EMPTY}  sub/setup.iso"));
         assert_eq!(marks(&one, &[Got::Sum(ABC.into())], &clash), [Mark::Unsure]);
