@@ -469,7 +469,7 @@ pub(crate) fn org_done_text(ko: bool, moved: usize, planned: usize, folders: usi
 
 pub(crate) const ID_EMPTY: usize = 1137;
 pub(crate) const EMPTY_CAP: usize = 200_000; // items looked at, at most
-const EMPTY_DEPTH: usize = 256; // deeper than this: left alone
+pub(crate) const EMPTY_DEPTH: usize = 256; // deeper than this: left alone
 // both questions' word for a walk stopped at EMPTY_CAP or by a listing cut off midway
 const CAP_NOTE: (&str, &str) = ("Over 200,000 items, or the drive dropped off: only part of this folder was checked.", "항목이 20만 개를 넘거나 드라이브 연결이 끊겨 이 폴더의 일부만 확인했습니다.");
 
@@ -544,10 +544,15 @@ fn walk_empty(dir: &Path, depth: usize, cap: usize, seen: &mut usize, partial: &
     (empty, tops)
 }
 
+// A folder keep_dir would walk into, by its own handle's attributes (symlink_metadata): 0x4_0000 is FILE_ATTRIBUTE_EA
+// here, not RECALL_ON_OPEN as in a listing (held_cloud_only).
+pub(crate) fn plain_dir(attr: u32) -> bool {
+    attr & 0x10 != 0 && !keep_dir(attr & !0x4_0000)
+}
+
 // Checked again right before the delete: still a plain folder, and still empty all the way down.
 fn still_empty(dir: &Path) -> bool {
-    // its own handle: 0x4_0000 is FILE_ATTRIBUTE_EA here, not RECALL_ON_OPEN as in a listing (held_cloud_only)
-    let plain = std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_attributes() & 0x10 != 0 && !keep_dir(m.file_attributes() & !0x4_0000));
+    let plain = std::fs::symlink_metadata(dir).is_ok_and(|m| plain_dir(m.file_attributes()));
     let (mut seen, mut partial) = (0, false);
     plain && walk_empty(dir, 0, EMPTY_CAP, &mut seen, &mut partial, &mut |_| false).0 && !partial
 }

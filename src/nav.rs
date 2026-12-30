@@ -1832,7 +1832,7 @@ pub(crate) const M_SAME: (&str, &str) = ("&Find the same photo in other sizes an
 // '!' in a tail: every letter and the signs the other rows use are taken
 pub(crate) const M_RECODE: (&str, &str) = ("Fix garbled text files (UTF-8 copies)  (&!)", "글자 깨지는 텍스트 파일 고치기(&!) (UTF-8 사본)");
 // Z, in a tail as Korean does: every letter of its words is taken (O and P by the unmarked title and pane rows)
-pub(crate) const M_TOUCH: (&str, &str) = ("Change the date modified of the selected files  (&Z)", "선택한 파일의 수정한 날짜 바꾸기(&Z)");
+pub(crate) const M_TOUCH: (&str, &str) = ("Change the date modified of the selected items  (&Z)", "선택한 항목의 수정한 날짜 바꾸기(&Z)");
 // '@' in a tail: every letter and the other signs are taken
 pub(crate) const M_PRINT: (&str, &str) = ("Print the selected documents…  (&@)", "선택한 문서 모두 인쇄…(&@)");
 pub(crate) const M_PRINT_STOP: (&str, &str) = ("Stop sending to the printer  (&@)", "인쇄 보내기 중지(&@)");
@@ -2137,11 +2137,10 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     let picked = sel_paths(arr.as_ref());
     // checksum (up to HASH_MAX, checked in shell_menu) and date folders: only a selection of files (ZIPs count
     // as files), judged from the attributes the view already holds
-    let no_dirs = picked.is_ok()
-        && (0..count).all(|k| unsafe {
-            let attr = arr.as_ref().and_then(|a| a.GetItemAt(k).ok()).and_then(|it| it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).ok());
-            attr.is_some_and(|f| !real_folder(f.0))
-        });
+    let attr = |k: u32| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).ok() };
+    let no_dirs = picked.is_ok() && (0..count).all(|k| attr(k).is_some_and(|f| !real_folder(f.0)));
+    // the folders' own dates: only a selection of folders
+    let all_dirs = picked.is_ok() && !no_dirs && (0..count).all(|k| attr(k).is_some_and(|f| real_folder(f.0)));
     // items with no file path (a phone's, inside a ZIP): no commands that need paths, but they can be copied
     let bare = picked.as_ref().is_err_and(|why| items_ok(why, &here, || arr.as_ref().is_some_and(|a| all_copyable(a))));
     // the folder the menu last sent a selection to, as it stood now: (move, folder, can go there)
@@ -2236,7 +2235,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     }
     let others: Vec<(usize, HSTRING, String)> = items.iter().map(|(k, disp, path, t)| (*k, label(*k, *t, disp), path.clone())).collect();
     let mut starts = Vec::new();
-    let wm = shell_menu(menu, src, &picked, no_dirs, &others, &mut starts);
+    let wm = shell_menu(menu, src, &picked, no_dirs, all_dirs, &others, &mut starts);
     let mut icons = MenuGlyphs::new(app(|a| a.dpi)); // dropped after DestroyMenu
     menu_glyphs(menu, &mut icons);
     // a labelled pane's rows (open, swap, copy, move, compare) start with its colour; found in the submenus by

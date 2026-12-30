@@ -1971,9 +1971,9 @@ pub(crate) unsafe fn toggle_assoc() {
 
 // Adds "Which program is using this?" and, with WinMerge found, "Compare with WinMerge" to the ⇄ menu.
 // others: (pane, menu label, folder it showed). Returns the WinMerge exe for shell_pick.
-// no_dirs: none of the selected items is a folder (checksum, up to HASH_MAX, and date folders).
+// no_dirs: none of the selected items is a folder (checksum, up to HASH_MAX, and date folders); all_dirs: each one is.
 // starts: gets the places of the group titles, for menu_columns.
-pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, no_dirs: bool, others: &[(usize, HSTRING, String)], starts: &mut Vec<usize>) -> Option<String> {
+pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, no_dirs: bool, all_dirs: bool, others: &[(usize, HSTRING, String)], starts: &mut Vec<usize>) -> Option<String> {
     menu_group(menu, G_SELECTED, starts);
     let flags = if picked.is_ok() { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(menu, flags, ID_INUSE, &HSTRING::from(tr2(M_INUSE)));
@@ -1999,7 +1999,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     photo_menu(menu, photo_ok(picked, no_dirs, &here), is_fs(&here));
     recode_menu(menu, recode_ok(picked, no_dirs, &here));
     let photos = picked.as_ref().is_ok_and(|p| p.iter().any(|f| photo_ext(f)));
-    touch_menu(menu, org_ok(picked, no_dirs, &here), photos, &here);
+    touch_menu(menu, org_ok(picked, no_dirs, &here), photos, org_ok(picked, all_dirs, &here), &here);
     print_menu(menu, picked, no_dirs); // while it sends, the same place stops it
     split_menu(menu, picked.as_ref().ok().filter(|p| p.len() == 1 && no_dirs && !stale(src)).map(|p| p[0].as_str()));
     let label = match picked {
@@ -2325,7 +2325,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_SAME, _, _) => same_pick(src), // whatever is selected: the folder the pane shows now, checked again there
         (ID_RECODE, picked, _) => recode_pick(src, picked), // checked again there
         (ID_PRINT, picked, _) => print_pick(src, picked), // there too (or stops the run)
-        (p, picked, _) if is_touch_pick(p) => touch_pick(src, p - ID_TOUCH, picked),
+        (p, picked, _) if is_touch_pick(p) => touch_pick(src, touch_kind(p), picked),
         (p, picked, _) if is_split_pick(p) => split_pick(src, p, picked), // checked again there (or stops the run)
         // no selection needed: the folder the pane shows now, checked again there
         (ID_EMPTY, _, _) => remove_empty(src),
