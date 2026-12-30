@@ -57,9 +57,12 @@ pub(crate) fn name_has(hay: &str, word: &str) -> bool {
     if hay.contains(word) {
         return true;
     }
-    if !has_initial(word) {
-        return false;
-    }
+    has_initial(word) && initial_spans(hay, word).next().is_some()
+}
+
+/// Every place `word` (lower case, with lone Korean consonants) is in `name` (any case) by name_has's second rule, as
+/// byte ranges; they may overlap.
+fn initial_spans<'a>(name: &'a str, word: &str) -> impl Iterator<Item = (usize, usize)> + 'a {
     let mut want = String::new();
     for c in word.chars() {
         match JOINED.iter().find(|j| j.0 == c) {
@@ -67,11 +70,30 @@ pub(crate) fn name_has(hay: &str, word: &str) -> bool {
             None => want.push(c),
         }
     }
-    let fits = |c: char, w: char| c == w || initial_of(c) == Some(w);
-    hay.char_indices().any(|(at, _)| {
-        let mut rest = hay[at..].chars();
-        want.chars().all(|w| rest.next().is_some_and(|c| fits(c, w)))
+    let fits = |c: char, w: char| c == w || initial_of(c) == Some(w) || c.to_lowercase().eq([w]);
+    name.char_indices().filter_map(move |(at, _)| {
+        let mut rest = name[at..].chars();
+        want.chars().all(|w| rest.next().is_some_and(|c| fits(c, w))).then(|| (at, name.len() - rest.as_str().len()))
     })
+}
+
+/// The plain words of a filter's spec (filter_spec's "*word*"); a pattern with other wildcards is none.
+fn spec_words(spec: &str) -> impl Iterator<Item = &str> {
+    spec.split(';').filter_map(|t| t.strip_prefix('*')?.strip_suffix('*')).filter(|w| !w.is_empty() && !w.contains(['*', '?']))
+}
+
+/// The words of a filter's spec that the file list marks in its names, as filter_spans takes them.
+pub(crate) fn filter_words(spec: &str) -> Vec<String> {
+    spec_words(&find_key(spec)).map(String::from).collect()
+}
+
+/// Where filter_words' `words` are in `name`, as byte ranges in order: each as typed, else by its Korean initials.
+pub(crate) fn filter_spans(name: &str, words: &[String]) -> Vec<(usize, usize)> {
+    let mut all = hit_spans(name, words);
+    for w in words.iter().filter(|w| has_initial(w) && gr_find(name, w).is_none()) {
+        all.extend(initial_spans(name, w));
+    }
+    join_spans(all)
 }
 
 /// The name filter's second look, for a name PathMatchSpec turned down: a plain word of `spec` (filter_spec's
@@ -81,8 +103,7 @@ pub(crate) fn spec_initials(spec: &str, name: &str) -> bool {
         return false; // most filters: nothing more is done per file
     }
     let name = find_key(name);
-    let word = |t: &str| t.strip_prefix('*').and_then(|t| t.strip_suffix('*')).is_some_and(|w| !w.contains(['*', '?']) && name_has(&name, w));
-    find_key(spec).split(';').any(word)
+    spec_words(&find_key(spec)).any(|w| name_has(&name, w))
 }
 
 /// The match of `query` (every word, any case, anywhere in the name) from item `from` in `hay`: dir 0 at `from` or
@@ -639,6 +660,38 @@ mod tests {
             ("*.pdf", "a.pdf", false),
         ] {
             assert_eq!(spec_initials(&filter_spec(typed), name), want, "{typed} / {name}");
+        }
+    }
+
+    // The letters the file list marks for a filter as typed
+    #[test]
+    fn filter_marks() {
+        for (typed, words) in [
+            ("견적", &["견적"][..]),
+            ("IMG; 여권 ;*.pdf", &["img", "여권"]),
+            ("*견적*", &["견적"]),
+            ("*.pdf", &[]),
+            ("견?적", &[]),
+            ("견*적", &[]),
+            ("*;**;***", &[]),
+            ("", &[]),
+        ] {
+            assert_eq!(filter_words(&filter_spec(typed)), words, "{typed}");
+        }
+        for (typed, name, hits) in [
+            ("img", "IMG_1_img.jpg", &["IMG", "img"][..]),
+            ("견적", "2024 견적서.xlsx", &["견적"]),
+            ("견적;적서", "견적서", &["견적서"]), // overlapping: one chip
+            ("ㄱㅈ", "2024 견적서 가짜 공지", &["견적", "공지"]),
+            ("ㄳ", "감사.txt", &["감사"]),
+            ("IMGㅇㄱ", "a IMG여권.jpg", &["IMG여권"]),
+            ("ㅋㅋ", "ㅋㅋ 크크", &["ㅋㅋ"]), // as typed comes first
+            ("ㅋㅋ", "크크크", &["크크크"]),
+            ("견적", "사진", &[]),
+            ("*.jpg", "a.jpg", &[]),
+        ] {
+            let spans = filter_spans(name, &filter_words(&filter_spec(typed)));
+            assert_eq!(spans.into_iter().map(|(a, b)| &name[a..b]).collect::<Vec<_>>(), hits, "{typed} / {name}");
         }
     }
 

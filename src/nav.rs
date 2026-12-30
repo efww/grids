@@ -3484,6 +3484,10 @@ pub(crate) unsafe fn sieve_again(i: usize) {
     }
     if let Some(pane) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) {
         _ = InvalidateRect(Some(pane), None, false); // filter badge on/off
+        // rows that stay where they are (the folders) too: their names' marks are the old filter's
+        for lv in children_of(pane, "SysListView32") {
+            _ = InvalidateRect(Some(lv), None, true);
+        }
     }
 }
 

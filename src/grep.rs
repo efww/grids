@@ -104,6 +104,11 @@ pub(crate) fn hit_spans(text: &str, words: &[String]) -> Vec<(usize, usize)> {
             from += at + len;
         }
     }
+    join_spans(all)
+}
+
+/// Byte ranges in order; ones that overlap or touch are one.
+pub(crate) fn join_spans(mut all: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     all.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::new();
     for (a, b) in all {
