@@ -1228,6 +1228,9 @@ unsafe fn draw_row(cd: &mut NMLVCUSTOMDRAW) -> u32 {
     }
     let pad = 7 * dpi / 96; // as draw_header_item
     let r = RECT { left: rc.left + pad, right: rc.right - pad, ..rc };
+    // compared and drawn with a Mac's split-up letters joined, as the rules see them: only what reads differently is marked
+    let join = |s: String| if st == Status::Ok { composed(&s).unwrap_or(s) } else { s };
+    let (old, new) = (join(old), join(new));
     let (gone, come) = if st == Status::Ok { name_diff(&old, &new) } else { Default::default() };
     let (name, spans, hue) = if col == 0 { (old, gone, red()) } else { (new, come, accent) };
     let font = HFONT(SendMessageW(lv, WM_GETFONT, None, None).0 as _);

@@ -1,6 +1,9 @@
 // ---------- batch rename: the pure part (rules -> new names, checks, move order, presets) ----------
-// No Win32 here, so all of it is covered by the tests at the bottom. The window is rename.rs.
+// No window or disk here, so all of it is covered by the tests at the bottom (run on Windows: joining a Mac's split-up
+// letters, organize::composed, asks Win32's NormalizeString). The window is rename.rs.
 
+use crate::organize::composed;
+use crate::quickfind::find_key;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -99,7 +102,8 @@ fn title_case(s: &str) -> String {
         } else {
             out.extend(c.to_lowercase());
         }
-        start = !c.is_alphanumeric() && c != '\'';
+        // an accent stored apart belongs to the letter before it
+        start = if matches!(c, '\u{300}'..='\u{36F}') { start } else { !c.is_alphanumeric() && c != '\'' };
     }
     out
 }
@@ -248,10 +252,14 @@ pub(crate) fn list_count(text: &str) -> usize {
 /// of the batch: never both given one line's name);
 /// "current name<Tab>new name" on every line, some current name one of the items': matched by name (any case);
 /// anything else: line k (its first column) for item k, a blank line leaving that item as it is.
+/// A Mac's split-up letters match joined ones, unless the batch holds one name stored both ways: then only as
+/// stored, or both files would get one line's name.
 pub(crate) fn list_names(text: &str, items: &[Src]) -> Vec<Option<String>> {
     let lines = list_lines(text);
     let some = |s: String| (!s.is_empty()).then_some(s);
-    let by_name = |map: HashMap<String, String>| items.iter().map(|it| map.get(&it.name.to_lowercase()).cloned()).collect();
+    let distinct = |f: fn(&str) -> String| items.iter().map(|it| (f(&it.name), f(&it.path))).collect::<HashSet<_>>().len();
+    let fold: fn(&str) -> String = if distinct(find_key) < distinct(str::to_lowercase) { str::to_lowercase } else { find_key };
+    let by_name = |map: HashMap<String, String>| items.iter().map(|it| map.get(&fold(&it.name)).cloned()).collect();
     if lines.first().is_some_and(|l| table_head(l)) {
         let (mut paths, mut names) = (HashMap::new(), HashMap::new());
         for l in &lines[1..] {
@@ -259,27 +267,27 @@ pub(crate) fn list_names(text: &str, items: &[Src]) -> Vec<Option<String>> {
             let (path, new) = (cell_text(c.get(4).unwrap_or(&"")), list_cell(c[0]));
             let old = list_cell(&path);
             if !old.is_empty() && !new.is_empty() {
-                paths.entry(path.to_lowercase()).or_insert(new.clone());
-                names.entry(old.to_lowercase()).or_insert(new);
+                paths.entry(fold(&path)).or_insert(new.clone());
+                names.entry(fold(&old)).or_insert(new);
             }
         }
         let mut seen: HashMap<String, usize> = HashMap::new();
         for it in items {
-            *seen.entry(it.name.to_lowercase()).or_default() += 1;
+            *seen.entry(fold(&it.name)).or_default() += 1;
         }
         return items
             .iter()
             .map(|it| {
-                let name = it.name.to_lowercase();
-                let by_path = (!it.path.is_empty()).then(|| paths.get(&it.path.to_lowercase())).flatten();
+                let name = fold(&it.name);
+                let by_path = (!it.path.is_empty()).then(|| paths.get(&fold(&it.path))).flatten();
                 by_path.or_else(|| (seen[&name] == 1).then(|| names.get(&name)).flatten()).cloned()
             })
             .collect();
     }
     let filled = || lines.iter().filter(|l| !l.trim().is_empty());
     if filled().all(|l| l.contains('\t')) {
-        let names: HashSet<String> = items.iter().map(|it| it.name.to_lowercase()).collect();
-        let pairs: Vec<(String, String)> = filled().map(|l| l.split_once('\t').unwrap_or((l, ""))).map(|(a, b)| (list_cell(a).to_lowercase(), list_cell(b.split('\t').next().unwrap_or("")))).collect();
+        let names: HashSet<String> = items.iter().map(|it| fold(&it.name)).collect();
+        let pairs: Vec<(String, String)> = filled().map(|l| l.split_once('\t').unwrap_or((l, ""))).map(|(a, b)| (fold(&list_cell(a)),list_cell(b.split('\t').next().unwrap_or("")))).collect();
         if pairs.iter().any(|(old, _)| names.contains(old)) {
             let mut map = HashMap::new();
             for (old, new) in pairs.into_iter().filter(|(_, n)| !n.is_empty()) {
@@ -516,7 +524,7 @@ fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ex
     match r.kind {
         Kind::Replace => match pre {
             Pre::Re(re, rep) => re.replace_all(s, rep.as_ref()).into_owned(),
-            _ => replace_plain(s, &r.f[0], &r.f[1], r.x),
+            _ => replace_plain(s, composed(&r.f[0]).as_deref().unwrap_or(&r.f[0]), &r.f[1], r.x),
         },
         Kind::List => match pre {
             // a line that ends in the item's own extension: not twice ("b.jpg" for "a.jpg" is "b.jpg")
@@ -562,12 +570,14 @@ fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ex
 }
 
 /// New names for every item, in order. Err: a regular expression that doesn't compile (its message).
+/// The rules get a Mac's split-up letters joined, as they are shown; a name they leave alone stays as it is stored.
 pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<Vec<String>, String> {
     let mut res = Vec::new();
     for r in rules {
         res.push(match (r.on, r.kind, r.y) {
             (true, Kind::Replace, true) if !r.f[0].is_empty() => {
-                let re = regex_lite::RegexBuilder::new(&r.f[0]).case_insensitive(!r.x).build().map_err(|e| e.to_string())?;
+                let find = composed(&r.f[0]);
+                let re = regex_lite::RegexBuilder::new(find.as_deref().unwrap_or(&r.f[0])).case_insensitive(!r.x).build().map_err(|e| e.to_string())?;
                 Pre::Re(re, group_refs(&r.f[1]))
             }
             // matched to the items by their names as they are, before any rule
@@ -581,11 +591,13 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
         .enumerate()
         .map(|(k, it)| {
             let (stem, ext) = if ext_too { (it.name.as_str(), "") } else { split_ext(&it.name, it.is_dir) };
-            let mut s = stem.to_string();
+            let start = composed(stem).unwrap_or_else(|| stem.to_string());
+            let mut s = start.clone();
             for (r, pre) in rules.iter().zip(&res).filter(|(r, _)| r.on) {
                 s = apply_one(r, pre, &s, it, k, n, ext);
             }
-            s + ext
+            let listed = res.iter().any(|p| matches!(p, Pre::List(v) if v[k].is_some()));
+            if s == start && !listed { it.name.clone() } else { s + ext }
         })
         .collect();
     if rules.iter().any(|r| r.on && r.kind == Kind::Subs) {
@@ -1128,6 +1140,46 @@ mod tests {
         assert_eq!(t, "p|0|list,1,0,0,0,,,,|trim,1,0,0,0,,,,");
         assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![list(""), rule(Kind::Trim, ["", "", "", ""], 0)])));
         assert_eq!(parse_preset(&t.replace("list,", "later,")), Some(("p".into(), false, vec![rule(Kind::Trim, ["", "", "", ""], 0)])));
+    }
+
+    #[test]
+    fn names_from_a_mac() {
+        // one name as a Mac stores it, and as typed
+        const APART: &str = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} \u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}.txt";
+        const JOINED: &str = "한글 보고서.txt";
+        let find = APART.split(' ').next().unwrap();
+        let rx = |f: &str| Rule { y: true, ..rule(Kind::Replace, [f, "x", "", ""], 0) };
+        let list = |t: &str| rule(Kind::List, [t, "", "", ""], 0);
+        for (r, want) in [
+            (rule(Kind::Replace, ["한글", "x", "", ""], 0), "x 보고서.txt"),
+            (rule(Kind::Replace, [find, "x", "", ""], 0), "x 보고서.txt"),
+            (rx("^한."), "x 보고서.txt"),
+            (rx(find), "x 보고서.txt"),
+            (rule(Kind::Remove, ["1", "0", "", ""], 0), "글 보고서.txt"),
+            (rule(Kind::Insert, ["_", "1", "", ""], 2), "한_글 보고서.txt"),
+            (list("한글 보고서.txt\tx"), "x.txt"),
+            (list("이름\t수정한 날짜\t유형\t크기\t전체 경로\nx\t\t\t\tD:\\한글 보고서.txt"), "x.txt"),
+            (list(JOINED), JOINED), // the list's own name, though it reads the same
+        ] {
+            for name in [APART, JOINED] {
+                assert_eq!(run(&[r.clone()], false, &[name]), [want], "{name:?} {r:?}");
+            }
+        }
+        // left alone by the rules: as it is stored, so it isn't renamed
+        for r in [rule(Kind::Replace, ["없음", "x", "", ""], 0), rule(Kind::Trim, [""; 4], 0), list("other\tx\nb.txt\ty")] {
+            for ext in [false, true] {
+                let new = run(&[r.clone()], ext, &[APART, "b.txt"]).swap_remove(0);
+                assert_eq!(new, APART, "{r:?}");
+                assert_eq!(check(&[(0, APART.into(), new)], &|_, _| true, false), [Status::Same]);
+            }
+        }
+        // one name stored both ways in a batch: each only by its own line
+        let both = format!("{JOINED}\tx\n{APART}\ty");
+        assert_eq!(run(&[list(&both)], false, &[APART, JOINED]), ["y.txt", "x.txt"]);
+        assert_eq!(run(&[list(&format!("{JOINED}\tx"))], false, &[APART, JOINED]), [APART, "x.txt"]);
+        // an accent stored apart starts no new word, nor does one no single letter has (x\u{301})
+        let title = rule(Kind::Case, [""; 4], 2);
+        assert_eq!(run(&[title], false, &["e\u{301}te\u{301}s x\u{301}y.txt"]), ["\u{C9}t\u{E9}s X\u{301}y.txt"]);
     }
 
     #[test]
