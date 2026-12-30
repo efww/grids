@@ -387,6 +387,7 @@ pub(crate) unsafe fn run_match(flip: bool) {
     }
     app(|a| a.match_last = text.clone());
     // conditions only: every file; an empty spec would match nothing
+    let joined = composed(&spec).map(HSTRING::from);
     let spec = (!spec.is_empty()).then(|| HSTRING::from(spec));
     let need_size = conds.iter().any(|c| matches!(c, Cond::Bigger(_) | Cond::Smaller(_)));
     let need_time = conds.iter().any(|c| matches!(c, Cond::Older(_) | Cond::Newer(_)));
@@ -401,7 +402,7 @@ pub(crate) unsafe fn run_match(flip: bool) {
         }
         if let Some(spec) = &spec {
             let Ok(name) = it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).map(|p| pwstr(p)) else { return false };
-            if !PathMatchSpecW(&HSTRING::from(name), spec).as_bool() {
+            if !name_fits(&name, spec, joined.as_ref()) {
                 return false;
             }
         }
@@ -756,7 +757,7 @@ fn all_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
 }
 
-/// A view's items looked up by name, built once (no list × folder loop): lower-case name, name without its
+/// A view's items looked up by name, built once (no list × folder loop): name (find_key), name without its
 /// extension (files only) and that name's last number, each to the items it stands for.
 pub(crate) struct ListIndex {
     exact: std::collections::HashMap<String, Vec<usize>>,
@@ -769,7 +770,7 @@ impl ListIndex {
     pub(crate) fn new<'a>(items: impl IntoIterator<Item = (&'a str, bool)>) -> Self {
         let mut x = ListIndex { exact: Default::default(), stem: Default::default(), num: Default::default() };
         for (k, (name, folder)) in items.into_iter().enumerate() {
-            let low = name.to_lowercase();
+            let low = find_key(name);
             // a folder's dot isn't an extension: "2026.backup" keeps its whole name
             let stem = match low.rfind('.') {
                 Some(d) if d > 0 && !folder => low[..d].to_string(),
@@ -790,7 +791,7 @@ impl ListIndex {
     // .JPG and .CR3), then a bare number against each name's last number (1234 → DSC01234.jpg). A word cut out of a
     // sentence (`word`) is only taken without its extension when it has a digit: "Report" in a mail picks no file.
     pub(crate) fn find(&self, t: &str, word: bool) -> Option<&[usize]> {
-        let k = t.to_lowercase();
+        let k = find_key(t);
         if k.is_empty() {
             return None;
         }
@@ -890,13 +891,13 @@ impl Tally<'_> {
         let Some(v) = got else { return false };
         self.hits.extend_from_slice(v);
         // counted as miss() would name it, so "1302." and "1302" are one name
-        self.found.insert(if b.is_empty() { t } else { b }.to_lowercase());
+        self.found.insert(find_key(if b.is_empty() { t } else { b }));
         true
     }
 
     fn miss(&mut self, t: &str, any: bool) {
         let t = bare(list_name(t)).trim();
-        if !t.is_empty() && (any || name_like(t)) && self.lost.insert(t.to_lowercase()) {
+        if !t.is_empty() && (any || name_like(t)) && self.lost.insert(find_key(t)) {
             self.missing.push(t.to_string());
         }
     }
@@ -905,7 +906,7 @@ impl Tally<'_> {
         self.hits.sort_unstable();
         self.hits.dedup();
         let found = &self.found;
-        self.missing.retain(|m| !found.contains(&m.to_lowercase()));
+        self.missing.retain(|m| !found.contains(&find_key(m)));
         ListPick { want: found.len() + self.missing.len(), hits: self.hits, missing: self.missing }
     }
 }
@@ -918,7 +919,7 @@ fn tally(idx: &ListIndex) -> Tally<'_> {
 pub(crate) fn files_pick(names: &[String], idx: &ListIndex) -> ListPick {
     let mut t = tally(idx);
     for n in names.iter().take(LIST_MAX) {
-        let k = n.to_lowercase();
+        let k = find_key(n);
         match idx.exact.get(&k) {
             Some(v) => {
                 t.hits.extend_from_slice(v);
@@ -2027,6 +2028,25 @@ mod tests {
         let p = files_pick(&names, &ListIndex::new([("y.txt", false), ("x.txt", false), ("x", true)]));
         // copied files go by their whole name only: x.txt isn't the folder x
         assert_eq!(p, ListPick { hits: vec![0, 1], want: 3, missing: vec!["gone, 2.txt".to_string()] });
+    }
+
+    // names a Mac stored apart, in the folder or in the list
+    #[test]
+    fn list_mac_names() {
+        let bogo = "\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}"; // 보고서
+        let (hwp, pdf) = (format!("{bogo}.hwp"), format!("{bogo}.pdf"));
+        let dir = [hwp.as_str(), "cafe\u{301}.txt", "보고서.pdf"];
+        let hits = |text: &str| listed(text, &dir).0;
+        assert_eq!(hits("보고서.hwp\ncaf\u{E9}.TXT"), [dir[0], dir[1]]);
+        assert_eq!(hits("보고서"), [dir[0], dir[2]]);
+        assert_eq!(hits(&pdf), [dir[2]]);
+        assert_eq!(hits(&hwp), [dir[0]]);
+        // the same name both ways in the list is one name, found or not
+        assert_eq!(listed(&format!("{hwp}\n보고서.hwp"), &dir).1, 1);
+        assert_eq!(listed(&format!("보고서.hwp\n{bogo}.doc\n보고서.doc"), &dir).1, 2);
+        let items = ListIndex::new(dir.iter().map(|&n| (n, false)));
+        let p = files_pick(&["보고서.hwp".to_string(), hwp.clone(), pdf, "보고.hwp".to_string()], &items);
+        assert_eq!(p, ListPick { hits: vec![0, 2], want: 3, missing: vec!["보고.hwp".to_string()] });
     }
 
     #[test]

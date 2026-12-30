@@ -9339,6 +9339,38 @@ mod tests { tr("in", "안") }
         assert!([WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN].iter().all(|&m| first_cancels(m, 0, 0)));
     }
 
+    // Names a Mac stored apart (NFD) match what a keyboard types (NFC), and the other way round; the rest as before.
+    #[test]
+    fn filter_mac_names() {
+        let bogo = "\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}"; // 보고서
+        let hwp = format!("{bogo}.hwp");
+        let (hwp, cafe) = (hwp.as_str(), "cafe\u{301}.txt");
+        let takes = |typed: &str, name: &str| first_match([(0, Some(name.to_string()))].into_iter(), &filter_spec(typed)).is_some();
+        for (typed, name, want) in [
+            ("보고서", hwp, true),
+            ("*.pdf;보고?.HWP", hwp, true),
+            ("ㅂㄱㅅ", hwp, true),
+            ("caf\u{E9}", cafe, true),
+            ("caf?.txt", cafe, true),
+            (bogo, "보고서.hwp", true),
+            ("cafe\u{301}*", "caf\u{E9}.txt", true),
+            (bogo, hwp, true),
+            ("보고사", hwp, false),
+            ("ㅅㅈ", hwp, false),
+            ("caf\u{E8}", cafe, false),
+            ("*.pdf", hwp, false),
+            ("보고서", "보고서.hwp", true),
+            ("*.txt", "a.txt", true),
+            ("a?.txt", "a.txt", false),
+        ] {
+            assert_eq!(takes(typed, name), want, "{typed} / {name}");
+            // Num+ matches the same way, without the initials
+            let spec = filter_spec(typed);
+            let fits = name_fits(name, &HSTRING::from(&spec), composed(&spec).map(HSTRING::from).as_ref());
+            assert_eq!(fits, want && typed != "ㅂㄱㅅ", "{typed} / {name}");
+        }
+    }
+
     // F11's full screen saves the window from before it (win_to_save): its restore rect and maximized flag, or the
     // half / quarter snap it showed, never the full screen rect; without full screen, as before.
     #[test]

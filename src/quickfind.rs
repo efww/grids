@@ -9,11 +9,17 @@ use windows::Win32::UI::Controls::EM_SETCUEBANNER;
 
 const QF_MAX: usize = SEND_MAX as usize; // items looked in, as bulk_select's limit
 
-/// What the find box looks in, lower case: the name as shown, and the parsing name too when it says more (an extension
+/// A name as it is compared, never as it is kept: letters a Mac stored apart joined, then lower case. Both sides go
+/// through this one order: lower-casing can itself make a combining mark (İ).
+pub(crate) fn find_key(name: &str) -> String {
+    composed(name).as_deref().unwrap_or(name).to_lowercase()
+}
+
+/// What the find box looks in (find_key): the name as shown, and the parsing name too when it says more (an extension
 /// hidden by Windows' setting). A virtual item's parsing name (a GUID) never takes part.
 pub(crate) fn qf_hay(disp: &str, parse: &str) -> String {
     let extra = !parse.is_empty() && !parse.starts_with("::") && !parse.starts_with('{') && parse != disp;
-    if extra { format!("{disp}\n{parse}") } else { disp.to_string() }.to_lowercase()
+    if extra { find_key(&format!("{disp}\n{parse}")) } else { find_key(disp) }
 }
 
 const INITIALS: &str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"; // a syllable's first consonant, in Unicode's syllable order
@@ -73,15 +79,15 @@ pub(crate) fn spec_initials(spec: &str, name: &str) -> bool {
     if !has_initial(spec) {
         return false; // most filters: nothing more is done per file
     }
-    let name = name.to_lowercase();
+    let name = find_key(name);
     let word = |t: &str| t.strip_prefix('*').and_then(|t| t.strip_suffix('*')).is_some_and(|w| !w.contains(['*', '?']) && name_has(&name, w));
-    spec.to_lowercase().split(';').any(word)
+    find_key(spec).split(';').any(word)
 }
 
 /// The match of `query` (every word, any case, anywhere in the name) from item `from` in `hay`: dir 0 at `from` or
 /// after, 1 after it, -1 before it; past an end it wraps. (item, which match counting from 1, how many match)
 pub(crate) fn quick_find(hay: &[String], query: &str, from: usize, dir: i32) -> Option<(usize, usize, usize)> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words: Vec<String> = query.split_whitespace().map(find_key).collect();
     if words.is_empty() {
         return None;
     }
@@ -541,6 +547,25 @@ mod tests {
         assert_eq!(quick_find(&h, "20d0", 0, 0), None);
         assert_eq!(quick_find(&h, "645", 0, 0), None);
         assert_eq!(qf_hay("a.txt", "a.txt"), "a.txt");
+    }
+
+    // 보고서 and café as a Mac stores them, against the same typed on a keyboard, and the other way round
+    #[test]
+    fn mac_names() {
+        let (bogo, cafe) = ("\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}", "cafe\u{301}");
+        let (bogo_f, cafe_f) = (format!("{bogo}.hwp"), format!("{cafe}.TXT"));
+        let h = hay(&["a.txt", &bogo_f, &cafe_f, "보고서.pdf", "CAF\u{C9}.md"]);
+        assert_eq!(quick_find(&h, "보고서", 0, 0), Some((1, 1, 2)));
+        assert_eq!(quick_find(&h, "ㅂㄱㅅ hwp", 0, 0), Some((1, 1, 1)));
+        assert_eq!(quick_find(&h, "caf\u{E9}", 0, 0), Some((2, 1, 2)));
+        assert_eq!(quick_find(&h, bogo, 0, 0), Some((1, 1, 2)));
+        assert_eq!(quick_find(&h, cafe, 0, 0), Some((2, 1, 2)));
+        assert_eq!(quick_find(&h, "보고사", 0, 0), None);
+        // extensions hidden: the parsing name is joined too
+        assert_eq!(qf_hay(bogo, &bogo_f), "보고서\n보고서.hwp");
+        assert!(spec_initials(&filter_spec("ㅂㄱㅅ"), &bogo_f) && !spec_initials(&filter_spec("ㅅㅈ"), &bogo_f));
+        // lower-casing İ makes a combining mark: both sides still come out the same
+        assert_eq!(quick_find(&hay(&["\u{130}stanbul.txt"]), "\u{130}stan", 0, 0), Some((0, 1, 1)));
     }
 
     #[test]

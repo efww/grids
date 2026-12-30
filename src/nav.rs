@@ -4106,9 +4106,19 @@ pub(crate) unsafe fn spot_input(m: &MSG) {
 const FIRST_WAIT: Duration = Duration::from_secs(2);
 const FIRST_REREAD: Duration = Duration::from_millis(300); // a re-read is given this long, or as long as opening took
 
+// PathMatchSpec on `name` as it is; only when that fails, once more with letters a Mac stored apart joined in the name
+// and the pattern (`joined`: composed(spec), None when it has none). Reads no app state: IncludeObject's thread calls it.
+pub(crate) fn name_fits(name: &str, spec: &HSTRING, joined: Option<&HSTRING>) -> bool {
+    let fits = |name: &str, spec: &HSTRING| unsafe { PathMatchSpecW(&HSTRING::from(name), spec).as_bool() };
+    fits(name, spec) || {
+        let whole = composed(name);
+        (whole.is_some() || joined.is_some()) && fits(whole.as_deref().unwrap_or(name), joined.unwrap_or(spec))
+    }
+}
+
 // Whether the name filter `spec` takes an item by its own name (child_name).
 fn spec_takes(spec: &str, name: &str) -> bool {
-    unsafe { PathMatchSpecW(&HSTRING::from(name), &HSTRING::from(spec)).as_bool() || spec_initials(spec, name) }
+    name_fits(name, &HSTRING::from(spec), composed(spec).map(HSTRING::from).as_ref()) || spec_initials(spec, name)
 }
 
 // The first of `items` (index, own name; None: not read), in the list's order, that `spec` takes; SEND_MAX looked at.
