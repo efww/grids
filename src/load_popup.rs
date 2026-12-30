@@ -184,6 +184,24 @@ unsafe fn load_tell(h: HWND, say: bool, whole: bool) {
     a11y_say(h, &load_popup_speech(n, pick.as_deref(), whole, ko), say);
 }
 
+// Where a11y_caret goes: the start of the picked card's name line or of the link's words (`folder_w`: how wide the
+// right-aligned one's are). None: nothing picked, or a card that's gone.
+pub(crate) fn load_caret(g: &LoadGeo, pick: Option<usize>, folder_w: i32, dpi: i32) -> Option<RECT> {
+    match pick? {
+        LOAD_SAVE_AS => Some(g.save_as),
+        LOAD_FOLDER => Some(RECT { left: g.folder.right - folder_w, ..g.folder }),
+        k => g.cards.get(if k >= LOAD_DEL { k - LOAD_DEL } else { k }).map(|(card, thumb, _)| load_name(card, thumb, dpi)),
+    }
+}
+
+unsafe fn load_place_caret(h: HWND) {
+    let (n, hot, dpi, font) = app(|a| (a.cards.len(), a.load_hot, a.dpi, a.font));
+    let dc = GetDC(Some(h));
+    let w = text_w(dc, tr(LOAD_FOLDER_LABEL.0, LOAD_FOLDER_LABEL.1), font);
+    ReleaseDC(Some(h), dc);
+    a11y_caret(h, load_caret(&load_geo(n, dpi), hot, w, dpi));
+}
+
 // The Load button: nothing picked, as before (the mouse picks).
 pub(crate) unsafe fn open_load() {
     open_load_as(false, None);
@@ -320,6 +338,7 @@ unsafe fn reload_cards(pick: impl FnOnce(&[(PathBuf, Session, String)]) -> Optio
     fit_load();
     if !h.0.is_null() {
         load_tell(h, say && hot.is_some(), false); // the card now picked (keys), else just the new count
+        load_place_caret(h); // the rename box still has the focus: WM_SETFOCUS does it
     }
 }
 
@@ -682,6 +701,7 @@ unsafe fn load_key(h: HWND, vk: VIRTUAL_KEY, repeat: bool) -> bool {
             if next != cur {
                 load_tell(h, true, false);
             }
+            load_place_caret(h);
             _ = InvalidateRect(Some(h), None, false);
         }
     }
@@ -693,6 +713,8 @@ pub(crate) extern "system" fn load_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         let g = app(|a| load_geo(a.cards.len(), a.dpi));
         match msg {
             WM_PAINT => paint_load(h),
+            WM_SETFOCUS => load_place_caret(h),
+            WM_KILLFOCUS => a11y_caret_off(),
             WM_ERASEBKGND => return LRESULT(1),
             WM_MOUSEMOVE => {
                 // one comes when the popup opens under the pointer, and after it resizes: only a real move
@@ -766,5 +788,27 @@ pub(crate) extern "system" fn load_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             _ => return DefWindowProcW(h, msg, wp, lp),
         }
         LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caret_on_the_picked_card() {
+        for dpi in [96, 192] {
+            let g = load_geo(5, dpi);
+            for k in [0, 4] {
+                let (c, card) = (load_caret(&g, Some(k), 50, dpi).unwrap(), g.cards[k].0);
+                assert!(c.left > card.left && c.right < card.right && c.top > card.top && c.bottom < card.bottom);
+                assert_eq!(load_caret(&g, Some(LOAD_DEL + k), 50, dpi), Some(c)); // its ✕: the same card
+            }
+            assert_eq!([Some(5), None].map(|k| load_caret(&g, k, 50, dpi)), [None; 2]);
+            // no cards: the links are still there
+            let g = load_geo(0, dpi);
+            assert_eq!(load_caret(&g, Some(LOAD_SAVE_AS), 50, dpi), Some(g.save_as));
+            assert_eq!(load_caret(&g, Some(LOAD_FOLDER), 50, dpi), Some(RECT { left: g.folder.right - 50, ..g.folder }));
+        }
     }
 }

@@ -570,6 +570,18 @@ fn cells(r: RECT, dpi: i32) -> [RECT; 6] {
     [icon, cell(icon.right + s(8), note.left - s(6)), note, size, pct, bar]
 }
 
+// Where a11y_caret goes: from the start of the picked row's name. None: nothing picked, or scrolled out of view.
+fn usage_caret(g: &Geo, sel: Option<usize>, top: usize, dpi: i32) -> Option<RECT> {
+    let row = *g.rows.get(sel?.checked_sub(top)?)?;
+    Some(RECT { left: cells(row, dpi)[1].left, ..row })
+}
+
+unsafe fn usage_place_caret(h: HWND) {
+    let dpi = app(|a| a.dpi);
+    let at = ui(|u| usage_caret(&geo(dpi, u.rows, u.w), u.sel, u.top, dpi));
+    a11y_caret(h, at);
+}
+
 pub(crate) unsafe fn open_usage(i: usize) {
     let path = app(|a| a.s.paths[i].clone());
     if !is_fs(&path) {
@@ -612,6 +624,7 @@ unsafe fn usage_go(dir: String, want: Option<String>) {
     HUNG.store(false, Ordering::Relaxed); // the last folder's place: relay_tick looks at this one's next
     ui(|u| *u = UsageUi { gen, dir, want, h: u.h, prev: u.prev, pane: u.pane, rows: u.rows, w: u.w, mouse: u.mouse, ..Default::default() });
     usage_tell(false, true); // quietly "Folder usage, <folder> · Reading…": the last folder's name doesn't linger
+    usage_place_caret(h); // no row yet: off until usage_msg brings some
     _ = InvalidateRect(Some(h), None, false);
 }
 
@@ -649,7 +662,7 @@ pub(crate) unsafe fn usage_msg() {
     let list = usage_list(raw, USAGE_MAX);
     // read out only when the rows first come or the count ends (together: once; an empty folder only ends), never
     // every USAGE_EVERY while counting: then the name just keeps up quietly
-    let (say, whole) = ui(|u| {
+    let (say, whole, moved) = ui(|u| {
         let say = (u.list.is_empty() && !list.is_empty()) || (!u.done && done);
         // what was read out stays whole while the counts come in: a reader that takes the name late still gets
         // the folder and its total, not just the row
@@ -669,9 +682,12 @@ pub(crate) unsafe fn usage_msg() {
         if u.sel != was {
             u.top = u.sel.map_or(0, |k| ev_scroll(u.top, k, u.rows));
         }
-        (say, u.whole)
+        (say, u.whole, u.sel != was)
     });
     usage_tell(say, whole);
+    if moved {
+        usage_place_caret(h); // not at every count: after a wheel scroll it would pull Magnifier back
+    }
     _ = InvalidateRect(Some(h), None, false);
 }
 
@@ -706,6 +722,7 @@ unsafe fn usage_move(d: i32) {
     if moved {
         usage_tell(true, false);
     }
+    usage_place_caret(h);
     _ = InvalidateRect(Some(h), None, false);
 }
 
@@ -845,6 +862,8 @@ pub(crate) extern "system" fn usage_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
     unsafe {
         match msg {
             WM_PAINT => paint_usage(h),
+            WM_SETFOCUS => usage_place_caret(h),
+            WM_KILLFOCUS => a11y_caret_off(),
             WM_ERASEBKGND => return LRESULT(1),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let ((x, y), dpi) = (xy(lp), app(|a| a.dpi));
@@ -975,6 +994,19 @@ mod tests {
             }
             assert_eq!([0, 1, 2].map(|j| u.at(&g, dpi, (g.rows[j].left, g.rows[j].top))), [Some(1), Some(2), None]);
             assert_eq!(u.at(&g, dpi, (g.head.left, g.head.top)), None);
+        }
+    }
+
+    #[test]
+    fn usage_caret_on_the_picked_row() {
+        for dpi in [96, 192] {
+            let g = geo(dpi, 3, 760 * dpi / 96);
+            for k in [10, 12] {
+                let (c, row) = (usage_caret(&g, Some(k), 10, dpi).unwrap(), g.rows[k - 10]);
+                assert_eq!((c.left, c.top, c.bottom), (cells(row, dpi)[1].left, row.top, row.bottom));
+            }
+            // scrolled out above and below, nothing picked (an empty list)
+            assert_eq!([Some(9), Some(13), None].map(|k| usage_caret(&g, k, 10, dpi)), [None; 3]);
         }
     }
 

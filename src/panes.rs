@@ -169,6 +169,51 @@ pub(crate) unsafe fn a11y_clear(h: HWND) {
     _ = acc.ClearHwndProps(h, OBJID_CLIENT.0 as u32, CHILDID_SELF, &[PROPID_ACC_NAME, PROPID_ACC_ROLE, PROPID_ACC_DESCRIPTION]);
 }
 
+thread_local! {
+    // the caret a11y_caret made: its shape, height and place
+    static CARET: Cell<Option<(HBITMAP, i32, (i32, i32))>> = const { Cell::new(None) };
+}
+
+// A drawn list has the focus as a whole, so Windows Magnifier can't tell which row the keys picked: an invisible system
+// caret at the left edge of `at`, as tall as it, says where (None: no row, no caret). Only for the window with the focus:
+// a thread has one caret, and an edit box's is its own. Never inside app() or ui(): it raises events.
+pub(crate) unsafe fn a11y_caret(h: HWND, at: Option<RECT>) {
+    if GetFocus() != h {
+        return;
+    }
+    let Some(r) = at else { return a11y_caret_off() };
+    let (to, tall) = ((r.left, r.top), (r.bottom - r.top).max(1));
+    let shape = match CARET.get() {
+        Some((_, t, was)) if t == tall && was == to => return,
+        Some((shape, t, _)) if t == tall => shape,
+        _ => {
+            a11y_caret_off();
+            // shown, or it may not count as one, but all zeroes: a caret is XORed in, so nothing is drawn
+            let bits = vec![0u16; tall as usize]; // a word per line
+            let shape = CreateBitmap(1, tall, 1, 1, Some(bits.as_ptr() as _));
+            if shape.is_invalid() {
+                return; // without a shape it would be a black bar
+            }
+            if CreateCaret(h, Some(shape), 1, tall).is_err() {
+                _ = DeleteObject(shape.into());
+                return;
+            }
+            _ = ShowCaret(Some(h));
+            shape
+        }
+    };
+    CARET.set(Some((shape, tall, to)));
+    _ = SetCaretPos(to.0, to.1);
+}
+
+// On WM_KILLFOCUS, before the next window makes its own.
+pub(crate) unsafe fn a11y_caret_off() {
+    if let Some((shape, ..)) = CARET.take() {
+        _ = DestroyCaret();
+        _ = DeleteObject(shape.into());
+    }
+}
+
 // filter_hint_proc's ref data: the shortcut window's find box (0: a pane's name filter)
 pub(crate) const HINT_KEYS: usize = 1;
 
@@ -3009,6 +3054,34 @@ pub(crate) unsafe fn toggle_extensions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Windows itself says where the caret is; a window without the focus never touches it
+    #[test]
+    fn caret_follows_the_row() {
+        unsafe {
+            let window = || CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 200, 200, None, None, None, None).unwrap();
+            let caret = || {
+                let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                GetGUIThreadInfo(GetCurrentThreadId(), &mut gti).unwrap();
+                (gti.hwndCaret, gti.rcCaret.left, gti.rcCaret.top)
+            };
+            let row = |top: i32, tall: i32| Some(RECT { left: 43, top, right: 190, bottom: top + tall });
+            let (h, other) = (window(), window());
+            _ = SetFocus(Some(h));
+            if GetFocus() == h {
+                for (top, tall) in [(6, 40), (46, 40), (90, 20)] {
+                    a11y_caret(h, row(top, tall));
+                    a11y_caret(other, row(0, 40));
+                    a11y_caret(other, None);
+                    assert_eq!(caret(), (h, 43, top));
+                }
+                a11y_caret(h, None);
+                assert!(caret().0.is_invalid());
+            }
+            _ = DestroyWindow(other);
+            _ = DestroyWindow(h);
+        }
+    }
 
     // the size cell's colours start at exactly 100 MB and 1 GB
     #[test]

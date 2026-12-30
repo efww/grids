@@ -230,8 +230,23 @@ pub(crate) fn fav_here(favs: &[String], here: &str) -> Option<usize> {
 
 pub(crate) const FAV_HERE_NOTE: (&str, &str) = (", current folder", ", 지금 폴더");
 
-// The popup's name follows the highlighted row (Enter / Del's target), else the whole list; said out loud only
-// when the keys moved it, the mouse's highlight just keeps it right.
+// Where a11y_caret goes: from the start of the highlighted row's text (the empty list's import row is always Enter's
+// target). None: no highlight, or scrolled out of view.
+pub(crate) fn fav_caret(g: &FavGeo, hot: Option<usize>, dpi: i32) -> Option<RECT> {
+    let row = match g.import {
+        Some(r) => r,
+        None => g.rows.get(hot?.checked_sub(g.first)?)?.0,
+    };
+    Some(RECT { left: row.left + 43 * dpi / 96, ..row }) // past the digit and the icon
+}
+
+unsafe fn fav_place_caret(h: HWND) {
+    let (hot, dpi) = app(|a| (a.fav_hot.map(|(k, _)| k), a.dpi));
+    a11y_caret(h, fav_caret(&fav_geo_now(), hot, dpi));
+}
+
+// The popup's name follows the highlighted row (Enter / Del's target), else the whole list; said out loud, and the
+// caret moved, only when the keys moved it, the mouse's highlight just keeps it right.
 unsafe fn fav_tell(h: HWND, say: bool) {
     let (row, n, here) = app(|a| {
         let here = fav_here(&a.s.favs, &a.s.paths[a.s.active]);
@@ -243,6 +258,9 @@ unsafe fn fav_tell(h: HWND, say: bool) {
         |(k, p)| fav_speech(&p, k, n, ko) + if here == Some(k) { tr2(FAV_HERE_NOTE) } else { "" },
     );
     a11y_say(h, &name, say);
+    if say {
+        fav_place_caret(h);
+    }
 }
 
 thread_local! {
@@ -469,6 +487,8 @@ pub(crate) extern "system" fn fav_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         let mods = |ctrl: bool, shift: bool| pick_intent(ctrl, shift, FAV_CTRL.get());
         match msg {
             WM_PAINT => paint_favs(h),
+            WM_SETFOCUS => fav_place_caret(h),
+            WM_KILLFOCUS => a11y_caret_off(),
             // Ctrl let go: from now on it means a new tab
             WM_KEYUP if wp.0 == VK_CONTROL.0 as usize => FAV_CTRL.set(false),
             // middle click on a row: behind, as a browser's on a link (not mid-drag, not on ✕)
@@ -859,6 +879,22 @@ mod tests {
         // off: only Grids' own pins go, never a favourite not noted as one
         assert_eq!(quick_pin_plan(&favs, &v(&[r"C:\Work"]), false), (v(&[r"C:\Work"]), v(&[])));
         assert_eq!(quick_pin_plan(&favs, &[], false), (v(&[]), v(&[])));
+    }
+
+    #[test]
+    fn caret_on_the_highlighted_row() {
+        for dpi in [96, 192] {
+            let g = fav_geo(30, 10, 300 * dpi / 96, dpi);
+            let last = g.first + g.rows.len() - 1;
+            for k in [g.first, last] {
+                let (c, row) = (fav_caret(&g, Some(k), dpi).unwrap(), g.rows[k - g.first].0);
+                assert_eq!((c.left - row.left, c.top, c.bottom), (43 * dpi / 96, row.top, row.bottom));
+            }
+            // scrolled out above and below, no highlight
+            assert_eq!([Some(g.first - 1), Some(last + 1), None].map(|k| fav_caret(&g, k, dpi)), [None; 3]);
+            let empty = fav_geo(0, 0, i32::MAX, dpi);
+            assert_eq!(fav_caret(&empty, None, dpi).map(|c| (c.top, c.bottom)), empty.import.map(|r| (r.top, r.bottom)));
+        }
     }
 
     #[test]
