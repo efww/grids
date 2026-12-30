@@ -523,7 +523,9 @@ pub(crate) unsafe fn paint_load(h: HWND) {
             let mut name_r = load_name(card, thumb, dpi);
             // choosing with the keys: each card's number (1 … 9 opens it), as the favourites list numbers its rows
             if keys && editing != Some(k) {
-                text(dc, RECT { right: name_r.left + s(14), ..name_r }, &(k + 1).to_string(), font, accent, DT_LEFT);
+                // for the pill, the harder ground of the two: the number keeps its colour when its card lights up
+                let ink = accent_ink(accent, pal().pill, pal().text);
+                text(dc, RECT { right: name_r.left + s(14), ..name_r }, &(k + 1).to_string(), font, ink, DT_LEFT);
                 name_r.left += s(14);
             }
             if editing == Some(k) {
@@ -546,7 +548,7 @@ pub(crate) unsafe fn paint_load(h: HWND) {
                 let (l, rt) = if align == DT_RIGHT { (r.right - w, r.right) } else { (r.left, r.left + w) };
                 fill(dc, RECT { left: l - s(6), top: r.top + s(3), right: rt + s(6), bottom: r.bottom - s(3) }, pal().pill);
             }
-            text(dc, r, label, font, if on { pal().text } else { accent }, align);
+            text(dc, r, label, font, if on { pal().text } else { accent_ink(accent, pal().card, pal().text) }, align);
         };
         link(g.save_as, lang(LOAD_SAVE_LABEL), LOAD_SAVE_AS, DT_LEFT);
         link(g.folder, lang(LOAD_FOLDER_LABEL), LOAD_FOLDER, DT_RIGHT);

@@ -1005,7 +1005,7 @@ unsafe fn paint_ev(h: HWND) {
         for (j, (hit, row)) in rows.iter().zip(&g.rows).enumerate() {
             let k = top + j;
             let on = sel == Some(k);
-            let (ink, sub) = if on { (on_color(accent), blend(on_color(accent), accent, 0.3)) } else { (pal().text, pal().sub) };
+            let (ink, sub) = if on { (on_color(accent), picked_sub(accent)) } else { (pal().text, pal().sub) };
             if on {
                 fill(dc, *row, accent);
             } else if hot == Some(EvSpot::Row(j)) {

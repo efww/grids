@@ -156,7 +156,7 @@ pub(crate) const LIGHT: Palette = Palette {
     line: 0xE4E0D8,
     pill: 0xF4F2EE,
     text: 0x2A2825,
-    sub: 0x7C776F,
+    sub: 0x6B665F,
     warn: 0xC42B1C,
     accents: [("하늘", 0x8DB5E8), ("그레이", 0xC5C5C5), ("라벤더", 0xA99BE0), ("세이지", 0x8CC5A8), ("피치", 0xEFAE92), ("로즈", 0xE7A1B5)],
 };
@@ -397,6 +397,21 @@ fn sel_mix(accent: u32, card: u32, text: u32, dark: bool) -> f32 {
         t -= 0.05;
     }
     t.max(0.0)
+}
+
+// The selection colour as words or an icon on `ground` (links, card numbers): mixed toward the text colour only
+// until it reads at 4.5:1. High contrast never mixes: the highlight where it reads, else the text colour.
+pub(crate) fn accent_ink(accent: u32, ground: u32, text: u32) -> u32 {
+    let steps = if hc_colors().is_some() { 1 } else { 20 };
+    (0..steps).map(|k| blend(accent, text, k as f32 * 0.05)).find(|&c| contrast(c, ground) >= 4.5).unwrap_or(text)
+}
+
+// Secondary words on a picked row (the selection colour): its ink 30 % toward the row, less where that would read
+// under 4.5:1, down to the ink itself. High contrast never mixes.
+pub(crate) fn picked_sub(accent: u32) -> u32 {
+    let ink = on_color(accent);
+    let steps = if hc_colors().is_some() { 0 } else { 6 };
+    (1..=steps).rev().map(|k| blend(ink, accent, k as f32 * 0.05)).find(|&c| contrast(c, accent) >= 4.5).unwrap_or(ink)
 }
 
 // An unselected file under the mouse, in any pane's list: 40 % of sel_tint's mix, so always paler than a

@@ -647,7 +647,7 @@ unsafe fn paint_usage(h: HWND) {
         }
         for (j, (r, row)) in rows.iter().zip(&g.rows).enumerate() {
             let on = sel == Some(top + j);
-            let (ink, sub) = if on { (on_color(accent), blend(on_color(accent), accent, 0.3)) } else { (p.text, p.sub) };
+            let (ink, sub) = if on { (on_color(accent), picked_sub(accent)) } else { (p.text, p.sub) };
             if on { fill(dc, *row, accent) }
             let [icon, name, note, size, pct, bar] = cells(*row, dpi);
             let ix = if r.more > 0 { -1 } else { type_icon(&r.name, r.folder) };

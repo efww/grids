@@ -512,7 +512,7 @@ unsafe fn gr_draw(d: &DRAWITEMSTRUCT) {
     let s = |v: i32| v * dpi / 96;
     let sel = d.itemState.0 & ODS_SELECTED.0 != 0;
     let (bg, ink, sub) = match sel {
-        true => (accent, on_color(accent), blend(on_color(accent), accent, 0.3)),
+        true => (accent, on_color(accent), picked_sub(accent)),
         false => (pal().card, pal().text, pal().sub),
     };
     fill(dc, rc, bg);
@@ -559,7 +559,7 @@ unsafe fn gr_paint(h: HWND) {
         };
         if count == 0 { text(dc, g.list, none, font, pal().sub, DT_CENTER); }
         fill(dc, RECT { bottom: status.top + 1, ..status }, pal().line);
-        let ink = if matches!(st, GrState::Capped | GrState::Wait) { accent } else { pal().sub };
+        let ink = if matches!(st, GrState::Capped | GrState::Wait) { accent_ink(accent, pal().card, pal().text) } else { pal().sub };
         text(dc, status, &gr_status(st, n, count, KO.load(Ordering::Relaxed)), small, ink, DT_LEFT);
     });
 }

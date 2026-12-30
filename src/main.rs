@@ -3757,7 +3757,7 @@ mod tests {
     #[rustfmt::skip]
     const CONTRAST_FLOOR: [[f64; 33]; 2] = [
         [
-            13.02, 14.69, 13.14, 3.93, 4.44, 3.97, // text, sub on bg/card/pill
+            13.02, 14.69, 13.14, 5.04, 5.68, 5.08, // text, sub on bg/card/pill
             6.93, 5.18, 4.18, // Sky: plain, hot, pressed
             8.51, 6.24, 4.97, // Gray
             5.91, 4.46, 3.68, // Lavender
@@ -3765,7 +3765,7 @@ mod tests {
             7.79, 5.76, 4.61, // Peach
             7.11, 5.27, 4.26, // Rose
             11.46, 10.22, 12.89, 11.45, // text on bg hot/pressed, card hot/pressed
-            4.44, 3.89, 3.46, // star: plain, hot, pressed
+            5.68, 4.99, 4.43, // star: plain, hot, pressed
             4.3, 5.0, // drive bar red on line, on bg
         ],
         [
@@ -3830,6 +3830,24 @@ mod tests {
             let sky = sel_tint(p.accents[0].1, p.card, p.text, dark);
             assert!((sky & 0xFF) > (sky >> 16 & 0xFF), "{theme}: sky stays blue {sky:06X}");
         }
+    }
+
+    // The selection colour as words (links, card numbers) reads at 4.5:1 on plates and fields, a card's number in one
+    // colour on both; a picked row's secondary words read at 4.5:1, or as well as its name where that is under 4.5.
+    #[test]
+    fn accent_words_read() {
+        for (theme, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
+                let (card, pill) = (accent_ink(c, p.card, p.text), accent_ink(c, p.pill, p.text));
+                for (ink, ground) in [(card, p.card), (pill, p.pill), (pill, p.card)] {
+                    assert!(contrast(ink, ground) >= 4.5, "{theme} {name}: {ink:06X} on {ground:06X} {:.2}", contrast(ink, ground));
+                }
+                let (sub, best) = (contrast(picked_sub(c), c), contrast(on_color(c), c));
+                assert!(sub >= best.min(4.5), "{theme} {name}: picked {sub:.2}, its name {best:.2}");
+            }
+        }
+        assert_eq!(accent_ink(0x003E92, LIGHT.card, LIGHT.text), 0x003E92); // reads already: left alone
+        assert_eq!(picked_sub(0x000000), blend(0xFFFFFF, 0x000000, 0.3)); // reads at the usual 30 %
     }
 
     // The finders' chip under matched letters: the text reads at 4.5:1 on it, and on the picked row no worse than on

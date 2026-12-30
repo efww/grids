@@ -363,7 +363,7 @@ pub(crate) unsafe fn paint_favs(h: HWND) {
             text(dc, RECT { bottom: row.top, ..rc }, tr2(FAV_EMPTY), font, pal().sub, DT_CENTER);
             fill(dc, row, pal().pill);
             let icon = RECT { left: row.left + s(15), right: row.left + s(37), ..row };
-            text(dc, icon, "\u{E896}", icon_font, accent, DT_CENTER);
+            text(dc, icon, "\u{E896}", icon_font, accent_ink(accent, pal().pill, pal().text), DT_CENTER);
             let line = |top: i32, hgt: i32| RECT { left: icon.right + s(6), right: row.right - s(8), top, bottom: top + hgt };
             text(dc, line(row.top + s(3), s(19)), tr2(FAV_IMPORT), font, pal().text, DT_LEFT);
             text(dc, line(row.top + s(21), s(16)), tr2(FAV_IMPORT_SUB), small, pal().sub, DT_LEFT);

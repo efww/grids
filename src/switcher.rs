@@ -371,7 +371,7 @@ unsafe fn sw_draw(d: &DRAWITEMSTRUCT) {
     let s = |v: i32| v * dpi / 96;
     let sel = d.itemState.0 & ODS_SELECTED.0 != 0;
     let (bg, ink, sub) = match sel {
-        true => (accent, on_color(accent), blend(on_color(accent), accent, 0.3)),
+        true => (accent, on_color(accent), picked_sub(accent)),
         false => (pal().card, pal().text, pal().sub),
     };
     fill(dc, rc, bg);
@@ -395,7 +395,7 @@ unsafe fn sw_draw(d: &DRAWITEMSTRUCT) {
     // as wide as its words ("tab 12 of 14 · you are here"), but never more than half the row
     let bw = if badge.is_empty() { 0 } else { (text_w(dc, &badge, small) + s(2)).min((rc.right - rc.left) / 2) };
     let right = RECT { left: rc.right - s(10) - bw, right: rc.right - s(10), ..rc };
-    text(dc, right, &badge, small, if it.here && !sel { accent } else { sub }, DT_RIGHT);
+    text(dc, right, &badge, small, if it.here && !sel { accent_ink(accent, bg, ink) } else { sub }, DT_RIGHT);
     let body = RECT { right: right.left - s(8), ..body };
     let name_r = RECT { right: (body.left + text_w(dc, &it.name, font)).min(body.left + (body.right - body.left) * 3 / 5), ..body };
     let hits = Hits { words: &words, accent, sel, pad: s(4) };
