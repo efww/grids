@@ -240,7 +240,7 @@ pub(crate) fn long_path(path: &str) -> String {
     }
 }
 
-fn ft_u64(t: FILETIME) -> u64 {
+pub(crate) fn ft_u64(t: FILETIME) -> u64 {
     (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
 }
 
