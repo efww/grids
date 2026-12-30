@@ -89,7 +89,7 @@ fn clash_job() -> std::sync::MutexGuard<'static, ClashJob> {
     CLASH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn clash_gaps(w: &CloudWalk, ko: bool) -> String {
+pub(crate) fn clash_gaps(w: &CloudWalk, ko: bool) -> String {
     let mut v = walk_gaps(w.partial, w.unread, ko);
     match w.unlisted {
         0 => {}
@@ -204,7 +204,7 @@ pub(crate) unsafe fn conflicts_pick(src: usize) {
 
 unsafe fn clash_walk(top: &str, pc: &str, cap: usize, state: StateFn) -> Clashes {
     let mut found = Vec::new();
-    let walk = cloud_walk(top, cap, state, |dir, files| {
+    let walk = cloud_walk(top, cap, state, |_| true, |dir, files| {
         let hits: Vec<_> = files.iter().filter(|f| !up_skip(&f.name, f.attr)).filter_map(|f| Some((f, conflict_of(&f.name, pc)?))).collect();
         if hits.is_empty() {
             return;

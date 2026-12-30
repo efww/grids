@@ -258,7 +258,7 @@ unsafe fn up_scan(dir: &str, root: &str, cap: usize) -> std::result::Result<UpSc
 
 unsafe fn up_walk(top: &str, cap: usize, state: StateFn) -> UpScan {
     let mut s = UpScan::default();
-    let walk = cloud_walk(top, cap, state, |dir, files| {
+    let walk = cloud_walk(top, cap, state, |_| true, |dir, files| {
         for f in files.iter().filter(|f| !up_skip(&f.name, f.attr)) {
             s.files += 1;
             match up_file(f.state, f.attr) {
@@ -289,12 +289,16 @@ pub(crate) struct CloudWalk {
     pub(crate) partial: bool,   // stopped at the cap
 }
 
-// `top` and its subfolders by their listings alone, by up_dir's rules (also conflicts.rs). `each` gets a folder and
-// its files once it is read, also one cut short by the cap or an error. `state` comes from up_api, on this thread.
-pub(crate) unsafe fn cloud_walk(top: &str, cap: usize, state: StateFn, mut each: impl FnMut(&Path, &[Listed])) -> CloudWalk {
+// `top` and its subfolders by their listings alone, by up_dir's rules (also conflicts.rs, recent_changes.rs). `each`
+// gets a folder and its files once it is read, also one cut short by the cap or an error. `state` comes from up_api, on
+// this thread. `enter` is asked right before a subfolder is read, not when it is found: a no to all ends the walk soon.
+pub(crate) unsafe fn cloud_walk(top: &str, cap: usize, state: StateFn, enter: impl Fn(&Path) -> bool, mut each: impl FnMut(&Path, &[Listed])) -> CloudWalk {
     let (mut w, mut seen, mut todo) = (CloudWalk::default(), 0, vec![PathBuf::from(top)]);
     // FindFirstFileW, not read_dir: that one doesn't hand out the reparse tag
     while let Some(dir) = todo.pop().filter(|_| !w.partial) {
+        if dir != Path::new(top) && !enter(&dir) {
+            continue;
+        }
         let mut d = WIN32_FIND_DATAW::default();
         let Ok(find) = FindFirstFileW(&HSTRING::from(long_path(&dir.join("*").to_string_lossy())), &mut d) else {
             w.unread += 1;

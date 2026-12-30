@@ -96,7 +96,7 @@ pub(crate) fn undel_nothing_text(k: Nothing, ko: bool) -> String {
 }
 
 // minutes between two FILETIMEs (a later `when` than `now`, a clock moved back: just now)
-fn minutes(now: u64, when: u64) -> u64 {
+pub(crate) fn minutes(now: u64, when: u64) -> u64 {
     now.saturating_sub(when) / 600_000_000
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn pick_name(shown: &str, bin_path: &str, folder: bool) -> String {
     }
 }
 
-fn now_ft() -> u64 {
+pub(crate) fn now_ft() -> u64 {
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     unix.map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
 }

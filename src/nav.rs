@@ -1875,6 +1875,9 @@ pub(crate) const M_UNDELETE: (&str, &str) = ("Restore items deleted from this fo
 pub(crate) const M_UNSYNCED: (&str, &str) = ("Find files not uploaded to the cloud yet…  (&^)", "아직 클라우드에 올라가지 않은 파일 찾기…(&^)");
 // '~' in a tail: '^' is taken too
 pub(crate) const M_CONFLICTS: (&str, &str) = ("Find conflict copies in this cloud folder…  (&~)", "클라우드 충돌 사본 찾기…(&~)");
+// '$' in a tail: '~' is taken too
+pub(crate) const M_CHANGED: (&str, &str) = ("Show recently changed files, subfolders too…  (&$)", "최근에 바뀐 파일 보기 (하위 폴더까지)…(&$)");
+pub(crate) const M_CHANGED_STOP: (&str, &str) = ("Stop looking for recently changed files  (&$)", "최근에 바뀐 파일 찾기 중지(&$)");
 pub(crate) const M_DUPES: (&str, &str) = ("Select duplicate &files in this folder (same content)", "이 폴더의 중복 파일 찾아 선택(&F) (내용 기준)");
 pub(crate) const M_DUPES_STOP: (&str, &str) = ("Stop finding duplicate &files ({p}%)", "중복 찾기 중지(&F) ({p}%)");
 pub(crate) const M_LIST_N: (&str, &str) = ("Copy the &list of {n} selected items as a table", "선택한 {n}개 목록을 표로 복사(&L)");
@@ -1996,6 +1999,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_UNDELETE => MI_UNDELETE,
             ID_UNSYNCED => MI_UNSYNCED,
             ID_CONFLICTS => MI_CONFLICTS,
+            ID_CHANGED => MI_STAMP, // Recent
             ID_DUPES => MI_DUPES,
             ID_GREP => ICON_SEARCH,
             ID_USAGE => MI_USAGE,
