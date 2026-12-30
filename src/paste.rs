@@ -1,5 +1,6 @@
 use crate::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows::Win32::System::DataExchange::{GetOpenClipboardWindow, IsClipboardFormatAvailable};
 use windows::Win32::System::Memory::GlobalSize;
 use windows::Win32::System::Power::{PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest};
@@ -371,7 +372,7 @@ pub(crate) unsafe fn clip_failed(e: ClipFail) {
 const COPY_AGAIN: Duration = Duration::from_secs(3);
 
 thread_local! {
-    // the last Ctrl+Shift+C: pane, paths, format (0 quoted path, 1 name, 2 path without quotes), when
+    // the last Ctrl+Shift+C: pane, paths, format (0 quoted path, 1 name, 2 path without quotes, 3 network address), when
     static LAST_COPY: RefCell<Option<(usize, Vec<String>, u8, Instant)>> = const { RefCell::new(None) };
 }
 
@@ -393,21 +394,72 @@ pub(crate) fn copy_text(fmt: u8, paths: &[String]) -> String {
     paths.iter().map(line).collect::<Vec<_>>().join("\r\n")
 }
 
-// The status note: what was copied and what pressing again gives.
-fn copy_note(fmt: u8, n: usize) -> String {
-    let t = match (fmt, n == 1) {
-        (1, true) => tr("Copied name · again: path without quotes", "이름 복사함 · 다시 누르면 따옴표 없는 경로"),
-        (1, false) => tr("Copied {n} names · again: paths without quotes", "이름 {n}개 복사함 · 다시 누르면 따옴표 없는 경로"),
-        (2, true) => tr("Copied path without quotes · again: quoted path", "따옴표 없는 경로 복사함 · 다시 누르면 따옴표 붙은 경로"),
-        (2, false) => tr("Copied {n} paths without quotes · again: quoted paths", "따옴표 없는 경로 {n}개 복사함 · 다시 누르면 따옴표 붙은 경로"),
-        (_, true) => tr("Copied path · again: name only", "경로 복사함 · 다시 누르면 이름만"),
-        (_, false) => tr("Copied {n} paths · again: names only", "경로 {n}개 복사함 · 다시 누르면 이름만"),
+// Whether every drive letter in `paths` is a network drive's (and there is one): Ctrl+Shift+C then has a fourth format.
+fn net_drives(paths: &[String], remote: impl FnMut(u8) -> bool) -> bool {
+    let mut letters: Vec<u8> = paths.iter().filter_map(|p| drive_letter(p)).map(|(c, _)| c).collect();
+    letters.sort_unstable();
+    letters.dedup();
+    !letters.is_empty() && letters.into_iter().all(remote)
+}
+
+// `paths` as addresses other PCs can open: Z:\a → \\nas\team\a, Z:\ → \\nas\team, a \\server path as it is.
+// `share_of` is asked once per letter. None when a path has no such address, or none needed one.
+fn net_paths(paths: &[String], mut share_of: impl FnMut(u8) -> Option<String>) -> Option<Vec<String>> {
+    let mut shares: Vec<(u8, String)> = Vec::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        if p.starts_with(r"\\") {
+            out.push(p.clone());
+            continue;
+        }
+        let (c, rest) = drive_letter(p)?;
+        let k = match shares.iter().position(|s| s.0 == c) {
+            Some(k) => k,
+            None => {
+                shares.push((c, share_of(c)?));
+                shares.len() - 1
+            }
+        };
+        out.push(format!("{}{}", shares[k].1.trim_end_matches('\\'), rest.trim_end_matches('\\')));
+    }
+    (!shares.is_empty()).then_some(out)
+}
+
+// The share a network drive's letter stands for, from Windows' own table of connections (also one not kept for the
+// next sign-in, which HKCU\Network doesn't list). None for a drive without a \\server name, and for WSL's: this PC only.
+unsafe fn drive_share(c: u8) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let r = WNetGetConnectionW(&HSTRING::from(format!("{}:", c as char)), Some(PWSTR(buf.as_mut_ptr())), &mut len);
+    if r != NO_ERROR {
+        return None;
+    }
+    let share = String::from_utf16_lossy(buf.split(|&u| u == 0).next()?);
+    (share.starts_with(r"\\") && !wsl_share(&share)).then_some(share)
+}
+
+// The status note: what was copied and what pressing again gives (`net`: there is a fourth format, the network address).
+fn copy_note(ko: bool, fmt: u8, n: usize, net: bool) -> String {
+    let (en, kr) = match (fmt, n == 1) {
+        (1, true) => ("Copied name · again: path without quotes", "이름 복사함 · 다시 누르면 따옴표 없는 경로"),
+        (1, false) => ("Copied {n} names · again: paths without quotes", "이름 {n}개 복사함 · 다시 누르면 따옴표 없는 경로"),
+        (2, true) if net => ("Copied path without quotes · again: network address", "따옴표 없는 경로 복사함 · 다시 누르면 네트워크 주소"),
+        (2, false) if net => ("Copied {n} paths without quotes · again: network addresses", "따옴표 없는 경로 {n}개 복사함 · 다시 누르면 네트워크 주소"),
+        (2, true) => ("Copied path without quotes · again: quoted path", "따옴표 없는 경로 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        (2, false) => ("Copied {n} paths without quotes · again: quoted paths", "따옴표 없는 경로 {n}개 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        (3, true) => ("Copied network address · again: quoted path", "네트워크 주소 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        (3, false) => ("Copied {n} network addresses · again: quoted paths", "네트워크 주소 {n}개 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        (_, true) if net => ("Copied path · again: name only · 4th: network address", "경로 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
+        (_, false) if net => ("Copied {n} paths · again: names only · 4th: network addresses", "경로 {n}개 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
+        (_, true) => ("Copied path · again: name only", "경로 복사함 · 다시 누르면 이름만"),
+        (_, false) => ("Copied {n} paths · again: names only", "경로 {n}개 복사함 · 다시 누르면 이름만"),
     };
-    t.replace("{n}", &n.to_string())
+    (if ko { kr } else { en }).replace("{n}", &n.to_string())
 }
 
 // Ctrl+Shift+C in a file list: the selected items' paths (or the folder's), quoted, one per line.
-// Pressed again while its note shows, on the same pane and items: names only, then paths without quotes.
+// Pressed again while its note shows, on the same pane and items: names only, then paths without quotes,
+// then, on a network drive, the \\server\share addresses.
 // Virtual items without a file path are skipped. The clipboard is only touched once the text is ready.
 // A held key's repeats try the clipboard once: no wait at every repeat while another program holds it.
 pub(crate) unsafe fn copy_paths(a: usize, repeat: bool) {
@@ -425,14 +477,24 @@ pub(crate) unsafe fn copy_paths(a: usize, repeat: bool) {
         return;
     }
     // a held key's repeats keep the format; a new press on the same items while the note shows moves on
-    let fmt = LAST_COPY.with_borrow(|l| match l {
-        Some((p, ps, f, t)) if *p == a && *ps == paths && t.elapsed() < COPY_AGAIN => if repeat { *f } else { (f + 1) % 3 },
+    let mut fmt = LAST_COPY.with_borrow(|l| match l {
+        Some((p, ps, f, t)) if *p == a && *ps == paths && t.elapsed() < COPY_AGAIN => if repeat { *f } else { f + 1 },
         _ => 0,
     });
-    if let Err(e) = put_clip(&copy_text(fmt, &paths), if repeat { 1 } else { CLIP_TRIES }) {
+    let mut net = net_drives(&paths, |c| remote_path(&format!("{}:\\", c as char)));
+    if fmt > if net { 3 } else { 2 } {
+        fmt = 0; // past the last format, or the drive was disconnected meanwhile
+    }
+    // the share is asked only for the format that needs it; a drive without one goes on to the quoted path
+    let shared = if fmt == 3 { net_paths(&paths, |c| drive_share(c)) } else { None };
+    if fmt == 3 && shared.is_none() {
+        (fmt, net) = (0, false);
+    }
+    let text = shared.map_or_else(|| copy_text(fmt, &paths), |ps| copy_text(2, &ps));
+    if let Err(e) = put_clip(&text, if repeat { 1 } else { CLIP_TRIES }) {
         return clip_failed(e);
     }
-    let note = copy_note(fmt, paths.len());
+    let note = copy_note(KO.load(Ordering::Relaxed), fmt, paths.len(), net);
     // every copy restarts the window, repeats too, so it stays in step with the note's deadline
     LAST_COPY.set(Some((a, paths, fmt, Instant::now())));
     app(|x| {
@@ -2040,6 +2102,57 @@ mod tests {
         }
         assert_eq!(name_of("D:"), "D:");
         assert_eq!(copy_text(1, &v(&[r"C:\a.txt"])), "a.txt");
+    }
+
+    #[test]
+    fn copy_path_network_address() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let share = |c: u8| match c {
+            b'Z' => Some(r"\\nas\team".to_string()),
+            b'Y' => Some(r"\\nas\pub\".to_string()),
+            _ => None,
+        };
+        let cases: [(&[&str], Option<&[&str]>); 8] = [
+            (&[r"Z:\"], Some(&[r"\\nas\team"])),
+            (&[r"Z:\a\b c.txt"], Some(&[r"\\nas\team\a\b c.txt"])),
+            (&[r"z:\a"], Some(&[r"\\nas\team\a"])),
+            (&[r"Y:\", r"Y:\a"], Some(&[r"\\nas\pub", r"\\nas\pub\a"])),
+            (&[r"\\srv\x\a", r"Z:\a"], Some(&[r"\\srv\x\a", r"\\nas\team\a"])),
+            (&[r"\\srv\x\a"], None), // nothing to change
+            (&[r"Z:\a", r"C:\a"], None),
+            (&[r"X:\a"], None),
+        ];
+        for (from, want) in cases {
+            assert_eq!(net_paths(&v(from), share), want.map(v), "{from:?}");
+        }
+        let mut asked = Vec::new();
+        let got = net_paths(&v(&[r"Z:\a", r"z:\b", r"Y:\c", r"Z:\d"]), |c| {
+            asked.push(c);
+            share(c)
+        });
+        assert_eq!((got.map(|g| g.len()), asked), (Some(4), b"ZY".to_vec()));
+
+        let remote = |c: u8| c >= b'X';
+        assert!(net_drives(&v(&[r"Z:\a", r"y:\b", r"\\srv\x"]), remote));
+        assert!(!net_drives(&v(&[r"Z:\a", r"C:\b"]), remote));
+        assert!(!net_drives(&v(&[r"\\srv\x"]), remote));
+    }
+
+    #[test]
+    fn copy_path_notes() {
+        for (fmt, n, net, en, ko) in [
+            (0, 1, false, "Copied path · again: name only", "경로 복사함 · 다시 누르면 이름만"),
+            (0, 1, true, "Copied path · again: name only · 4th: network address", "경로 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
+            (0, 2, true, "Copied 2 paths · again: names only · 4th: network addresses", "경로 2개 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
+            (1, 1, true, "Copied name · again: path without quotes", "이름 복사함 · 다시 누르면 따옴표 없는 경로"),
+            (2, 1, false, "Copied path without quotes · again: quoted path", "따옴표 없는 경로 복사함 · 다시 누르면 따옴표 붙은 경로"),
+            (2, 1, true, "Copied path without quotes · again: network address", "따옴표 없는 경로 복사함 · 다시 누르면 네트워크 주소"),
+            (3, 1, true, "Copied network address · again: quoted path", "네트워크 주소 복사함 · 다시 누르면 따옴표 붙은 경로"),
+            (3, 2, true, "Copied 2 network addresses · again: quoted paths", "네트워크 주소 2개 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        ] {
+            assert_eq!(copy_note(false, fmt, n, net), en);
+            assert_eq!(copy_note(true, fmt, n, net), ko);
+        }
     }
 
     #[test]
