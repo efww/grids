@@ -1251,16 +1251,15 @@ pub(crate) fn skel_text(ko: bool, to: &str, m: &SkelMade, plan: &SkelPlan) -> (S
 // so nothing is read from disk while the menu comes up. Rows: the other panes' folders, then any other.
 pub(crate) unsafe fn skel_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, no_dirs: bool, others: &[(usize, HSTRING, String)]) {
     let ok = picked.is_ok() && !no_dirs && !ORGANIZING.load(Ordering::SeqCst);
-    folder_sub(menu, ok, src, picked, others, (ID_SKEL_TO, ID_SKEL_CHOOSE), M_SKEL);
+    folder_sub(menu, ok, &app(|a| a.s.paths[src].clone()), picked, others, (ID_SKEL_TO, ID_SKEL_CHOOSE), M_SKEL);
 }
 
-// A submenu of the other panes' folders (grey: a shell place, this folder, inside a selected folder), then any other.
-unsafe fn folder_sub(menu: HMENU, ok: bool, src: usize, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)], (base, choose): (usize, usize), title: (&'static str, &'static str)) {
+// A submenu of the other panes' folders (grey: a shell place, `here`, inside a selected folder), then any other.
+unsafe fn folder_sub(menu: HMENU, ok: bool, here: &str, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)], (base, choose): (usize, usize), title: (&'static str, &'static str)) {
     let Ok(sub) = CreatePopupMenu() else { return };
-    let here = app(|a| a.s.paths[src].clone());
     let keys = picked.as_ref().map(|p| src_keys(p)).unwrap_or_default();
     for (k, label, path) in others {
-        let live = ok && is_fs(path) && !same_dir(path, &here) && !into_itself(&keys, path);
+        let live = ok && is_fs(path) && !same_dir(path, here) && !into_itself(&keys, path);
         _ = AppendMenuW(sub, if live { MF_STRING } else { MF_STRING | MF_GRAYED }, base + k, label);
     }
     if !others.is_empty() {
@@ -1271,15 +1270,14 @@ unsafe fn folder_sub(menu: HMENU, ok: bool, src: usize, picked: &std::result::Re
 }
 
 // folder_sub's pick: pane k's folder as the menu showed it, or one chosen now, checked again; a refusal is said
-// (`why`: only a folder on disk, not into itself). None: cancelled or refused.
-unsafe fn folder_target(src: usize, p: usize, (base, choose): (usize, usize), srcs: &[String], others: &[(usize, HSTRING, String)], why: [&str; 2]) -> Option<String> {
+// (`why`: only a folder on disk, not into itself; `here`: where the items are). None: cancelled or refused.
+unsafe fn folder_target(src: usize, here: &str, p: usize, (base, choose): (usize, usize), srcs: &[String], others: &[(usize, HSTRING, String)], why: [&str; 2]) -> Option<String> {
     let say = |text: &str| {
         _ = MessageBeep(MB_ICONWARNING);
         set_note(text.to_string());
     };
-    let here = app(|a| a.s.paths[src].clone());
     let dst = if p == choose {
-        let got = choose_folder(app(|a| a.main), &here, false);
+        let got = choose_folder(app(|a| a.main), here, false);
         focus_view(src);
         match got {
             Ok(Some(d)) => d,
@@ -1299,7 +1297,7 @@ unsafe fn folder_target(src: usize, p: usize, (base, choose): (usize, usize), sr
         now
     };
     // the picker opens at this folder: confirming it at once would only find everything already there
-    if same_dir(&dst, &here) {
+    if same_dir(&dst, here) {
         say(tr("That is the folder they are in: pick another one", "고른 항목이 있는 바로 그 폴더임: 다른 곳을 고르세요"));
     } else if !is_fs(&dst) {
         say(why[0]);
@@ -1320,7 +1318,7 @@ pub(crate) unsafe fn skel_pick(src: usize, p: usize, picked: std::result::Result
         tr("Folder structures are made only in a folder on disk", "폴더 구조는 디스크 폴더에만 만들 수 있음"),
         tr("A folder's structure can't go inside that folder itself", "폴더 구조를 그 폴더 자신의 안에 만들 수는 없음"),
     ];
-    let Some(dst) = folder_target(src, p, (ID_SKEL_TO, ID_SKEL_CHOOSE), &srcs, others, why) else { return };
+    let Some(dst) = folder_target(src, &app(|a| a.s.paths[src].clone()), p, (ID_SKEL_TO, ID_SKEL_CHOOSE), &srcs, others, why) else { return };
     if ORGANIZING.swap(true, Ordering::SeqCst) {
         return beep();
     }
@@ -1468,11 +1466,13 @@ fn upd_list(dir: &Path) -> std::io::Result<Vec<UpdItem>> {
     Ok(out)
 }
 
-// The plan on one undoable shell copy that never asks: it holds only what the target lacks or has older.
+// The plan on one undoable shell copy. `ask`: Windows asks before it replaces a file, as in any copy; update_plan's
+// never does (it holds only what the target lacks or has older).
 // Ok((aborted, items that couldn't be queued: a long path …, skipped)).
-unsafe fn upd_copy(copy: &[(PathBuf, PathBuf)]) -> Result<(bool, usize)> {
+unsafe fn upd_copy(copy: &[(PathBuf, PathBuf)], ask: bool) -> Result<(bool, usize)> {
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-    op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD | FOF_NOCONFIRMATION)?;
+    let quiet = if ask { FILEOPERATION_FLAGS(0) } else { FOF_NOCONFIRMATION };
+    op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD | quiet)?;
     let item = |p: &Path| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p.as_os_str()), None);
     let mut bad = 0;
     // the plan runs folder by folder: one target item per folder, not per file (each is a round trip on a NAS)
@@ -1527,7 +1527,12 @@ pub(crate) fn newer_text(ko: bool, to: &str, plan: &UpdPlan, aborted: bool, bad:
 
 // The ⇄ menu's entry: files or folders, to another pane's folder or one chosen.
 pub(crate) unsafe fn newer_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
-    folder_sub(menu, picked.is_ok(), src, picked, others, (ID_NEWER_TO, ID_NEWER_CHOOSE), M_NEWER);
+    folder_sub(menu, picked.is_ok(), &app(|a| a.s.paths[src].clone()), picked, others, (ID_NEWER_TO, ID_NEWER_CHOOSE), M_NEWER);
+}
+
+// folder_target's refusals for a copy.
+fn copy_why() -> [&'static str; 2] {
+    [tr("Copies go only to a folder on disk", "디스크 폴더에만 복사할 수 있음"), tr("A folder can't be copied into itself", "폴더를 그 폴더 자신의 안에 복사할 수는 없음")]
 }
 
 // Picked from the ⇄ menu: checked again (folder_target), then on a worker in its turn for the target's disk (as a
@@ -1537,11 +1542,21 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
-    let why = [tr("Copies go only to a folder on disk", "디스크 폴더에만 복사할 수 있음"), tr("A folder can't be copied into itself", "폴더를 그 폴더 자신의 안에 복사할 수는 없음")];
-    let Some(dst) = folder_target(src, p, (ID_NEWER_TO, ID_NEWER_CHOOSE), &srcs, others, why) else { return };
-    let (main, ko, to) = (app(|a| a.main.0 as isize), KO.load(Ordering::Relaxed), short_name(&dst));
+    let Some(dst) = folder_target(src, &app(|a| a.s.paths[src].clone()), p, (ID_NEWER_TO, ID_NEWER_CHOOSE), &srcs, others, copy_why()) else { return };
+    let (ko, to, key) = (KO.load(Ordering::Relaxed), short_name(&dst), queue_key(&srcs, &dst, false));
+    copy_job(key, tr("Comparing with the target folder…", "대상 폴더와 비교 중…"), move || {
+        let plan = update_plan(&srcs, Path::new(&dst), &upd_list, NEWER_CAP);
+        let (aborted, bad) = if plan.copy.is_empty() { (false, 0) } else { upd_copy(&plan.copy, false)? };
+        Ok(newer_text(ko, &to, &plan, aborted, bad))
+    });
+}
+
+// `work` (its plan and copy; Ok: the status line's words when it is over, and whether they warn) on a worker, in its
+// turn for the target's disk (`key`, queue_key's). `note` shows at once, unless it waits.
+unsafe fn copy_job(key: Option<String>, note: &str, work: impl FnOnce() -> Result<(String, bool)> + Send + 'static) {
+    let main = app(|a| a.main.0 as isize);
     let busy = Busy::new();
-    let turn = queue_key(&srcs, &dst, false).map(Turn::take);
+    let turn = key.map(Turn::take);
     let waits = turn_waits(turn.as_ref());
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
@@ -1554,9 +1569,7 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
                 t.wait();
             }
             let start = Instant::now();
-            let plan = update_plan(&srcs, Path::new(&dst), &upd_list, NEWER_CAP);
-            let res = if plan.copy.is_empty() { Ok((false, 0)) } else { upd_copy(&plan.copy) };
-            (res.map(|(aborted, bad)| newer_text(ko, &to, &plan, aborted, bad)), start)
+            (work(), start)
         };
         let said = match res {
             Ok(said) => said,
@@ -1578,7 +1591,147 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
             return;
         }
     }
-    set_note(if waits > 0 { wait_text(waits) } else { tr("Comparing with the target folder…", "대상 폴더와 비교 중…").to_string() });
+    set_note(if waits > 0 { wait_text(waits) } else { note.to_string() });
+}
+
+// ---------- ⇄ menu: the selection copied into the subfolders it sits in ----------
+// Total Commander's copy out of a branch view with its paths kept, Directory Opus' from Flat View, xcopy /S: picks
+// from several folders (a search's results) go to the same subfolders under the target, made as needed, so files of
+// one name don't meet. The row shows only for such a selection.
+
+pub(crate) const ID_KEEP_TO: usize = 818; // ⇄ menu: + pane index (818–833; 801–816 are ID_UNPACK_TO's)
+pub(crate) const ID_KEEP_CHOOSE: usize = 840; // ⇄ menu: "Choose another folder…" of the same submenu
+
+pub(crate) fn is_keep_pick(p: usize) -> bool {
+    (ID_KEEP_TO..ID_KEEP_TO + MAXP).contains(&p) || p == ID_KEEP_CHOOSE
+}
+
+// The selection without repeats and without what a selected folder brings along anyway.
+fn keep_tops(srcs: &[String]) -> Vec<&str> {
+    let mut all = std::collections::HashSet::new();
+    let firsts: Vec<(String, &str)> = srcs.iter().map(|s| (dir_key(s), s.as_str())).filter(|(k, _)| all.insert(k.clone())).collect();
+    let inside = |key: &str| key.match_indices('\\').any(|(i, _)| all.contains(&key[..i]));
+    firsts.iter().filter(|(k, _)| !inside(k)).map(|(_, s)| *s).collect()
+}
+
+// The folder the kept paths start from: the one searched (`here`, a search's address) when everything picked is under
+// it, else the deepest folder all the picks' own folders share. None: nothing shared (two drives).
+pub(crate) fn keep_base(here: &str, srcs: &[String]) -> Option<String> {
+    let tops = keep_tops(srcs);
+    let under = |base: &str, p: &str| into_itself(&[dir_key(base)], p);
+    if let Some(root) = search_folder(here).filter(|r| tops.iter().all(|t| under(r, t) && !same_dir(r, t))) {
+        return Some(root);
+    }
+    let mut dirs = tops.iter().map(|t| Path::new(t).parent());
+    let mut base = dirs.next()??;
+    for d in dirs {
+        let d = d?.to_string_lossy();
+        while !under(&base.to_string_lossy(), &d) {
+            base = base.parent()?;
+        }
+    }
+    Some(base.to_string_lossy().into_owned())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct KeepPlan {
+    pub(crate) copy: Vec<(PathBuf, PathBuf)>, // (source, the target's folder it goes into), by that folder
+    pub(crate) dirs: Vec<PathBuf>,            // subfolders to make, relative to the target, each parent first
+    pub(crate) left: usize,                   // folders that would land in themselves: left out
+}
+
+// `base` is keep_base's: every pick is under it.
+pub(crate) fn keep_plan(base: &str, srcs: &[String], dst: &Path) -> KeepPlan {
+    let (mut plan, mut dirs) = (KeepPlan::default(), std::collections::BTreeSet::new());
+    let depth = Path::new(base).components().count(); // by names, not bytes: the two may differ in case
+    for t in keep_tops(srcs) {
+        let rel: PathBuf = Path::new(t).parent().map(|d| d.components().skip(depth).collect()).unwrap_or_default();
+        let to = if rel.as_os_str().is_empty() { dst.to_path_buf() } else { dst.join(&rel) };
+        if into_itself(&[dir_key(t)], &to.to_string_lossy()) {
+            plan.left += 1; // C:\p\a\a (from C:\p) sent to C:\p\a
+            continue;
+        }
+        dirs.extend(rel.ancestors().filter(|a| !a.as_os_str().is_empty()).map(Path::to_path_buf));
+        plan.copy.push((PathBuf::from(t), to));
+    }
+    plan.copy.sort_by(|a, b| a.1.cmp(&b.1));
+    plan.dirs = dirs.into_iter().collect();
+    plan
+}
+
+// Makes the subfolders, then the copy: (what make_tree made, aborted, items not copied for want of a folder or a path).
+unsafe fn keep_copy(plan: &mut KeepPlan, dst: &Path) -> Result<(SkelMade, bool, usize)> {
+    let (made, all) = (make_tree(dst, &plan.dirs), plan.copy.len());
+    if made.clash + made.failed > 0 {
+        // a file by a folder's name would be taken for the folder to copy into
+        let gone: std::collections::HashSet<PathBuf> = plan.dirs.iter().map(|d| dst.join(d)).filter(|d| !d.is_dir()).collect();
+        plan.copy.retain(|(_, to)| !gone.contains(to));
+    }
+    let cut = all - plan.copy.len();
+    let (aborted, bad) = match upd_copy(&plan.copy, true) {
+        Err(e) if is_cancel(e.code()) => (true, 0), // said all the same: the folders made stay
+        done => done?,
+    };
+    Ok((made, aborted, plan.left + cut + bad))
+}
+
+// The status line's words when it is over: (text, warn). `n` items copied: not claimed after a skip or cancel.
+pub(crate) fn keep_text(ko: bool, to: &str, base: &str, n: usize, m: &SkelMade, aborted: bool, bad: usize) -> (String, bool) {
+    let mut s = match (ko, aborted, n) {
+        (true, true, _) => format!("구조째 복사 → {to}: 끝 (일부 건너뜀 또는 취소)"),
+        (false, true, _) => format!("With subfolders → {to}: ended (some skipped or cancelled)"),
+        (true, ..) => format!("구조째 복사 → {to}: {n}개"),
+        (false, _, 1) => format!("With subfolders → {to}: 1 item copied"),
+        (false, ..) => format!("With subfolders → {to}: {n} items copied"),
+    };
+    let dirs = m.made + m.there;
+    if !aborted && dirs > 0 {
+        s += &match (ko, dirs) {
+            (true, _) => format!(" · 하위 폴더 {dirs}개"),
+            (false, 1) => " · 1 subfolder".to_string(),
+            (false, _) => format!(" · {dirs} subfolders"),
+        };
+    }
+    s += &if ko { format!(" (기준: {base})") } else { format!(" (from: {base})") };
+    let unmade = m.clash + m.failed;
+    if unmade > 0 {
+        s += &if ko { format!(" · 폴더 {unmade}개는 만들지 못함") } else { format!(" · folders that couldn't be made: {unmade}") };
+    }
+    if bad > 0 {
+        s += &if ko { format!(" · {bad}개는 복사하지 못함") } else { format!(" · items that couldn't be copied: {bad}") };
+    }
+    if aborted && m.made > 0 {
+        s += if ko { " · 남은 빈 폴더: ⇄ 빈 폴더 지우기" } else { " · empty folders left: ⇄ Remove empty folders" };
+    }
+    (s, aborted || unmade + bad > 0)
+}
+
+// The ⇄ menu's entry, only for a search's results or picks from two folders or more (grey: they share no folder).
+pub(crate) unsafe fn keep_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    let Ok(srcs) = picked else { return };
+    let here = app(|a| a.s.paths[src].clone());
+    if search_query(&here).is_none() && srcs.windows(2).all(|w| Path::new(&w[0]).parent() == Path::new(&w[1]).parent()) {
+        return;
+    }
+    let base = keep_base(&here, srcs);
+    folder_sub(menu, base.is_some(), base.as_deref().unwrap_or_default(), picked, others, (ID_KEEP_TO, ID_KEEP_CHOOSE), M_KEEP);
+}
+
+// Picked from the ⇄ menu: checked again (folder_target, against the folder the paths start from), then on a worker.
+pub(crate) unsafe fn keep_pick(src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    let here = app(|a| a.s.paths[src].clone());
+    let Some((srcs, base)) = picked.ok().and_then(|s| keep_base(&here, &s).map(|b| (s, b))) else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    let Some(dst) = folder_target(src, &base, p, (ID_KEEP_TO, ID_KEEP_CHOOSE), &srcs, others, copy_why()) else { return };
+    let (ko, to, key) = (KO.load(Ordering::Relaxed), short_name(&dst), queue_key(&srcs, &dst, false));
+    copy_job(key, tr("Copying with the subfolders…", "하위 폴더 구조째 복사 중…"), move || {
+        let mut plan = keep_plan(&base, &srcs, Path::new(&dst));
+        let all = plan.copy.len() + plan.left;
+        let (made, aborted, bad) = keep_copy(&mut plan, Path::new(&dst))?;
+        Ok(keep_text(ko, &to, &short_name(&base), all - bad, &made, aborted, bad))
+    });
 }
 
 // The photo's date taken (EXIF), as a local date; None when it has none. COM must be on in the calling thread
@@ -2201,5 +2354,95 @@ mod tests {
         }
         assert_eq!(newer_text(false, "Backup", &p, false, 1).0, "New and changed only → Backup: 3 items copied · 2 older files replaced (read-only too) · 1 unchanged skipped · 1 newer in the target left as they were · 1 with the same date but another size left · 2 links or file / folder clashes skipped · 4 couldn't be read, skipped");
         assert_eq!(newer_text(true, "백업", &UpdPlan { same: 5, ..Default::default() }, false, 0), ("새 것만 복사 → 백업: 복사할 것 없음 · 같은 파일 5개 건너뜀".to_string(), false));
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn keep_base_folder() {
+        let base = |here: &str, v: &[&str]| keep_base(here, &strs(v));
+        // a search: the folder it looked in, whatever is picked under it (Hangul, & and case too)
+        let found = search_ms_url("*.pdf", r"D:\자료 & 문서", true).unwrap();
+        assert_eq!(base(&found, &[r"D:\자료 & 문서\2026\01\a.pdf"]).as_deref(), Some(r"D:\자료 & 문서"));
+        assert_eq!(base(&search_ms_url("x", r"C:\Work", false).unwrap(), &[r"c:\WORK\a\x", r"C:\work\x"]).as_deref(), Some(r"C:\Work"));
+        assert_eq!(base(&search_ms_url("x", r"E:\", false).unwrap(), &[r"E:\a\b\x"]).as_deref(), Some(r"E:\"));
+        // something outside it, two places searched, or a place not on disk: the picks' shared folder
+        assert_eq!(base(&found, &[r"D:\자료 & 문서2\a\x", r"D:\자료 & 문서2\b\x"]).as_deref(), Some(r"D:\자료 & 문서2"));
+        for here in [format!("{found}&crumb=location:C%3A%5Cx"), "search-ms:query=x&crumb=location:%3A%3A%7B0%7D".into(), "search-ms:query=x".into(), String::new()] {
+            assert_eq!(base(&here, &[r"D:\자료 & 문서\2026\01\a.pdf"]).as_deref(), Some(r"D:\자료 & 문서\2026\01"), "{here}");
+        }
+        // the deepest folder shared, by whole names
+        assert_eq!(base("", &[r"C:\a\b\1.txt", r"c:\A\bc\2.txt"]).as_deref(), Some(r"C:\a"));
+        assert_eq!(base("", &[r"C:\a\b\c\1.txt", r"C:\a\b\2.txt"]).as_deref(), Some(r"C:\a\b"));
+        assert_eq!(base("", &[r"E:\x\1.txt", r"E:\y\2.txt"]).as_deref(), Some(r"E:\"));
+        assert!(same_dir(&base("", &[r"\\nas\p\x\1.txt", r"\\nas\p\y\2.txt"]).unwrap(), r"\\nas\p"));
+        assert_eq!(base("", &[r"\\nas\p\1.txt", r"\\nas\q\2.txt"]), None);
+        assert_eq!(base("", &[r"C:\a\1.txt", r"D:\a\2.txt"]), None);
+        // a folder and what is in it: the folder's own parent
+        assert_eq!(base("", &[r"C:\a\b", r"C:\a\b\c\1.txt"]).as_deref(), Some(r"C:\a"));
+        assert_eq!(base("", &[]), None);
+    }
+
+    #[test]
+    fn keep_plan_rules() {
+        let pb = |s: &str| PathBuf::from(s);
+        let srcs = strs(&[r"C:\p\2026\02\q.xlsx", r"c:\P\2026\01\q.xlsx", r"C:\p\top.txt", r"C:\p\sub", r"C:\p\SUB\in\deep.txt", r"C:\p\subway\s.txt"]);
+        let p = keep_plan(r"C:\p", &srcs, Path::new(r"E:\"));
+        let copy = [
+            (pb(r"C:\p\top.txt"), pb(r"E:\")),
+            (pb(r"C:\p\sub"), pb(r"E:\")), // whole: the file in it isn't copied again
+            (pb(r"c:\P\2026\01\q.xlsx"), pb(r"E:\2026\01")),
+            (pb(r"C:\p\2026\02\q.xlsx"), pb(r"E:\2026\02")),
+            (pb(r"C:\p\subway\s.txt"), pb(r"E:\subway")),
+        ];
+        assert_eq!((p.copy.as_slice(), p.left), (&copy[..], 0));
+        assert_eq!(p.dirs, [pb("2026"), pb(r"2026\01"), pb(r"2026\02"), pb("subway")]);
+        // from a drive's or a share's root
+        assert_eq!(keep_plan(r"C:\", &strs(&[r"C:\a\x"]), Path::new(r"E:\b")).copy, [(pb(r"C:\a\x"), pb(r"E:\b\a"))]);
+        for root in [r"\\nas\p", r"\\nas\p\"] {
+            assert_eq!(keep_plan(root, &strs(&[r"\\nas\p\a\x"]), Path::new(r"E:\b")).copy, [(pb(r"\\nas\p\a\x"), pb(r"E:\b\a"))]);
+        }
+        // a folder whose place under the target is itself
+        let p = keep_plan(r"C:\p", &strs(&[r"C:\p\a\a"]), Path::new(r"C:\p\a"));
+        assert_eq!((p.copy.len(), p.dirs.len(), p.left), (0, 0, 1));
+        // the words
+        let m = SkelMade { made: 10, there: 2, ..Default::default() };
+        assert_eq!(keep_text(true, "USB", "프로젝트", 37, &m, false, 0), ("구조째 복사 → USB: 37개 · 하위 폴더 12개 (기준: 프로젝트)".to_string(), false));
+        assert_eq!(keep_text(false, "USB", "Project", 37, &m, false, 0), ("With subfolders → USB: 37 items copied · 12 subfolders (from: Project)".to_string(), false));
+        let (s, warn) = keep_text(true, "USB", "프로젝트", 37, &m, true, 0);
+        assert!(warn && !s.contains("37") && s.ends_with("⇄ 빈 폴더 지우기"), "{s}");
+        let (s, warn) = keep_text(false, "USB", "Project", 5, &SkelMade { clash: 1, failed: 1, ..Default::default() }, false, 3);
+        assert_eq!((s.as_str(), warn), ("With subfolders → USB: 5 items copied (from: Project) · folders that couldn't be made: 2 · items that couldn't be copied: 3", true));
+    }
+
+    // two files of one name, really copied: each in its own subfolder; a file by a folder's name leaves out only its branch
+    #[test]
+    fn keep_copy_same_names() {
+        let root = std::env::temp_dir().join(format!("grids-keep-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        for d in ["01", "02", "03"] {
+            std::fs::create_dir_all(root.join(format!(r"src\{d}"))).unwrap();
+            std::fs::write(root.join(format!(r"src\{d}\q.txt")), d).unwrap();
+        }
+        std::fs::create_dir_all(root.join("dst")).unwrap();
+        std::fs::write(root.join(r"dst\03"), "file").unwrap();
+        let at = |p: &str| root.join(p).to_string_lossy().into_owned();
+        let srcs = [at(r"src\01\q.txt"), at(r"src\02\q.txt"), at(r"src\03\q.txt")];
+        let base = keep_base("", &srcs).unwrap();
+        assert!(same_dir(&base, &at("src")));
+        let mut plan = keep_plan(&base, &srcs, &root.join("dst"));
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            assert_eq!(keep_copy(&mut plan, &root.join("dst")).unwrap(), (SkelMade { made: 2, clash: 1, ..Default::default() }, false, 1));
+            if com {
+                CoUninitialize();
+            }
+        }
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!((read(r"dst\01\q.txt"), read(r"dst\02\q.txt"), read(r"dst\03")), ("01".into(), "02".into(), "file".into()));
+        assert!(srcs.iter().all(|s| Path::new(s).is_file())); // the originals stay
+        _ = std::fs::remove_dir_all(&root);
     }
 }

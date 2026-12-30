@@ -1445,8 +1445,8 @@ pub(crate) fn place_label(path: &str) -> String {
 /// (folders, UNC, unknown GUIDs, searches without a term), which keeps short_name's label.
 pub(crate) fn shell_place(path: &str, ko: bool) -> Option<String> {
     let pick = |en: &str, k: &str| if ko { k } else { en }.to_string();
-    if path.len() > 10 && path.is_char_boundary(10) && path[..10].eq_ignore_ascii_case("search-ms:") {
-        return search_term(&path[10..]).map(|t| format!("{}: {t}", pick("Search", "검색")));
+    if let Some(q) = search_query(path) {
+        return search_term(q).map(|t| format!("{}: {t}", pick("Search", "검색")));
     }
     let (head, tail) = path.split_once('\\').unwrap_or((path, ""));
     let guid = head.strip_prefix("::{")?.strip_suffix('}')?;
@@ -1467,29 +1467,46 @@ pub(crate) fn shell_place(path: &str, ko: bool) -> Option<String> {
     }
 }
 
+/// What follows "search-ms:" in a search's address; None for any other place.
+pub(crate) fn search_query(path: &str) -> Option<&str> {
+    path.get(..10).filter(|h| h.eq_ignore_ascii_case("search-ms:")).map(|_| &path[10..])
+}
+
+// %XX undone; None when that isn't valid UTF-8 ("%FF").
+fn percent_decode(s: &str) -> Option<String> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        let hex = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(v) if b[i] == b'%' => {
+                out.push(v);
+                i += 3;
+            }
+            _ => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The folder a search (its search-ms address) looked in; None when it isn't one single folder on a disk or share.
+pub(crate) fn search_folder(path: &str) -> Option<String> {
+    let mut at = search_query(path)?.split('&').filter_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        let v = percent_decode(v).unwrap_or_default();
+        k.eq_ignore_ascii_case("crumb").then(|| v.strip_prefix("location:").map(str::to_string)).flatten()
+    });
+    at.next().filter(|p| is_fs(p) && at.next().is_none())
+}
+
 // The words searched for in a search-ms query ("query=" or a System.Generic.String crumb), percent-decoded;
 // a term that isn't valid UTF-8 once decoded ("%FF") is skipped rather than shown as "�".
 fn search_term(q: &str) -> Option<String> {
-    let decode = |s: &str| {
-        let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
-        while i < b.len() {
-            let hex = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok());
-            match hex {
-                Some(v) if b[i] == b'%' => {
-                    out.push(v);
-                    i += 3;
-                }
-                _ => {
-                    out.push(b[i]);
-                    i += 1;
-                }
-            }
-        }
-        String::from_utf8(out).ok()
-    };
     q.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
-        let v = decode(v)?;
+        let v = percent_decode(v)?;
         let t = match k.to_ascii_lowercase().as_str() {
             "query" => v,
             "crumb" => v.strip_prefix("System.Generic.String:")?.to_string(),
