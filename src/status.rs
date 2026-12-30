@@ -253,7 +253,7 @@ pub(crate) fn relay_tick() {
     DISK_RELAY.ensure(disk, disk_worker);
     let size = {
         let j = size_job();
-        j.target.first().filter(|_| !j.done).map(|p| vol_key(p))
+        j.target.first().filter(|_| !j.done || j.quiet).map(|p| vol_key(p))
     };
     SIZE_RELAY.ensure(size, size_worker);
     let kids = {
@@ -395,7 +395,8 @@ fn net_worker(me: usize) {
 }
 
 // The selection's size is summed by one worker thread. gen changes on every new target or cancel;
-// the worker drops results of an older gen and stops once DIR_GEN moves on.
+// the worker drops results of an older gen and stops once DIR_GEN moves on. Selected files are looked at again
+// every SIZE_AGAIN (again), so a file still being written shows its size as it grows.
 #[derive(Default)]
 pub(crate) struct SizeJob {
     pub(crate) gen: usize,
@@ -405,14 +406,19 @@ pub(crate) struct SizeJob {
     pub(crate) partial: bool,
     pub(crate) dirs: bool, // a folder was met in the target
     pub(crate) cloud: u64, // bytes of it only in the cloud (online-only), known once done
+    pub(crate) at: Option<Instant>, // when the last count ended
+    pub(crate) quiet: bool, // a finished size is being checked again: it stays shown (done too) meanwhile
 }
+
+pub(crate) const SIZE_AGAIN: Duration = Duration::from_secs(2);
+pub(crate) const SIZE_AGAIN_MAX: usize = 100; // files; more than this wait for F5, as folders do
 
 impl SizeJob {
     // True = a new sum is due. busy (a copy runs) or no paths cancel; the same target keeps
     // running, or keeps its result.
     pub(crate) fn want(&mut self, paths: &[String], busy: bool) -> bool {
         if busy || paths.is_empty() {
-            (self.gen, self.done) = (self.gen + 1, false);
+            (self.gen, self.done, self.at, self.quiet) = (self.gen + 1, false, None, false);
             self.target.clear();
             return false;
         }
@@ -427,7 +433,30 @@ impl SizeJob {
         if self.gen != gen {
             return false;
         }
+        if self.quiet {
+            if !done {
+                return false;
+            }
+            self.quiet = false;
+            if partial && !self.partial {
+                self.at = Some(Instant::now());
+                return false; // a file being replaced or locked just now: the whole size stays
+            }
+        }
         (self.bytes, self.done, self.partial, self.cloud) = (bytes, done, partial, cloud);
+        self.at = done.then(Instant::now);
+        true
+    }
+
+    // True = the finished size of a few local files is due to be checked again. Not while a check runs: a new gen
+    // would cancel it, and on a slow disk none would ever end.
+    pub(crate) fn again(&mut self, now: Instant, local: impl Fn(&str) -> bool) -> bool {
+        let rested = self.at.is_some_and(|t| now.saturating_duration_since(t) >= SIZE_AGAIN);
+        let few = (1..=SIZE_AGAIN_MAX).contains(&self.target.len());
+        if !self.done || self.quiet || self.dirs || !rested || !few || !self.target.iter().all(|p| local(p)) {
+            return false;
+        }
+        (self.gen, self.at, self.quiet) = (self.gen + 1, Some(now), true);
         true
     }
 }
@@ -491,7 +520,7 @@ pub(crate) fn memo_result(memo: &mut SizeMemo, target: &[String], bytes: u64, pa
     }
 }
 
-pub(crate) static DIR_SIZE: Mutex<SizeJob> = Mutex::new(SizeJob { gen: 0, target: Vec::new(), bytes: 0, done: false, partial: false, dirs: false, cloud: 0 });
+pub(crate) static DIR_SIZE: Mutex<SizeJob> = Mutex::new(SizeJob { gen: 0, target: Vec::new(), bytes: 0, done: false, partial: false, dirs: false, cloud: 0, at: None, quiet: false });
 pub(crate) static DIR_WAKE: Condvar = Condvar::new();
 pub(crate) static DIR_GEN: AtomicUsize = AtomicUsize::new(0); // copy of DIR_SIZE.gen, read without the lock
 // The main window, for the workers' "done" messages (0 = not known yet).
@@ -518,6 +547,23 @@ pub(crate) fn want_size(paths: &[String], busy: bool) {
         SIZE_RELAY.ensure(Some(sel_vol(paths)), size_worker);
         DIR_WAKE.notify_one();
     }
+}
+
+// Each status tick: files that stay selected are checked again while Grids is on screen and no copy runs. Every path
+// must be local (search results can mix drives): a dead share is never asked over and over.
+unsafe fn size_again(main: HWND) {
+    if IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool() || COPYING.load(Ordering::Relaxed) > 0 {
+        return;
+    }
+    let mut j = size_job();
+    if !j.again(Instant::now(), |p| !remote_path(p)) {
+        return;
+    }
+    DIR_GEN.store(j.gen, Ordering::Relaxed);
+    let vol = sel_vol(&j.target);
+    drop(j);
+    SIZE_RELAY.ensure(Some(vol), size_worker);
+    DIR_WAKE.notify_one();
 }
 
 // The volume a selection is on (its first path's; a selection comes from one folder).
@@ -966,6 +1012,7 @@ pub(crate) unsafe fn update_status() {
             }
         }
     }
+    size_again(main);
     let (job, one, cloud) = {
         let j = size_job();
         let one = match j.target.as_slice() {

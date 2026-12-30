@@ -3282,6 +3282,51 @@ mod tests {
         assert!(j.publish(j.gen, 5, false, true, 0) && j.partial);
     }
 
+    // Selected files are checked again without a blink: the last size stays until a whole new one is in.
+    #[test]
+    fn file_size_again() {
+        let local = |_: &str| true;
+        let later = || Instant::now() + SIZE_AGAIN;
+        let files = |n: usize| (0..n).map(|k| format!(r"C:\{k}.mp4")).collect::<Vec<_>>();
+        let counted = |n: usize| {
+            let mut j = SizeJob::default();
+            j.want(&files(n), false);
+            j.publish(j.gen, 10, true, false, 4);
+            j
+        };
+        assert!(!SizeJob::default().again(later(), local)); // nothing selected
+        let mut j = SizeJob::default();
+        j.want(&files(1), false);
+        assert!(!j.again(later(), local)); // still being counted
+        assert!(!counted(1).again(Instant::now(), local)); // counted just now
+        assert!(!counted(SIZE_AGAIN_MAX + 1).again(later(), local) && counted(SIZE_AGAIN_MAX).again(later(), local));
+        assert!(!counted(2).again(later(), |p| p != r"C:\1.mp4")); // one of them on a share
+        let mut j = counted(1);
+        j.dirs = true;
+        assert!(!j.again(later(), local)); // a folder
+
+        let mut j = counted(1);
+        assert!(j.again(later(), local) && j.quiet);
+        assert!(j.done && (j.bytes, j.cloud) == (10, 4)); // the size stays shown
+        let g = j.gen;
+        assert!(!j.again(later() + SIZE_AGAIN, local) && j.gen == g); // one check at a time, however slow
+        assert!(!j.publish(g, 3, false, false, 0) && j.done && j.bytes == 10); // its progress isn't shown
+        assert!(j.publish(g, 25, true, false, 0) && j.done && !j.quiet && (j.bytes, j.cloud) == (25, 0));
+        // the file can't be read for a moment: the whole size stays, and the next check still comes
+        assert!(!j.again(Instant::now(), local) && j.again(later(), local));
+        assert!(!j.publish(j.gen, 0, true, true, 0) && !j.quiet && !j.partial && j.bytes == 25);
+        assert!(!j.again(Instant::now(), local) && j.again(later(), local));
+        // another selection, or a copy, while a check runs: its result is dropped
+        let g = j.gen;
+        assert!(j.want(&files(2), false) && !j.quiet && !j.done);
+        assert!(!j.publish(g, 99, true, false, 0) && j.bytes == 0);
+        let mut j = counted(1);
+        assert!(j.again(later(), local));
+        let g = j.gen;
+        assert!(!j.want(&files(1), true) && !j.quiet && j.at.is_none());
+        assert!(!j.publish(g, 99, true, false, 0) && j.bytes == 10);
+    }
+
     #[test]
     fn peek_newest_only() {
         let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false });
@@ -5100,6 +5145,7 @@ mod tests {
             (format!("SPOT_MAX={SPOT_MAX}"), "Coming back to a folder", format!("the last {SPOT_MAX} folders while it runs"), "아까 있던 폴더로", format!("최근 폴더 {SPOT_MAX}개를 기억")),
             (format!("NET_EVERY={NET_EVERY:?}"), "- **Network folders refresh", format!("every {} seconds each network folder", NET_EVERY.as_secs()), "- **네트워크 폴더 자동", format!("{}초마다 패널에 띄운", NET_EVERY.as_secs())),
             (format!("NET_GAP={NET_GAP:?}"), "- **Network folders refresh", format!("at most once per {} seconds a pane", NET_GAP.as_secs()), "- **네트워크 폴더 자동", format!("한 패널은 {}초에 한 번까지", NET_GAP.as_secs())),
+            (format!("SIZE_AGAIN_MAX={SIZE_AGAIN_MAX}"), "- **Folder sizes**", format!("(up to {SIZE_AGAIN_MAX}, on this PC's drives)"), "- **폴더 크기**", format!("({SIZE_AGAIN_MAX}개까지, 이 PC의 드라이브)")),
             (format!("MSG_DEFAULT={MSG_DEFAULT:?}"), "- **Status line**", format!("longer than the usual {} s,", MSG_DEFAULT.as_secs()), "- **상태줄**", format!("기본 {}초보다 길게", MSG_DEFAULT.as_secs())),
             (format!("NOTE_LEAVE={NOTE_LEAVE:?}"), "- **Status line**", format!("going {} s after the mouse leaves", NOTE_LEAVE.as_secs()), "- **상태줄**", format!("마우스를 치우면 {}초 뒤", NOTE_LEAVE.as_secs())),
             (format!("TIP_POP_MAX={TIP_POP_MAX}"), "- **Status line**", format!("(up to about {} s)", TIP_POP_MAX / 1000), "- **상태줄**", format!("(최대 약 {}초)", TIP_POP_MAX / 1000)),
