@@ -8605,13 +8605,24 @@ mod tests { tr("in", "안") }
         assert_eq!(thumb_scroll(0, 100, 500, 1000, -5, 10), 0);
         // bars only along the way it scrolls, inside the stage, not crossing each other
         let st = RECT { left: 56, top: 48, right: 1064, bottom: 786 };
-        assert_eq!(zoom_bars(st, (500, 500), 96), [None, None]);
-        let [v, h] = zoom_bars(st, (2000, 2000), 96);
+        let whole = (1008, 738); // a picture's page is the stage
+        assert_eq!(zoom_bars(st, whole, (500, 500), 96), [None, None]);
+        let [v, h] = zoom_bars(st, whole, (2000, 2000), 96);
         let (v, h) = (v.unwrap(), h.unwrap());
         assert!(v.right <= st.right && v.left > st.right - 20 && h.bottom <= st.bottom && h.top > st.bottom - 20);
         assert!(v.bottom <= h.top && h.right <= v.left);
-        let [v, h] = zoom_bars(st, (2000, 500), 96); // sideways only: the bar runs the full width
-        assert!(v.is_none() && h.is_some_and(|b| b.right == st.right - 3) && zoom_bars(st, (500, 2000), 96)[1].is_none());
+        let [v, h] = zoom_bars(st, whole, (2000, 500), 96); // sideways only: the bar runs the full width
+        assert!(v.is_none() && h.is_some_and(|b| b.right == st.right - 3) && zoom_bars(st, whole, (500, 2000), 96)[1].is_none());
+        // text scrolls in the plate's content box, smaller than the stage: that decides, and both ends meet
+        let page = (968, 698);
+        assert_eq!(zoom_bars(st, page, page, 96), [None, None]);
+        assert_eq!(zoom_bars(st, (0, 0), (0, 0), 96), [None, None]); // loading, a preview handler
+        let len = 720; // longer than the page, shorter than the stage
+        let b = zoom_bars(st, page, (0, len), 96)[0].unwrap();
+        assert_eq!(thumb(b.top, b.bottom, page.1, len, 0, 24).0, b.top);
+        assert_eq!(thumb(b.top, b.bottom, page.1, len, len - page.1, 24).1, b.bottom);
+        assert_eq!(thumb_scroll(b.top, b.bottom, page.1, len, b.bottom, 24), len - page.1);
+        assert_eq!(thumb_scroll(b.top, b.bottom, page.1, 800_000, b.bottom, 24), 800_000 - page.1);
         // drawing zoomed: only the visible part of the picture is copied
         let to = RECT { left: -1000, top: -500, right: 3000, bottom: 1500 }; // 400x200 shown 10x
         let ([x0, y0, x1, y1], at) = visible_part(to, RECT { left: 0, top: 0, right: 1000, bottom: 600 }, 400, 200).unwrap();

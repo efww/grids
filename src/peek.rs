@@ -352,7 +352,8 @@ pub(crate) struct PeekView {
     pub(crate) hover: bool,            // the mouse is over the popup: ‹ › show
     pub(crate) hot: Hot,
     pub(crate) canvas: Canvas,         // what the last paint showed, for zoom, pan and the bars
-    pub(crate) content: (i32, i32),    // its size at this zoom, px
+    pub(crate) content: (i32, i32),    // its size at this zoom, or the text's (width 0: not measured), px
+    pub(crate) page: (i32, i32),       // the area it scrolls in, px; both 0: nothing of Grids' own to scroll
     pub(crate) zoom: i32,              // zoom steps from fit (0), see zoom_k
     pub(crate) zwheel: i32,            // Ctrl+wheel delta toward the next step
     pub(crate) zwant: Option<Sharp>,   // sharper pictures this zoom would like (from the last paint)
@@ -508,6 +509,7 @@ unsafe fn ask(req: Option<PeekReq>) {
     view(|v| {
         (v.y, v.x, v.layout, v.max_y, v.total, v.edge_at, v.wheel) = (0, 0, None, 0, 0, None, 0);
         (v.zoom, v.zwheel, v.zwant, v.zsent, v.drag) = (0, 0, None, None, None);
+        (v.content, v.page) = ((0, 0), (0, 0));
     });
     let mut rc = RECT::default();
     _ = GetClientRect(h, &mut rc);
@@ -916,10 +918,11 @@ pub(crate) fn origin(lo: i32, view: i32, len: i32, scroll: i32, centred: bool) -
     }
 }
 
-/// Scrollbars of zoomed content along the stage's right and bottom edges, each only where it scrolls.
-pub(crate) fn zoom_bars(st: RECT, content: (i32, i32), dpi: i32) -> [Option<RECT>; 2] {
+/// Scrollbars along the stage's right and bottom edges, each only where the content is bigger than the page it
+/// scrolls in (the stage itself, or the plate's content box).
+pub(crate) fn zoom_bars(st: RECT, page: (i32, i32), content: (i32, i32), dpi: i32) -> [Option<RECT>; 2] {
     let s = |v: i32| v * dpi / 96;
-    let (vert, horz) = (content.1 > st.bottom - st.top, content.0 > st.right - st.left);
+    let (vert, horz) = (content.1 > page.1, content.0 > page.0);
     let (w, m) = (s(8), s(3));
     [
         vert.then(|| RECT { left: st.right - m - w, top: st.top + m, right: st.right - m, bottom: st.bottom - m - if horz { w + m } else { 0 } }),
@@ -1469,11 +1472,13 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b:
 // ---------- painting ----------
 
 // Content whose height changed since the last paint (another text size) stays at the place read; head: see rescroll.
-fn clamp_scroll(head: i32, total: i32, page: i32) {
+// width: 0 where it isn't measured (code), so no bar shows along the bottom.
+fn clamp_scroll(head: i32, width: i32, total: i32, area: RECT) {
     view(|v| {
+        (v.content, v.page) = ((width, total), (area.right - area.left, area.bottom - area.top));
         v.y = rescroll(v.y, head, v.total, total);
         v.total = total;
-        v.max_y = (total - page).max(0);
+        v.max_y = (total - v.page.1).max(0);
         v.y = v.y.min(v.max_y).max(0);
     });
 }
@@ -1585,15 +1590,15 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
     let offset = pic_size.map_or(0, |(_, h)| h + s(20));
     let (height, capped) = layout(dc, gen, width, text, kind, &b, dpi);
     let total = offset + height + if cut || capped { s(28) } else { 0 };
-    clamp_scroll(offset, total, area.bottom - area.top);
+    // only a document's tables have a width to scroll to
+    let full = view(|v| {
+        v.layout.as_ref().map_or(0, |(_, _, lines, ..)| {
+            lines.iter().filter_map(|l| l.table.as_ref()).map(|(_, widths)| widths.iter().sum::<i32>()).max().unwrap_or(0)
+        })
+    });
+    clamp_scroll(offset, full, total, area);
     if kind == TextKind::Document {
-        view(|v| {
-            let full = v.layout.as_ref().map(|(_, _, lines, ..)| {
-                lines.iter().filter_map(|l| l.table.as_ref())
-                    .map(|(_, widths)| widths.iter().sum::<i32>()).max().unwrap_or(0)
-            }).unwrap_or(0);
-            v.x = v.x.clamp(0, (full - (area.right - area.left)).max(0));
-        });
+        view(|v| v.x = v.x.clamp(0, (full - (area.right - area.left)).max(0)));
     }
     let (sy, sx) = view(|v| (v.y, v.x));
     clip(dc, area, || {
@@ -1674,8 +1679,8 @@ unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font
     let num = text_w(dc, &rows.len().to_string(), font) + s(14);
     let rh = fh + s(8);
     let total = rh * rows.len() as i32 + if cut { rh } else { 0 };
-    clamp_scroll(0, total, area.bottom - area.top);
     let full: i32 = num + widths.iter().sum::<i32>();
+    clamp_scroll(0, full, total, area);
     view(|v| v.x = v.x.min((full - (area.right - area.left)).max(0)).max(0));
     let (sy, sx) = view(|v| (v.y, v.x));
     clip(dc, area, || {
@@ -1719,7 +1724,7 @@ unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], font: HFONT
         return;
     }
     let page = area.bottom - top0;
-    clamp_scroll(0, rh * rows.len() as i32, page);
+    clamp_scroll(0, 0, rh * rows.len() as i32, area);
     let sy = view(|v| v.y);
     let sw = s(90) * pct / 100;
     clip(dc, RECT { top: top0, ..area }, || {
@@ -1770,7 +1775,7 @@ unsafe fn paint_card(dc: HDC, area: RECT, icon: Option<&Pix>, rows: &[(String, S
     // big text can be taller than the plate: then it starts at the top and scrolls
     let height: i32 = heights.iter().sum();
     let start = ((page - rh * rows.len() as i32).max(0) / 2).min((page - height).max(0));
-    clamp_scroll(0, start + height, page);
+    clamp_scroll(0, 0, start + height, area);
     let mut y = area.top + start - view(|v| v.y);
     clip(dc, area, || {
         for ((label, value), h) in rows.iter().zip(heights) {
@@ -1818,9 +1823,9 @@ unsafe fn draw_pix(dc: HDC, to: RECT, clip: RECT, p: &Pix) {
 // Records what is shown and how big, keeps the scroll inside it; returns the scroll.
 fn canvas(c: Canvas, area: RECT, cw: i32, ch: i32) -> (i32, i32) {
     view(|v| {
-        (v.canvas, v.content) = (c, (cw, ch));
-        v.max_y = (ch - (area.bottom - area.top)).max(0);
-        v.x = v.x.clamp(0, (cw - (area.right - area.left)).max(0));
+        (v.canvas, v.content, v.page) = (c, (cw, ch), (area.right - area.left, area.bottom - area.top));
+        v.max_y = (ch - v.page.1).max(0);
+        v.x = v.x.clamp(0, (cw - v.page.0).max(0));
         v.y = v.y.clamp(0, v.max_y);
         (v.x, v.y)
     })
@@ -1894,7 +1899,8 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
     let (hosted, hover, hot, steps, pct, renaming) = view(|v| (v.hosted, v.hover, v.hot, v.zoom, text_pct(v.text), v.rename.map(|r| r.1)));
     let k = zoom_k(steps);
     let mut want = None;
-    view(|v| v.canvas = Canvas::None);
+    // each body says again what it scrolls: loading or a preview handler never shows the last file's bars
+    view(|v| (v.canvas, v.content, v.page) = (Canvas::None, (0, 0), (0, 0)));
     let picked = picked_now().filter(|_| renaming.is_none());
     buffered(h, |dc, rc| {
         let s = |v: i32| v * dpi / 96;
@@ -2006,23 +2012,25 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
             }
         }
         drop(j);
-        if steps != 0 {
-            let (content, sx, sy) = view(|v| (v.content, v.x, v.y));
-            let (vw, vh) = (g.stage.right - g.stage.left, g.stage.bottom - g.stage.top);
-            let [vb, hb] = zoom_bars(g.stage, content, dpi);
-            for (bar, vertical) in [(vb, true), (hb, false)] {
-                let Some(b) = bar else { continue };
-                fill(dc, b, pal().bg);
+        let (canvas, page, content, sx, sy) = view(|v| (v.canvas, v.page, v.content, v.x, v.y));
+        // over a picture the thumb needs a track to stand out; on the plate it is alone in the margin
+        let track = canvas != Canvas::None;
+        let under = if track { pal().bg } else { pal().card };
+        let [vb, hb] = zoom_bars(g.stage, page, content, dpi);
+        for (bar, vertical) in [(vb, true), (hb, false)] {
+            let Some(b) = bar else { continue };
+            if track {
+                fill(dc, b, under);
                 frame(dc, b, 1, pal().line);
-                let t = if vertical {
-                    let (a, z) = thumb(b.top, b.bottom, vh, content.1, sy, s(24));
-                    RECT { top: a, bottom: z, ..b }
-                } else {
-                    let (a, z) = thumb(b.left, b.right, vw, content.0, sx, s(24));
-                    RECT { left: a, right: z, ..b }
-                };
-                fill(dc, t, pal().sub);
             }
+            let t = if vertical {
+                let (a, z) = thumb(b.top, b.bottom, page.1, content.1, sy, s(24));
+                RECT { top: a, bottom: z, ..b }
+            } else {
+                let (a, z) = thumb(b.left, b.right, page.0, content.0, sx, s(24));
+                RECT { left: a, right: z, ..b }
+            };
+            round_fill(dc, t, s(4), pal().sub, under);
         }
         // ‹ › while the mouse is over the popup, square like the app's buttons
         if hover {
@@ -2058,26 +2066,23 @@ unsafe fn pannable(h: HWND) -> bool {
     _ = GetCursorPos(&mut pt);
     _ = ScreenToClient(h, &mut pt);
     let st = geo_of(h).stage;
-    let on_bar = |dpi| zoom_bars(st, view(|v| v.content), dpi).iter().flatten().any(|b| inside(*b, pt.x, pt.y));
-    view(|v| v.zoom != 0 && v.canvas != Canvas::None && (v.content.0 > st.right - st.left || v.content.1 > st.bottom - st.top))
+    let on_bar = |dpi| view(|v| zoom_bars(st, v.page, v.content, dpi)).iter().flatten().any(|b| inside(*b, pt.x, pt.y));
+    view(|v| v.zoom != 0 && v.canvas != Canvas::None && (v.content.0 > v.page.0 || v.content.1 > v.page.1))
         && inside(st, pt.x, pt.y)
         && !on_bar(app(|a| a.dpi))
 }
 
-// A press on a scrollbar grabs its thumb (on the track: the thumb jumps there first); on the picture, pans.
+// A press on a scrollbar grabs its thumb (on the track: the thumb jumps there first); on a zoomed picture, pans.
 unsafe fn press(h: HWND, lp: LPARAM) {
     let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
     let (st, dpi) = (geo_of(h).stage, app(|a| a.dpi));
-    let (content, sx, sy, zoomed) = view(|v| (v.content, v.x, v.y, v.zoom != 0 && v.canvas != Canvas::None));
-    if !zoomed {
-        return;
-    }
+    let (page, content, sx, sy) = view(|v| (v.page, v.content, v.x, v.y));
     let min = 24 * dpi / 96;
-    let [vb, hb] = zoom_bars(st, content, dpi);
+    let [vb, hb] = zoom_bars(st, page, content, dpi);
     let grab = |(a, b): (i32, i32), at: i32| if (a..b).contains(&at) { at - a } else { (b - a) / 2 };
     let drag = match (vb, hb) {
-        (Some(b), _) if inside(b, x, y) => Drag::Bar { vertical: true, grab: grab(thumb(b.top, b.bottom, st.bottom - st.top, content.1, sy, min), y) },
-        (_, Some(b)) if inside(b, x, y) => Drag::Bar { vertical: false, grab: grab(thumb(b.left, b.right, st.right - st.left, content.0, sx, min), x) },
+        (Some(b), _) if inside(b, x, y) => Drag::Bar { vertical: true, grab: grab(thumb(b.top, b.bottom, page.1, content.1, sy, min), y) },
+        (_, Some(b)) if inside(b, x, y) => Drag::Bar { vertical: false, grab: grab(thumb(b.left, b.right, page.0, content.0, sx, min), x) },
         _ if pannable(h) => Drag::Pan { at: POINT { x, y }, x: sx, y: sy },
         _ => return,
     };
@@ -2089,11 +2094,10 @@ unsafe fn press(h: HWND, lp: LPARAM) {
 unsafe fn drag_to(h: HWND, lp: LPARAM) {
     let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
     let (st, dpi) = (geo_of(h).stage, app(|a| a.dpi));
-    let (vw, vh) = (st.right - st.left, st.bottom - st.top);
     let min = 24 * dpi / 96;
-    let [vb, hb] = view(|v| zoom_bars(st, v.content, dpi));
+    let [vb, hb] = view(|v| zoom_bars(st, v.page, v.content, dpi));
     view(|v| {
-        let (cw, ch) = v.content;
+        let ((vw, vh), (cw, ch)) = (v.page, v.content);
         match v.drag {
             Some(Drag::Pan { at, x: x0, y: y0 }) => {
                 v.x = (x0 - (x - at.x)).clamp(0, (cw - vw).max(0));
@@ -2102,6 +2106,7 @@ unsafe fn drag_to(h: HWND, lp: LPARAM) {
             Some(Drag::Bar { vertical: true, grab }) => {
                 if let Some(b) = vb {
                     v.y = thumb_scroll(b.top, b.bottom, vh, ch, y - grab, min);
+                    v.edge_at = None; // an end reached by the bar: the next wheel notch doesn't leave the file yet
                 }
             }
             Some(Drag::Bar { vertical: false, grab }) => {
@@ -2158,7 +2163,8 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 _ = InvalidateRect(Some(h), None, false);
             }
             // only × and ‹ › act on a click; the content itself never closes the preview
-            WM_LBUTTONUP if view(|v| v.drag.is_some()) => _ = ReleaseCapture(),
+            // the capture, not v.drag: stepping to another file mid-drag drops that one
+            WM_LBUTTONUP if GetCapture() == h => _ = ReleaseCapture(),
             WM_LBUTTONUP => match view(|v| v.hot) {
                 Hot::Close => close_peek(h),
                 Hot::Prev => _ = step_peek(true),
