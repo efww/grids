@@ -41,6 +41,7 @@ pub(crate) fn up_file(state: u32, attr: u32) -> Up {
 pub(crate) enum UpDir {
     Enter,
     Skip,
+    Unlisted, // its list isn't on this PC yet
     Unsure,
 }
 
@@ -52,7 +53,7 @@ pub(crate) fn up_dir(state: u32, attr: u32, tag: u32) -> UpDir {
     } else if state == INVALID || state & PLACEHOLDER == 0 && attr & (0x1000 | 0x4_0000 | 0x40_0000) != 0 {
         UpDir::Unsure
     } else if state & PARTIAL != 0 {
-        UpDir::Skip
+        UpDir::Unlisted
     } else {
         UpDir::Enter
     }
@@ -101,7 +102,7 @@ fn unsync_job() -> std::sync::MutexGuard<'static, UnsyncJob> {
     UNSYNC.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn dir_name(dir: &str) -> &str {
+pub(crate) fn dir_name(dir: &str) -> &str {
     base_name(dir.trim_end_matches('\\'))
 }
 
@@ -114,18 +115,24 @@ pub(crate) fn up_fail_text(f: UpFail, ko: bool) -> &'static str {
     }
 }
 
-// What wasn't checked, "" when everything was: then, and only then, "all uploaded" may be said.
-pub(crate) fn up_gaps(s: &UpScan, ko: bool) -> String {
+// What a cloud_walk didn't see: past the cap, folders that couldn't be read.
+pub(crate) fn walk_gaps(partial: bool, unread: usize, ko: bool) -> Vec<String> {
     let mut v = Vec::new();
-    if s.partial {
+    if partial {
         let cap = group_digits(UNSYNCED_CAP as u64);
         v.push(if ko { format!("앞 {cap}개 항목만 확인") } else { format!("only the first {cap} items checked") });
     }
-    match s.unread {
+    match unread {
         0 => {}
         n if ko => v.push(format!("못 읽은 폴더 {n}개")),
         n => v.push(format!("{n} folder{} not read", if n == 1 { "" } else { "s" })),
     }
+    v
+}
+
+// What wasn't checked, "" when everything was: then, and only then, "all uploaded" may be said.
+pub(crate) fn up_gaps(s: &UpScan, ko: bool) -> String {
+    let mut v = walk_gaps(s.partial, s.unread, ko);
     match s.unsure {
         0 => {}
         n if ko => v.push(format!("확인 못 한 파일 {n}개")),
@@ -180,7 +187,7 @@ pub(crate) fn up_later_text(n: usize, dir: &str, ko: bool) -> String {
 }
 
 // The cloud folder `dir` is in, from the toolbar's cloud buttons: no disk access.
-unsafe fn cloud_root(dir: &str) -> Option<String> {
+pub(crate) unsafe fn cloud_root(dir: &str) -> Option<String> {
     app(|a| cloud_mark(dir, a.clouds.iter().map(|c| c.reg.path.as_str())).map(|k| a.clouds[k].reg.path.clone()))
 }
 
@@ -218,13 +225,13 @@ pub(crate) unsafe fn unsynced_pick(src: usize) {
     }
 }
 
-type RootInfoFn = unsafe extern "system" fn(PCWSTR, i32, *mut i64, u32, *mut u32) -> HRESULT;
-type StateFn = unsafe extern "system" fn(*const WIN32_FIND_DATAW) -> u32;
+pub(crate) type RootInfoFn = unsafe extern "system" fn(PCWSTR, i32, *mut i64, u32, *mut u32) -> HRESULT;
+pub(crate) type StateFn = unsafe extern "system" fn(*const WIN32_FIND_DATAW) -> u32;
 type ModeFn = unsafe extern "system" fn(i8) -> i8;
 
 // Worker thread only: from here on this thread sees placeholders as they are (PHCM_EXPOSE_PLACEHOLDERS). Without
 // that Windows may show them as plain files, and every one would look new; so no such call, no walk.
-unsafe fn up_api() -> Option<(RootInfoFn, StateFn)> {
+pub(crate) unsafe fn up_api() -> Option<(RootInfoFn, StateFn)> {
     let mode = GetProcAddress(GetModuleHandleW(w!("ntdll.dll")).ok()?, s!("RtlSetThreadPlaceholderCompatibilityMode"))?;
     if std::mem::transmute::<_, ModeFn>(mode)(2) < 0 {
         return None;
@@ -250,54 +257,82 @@ unsafe fn up_scan(dir: &str, root: &str, cap: usize) -> std::result::Result<UpSc
 }
 
 unsafe fn up_walk(top: &str, cap: usize, state: StateFn) -> UpScan {
-    let (mut s, mut seen, mut todo) = (UpScan::default(), 0, vec![PathBuf::from(top)]);
+    let mut s = UpScan::default();
+    let walk = cloud_walk(top, cap, state, |dir, files| {
+        for f in files.iter().filter(|f| !up_skip(&f.name, f.attr)) {
+            s.files += 1;
+            match up_file(f.state, f.attr) {
+                Up::Done => {}
+                Up::Unsure => s.unsure += 1,
+                up => s.late.push(Late { path: dir.join(&f.name), size: f.size, when: f.when, new: up == Up::New }),
+            }
+        }
+    });
+    (s.unread, s.partial) = (walk.unread, walk.partial);
+    s.late.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.path.cmp(&b.path)));
+    s
+}
+
+// A file as its folder's listing has it.
+pub(crate) struct Listed {
+    pub(crate) name: String,
+    pub(crate) attr: u32,
+    pub(crate) state: u32,
+    pub(crate) size: u64,
+    pub(crate) when: u64, // last written, a UTC FILETIME
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CloudWalk {
+    pub(crate) unread: usize,   // folders that couldn't be read
+    pub(crate) unlisted: usize, // folders passed over: their list isn't on this PC
+    pub(crate) partial: bool,   // stopped at the cap
+}
+
+// `top` and its subfolders by their listings alone, by up_dir's rules (also conflicts.rs). `each` gets a folder and
+// its files once it is read, also one cut short by the cap or an error. `state` comes from up_api, on this thread.
+pub(crate) unsafe fn cloud_walk(top: &str, cap: usize, state: StateFn, mut each: impl FnMut(&Path, &[Listed])) -> CloudWalk {
+    let (mut w, mut seen, mut todo) = (CloudWalk::default(), 0, vec![PathBuf::from(top)]);
     // FindFirstFileW, not read_dir: that one doesn't hand out the reparse tag
-    while let Some(dir) = todo.pop().filter(|_| !s.partial) {
+    while let Some(dir) = todo.pop().filter(|_| !w.partial) {
         let mut d = WIN32_FIND_DATAW::default();
         let Ok(find) = FindFirstFileW(&HSTRING::from(long_path(&dir.join("*").to_string_lossy())), &mut d) else {
-            s.unread += 1;
+            w.unread += 1;
             continue;
         };
+        let mut files = Vec::new();
         loop {
             let name = String::from_utf16_lossy(d.cFileName.split(|&c| c == 0).next().unwrap_or_default());
             if name != "." && name != ".." {
                 if seen == cap {
-                    s.partial = true;
+                    w.partial = true;
                     break;
                 }
                 seen += 1;
-                let (attr, st) = (d.dwFileAttributes, state(&d));
+                let (attr, state) = (d.dwFileAttributes, state(&d));
                 if attr & 0x10 != 0 {
-                    match up_dir(st, attr, d.dwReserved0) {
+                    match up_dir(state, attr, d.dwReserved0) {
                         UpDir::Enter => todo.push(dir.join(&name)),
-                        UpDir::Unsure => s.unread += 1,
+                        UpDir::Unsure => w.unread += 1,
+                        UpDir::Unlisted => w.unlisted += 1,
                         UpDir::Skip => {}
                     }
-                } else if !up_skip(&name, attr) {
-                    s.files += 1;
-                    match up_file(st, attr) {
-                        Up::Done => {}
-                        Up::Unsure => s.unsure += 1,
-                        up => s.late.push(Late {
-                            path: dir.join(&name),
-                            size: (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64,
-                            when: ft_u64(d.ftLastWriteTime),
-                            new: up == Up::New,
-                        }),
-                    }
+                } else {
+                    let size = (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64;
+                    files.push(Listed { name, attr, state, size, when: ft_u64(d.ftLastWriteTime) });
                 }
             }
             if let Err(e) = FindNextFileW(find, &mut d) {
                 if e.code() != ERROR_NO_MORE_FILES.to_hresult() {
-                    s.unread += 1; // the rest of this folder wasn't seen
+                    w.unread += 1; // the rest of this folder wasn't seen
                 }
                 break;
             }
         }
         _ = FindClose(find);
+        each(&dir, &files);
     }
-    s.late.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.path.cmp(&b.path)));
-    s
+    w
 }
 
 // WM_UNSYNCED: the walk is done. The list pops up on the same terms as undelete_msg's.
@@ -327,20 +362,32 @@ pub(crate) unsafe fn unsynced_msg(id: usize) {
     }
 }
 
-// The list under the pane's ⇄ button; a pick opens that file's folder in the pane with the file selected.
+// A pick opens that file's folder in the pane with the file selected.
 unsafe fn unsynced_list(h: HWND, src: usize, dir: &str, scan: &UpScan) {
     let ko = KO.load(Ordering::Relaxed);
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let mut icons = MenuIcons::new(app(|a| a.dpi)); // dropped after DestroyMenu
-    _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(up_title(scan, ko)));
-    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let name = |l: &Late| l.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    for (k, l) in scan.late.iter().take(UNSYNCED_SHOWN).enumerate() {
-        _ = AppendMenuW(menu, MF_STRING, k + 1, &HSTRING::from(up_row(l, dir, ko)));
-        icons.put(menu, k + 1, type_icon(&name(l), false)); // by its type: no disk access
+    let pick = cloud_files_menu(h, src, &up_title(scan, ko), scan.late.iter().map(|l| (name(l), up_row(l, dir, ko))));
+    if let Some(l) = pick.and_then(|k| scan.late.get(k)) {
+        if let Some(to) = l.path.parent() {
+            show_in_pane(src, to.to_string_lossy().into_owned(), Some(name(l)));
+        }
     }
-    if scan.late.len() > UNSYNCED_SHOWN {
-        _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(undel_more(scan.late.len() - UNSYNCED_SHOWN, ko)));
+}
+
+// The list under the pane's ⇄ button (also conflicts.rs'): per row the file's name, for its icon, and the text; only
+// the first UNSYNCED_SHOWN are put up. Returns the row picked.
+pub(crate) unsafe fn cloud_files_menu(h: HWND, src: usize, title: &str, rows: impl ExactSizeIterator<Item = (String, String)>) -> Option<usize> {
+    let menu = CreatePopupMenu().ok()?;
+    let mut icons = MenuIcons::new(app(|a| a.dpi)); // dropped after DestroyMenu
+    _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(title));
+    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let n = rows.len();
+    for (k, (name, text)) in rows.take(UNSYNCED_SHOWN).enumerate() {
+        _ = AppendMenuW(menu, MF_STRING, k + 1, &HSTRING::from(text));
+        icons.put(menu, k + 1, type_icon(&name, false)); // by its type: no disk access
+    }
+    if n > UNSYNCED_SHOWN {
+        _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(undel_more(n - UNSYNCED_SHOWN, KO.load(Ordering::Relaxed))));
     }
     let mut at = POINT::default();
     let mut rc = RECT::default();
@@ -355,11 +402,7 @@ unsafe fn unsynced_list(h: HWND, src: usize, dir: &str, scan: &UpScan) {
     }
     _ = DestroyMenu(menu);
     drop(icons);
-    if let Some(l) = pick.checked_sub(1).and_then(|k| scan.late.get(k)) {
-        if let Some(to) = l.path.parent() {
-            show_in_pane(src, to.to_string_lossy().into_owned(), Some(name(l)));
-        }
-    }
+    pick.checked_sub(1)
 }
 
 #[cfg(test)]
@@ -379,7 +422,7 @@ mod tests {
         assert_eq!(up_dir(PLACEHOLDER | IN_SYNC, 0x410, cloud), UpDir::Enter); // a synced folder is a reparse point
         assert_eq!(up_dir(PLACEHOLDER, 0x410, cloud), UpDir::Enter);
         assert_eq!(up_dir(0, 0x10, 0), UpDir::Enter); // made just now
-        assert_eq!(up_dir(PLACEHOLDER | IN_SYNC | PARTIAL, 0x40_0410, cloud), UpDir::Skip);
+        assert_eq!(up_dir(PLACEHOLDER | IN_SYNC | PARTIAL, 0x40_0410, cloud), UpDir::Unlisted);
         assert_eq!(up_dir(0, 0x410, 0xA000_0003), UpDir::Skip); // junction
         assert_eq!(up_dir(0, 0x410, 0xA000_000C), UpDir::Skip); // symbolic link
         assert_eq!((up_dir(0, 0x12, 0), up_dir(0, 0x14, 0)), (UpDir::Skip, UpDir::Skip));

@@ -2085,6 +2085,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_COMPOSE => ("Names whose letters came apart on a Mac, joined in subfolders too; asks first", "맥에서 풀려 온 한글·é 이름을 하위 폴더까지 합칩니다 (먼저 물어봄)"),
             ID_UNDELETE => ("Lists what was deleted from here, newest first, to put back", "여기서 지운 항목을 최근 순으로 보여 주고 휴지통에서 제자리로 되살립니다"),
             ID_UNSYNCED => ("Files here and below not uploaded yet; only inside a cloud button's folder", "하위 폴더까지 안 올라간 파일을 찾습니다 (클라우드 폴더 버튼이 있는 폴더 안)"),
+            ID_CONFLICTS => ("Second copies OneDrive or Dropbox kept when two PCs changed one file", "두 PC에서 따로 고쳐 둘로 갈라진 파일을 하위 폴더까지 이름으로 찾습니다"),
             ID_DUPES => ("Selects all but one of each set of same-content files; again stops", "내용이 같은 파일을 하나씩만 남기고 선택합니다 (다시 누르면 중지)"),
             ID_GREP => ("Files here and in subfolders with that text inside, with the line", "이 폴더와 하위 폴더에서 그 글자가 든 파일을 맞은 줄과 함께 찾습니다"),
             ID_USAGE => ("What takes up the most space in this folder", "이 폴더에서 무엇이 용량을 많이 차지하는지 봅니다"),
