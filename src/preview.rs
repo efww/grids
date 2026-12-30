@@ -962,7 +962,26 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
     // a tab in front stays: a table's first row whose first cell is empty starts with one
     let trim = |s: &str| s.trim_end().trim_start_matches(|c: char| c != '\t' && c.is_whitespace()).to_string();
     let body = match ext {
-        "docx" | "docm" | "dotx" => text(part("word/document.xml")?, &["w:t"], &["w:p"]),
+        "docx" | "docm" | "dotx" => {
+            let mut out = text(part("word/document.xml")?, &["w:t"], &["w:p"]);
+            // files of their own; the separator lines among the notes have no text and leave blank lines only
+            for (name, label) in [("word/footnotes.xml", tr("Footnotes", "각주")), ("word/endnotes.xml", tr("Endnotes", "미주"))] {
+                let notes = text(part(name).unwrap_or_default(), &["w:t"], &["w:p"]);
+                let mut lines = notes.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+                if lines.peek().is_none() {
+                    continue;
+                }
+                out.truncate(out.trim_end().len());
+                if heads {
+                    out += &format!("\n\n── {label} ──");
+                }
+                for l in lines {
+                    out.push('\n');
+                    out += l;
+                }
+            }
+            out
+        }
         "xlsx" | "xlsm" | "xltx" => {
             let strings = part("xl/sharedStrings.xml").map(|x| xlsx_strings(&x)).unwrap_or_default();
             let book = part("xl/workbook.xml").unwrap_or_default();
@@ -1815,6 +1834,44 @@ mod tests {
         parts.extend(files.iter().map(|(n, t)| (format!("ppt/slides/slide{n}.xml"), format!("<p:sld><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:sld>"))));
         let parts: Vec<_> = parts.iter().map(|(name, x)| (name.as_bytes(), x.as_bytes(), true, 0x800)).collect();
         zip_bytes(&parts)
+    }
+
+    // Footnotes and endnotes follow the body, under a head in F3 only: find in files and the comparison get none.
+    #[test]
+    fn office_word_notes() {
+        let doc = "<w:document><w:body><w:p><w:r><w:t>본문</w:t></w:r></w:p><w:p><w:r><w:t>끝</w:t></w:r></w:p><w:p></w:p></w:body></w:document>";
+        let line = r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#;
+        let foot = |t: &str| format!(r#"<w:footnotes>{line}<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> {t}</w:t></w:r></w:p></w:footnote></w:footnotes>"#);
+        let end = r#"<w:endnotes><w:endnote w:id="1"><w:p><w:r><w:t xml:space="preserve"> 출처</w:t></w:r></w:p></w:endnote></w:endnotes>"#;
+        let zip = |parts: &[(&str, &str)]| zip_bytes(&parts.iter().map(|(n, x)| (n.as_bytes(), x.as_bytes(), false, 0x800)).collect::<Vec<_>>());
+        // for find in files, and for the comparison
+        let read = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("grids_notes_{}_{name}.docx", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let got = (office_words(path.to_str().unwrap()), unsafe { doc_text(path.to_str().unwrap()) });
+            let _ = std::fs::remove_file(&path);
+            got
+        };
+        let (one, two) = (foot("단서 하나"), foot("단서 둘"));
+        let mut both = zip(&[("word/document.xml", doc), ("word/footnotes.xml", &one), ("word/endnotes.xml", end)]);
+        let (f, e) = (tr("Footnotes", "각주"), tr("Endnotes", "미주"));
+        assert_eq!(text_of("notes", "docx", &both), format!("본문\n끝\n\n── {f} ──\n단서 하나\n\n── {e} ──\n출처"));
+        let all = "본문\n끝\n단서 하나\n출처".to_string();
+        assert_eq!(read("both", &both), (Some(all.clone()), Ok((all, false))));
+        // another version, with only a footnote changed
+        let other = zip(&[("word/document.xml", doc), ("word/footnotes.xml", &two), ("word/endnotes.xml", end)]);
+        assert_eq!(read("other", &other).1, Ok(("본문\n끝\n단서 둘\n출처".to_string(), false)));
+        // the separators alone: as with no notes at all
+        let bare = format!("<w:footnotes>{line}</w:footnotes>");
+        for (name, z) in [("none", zip(&[("word/document.xml", doc)])), ("bare", zip(&[("word/document.xml", doc), ("word/footnotes.xml", &bare)]))] {
+            assert_eq!(text_of(name, "docx", &z), "본문\n끝", "{name}");
+            assert_eq!(read(name, &z).1, Ok(("본문\n끝".to_string(), false)), "{name}");
+        }
+        // the footnotes' local header damaged: the rest is read, and it says so
+        let at = (4..both.len()).find(|&i| both[i..].starts_with(b"PK\x03\x04")).unwrap();
+        both[at] = 0;
+        assert_eq!(read("damaged", &both).1, Ok(("본문\n끝\n출처".to_string(), true)));
+        assert!(read_as("notesonly", "docx", &zip(&[("word/footnotes.xml", &one)])).is_none());
     }
 
     #[test]
