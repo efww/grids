@@ -782,6 +782,40 @@ pub(crate) fn xlsx_strings(xml: &str) -> Vec<String> {
     out
 }
 
+/// The worksheets a workbook shows, in tab order: (path in the ZIP, name), without hidden sheets and chart sheets.
+/// `rels` is workbook.xml.rels. None: no sheets listed, or one of them has no link to its file.
+pub(crate) fn xlsx_sheets(workbook: &str, rels: &str) -> Option<Vec<(String, String)>> {
+    let mut links = std::collections::HashMap::new();
+    for (_, tag, _) in tags(rels) {
+        if tag_name(tag).0 == "Relationship" {
+            if let Some(id) = attr(tag, "Id") {
+                links.insert(id, tag);
+            }
+        }
+    }
+    let mut listed = false;
+    let mut out = Vec::new();
+    for (_, tag, _) in tags(workbook) {
+        let (el, close, _) = tag_name(tag);
+        if el != "sheet" || close {
+            continue;
+        }
+        listed = true;
+        if matches!(attr(tag, "state"), Some("hidden" | "veryHidden")) {
+            continue;
+        }
+        let link = *links.get(attr(tag, "r:id")?)?;
+        // the type tells, not the path: strict files have another address before the same ending
+        if !attr(link, "Type")?.ends_with("/worksheet") || attr(link, "TargetMode") == Some("External") {
+            continue;
+        }
+        let target = unescape(attr(link, "Target")?);
+        let path = target.strip_prefix('/').map_or_else(|| format!("xl/{target}"), String::from);
+        out.push((path, unescape(attr(tag, "name")?)));
+    }
+    listed.then_some(out)
+}
+
 /// What a cell's number format shows of the serial number Excel keeps a date or time as; all false: a plain number.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct DateFmt {
@@ -1226,6 +1260,49 @@ mod xlsx_date_tests {
         let (day, n) = ("2026-11-28", "46354");
         assert_eq!(row(&f), [day, day, day, n, n, n, "-1", n, "TRUE", "#N/A"]);
         assert_eq!(row(&xlsx_formats("", "")), [n, n, n, n, n, n, "-1", n, "TRUE", "#N/A"]); // no styles.xml
+    }
+}
+
+#[cfg(test)]
+mod xlsx_sheets_tests {
+    use super::xlsx_sheets;
+
+    const RELS: &str = r#"<Relationships xmlns="p"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet" Target="/xl/worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="data/a&amp;b.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet5.xml" TargetMode="External"/></Relationships>"#;
+
+    fn sheets(list: &str) -> Option<Vec<(String, String)>> {
+        let book = format!(r#"<workbook><bookViews><workbookView activeTab="1"/></bookViews><sheets>{list}</sheets></workbook>"#);
+        xlsx_sheets(&book, RELS)
+    }
+
+    fn want(list: &[(&str, &str)]) -> Option<Vec<(String, String)>> {
+        Some(list.iter().map(|(p, n)| (p.to_string(), n.to_string())).collect())
+    }
+
+    #[test]
+    fn tab_order_and_paths() {
+        const ONE: &str = "xl/worksheets/sheet1.xml";
+        const TWO: &str = "xl/worksheets/sheet2.xml";
+        assert_eq!(sheets(r#"<sheet name="A" sheetId="1" r:id="rId1"/>"#), want(&[(ONE, "A")]));
+        // the tabs' order, not the files' numbers; absolute, relative and escaped targets
+        let three = r#"<sheet name="R&amp;D" sheetId="7" state="visible" r:id="rId3"/><sheet name="매출" sheetId="2" r:id="rId2"></sheet><sheet name="A" sheetId="1" r:id="rId1"/>"#;
+        assert_eq!(sheets(three), want(&[("xl/data/a&b.xml", "R&D"), (TWO, "매출"), (ONE, "A")]));
+        // hidden sheets (even with a broken link), chart sheets and other files are passed over
+        for skip in [r#"state="hidden" r:id="rId1""#, r#"state="veryHidden" r:id="rId1""#, r#"state="hidden" r:id="gone""#, r#"r:id="rId4""#, r#"r:id="rId5""#] {
+            assert_eq!(sheets(&format!(r#"<sheet name="X" {skip}/><sheet name="B" r:id="rId2"/>"#)), want(&[(TWO, "B")]), "{skip}");
+            assert_eq!(sheets(&format!(r#"<sheet name="X" {skip}/>"#)), want(&[]), "{skip}");
+        }
+        // prefixed, as the OpenXML SDK writes them
+        let sdk = r#"<x:workbook xmlns:x="m"><x:sheets><x:sheet name="S" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>"#;
+        assert_eq!(xlsx_sheets(sdk, &RELS.replace("<Relationship ", "<p:Relationship ")), want(&[(ONE, "S")]));
+    }
+
+    #[test]
+    fn unlinked_is_none() {
+        assert_eq!(sheets(""), None);
+        assert_eq!(sheets(r#"<sheet name="A" r:id="gone"/><sheet name="B" r:id="rId2"/>"#), None);
+        assert_eq!(sheets(r#"<sheet name="A" sheetId="1"/>"#), None);
+        assert_eq!(xlsx_sheets(r#"<sheets><sheet name="A" r:id="rId1"/></sheets>"#, ""), None);
+        assert_eq!(xlsx_sheets("", RELS), None);
     }
 }
 

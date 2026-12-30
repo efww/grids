@@ -8636,7 +8636,7 @@ mod tests { tr("in", "안") }
         for b in [
             Body::Text { text: String::new(), kind: TextKind::Code, cut: false },
             Body::Document { pic: Some(pix()), text: String::new(), cut: false },
-            Body::Table { rows: Vec::new(), cut: false },
+            Body::Table { rows: Vec::new(), cut: false, note: String::new() },
             Body::List { head: String::new(), rows: Vec::new() },
             Body::Card { icon: None, rows: Vec::new() },
         ] {

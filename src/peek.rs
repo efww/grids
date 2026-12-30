@@ -1980,7 +1980,7 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
                 plate();
                 paint_text(dc, g.inner, gen, t, TextKind::Document, *cut, font, dpi, pic.as_ref());
             }
-            Some(Body::Table { rows, cut }) => {
+            Some(Body::Table { rows, cut, .. }) => {
                 plate();
                 paint_table(dc, g.inner, rows, *cut, font, dpi);
             }

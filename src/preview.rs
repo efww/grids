@@ -25,7 +25,7 @@ pub(crate) enum Body {
     // PDF pages as pictures, the rest added while they render: total to draw (at most PDF_MAX), all in the document
     Pages { pages: Vec<Pix>, total: u32, all: u32 },
     Text { text: String, kind: TextKind, cut: bool },
-    Table { rows: Vec<Vec<String>>, cut: bool },
+    Table { rows: Vec<Vec<String>>, cut: bool, note: String }, // note: which sheet of a workbook, or empty
     List { head: String, rows: Vec<(String, String)> }, // folder or archive contents: name, size
     Handler(GUID),                                       // a Windows preview handler shows it (on the UI thread)
     Card { icon: Option<Pix>, rows: Vec<(String, String)> },
@@ -397,7 +397,7 @@ pub(crate) unsafe fn content_of(req: &PeekReq, online: Option<&WIN32_FIND_DATAW>
             let text = decode_text(&b);
             let (sep, body) = if e == "tsv" { ('\t', text.as_str()) } else { csv_sep(&text) };
             let (rows, more) = csv_rows(body, sep, 2000);
-            Body::Table { rows, cut: cut || more }
+            Body::Table { rows, cut: cut || more, note: String::new() }
         }),
         Reader::Markdown => text_body(path, TextKind::Markdown),
         Reader::Plain => text_body(path, TextKind::Plain),
@@ -636,7 +636,12 @@ pub(crate) unsafe fn meta(path: &str, body: &Body, online: Option<&WIN32_FIND_DA
         Body::Pic(_) => out.extend(ps.as_ref().and_then(|ps| prop(ps, &PKEY_Image_Dimensions)).map(|d| d.replace(" x ", " × "))),
         Body::Pages { total, all, .. } => out.push(pages_label(*total, *all, ko)),
         Body::Text { text, cut, .. } => out.push(lines_label(text.lines().count(), *cut, ko)),
-        Body::Table { rows, cut } => out.push(rows_label(rows.len(), *cut, ko)),
+        Body::Table { rows, cut, note } => {
+            out.push(rows_label(rows.len(), *cut, ko));
+            if !note.is_empty() {
+                out.push(note.clone());
+            }
+        }
         Body::List { head, .. } => out.push(head.clone()),
         _ => {}
     }
@@ -686,6 +691,16 @@ pub(crate) fn lines_note(ko: bool) -> String {
 pub(crate) fn rows_label(n: usize, cut: bool, ko: bool) -> String {
     let plus = if cut { "+" } else { "" };
     if ko { format!("{n}{plus}행") } else { format!("{n}{plus} rows") }
+}
+
+/// Which sheet the table is, when the workbook shows `n` of them; empty for a single one.
+pub(crate) fn sheet_note(name: &str, n: usize, ko: bool) -> String {
+    let name = mid_cut(name, 24);
+    match (n > 1, ko) {
+        (false, _) => String::new(),
+        (true, true) => format!("시트 {n}개 중 첫 시트: {name}"),
+        (true, false) => format!("first of {n} sheets: {name}"),
+    }
 }
 
 // ---------- lists ----------
@@ -770,17 +785,28 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
         "docx" | "docm" | "dotx" => text(part("word/document.xml")?, &["w:t"], &["w:p"]),
         "xlsx" | "xlsm" | "xltx" => {
             let strings = part("xl/sharedStrings.xml").map(|x| xlsx_strings(&x)).unwrap_or_default();
-            let sheet = part("xl/worksheets/sheet1.xml").or_else(|| {
-                let first = es.iter().find(|e| e.name.starts_with("xl/worksheets/sheet") && e.name.ends_with(".xml"))?.name.clone();
-                part(&first)
-            })?;
-            let formats = xlsx_formats(&part("xl/styles.xml").unwrap_or_default(), &part("xl/workbook.xml").unwrap_or_default());
+            let book = part("xl/workbook.xml").unwrap_or_default();
+            let (sheet, note) = match xlsx_sheets(&book, &part("xl/_rels/workbook.xml.rels").unwrap_or_default()) {
+                // one that can't be read, or none but hidden ones: no table, as another sheet would pass for the first
+                Some(v) if v.first().is_none_or(|(path, _)| zip_find(&es, path).is_some()) => {
+                    let (path, name) = v.first()?;
+                    (part(path)?, sheet_note(name, v.len(), KO.load(Ordering::Relaxed)))
+                }
+                _ => {
+                    let sheet = part("xl/worksheets/sheet1.xml").or_else(|| {
+                        let first = es.iter().find(|e| e.name.starts_with("xl/worksheets/sheet") && e.name.ends_with(".xml"))?.name.clone();
+                        part(&first)
+                    })?;
+                    (sheet, String::new())
+                }
+            };
+            let formats = xlsx_formats(&part("xl/styles.xml").unwrap_or_default(), &book);
             let (rows, cut) = xlsx_rows(&sheet, &strings, &formats, 2000, 60);
-            return Some(Body::Table { rows, cut });
+            return Some(Body::Table { rows, cut, note });
         }
         "ods" => {
             let (rows, cut) = ods_rows(&part("content.xml")?, 2000, 60)?;
-            return Some(Body::Table { rows, cut });
+            return Some(Body::Table { rows, cut, note: String::new() });
         }
         "pptx" | "pptm" | "ppsx" | "potx" => {
             let mut slides: Vec<(usize, String)> = es
@@ -1397,7 +1423,7 @@ mod tests {
             (b"xl/worksheets/sheet3.xml", sheet.as_bytes(), true, 0x800),
         ]);
         for ext in ["xlsx", "xlsm", "xltx"] {
-            let Some(Body::Table { rows, cut: false }) = read_as("sheet", ext, &z) else { panic!("{ext}: no table") };
+            let Some(Body::Table { rows, cut: false, .. }) = read_as("sheet", ext, &z) else { panic!("{ext}: no table") };
             assert_eq!(rows, vec![vec!["Name", "값"], vec!["42", "1.5"]], "{ext}");
         }
         let none = zip_bytes(&[(b"xl/sharedStrings.xml", strings.as_bytes(), false, 0x800), (b"xl/workbook.xml", b"<workbook/>", false, 0x800)]);
@@ -1416,9 +1442,55 @@ mod tests {
                 (b"xl/styles.xml", styles.as_bytes(), true, 0x800),
                 (b"xl/worksheets/sheet1.xml", sheet.as_bytes(), true, 0x800),
             ]);
-            let Some(Body::Table { rows, cut: false }) = read_as("dates", "xlsx", &z) else { panic!("no table") };
+            let Some(Body::Table { rows, cut: false, .. }) = read_as("dates", "xlsx", &z) else { panic!("no table") };
             assert_eq!(rows, vec![want], "{d1904}");
         }
+    }
+
+    // The first sheet not hidden, by the workbook's own list, and a note when it shows more than one.
+    #[test]
+    fn office_sheet_picked() {
+        let sheet = |t: &str| format!(r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{t}</t></is></c></row></sheetData></worksheet>"#);
+        let (one, two, main) = (sheet("one"), sheet("two"), sheet("main"));
+        let rel = |id: &str, target: &str| format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/>"#);
+        let rels = [rel("a", "worksheets/sheet1.xml"), rel("b", "/xl/worksheets/sheet2.xml"), rel("c", "worksheets/main.xml"), rel("d", "worksheets/gone.xml")].concat();
+        let read = |list: &str, rels: &str| {
+            let book = format!("<workbook><sheets>{list}</sheets></workbook>");
+            let rels = format!("<Relationships>{rels}</Relationships>");
+            let z = zip_bytes(&[
+                (b"xl/workbook.xml", book.as_bytes(), true, 0x800),
+                (b"xl/_rels/workbook.xml.rels", rels.as_bytes(), true, 0x800),
+                (b"xl/worksheets/sheet1.xml", one.as_bytes(), true, 0x800),
+                (b"xl/worksheets/sheet2.xml", two.as_bytes(), true, 0x800),
+                (b"xl/worksheets/main.xml", main.as_bytes(), true, 0x800),
+            ]);
+            match read_as("picked", "xlsx", &z)? {
+                Body::Table { rows, cut: false, note } => Some((rows.concat().concat(), note)),
+                _ => panic!("no table"),
+            }
+        };
+        let (a, b, c) = (r#"<sheet name="A" r:id="a"/>"#, r#"<sheet name="B" r:id="b"/>"#, r#"<sheet name="R&amp;D" r:id="c"/>"#);
+        let hidden = r#"<sheet name="H" state="hidden" r:id="a"/>"#;
+        // in the language the UI has now: the test does not switch it
+        let note = |name: &str, n: usize| sheet_note(name, n, KO.load(Ordering::Relaxed));
+        assert_eq!(read(a, &rels), Some(("one".into(), String::new())));
+        assert_eq!(read(&[c, b, a].concat(), &rels), Some(("main".into(), note("R&D", 3))));
+        assert_eq!(read(&[hidden, b].concat(), &rels), Some(("two".into(), String::new())));
+        assert_eq!(read(&[hidden, b, c].concat(), &rels), Some(("two".into(), note("B", 2))));
+        // no link to follow, or one to a file that isn't there: sheet1.xml as before, without a note
+        let (broken, gone) = (r#"<sheet name="X" r:id="x"/>"#, r#"<sheet name="D" r:id="d"/>"#);
+        for (list, rels) in [([b, a].concat(), ""), ([broken, b].concat(), rels.as_str()), ([gone, b].concat(), rels.as_str())] {
+            assert_eq!(read(&list, rels), Some(("one".into(), String::new())), "{list}");
+        }
+        // every sheet hidden: none of them is shown
+        assert_eq!(read(hidden, &rels), None);
+    }
+
+    #[test]
+    fn sheet_notes() {
+        assert_eq!((sheet_note("매출", 3, true), sheet_note("Sales", 3, false)), ("시트 3개 중 첫 시트: 매출".into(), "first of 3 sheets: Sales".into()));
+        assert_eq!((sheet_note("매출", 1, true), sheet_note("Sales", 1, false)), (String::new(), String::new()));
+        assert_eq!(sheet_note(&"가".repeat(31), 2, true), format!("시트 2개 중 첫 시트: {}…{}", "가".repeat(12), "가".repeat(11)));
     }
 
     #[test]
@@ -1456,7 +1528,7 @@ mod tests {
         assert_eq!(text_of("odp", "odp", &z), "Hello\nworld\nNext");
         let ods = r#"<table:table><table:table-row><table:table-cell office:value-type="string"><text:p>Item</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="3"><text:p>3</text:p></table:table-cell></table:table-row></table:table>"#;
         let z = zip_bytes(&[(b"content.xml", ods.as_bytes(), true, 0x800)]);
-        let Some(Body::Table { rows, cut: false }) = read_as("ods", "ods", &z) else { panic!("ods: no table") };
+        let Some(Body::Table { rows, cut: false, .. }) = read_as("ods", "ods", &z) else { panic!("ods: no table") };
         assert_eq!(rows, [["Item", "3"]]);
         // deleted text and comments are no part of the body
         let odt = r#"<office:text><text:tracked-changes><text:changed-region><text:deletion><text:p>gone</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>one<office:annotation office:name="1"><dc:creator>me</dc:creator><text:p>note</text:p></office:annotation> two<office:annotation-end office:name="1"/> three</text:p></office:text>"#;
