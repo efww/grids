@@ -1293,7 +1293,11 @@ fn when_ft(ft: u64) -> Option<String> {
 
 /// 30360942 -> "30,360,942"
 pub(crate) fn group_digits(n: u64) -> String {
-    let s = n.to_string();
+    group_commas(&n.to_string())
+}
+
+/// group_digits for digits already written, leading zeros and all.
+pub(crate) fn group_commas(s: &str) -> String {
     let mut out = String::new();
     for (k, c) in s.chars().enumerate() {
         if k > 0 && (s.len() - k) % 3 == 0 {
@@ -1718,6 +1722,18 @@ mod tests {
             let Some(Body::Table { rows, cut: false, .. }) = read_as("dates", "xlsx", &z) else { panic!("no table") };
             assert_eq!(rows, vec![want], "{d1904}");
         }
+    }
+
+    // Percent, commas and decimals as styles.xml says; number 9 (built in: 0%) given another meaning by the file.
+    // Text, true/false and errors stay as they are, and so does a number whose format isn't there. A zero in the
+    // accounting format (41) is a 0, not Excel's "-".
+    #[test]
+    fn office_sheet_numbers() {
+        let styles = r#"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="0.0%"/><numFmt numFmtId="165" formatCode="00000"/><numFmt numFmtId="9" formatCode="0.000"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="3"/><xf numFmtId="2"/><xf numFmtId="165"/><xf numFmtId="9"/><xf numFmtId="41"/></cellXfs></styleSheet>"#;
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"><v>0.853</v></c><c r="B1" s="2"><v>1234567</v></c><c r="C1" s="3" t="n"><v>12.5</v></c><c r="D1" s="4"><v>123</v></c><c r="E1" s="5"><v>0.5</v></c><c r="F1" s="6"><v>0</v></c></row><row r="2"><c r="A2"><v>0.853</v></c><c r="B2" s="99"><v>1234567</v></c><c r="C2" s="x"><v>12.5</v></c><c r="D2" s="1" t="str"><v>123</v></c><c r="E2" s="1" t="b"><v>1</v></c><c r="F2" s="1" t="e"><v>#N/A</v></c></row></sheetData></worksheet>"#;
+        let z = zip_bytes(&[(b"xl/styles.xml", styles.as_bytes(), true, 0x800), (b"xl/worksheets/sheet1.xml", sheet.as_bytes(), true, 0x800)]);
+        let Some(Body::Table { rows, cut: false, .. }) = read_as("numbers", "xlsx", &z) else { panic!("no table") };
+        assert_eq!(rows, [["85.3%", "1,234,567", "12.50", "00123", "0.500", "0"], ["0.853", "1234567", "12.5", "123", "TRUE", "#N/A"]]);
     }
 
     // The first sheet not hidden, by the workbook's own list, and a note when it shows more than one.

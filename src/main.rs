@@ -8957,6 +8957,16 @@ mod tests { tr("in", "안") }
     }
 
     #[test]
+    fn peek_number_cells() {
+        for cell in ["1", "-3", "1,234.5", "1.5E-7", "85%", "85.3%", "-1,200%"] {
+            assert!(number_cell(cell), "{cell}");
+        }
+        for cell in ["", "%", "abc", "abc%", "5%%", "%5", "2026-11-28", "14:30", "-"] {
+            assert!(!number_cell(cell), "{cell}");
+        }
+    }
+
+    #[test]
     fn peek_wheel() {
         use Wheel::*;
         assert_eq!(wheel_action(0, 0, true, false), Step); // a picture: straight to the next file

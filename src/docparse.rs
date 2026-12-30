@@ -989,17 +989,28 @@ struct DateFmt {
     by_value: bool, // a date, a time or both, depending on the language: the value tells
 }
 
+/// How a cell's number format writes a plain number. Currency signs, units and colours are not kept.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct NumFmt {
+    percent: bool,
+    group: bool,    // 1,234
+    int_min: usize, // digits before the point, filled up with zeros
+    dec_min: usize,
+    dec_max: usize,
+}
+
 /// A workbook's cell formats by a cell's `s` number, and whether its days count from 1904.
 #[derive(Default)]
 pub(crate) struct XlsxFormats {
     cells: Vec<DateFmt>,
+    nums: Vec<Option<NumFmt>>, // alongside cells; None: the number as stored
     date1904: bool,
 }
 
 /// styles.xml's <cellXfs> (what `s` counts; not <cellStyleXfs>) and workbook.xml's date1904.
 pub(crate) fn xlsx_formats(styles: &str, workbook: &str) -> XlsxFormats {
     let mut custom = std::collections::HashMap::new();
-    let mut cells = Vec::new();
+    let (mut cells, mut nums) = (Vec::new(), Vec::new());
     let mut within = "";
     for (_, tag, _) in tags(styles) {
         let (name, close, empty) = tag_name(tag);
@@ -1009,18 +1020,21 @@ pub(crate) fn xlsx_formats(styles: &str, workbook: &str) -> XlsxFormats {
             // only those in <numFmts>: <dxfs> (conditional formats) reuses the same numbers
             "numFmt" if within == "numFmts" && !close => {
                 if let (Some(id), Some(code)) = (id(), attr(tag, "formatCode")) {
-                    custom.insert(id, code_fmt(&unescape(code)));
+                    let code = unescape(code);
+                    custom.insert(id, (code_fmt(&code), num_fmt(&code)));
                 }
             }
             "xf" if within == "cellXfs" && !close => {
                 let id = id().unwrap_or(0);
-                cells.push(custom.get(&id).copied().unwrap_or_else(|| builtin_fmt(id)));
+                let (date, num) = custom.get(&id).copied().unwrap_or_else(|| (builtin_fmt(id), builtin_num(id)));
+                cells.push(date);
+                nums.push(num);
             }
             _ => {}
         }
     }
     let date1904 = tags(workbook).any(|(_, tag, _)| tag_name(tag).0 == "workbookPr" && matches!(attr(tag, "date1904"), Some("1" | "true")));
-    XlsxFormats { cells, date1904 }
+    XlsxFormats { cells, nums, date1904 }
 }
 
 fn builtin_fmt(id: u32) -> DateFmt {
@@ -1033,8 +1047,21 @@ fn builtin_fmt(id: u32) -> DateFmt {
     }
 }
 
-/// What a custom format code shows, from its first section without literal text, colours and locales.
-fn code_fmt(code: &str) -> DateFmt {
+fn builtin_num(id: u32) -> Option<NumFmt> {
+    num_fmt(match id {
+        1 => "0",
+        2 => "0.00",
+        3 | 5 | 6 | 37 | 38 | 41 | 42 => "#,##0",
+        4 | 7 | 8 | 39 | 40 | 43 | 44 => "#,##0.00",
+        9 => "0%",
+        10 => "0.00%",
+        _ => return None,
+    })
+}
+
+/// A format code's first section in lower case, with a NUL for each literal text, padding, colour and locale, and
+/// a '[' for any other bracket (a condition, other numerals); and whether it has elapsed time, whose letters stay.
+fn code_marks(code: &str) -> (String, bool) {
     let mut plain = String::new();
     let mut elapsed = false;
     let mut it = code.chars().map(|c| c.to_ascii_lowercase());
@@ -1043,26 +1070,101 @@ fn code_fmt(code: &str) -> DateFmt {
             ';' => break,
             '"' => {
                 it.by_ref().find(|&c| c == '"');
+                plain.push('\0');
             }
             '\\' | '_' | '*' => {
                 it.next();
+                plain.push('\0');
             }
             '[' => {
                 let inner: String = it.by_ref().take_while(|&c| c != ']').collect();
                 if !inner.is_empty() && ['h', 'm', 's'].iter().any(|&u| inner.chars().all(|c| c == u)) {
                     elapsed = true;
                     plain.push_str(&inner);
+                } else {
+                    let colour = matches!(inner.as_str(), "black" | "blue" | "cyan" | "green" | "magenta" | "red" | "white" | "yellow");
+                    plain.push(if colour || inner.starts_with('$') || inner.starts_with("color") { '\0' } else { '[' });
                 }
             }
             c => plain.push(c),
         }
     }
+    (plain, elapsed)
+}
+
+/// What a custom format code shows of a date or time.
+fn code_fmt(code: &str) -> DateFmt {
+    let (plain, elapsed) = code_marks(code);
     let plain = plain.replace("am/pm", "").replace("a/p", ""); // their m is no month
     let secs = plain.contains('s');
     let time = elapsed || secs || plain.contains('h');
     // m is minutes next to hours or seconds, months otherwise
     let date = plain.contains(['y', 'd']) || (!time && plain.contains('m'));
     DateFmt { date, time, secs, elapsed: elapsed && !date, by_value: false }
+}
+
+/// How a custom format code writes a number. None when not sure: General, exponents, fractions, conditions,
+/// thousands left out ("0,"), text between the digits.
+fn num_fmt(code: &str) -> Option<NumFmt> {
+    let (plain, _) = code_marks(code);
+    let around = |c: char| matches!(c, '\0' | ' ' | '\u{A0}' | '$' | '¢'..='¥' | '\u{20A0}'..='\u{20CF}' | '￥' | '￦');
+    let all = plain.trim_matches(around);
+    let bare = all.strip_suffix('%').or_else(|| all.strip_prefix('%'));
+    let digits = bare.unwrap_or(all).trim_matches(around);
+    let (int, dec) = digits.split_once('.').unwrap_or((digits, ""));
+    let only = |s: &str, set: &str| s.chars().all(|c| set.contains(c));
+    if int.len() + dec.len() == 0 || !only(int, "0#?,") || !only(dec, "0#?") || int.starts_with(',') || int.ends_with(',') {
+        return None;
+    }
+    if int.len() > 40 || dec.len() > 20 {
+        return None; // num_text's arithmetic holds up to here
+    }
+    Some(NumFmt {
+        percent: bare.is_some(),
+        group: int.contains(','),
+        // a # after a 0 is a 0 too
+        int_min: int.find('0').map_or(0, |i| int[i..].replace(',', "").len()),
+        dec_min: dec.rfind('0').map_or(0, |i| i + 1),
+        dec_max: dec.len(),
+    })
+}
+
+/// A number as its format writes it, rounded half away from zero on the 15 digits Excel keeps, not on the double
+/// (1.005 is a little less). None for what is no number and from 1e15 on.
+fn num_text(v: &str, f: NumFmt) -> Option<String> {
+    let x: f64 = v.trim().parse().ok()?;
+    if !x.is_finite() || x.abs() >= 1e15 {
+        return None;
+    }
+    let s = format!("{:.14e}", x.abs());
+    let (m, e) = s.split_once('e')?;
+    let m: u128 = m.replace('.', "").parse().ok()?;
+    let ten = |k: usize| 10u128.pow(k as u32);
+    // x is m * 10^(e - 14); n is x counted in units of its last shown place
+    let shift = e.parse::<i32>().ok()? - 14 + f.dec_max as i32 + if f.percent { 2 } else { 0 };
+    let n = match shift.unsigned_abs() as usize {
+        k if shift >= 0 => m * ten(k),
+        k if k > 15 => 0,
+        k => (m + ten(k) / 2) / ten(k),
+    };
+    let (int, dec) = (n / ten(f.dec_max), n % ten(f.dec_max));
+    let int = if int == 0 { String::new() } else { int.to_string() };
+    let mut out = format!("{int:0>w$}", w = f.int_min);
+    if f.group {
+        out = crate::preview::group_commas(&out);
+    }
+    if x < 0.0 && n != 0 {
+        out.insert(0, '-');
+    }
+    if f.dec_max > 0 {
+        let dec = format!("{dec:0w$}", w = f.dec_max);
+        out.push('.'); // also with nothing after it ("5." for 0.##), as in Excel
+        out.push_str(&dec[..dec.trim_end_matches('0').len().max(f.dec_min)]);
+    }
+    if f.percent {
+        out.push('%');
+    }
+    Some(out)
 }
 
 /// A date serial as "2026-11-28", "14:30", "2026-11-28 14:30" or, for elapsed time, "27:30"; ":ss" only when the
@@ -1120,7 +1222,7 @@ fn serial_date(day: i64) -> (i64, i64, i64) {
 }
 
 /// A worksheet as rows of cell text, at most `max_r` x `max_c`; shared strings looked up, inline strings read,
-/// numbers with a date or time format shown as one.
+/// numbers shown as their date, time or number format writes them.
 /// Also whether a cell with a value lies outside those limits (one only formatted is no loss).
 /// Cell and row references are optional (some tools leave them out): such a cell goes right of the one before it,
 /// such a row below the one before it, as Excel places them.
@@ -1145,8 +1247,10 @@ pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], formats: &XlsxFormats, 
             },
             None | Some("n") => {
                 // no s: format 0
-                let f = attr(tag, "s").map_or(Some(0), |s| s.trim().parse::<usize>().ok()).and_then(|k| formats.cells.get(k)).copied().unwrap_or_default();
-                v.map(|v| serial_text(&v, f, formats.date1904).unwrap_or_else(|| tidy_number(&v))).unwrap_or_default()
+                let k = attr(tag, "s").map_or(Some(0), |s| s.trim().parse::<usize>().ok());
+                let date = k.and_then(|k| formats.cells.get(k)).copied().unwrap_or_default();
+                let num = k.and_then(|k| formats.nums.get(k)).copied().flatten();
+                v.map(|v| serial_text(&v, date, formats.date1904).or_else(|| num_text(&v, num?)).unwrap_or_else(|| tidy_number(&v))).unwrap_or_default()
             }
             _ => v.map(|v| tidy_number(&v)).unwrap_or_default(),
         };
@@ -1423,6 +1527,118 @@ mod xlsx_date_tests {
         let (day, n) = ("2026-11-28", "46354");
         assert_eq!(row(&f), [day, day, day, n, n, n, "-1", n, "TRUE", "#N/A"]);
         assert_eq!(row(&xlsx_formats("", "")), [n, n, n, n, n, n, "-1", n, "TRUE", "#N/A"]); // no styles.xml
+    }
+}
+
+#[cfg(test)]
+mod xlsx_number_tests {
+    use super::*;
+
+    #[test]
+    fn number_codes() {
+        // percent, group, int_min, dec_min, dec_max
+        for (code, want) in [
+            ("0", (false, false, 1, 0, 0)),
+            ("0.00", (false, false, 1, 2, 2)),
+            ("#,##0", (false, true, 1, 0, 0)),
+            ("#,###", (false, true, 0, 0, 0)),
+            ("0,000", (false, true, 4, 0, 0)),
+            ("00000", (false, false, 5, 0, 0)),
+            ("0.0#", (false, false, 1, 1, 2)),
+            ("0.??", (false, false, 1, 0, 2)),
+            (".00", (false, false, 0, 2, 2)),
+            ("0%", (true, false, 1, 0, 0)),
+            ("%0", (true, false, 1, 0, 0)),
+            (r"#,##0.0\ %", (true, true, 1, 1, 1)),
+            // text that only looks like a percent sign: not a hundred times as much
+            (r#"0"%""#, (false, false, 1, 0, 0)),
+            (r"0\%", (false, false, 1, 0, 0)),
+            // colours, currencies, units, accounting
+            ("[Red]0.0", (false, false, 1, 1, 1)),
+            ("[Color10]0", (false, false, 1, 0, 0)),
+            ("#,##0.00 €", (false, true, 1, 2, 2)),
+            ("$#,##0_);[Red]($#,##0)", (false, true, 1, 0, 0)),
+            ("[$₩-412]#,##0", (false, true, 1, 0, 0)),
+            (r#"#,##0"원""#, (false, true, 1, 0, 0)),
+            (r#"_-* #,##0_-;\-* #,##0_-;_-* "-"_-;_-@_-"#, (false, true, 1, 0, 0)),
+            (r#"_(* #,##0.00_);_(* \(#,##0.00\);_(* "-"??_);_(@_)"#, (false, true, 1, 2, 2)),
+        ] {
+            let (percent, group, int_min, dec_min, dec_max) = want;
+            assert_eq!(num_fmt(code), Some(NumFmt { percent, group, int_min, dec_min, dec_max }), "{code}");
+        }
+        let long = "0".repeat(1000);
+        for code in [
+            "", "General", "[Red]General", "@", "0.00E+00", "# ?/?", "[>=1000]#,##0", "[Red][<0]0.0;0", "[=1]0", "[DBNum1]0",
+            "#,##0,", "0.0,,", ",0", "%0%", "0.0.0", ".", r#""text""#, r"000\-0000", r#"000"-"0000"#, "000-0000", "+0",
+            "yyyy-mm-dd", "[h]:mm", "[h]", &long,
+        ] {
+            assert_eq!(num_fmt(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn numbers() {
+        for (v, code, want) in [
+            ("0.853", "0.0%", "85.3%"),
+            ("0.85299999999999998", "0.0%", "85.3%"),
+            ("0.285", "0%", "29%"),
+            ("-0.05", "0%", "-5%"),
+            ("12", "#,##0%", "1,200%"),
+            ("85", r#"0"%""#, "85"),
+            ("1234567", "#,##0", "1,234,567"),
+            ("-1234567.891", "#,##0.00", "-1,234,567.89"),
+            ("999", "#,##0", "999"),
+            ("999.5", "#,##0", "1,000"),
+            ("12.5", "0.00", "12.50"),
+            ("123", "00000", "00123"),
+            ("-123", "00000", "-00123"),
+            ("12", "0,000", "0,012"),
+            ("5", "0.0#", "5.0"),
+            ("5.256", "0.0#", "5.26"),
+            ("5", "0.##", "5."),
+            ("0.5", "#.00", ".50"),
+            ("0", "#,###", ""), // blank in Excel too
+            ("0", "#,##0", "0"),
+            ("0", "0.00", "0.00"),
+            // half away from zero
+            ("2.5", "0", "3"),
+            ("-2.5", "0", "-3"),
+            ("0.5", "0", "1"),
+            ("0.49999", "0", "0"),
+            ("1.005", "0.00", "1.01"),
+            ("9.995", "0.00", "10.00"),
+            // nothing left of a negative number: no sign
+            ("-0.001", "0.00", "0.00"),
+            ("-0", "0.00", "0.00"),
+            ("5.5E-17", "0.00", "0.00"),
+            ("1E-300", "0.00%", "0.00%"),
+            ("999999999999999", "#,##0.00", "999,999,999,999,999.00"),
+            ("999999999999999", "0.00000000000000000000%", "99999999999999900.00000000000000000000%"),
+        ] {
+            assert_eq!(num_text(v, num_fmt(code).unwrap()).as_deref(), Some(want), "{v} {code}");
+        }
+        for v in ["1E15", "-1E15", "1E300", "NaN", "inf", "abc", ""] {
+            assert_eq!(num_text(v, num_fmt("0.00").unwrap()), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn built_in() {
+        for (ids, code) in [
+            (&[1][..], "0"),
+            (&[2], "0.00"),
+            (&[3, 5, 6, 37, 38, 41, 42], "#,##0"),
+            (&[4, 7, 8, 39, 40, 43, 44], "#,##0.00"),
+            (&[9], "0%"),
+            (&[10], "0.00%"),
+        ] {
+            for &id in ids {
+                assert_eq!(builtin_num(id), Some(num_fmt(code).unwrap()), "{id}");
+            }
+        }
+        for id in [0, 11, 12, 13, 14, 22, 27, 36, 45, 48, 49, 164] {
+            assert_eq!(builtin_num(id), None, "{id}");
+        }
     }
 }
 

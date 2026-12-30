@@ -2172,6 +2172,11 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
     });
 }
 
+/// Whether a table's cell is a number, to stand at the right: "1,234.5", "-3", "85.3%".
+pub(crate) fn number_cell(cell: &str) -> bool {
+    cell.strip_suffix('%').unwrap_or(cell).replace(',', "").parse::<f64>().is_ok()
+}
+
 // One markdown line in its box r, as layout measured it. edges: a code line is its block's first / last;
 // sx: how far code is scrolled sideways (its plate stays).
 unsafe fn paint_md(dc: HDC, r: RECT, l: &Line, edges: (bool, bool), sx: i32, b: &BodyFont, dpi: i32) {
@@ -2189,7 +2194,7 @@ unsafe fn paint_md(dc: HDC, r: RECT, l: &Line, edges: (bool, bool), sx: i32, b: 
         fill(dc, RECT { right: row.left + 1, ..row }, line);
         let mut x = row.left;
         for (cell, w) in rows.iter().flatten().zip(widths) {
-            let number = !head && cell.replace(',', "").parse::<f64>().is_ok(); // as paint_table
+            let number = !head && number_cell(cell);
             let c = RECT { left: x + px, top: row.top + py, right: x + w - px, bottom: row.bottom };
             text_flags(dc, c, cell, font, pal().text, WRAP | if number { DT_RIGHT } else { DT_LEFT });
             x += w;
@@ -2274,7 +2279,7 @@ unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font
                 if x + w > area.left + num && x < area.right {
                     let cell = r.get(c).map(String::as_str).unwrap_or("");
                     let cr = RECT { left: (x + s(7)).max(area.left + num), top, right: x + w - s(7), bottom: top + rh };
-                    let right = k > 0 && !cell.is_empty() && cell.replace(',', "").parse::<f64>().is_ok();
+                    let right = k > 0 && number_cell(cell);
                     text(dc, cr, cell, if k == 0 { f[1] } else { font }, pal().text, if right { DT_RIGHT } else { DT_LEFT });
                     fill(dc, RECT { left: x + w - 1, top, right: x + w, bottom: top + rh }, pal().line);
                 }
