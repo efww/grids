@@ -1956,7 +1956,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     undelete_menu(menu, &here); // whatever is selected too
     // duplicates: the whole folder, whatever is selected; while it runs, the same place stops it
     let (flags, label) = match dupes_busy() {
-        Some(pct) => (MF_STRING, tr2(M_DUPES_STOP).replace("{p}", &pct.to_string())),
+        Some(pct) => (MF_STRING, tr2(if have_busy() { M_HAVE_STOP } else { M_DUPES_STOP }).replace("{p}", &pct.to_string())),
         None if is_fs(&here) && hash_busy().is_none() => (MF_STRING, tr2(M_DUPES).to_string()),
         None => (MF_STRING | MF_GRAYED, tr2(M_DUPES).to_string()),
     };
@@ -1969,7 +1969,9 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     clip_menu(menu, picked); // before the WinMerge lookup too
     restore_menu(menu, src, picked); // only while this folder keeps another selection
     clipsel_menu(menu, is_fs(&here));
-    diff_submenu(menu, src, others); // Shift+F2's, without WinMerge too
+    diff_submenu(menu, src, ID_DIFF_TO, M_DIFF, others, true); // Shift+F2's, without WinMerge too
+    // grey while a checksum, or the job it shares with the duplicate finder, runs
+    diff_submenu(menu, src, ID_HAVE_TO, M_HAVE, others, dupes_busy().is_none() && hash_busy().is_none());
     explorer_menu(menu, src);
     let any = app(|a| !dialog_jump::jump_list(&a.s.paths[..a.s.panes()], src).is_empty());
     _ = AppendMenuW(menu, if any { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_WT_TABS, &HSTRING::from(tr2(M_WT_TABS)));
@@ -2218,7 +2220,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -2229,6 +2231,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (p, picked, _) if is_pack_pick(p) => pack_pick(src, p - ID_PACK_TO, picked, others),
         (p, picked, _) if is_skel_pick(p) => skel_pick(src, p, picked, others), // checked again there
         (p, picked, _) if is_newer_pick(p) => newer_pick(src, p, picked, others), // checked again there
+        (p, _, _) if is_have_pick(p) => have_pick(src, p - ID_HAVE_TO, others), // checked again there
         (ID_HASH, picked, _) => hash_pick(picked),
         // the selection the menu counted, checked again against the folder the pane shows now
         (ID_GROUP, picked, _) => group_into_folder(src, picked),

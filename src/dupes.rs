@@ -1,5 +1,5 @@
 use crate::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 
@@ -21,12 +21,17 @@ type Id = (u32, u64, u32);
 
 // The hard link id of an open file; None for a file with one name, or a file system without stable indexes.
 fn file_id(f: &std::fs::File) -> Option<Id> {
+    any_id(f).filter(|i| i.2 > 1)
+}
+
+// The same for a file with one name too.
+fn any_id(f: &std::fs::File) -> Option<Id> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
     let mut i = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.ok()?;
     let index = (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64;
-    (i.nNumberOfLinks > 1 && index != 0).then_some((i.dwVolumeSerialNumber, index, i.nNumberOfLinks))
+    (index != 0).then_some((i.dwVolumeSerialNumber, index, i.nNumberOfLinks))
 }
 
 #[derive(Default)]
@@ -40,9 +45,11 @@ struct DupJob {
     pane: usize,
     dir: String,
     rows: Vec<Row>,
+    to: Option<(usize, String)>, // a run of "already in another pane": that pane and its folder; None: duplicates
+    found: Option<Found>,        // what such a run got, instead of rows
 }
 
-static JOB: Mutex<DupJob> = Mutex::new(DupJob { gen: 0, busy: false, done: 0, total: 0, name: String::new(), note: String::new(), pane: 0, dir: String::new(), rows: Vec::new() });
+static JOB: Mutex<DupJob> = Mutex::new(DupJob { gen: 0, busy: false, done: 0, total: 0, name: String::new(), note: String::new(), pane: 0, dir: String::new(), rows: Vec::new(), to: None, found: None });
 static DUP_GEN: AtomicUsize = AtomicUsize::new(0);
 
 fn job() -> std::sync::MutexGuard<'static, DupJob> {
@@ -61,10 +68,19 @@ pub(crate) fn dupes_progress() -> Option<(u64, u64)> {
     j.busy.then_some((j.done, j.total))
 }
 
-/// The folder duplicates are being looked for in (none when idle).
-pub(crate) fn dupes_dir() -> Option<String> {
+/// The run going on is "already in another pane", not duplicates (the ⇄ menu's "Stop" names it).
+pub(crate) fn have_busy() -> bool {
     let j = job();
-    j.busy.then(|| j.dir.clone())
+    j.busy && j.to.is_some()
+}
+
+/// The folders the run going on reads, the other pane's too (none when idle).
+pub(crate) fn dupes_dirs() -> Vec<String> {
+    let j = job();
+    if !j.busy {
+        return Vec::new();
+    }
+    std::iter::once(&j.dir).chain(j.to.as_ref().map(|t| &t.1)).cloned().collect()
 }
 
 // One file of the re-read list: name, SHA-256, size, date modified (None: not read).
@@ -246,14 +262,19 @@ fn worker(main: isize, gen: usize, paths: Vec<String>) {
 
 // Starts a run over `paths` for pane `pane` showing `dir`. false: the worker could not be started.
 fn begin(pane: usize, dir: String, paths: Vec<String>) -> bool {
+    start(pane, dir, None, |main, gen| submit((main, gen, paths)))
+}
+
+// Makes a new run the current one and hands (main window, gen) to `go`; idle again when that fails.
+fn start(pane: usize, dir: String, to: Option<(usize, String)>, go: impl FnOnce(isize, usize) -> bool) -> bool {
     let gen = {
         let mut j = job();
-        *j = DupJob { gen: j.gen + 1, busy: true, pane, dir, ..Default::default() };
+        *j = DupJob { gen: j.gen + 1, busy: true, pane, dir, to, ..Default::default() };
         DUP_GEN.store(j.gen, Ordering::Relaxed);
         j.gen
     };
     let main = app(|a| a.main);
-    if submit((main.0 as isize, gen, paths)) {
+    if go(main.0 as isize, gen) {
         return true;
     }
     let mut j = job();
@@ -263,9 +284,10 @@ fn begin(pane: usize, dir: String, paths: Vec<String>) -> bool {
     false
 }
 
-/// The ⇄ menu item: looks for duplicates in pane src's folder, or stops the run going on.
+/// The ⇄ menu item: looks for duplicates in pane src's folder, or stops the run going on (of either kind).
 pub(crate) unsafe fn dupes_pick(src: usize) {
     if dupes_busy().is_some() {
+        let have = have_busy();
         let mine = {
             let mut j = job();
             j.gen += 1;
@@ -274,7 +296,8 @@ pub(crate) unsafe fn dupes_pick(src: usize) {
             std::mem::take(&mut j.note)
         };
         drop_note(&mine);
-        set_note(tr("Stopped looking for duplicates", "중복 찾기를 멈췄습니다").into());
+        let dup = tr("Stopped looking for duplicates", "중복 찾기를 멈췄습니다");
+        set_note(if have { tr("Stopped looking for files already in the other pane", "다른 패널에 이미 있는 파일 찾기를 멈췄습니다") } else { dup }.into());
         return;
     }
     let here = app(|a| a.s.paths[src].clone());
@@ -311,6 +334,7 @@ struct Done {
     dir: String,
     rows: Vec<Row>,
     mine: String,
+    have: Option<(usize, Found)>, // "already in another pane": that pane and what came out
 }
 
 // The run `gen` is over: no longer busy, its rows taken out. None: a stopped or replaced run.
@@ -320,7 +344,8 @@ fn finish(gen: usize) -> Option<Done> {
         return None;
     }
     j.busy = false;
-    Some(Done { pane: j.pane, dir: std::mem::take(&mut j.dir), rows: std::mem::take(&mut j.rows), mine: std::mem::take(&mut j.note) })
+    let have = j.to.take().map(|t| t.0).zip(j.found.take());
+    Some(Done { pane: j.pane, dir: std::mem::take(&mut j.dir), rows: std::mem::take(&mut j.rows), mine: std::mem::take(&mut j.note), have })
 }
 
 /// WM_DUPES on the main window; messages from a stopped or replaced run are dropped.
@@ -332,7 +357,11 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
                 return;
             }
             let pct = (j.done * 100 / j.total.max(1)).min(99);
-            j.note = format!("{} {pct}%", tr("Looking for duplicates", "중복 찾는 중"));
+            let what = match &j.to {
+                Some((k, _)) => tr("Looking for files already in pane {n}", "패널 {n}에 이미 있는 파일 찾는 중").replace("{n}", &(k + 1).to_string()),
+                None => tr("Looking for duplicates", "중복 찾는 중").to_string(),
+            };
+            j.note = format!("{what} {pct}%");
             if !j.name.is_empty() {
                 j.note = format!("{} · {}", j.note, j.name);
             }
@@ -341,12 +370,23 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
         set_progress_note(note);
         return;
     }
-    let Some(Done { pane, dir, rows, mine }) = finish(gen) else { return };
+    let Some(Done { pane, dir, rows, mine, have }) = finish(gen) else { return };
     drop_note(&mine);
+    let refused = match &have {
+        Some((_, Found::Overlap)) => Some(tr("Both panes show the same folder, or one inside the other · nothing selected", "두 패널이 같은 폴더이거나 한쪽이 다른 쪽 안에 있어 선택하지 않음")),
+        Some((_, Found::Unreachable)) => Some(tr("Can't read one of the two folders · nothing selected", "두 폴더 가운데 하나를 읽을 수 없어 선택하지 않음")),
+        _ => None,
+    };
+    if let Some(why) = refused {
+        warn(why.into());
+        return;
+    }
     let now = app(|a| (pane < a.s.panes()).then(|| a.s.paths[pane].clone()));
     let fv = view_of::<IFolderView2>(pane);
     let (Some(fv), true) = (fv, now.as_deref() == Some(dir.as_str())) else {
-        warn(tr("Duplicates: that pane shows another folder now · nothing selected", "중복 찾기: 그 패널이 다른 폴더로 바뀌어 선택하지 않음").into());
+        let dup = tr("Duplicates: that pane shows another folder now · nothing selected", "중복 찾기: 그 패널이 다른 폴더로 바뀌어 선택하지 않음");
+        let had = tr("Files already in another pane: this pane shows another folder now · nothing selected", "이미 있는 파일 찾기: 그 패널이 다른 폴더로 바뀌어 선택하지 않음");
+        warn(if have.is_some() { had } else { dup }.into());
         return;
     };
     let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
@@ -358,6 +398,13 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
     // filter hides now is left alone and not counted as unread (the filter named is the one on now)
     let filtered = narrowed(pane);
     let (idx, items) = diff_items(&fv, n);
+    if let Some((k, Found::Rows { rows, partial })) = have {
+        let (hits, c) = have_hits(&rows, &items);
+        // always, even with none: a selection left from before would read as "already there"
+        diff_apply(pane, &fv, &hits.iter().map(|&k| idx[k]).collect::<Vec<i32>>());
+        set_note(have_note(KO.load(Ordering::Relaxed), k, c, partial, filtered));
+        return;
+    }
     let here: HashMap<String, usize> = items.iter().enumerate().map(|(k, (name, ..))| (name.to_lowercase(), k)).collect();
     let (mut list, mut at, mut unread) = (Vec::new(), Vec::new(), 0);
     for (path, got) in &rows {
@@ -380,9 +427,370 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
     set_note(dupes_note(KO.load(Ordering::Relaxed), hits.len(), groups, bytes, unread, filtered));
 }
 
+// ---------- ⇄ menu: the files here that another pane's folder already holds, whatever they are called there ----------
+// Lightroom's "Don't Import Suspected Duplicates", Apple Photos' "Already Imported": which files of a camera card or
+// an old USB stick are backed up already, before it is emptied. The duplicate finder's job, generation, progress and
+// "Stop", but a thread of its own: a NAS that stopped answering must not hold up the duplicate finder's worker.
+// Whatever is in doubt is never selected: a wrong "already there" could cost the only copy.
+
+pub(crate) const ID_HAVE_TO: usize = 721; // ⇄ menu: + pane index (721–736; 701–716 are ID_LOCK_TO's)
+pub(crate) const HAVE_CAP: usize = 100_000; // items looked at in the other folder, at most
+
+pub(crate) fn is_have_pick(p: usize) -> bool {
+    (ID_HAVE_TO..ID_HAVE_TO + MAXP).contains(&p)
+}
+
+// Whether the other folder has a file's content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Have {
+    Yes(u64), // a copy that is surely another file; the size both were read at
+    No,
+    Unsure, // empty, a link, online-only, locked, changed, or a file there that might be it couldn't be read
+}
+
+#[derive(Debug, PartialEq)]
+enum Found {
+    Rows { rows: Vec<(String, Have)>, partial: bool }, // partial: not all of the other folder was seen
+    Overlap,                                           // one folder is the other, or inside it
+    Unreachable,
+}
+
+// A file of either side that may have its like on the other.
+struct Side {
+    row: Option<usize>, // its place in `names`; None: a file of the other folder
+    path: String,
+    size: u64,
+    sum: String, // "" at first, then of the first 64 KiB, then of the whole
+}
+
+// Keeps the files whose size and sum are on both sides; the others' sizes are added to `done`.
+fn on_both(v: Vec<Side>, done: &mut u64) -> Vec<Side> {
+    let keys = |here: bool| v.iter().filter(|s| s.row.is_some() == here).map(|s| (s.size, s.sum.clone())).collect::<HashSet<_>>();
+    let both: HashSet<_> = keys(true).intersection(&keys(false)).cloned().collect();
+    v.into_iter().filter(|s| both.contains(&(s.size, s.sum.clone())) || { *done += s.size; false }).collect()
+}
+
+// Size, date modified and id of a file on disk: read before its content, and once more at the end.
+fn stamp(path: &str) -> Option<(u64, u64, Option<(u32, u64)>)> {
+    let f = std::fs::File::open(path).ok()?;
+    let m = f.metadata().ok()?;
+    Some((m.len(), m.last_write_time(), any_id(&f).map(|i| (i.0, i.1))))
+}
+
+// Which of the files `names` in `here` are in `there` or a subfolder of it. None: stopped. `tell`: what is being
+// read, bytes done, of (0: still going through the folders).
+fn have_there(here: &Path, names: &[String], there: &Path, cap: usize, stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<Found> {
+    // the real places: through a junction, a subst or a mapped drive two paths can be one folder
+    let (Ok(here), Ok(there)) = (here.canonicalize(), there.canonicalize()) else { return Some(Found::Unreachable) };
+    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let (a, b) = (low(&here), low(&there));
+    if a.starts_with(&b) || b.starts_with(&a) {
+        return Some(Found::Overlap);
+    }
+    let mut have = vec![Have::Unsure; names.len()];
+    let mut all: Vec<Side> = Vec::new();
+    for (k, name) in names.iter().enumerate() {
+        if stop() {
+            return None;
+        }
+        let path = here.join(name);
+        // is_file: not a link
+        let plain = |m: &std::fs::Metadata| m.is_file() && m.len() > 0 && m.file_attributes() & ONLINE_ONLY == 0;
+        let (Some(m), Some(path)) = (std::fs::symlink_metadata(&path).ok().filter(plain), path.to_str()) else { continue };
+        have[k] = Have::No;
+        all.push(Side { row: Some(k), path: path.into(), size: m.len(), sum: String::new() });
+    }
+    let mine: Vec<(usize, u64)> = all.iter().filter_map(|s| Some((s.row?, s.size))).collect();
+    let sizes: HashSet<u64> = mine.iter().map(|m| m.1).collect();
+    let mut dim: HashSet<u64> = HashSet::new(); // sizes of the files there that couldn't be looked into
+    let (mut dirs, mut seen, mut partial) = (if mine.is_empty() { vec![] } else { vec![there.clone()] }, 0, false);
+    'walk: while let Some(dir) = dirs.pop() {
+        tell(&dir.file_name().unwrap_or_default().to_string_lossy(), 0, 0);
+        let list = match std::fs::read_dir(&dir) {
+            Ok(l) => l,
+            Err(_) if dir == there => return Some(Found::Unreachable),
+            Err(_) => {
+                partial = true;
+                continue;
+            }
+        };
+        for e in list {
+            if stop() {
+                return None;
+            }
+            seen += 1;
+            if seen > cap {
+                partial = true;
+                break 'walk;
+            }
+            let Ok(e) = e else {
+                partial = true;
+                break; // a drive that dropped off would fail for ever
+            };
+            // the listing's own attributes: a link is never followed to read them
+            let Ok(m) = e.metadata() else {
+                partial = true;
+                continue;
+            };
+            let (attr, path) = (m.file_attributes(), e.path());
+            if attr & 0x10 != 0 {
+                if !keep_dir(attr) {
+                    dirs.push(path);
+                } else if attr & (0x2 | 0x4) == 0 {
+                    partial = true; // a link or cloud-only folder; a hidden or system one ($RECYCLE.BIN) is no backup
+                }
+            } else if sizes.contains(&m.len()) {
+                match path.to_str() {
+                    // 0x4_0000: RECALL_ON_OPEN in a listing (see ONLINE_ONLY)
+                    Some(p) if m.is_file() && attr & (ONLINE_ONLY | 0x4_0000) == 0 => all.push(Side { row: None, path: p.into(), size: m.len(), sum: String::new() }),
+                    _ => _ = dim.insert(m.len()),
+                }
+            }
+        }
+    }
+    let mut lost = |s: &Side| match s.row {
+        Some(k) => have[k] = Have::Unsure,
+        None => _ = dim.insert(s.size),
+    };
+    let all = on_both(all, &mut 0);
+    let (mut done, total) = (0, all.iter().map(|s| s.size).sum::<u64>());
+    let mut heads = Vec::new();
+    for mut s in all {
+        if stop() {
+            return None;
+        }
+        tell(base_name(&s.path), done, total);
+        if s.size > HEAD {
+            let Some(h) = head_sum(&s.path) else {
+                done += s.size;
+                lost(&s);
+                continue;
+            };
+            s.sum = h;
+        }
+        heads.push(s);
+    }
+    let mut read = Vec::new();
+    for mut s in on_both(heads, &mut done) {
+        let was = stamp(&s.path).filter(|w| w.0 == s.size);
+        let got = hash_file(&s.path, stop, &mut |b| tell(base_name(&s.path), done + b.min(s.size), total))?;
+        done += s.size;
+        match (got, was) {
+            (Got::Sum(h), Some(w)) => {
+                s.sum = h;
+                read.push((s, w));
+            }
+            _ => lost(&s),
+        }
+    }
+    // looked at once more just before it is handed over, both sides
+    read.retain(|(s, w)| {
+        let same = !stop() && stamp(&s.path) == Some(*w);
+        if !same {
+            lost(s);
+        }
+        same
+    });
+    if stop() {
+        return None;
+    }
+    let mut copies: HashMap<(&str, u64), Vec<Option<(u32, u64)>>> = HashMap::new();
+    for (s, w) in read.iter().filter(|(s, _)| s.row.is_none()) {
+        copies.entry((s.sum.as_str(), s.size)).or_default().push(w.2);
+    }
+    for (s, w) in &read {
+        if let (Some(k), Some(ids)) = (s.row, copies.get(&(s.sum.as_str(), s.size))) {
+            // the same id: one file under two names; no id: can't be told apart from that
+            let other = w.2.is_some() && ids.iter().any(|i| i.is_some() && *i != w.2);
+            have[k] = if other { Have::Yes(s.size) } else { Have::Unsure };
+        }
+    }
+    for (k, size) in mine {
+        if have[k] == Have::No && dim.contains(&size) {
+            have[k] = Have::Unsure;
+        }
+    }
+    Some(Found::Rows { rows: names.iter().cloned().zip(have).collect(), partial })
+}
+
+fn have_worker(main: isize, gen: usize, here: String, names: Vec<String>, there: String) {
+    crate::status::low_mem_priority(); // as the duplicate finder's
+    let stop = || DUP_GEN.load(Ordering::Relaxed) != gen;
+    let post = |fin: usize| unsafe { _ = PostMessageW(Some(HWND(main as _)), WM_DUPES, WPARAM(gen), LPARAM(fin as isize)) };
+    post(0); // shown at once, before anything slow is read
+    let mut last = Instant::now();
+    let mut tell = |name: &str, done: u64, total: u64| {
+        if last.elapsed() < Duration::from_millis(200) {
+            return;
+        }
+        last = Instant::now();
+        let mut j = job();
+        if j.gen == gen {
+            (j.name, j.done, j.total) = (name.to_string(), done, total);
+            drop(j);
+            post(0);
+        }
+    };
+    let Some(found) = have_there(Path::new(&here), &names, Path::new(&there), HAVE_CAP, &stop, &mut tell) else { return };
+    let mut j = job();
+    if j.gen == gen {
+        j.found = Some(found);
+        drop(j);
+        post(1);
+    }
+}
+
+/// A pane row of "already in another pane": only the folder the menu showed for that pane, and only while neither
+/// a duplicate search nor a checksum runs.
+pub(crate) unsafe fn have_pick(src: usize, k: usize, others: &[(usize, HSTRING, String)]) {
+    let now = app(|a| (src < a.s.panes() && k < a.s.panes()).then(|| (a.s.paths[src].clone(), a.s.paths[k].clone())));
+    let shown = others.iter().find(|(i, ..)| *i == k).map(|o| &o.2);
+    let (Some(fv), Some((here, there))) = (view_of::<IFolderView2>(src), now) else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    if shown != Some(&there) || !diff_ok(&here, &there) || dupes_busy().is_some() || hash_busy().is_some() {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+    if n as u32 > SEND_MAX {
+        warn(tr("Too many items to look through (over 10,000)", "항목이 너무 많아 찾지 않음 (1만 개 초과)").into());
+        return;
+    }
+    let names: Vec<String> = diff_items(&fv, n).1.into_iter().map(|i| i.0).collect();
+    let (h, t) = (here.clone(), there.clone());
+    let go = |main, gen| std::thread::Builder::new().name("grids-have".into()).spawn(move || have_worker(main, gen, h, names, t)).is_ok();
+    if !start(src, here, Some((k, there)), go) {
+        _ = MessageBeep(MB_ICONWARNING);
+    }
+}
+
+// Files selected and the bytes they take, files not in the other folder, files not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HaveCount {
+    pub(crate) yes: usize,
+    pub(crate) bytes: u64,
+    pub(crate) no: usize,
+    pub(crate) unsure: usize,
+}
+
+// The items to select (ascending) in the list as it is now: by exact name, and only with the size that was read.
+// Files gone from the list since are not counted.
+fn have_hits(rows: &[(String, Have)], items: &[DiffItem]) -> (Vec<usize>, HaveCount) {
+    let at: HashMap<&str, usize> = items.iter().enumerate().map(|(k, i)| (i.0.as_str(), k)).collect();
+    let (mut hits, mut c) = (Vec::new(), HaveCount::default());
+    for (name, have) in rows {
+        let Some(&k) = at.get(name.as_str()) else { continue };
+        match have {
+            Have::Yes(size) if items[k].1 == Some(*size) => {
+                hits.push(k);
+                c.yes += 1;
+                c.bytes += size;
+            }
+            Have::No => c.no += 1,
+            _ => c.unsure += 1,
+        }
+    }
+    hits.sort_unstable();
+    (hits, c)
+}
+
+// The status line once it is done, for pane `pane` (0-based). `partial`: the rest is "not found", never "not there".
+pub(crate) fn have_note(ko: bool, pane: usize, c: HaveCount, partial: bool, filtered: bool) -> String {
+    let (p, HaveCount { yes, bytes, no, unsure }) = (pane + 1, c);
+    let mut s = match (ko, yes) {
+        (false, 0) if no + unsure == 0 => "No files to check in this folder".to_string(),
+        (true, 0) if no + unsure == 0 => "이 폴더에 확인할 파일이 없습니다".to_string(),
+        (false, 0) => format!("No files with the same content found in pane {p}"),
+        (true, 0) => format!("패널 {p}에서 내용이 같은 파일을 찾지 못함"),
+        (false, _) => format!("Selected {yes} {} already in pane {p} ({})", if yes == 1 { "file" } else { "files" }, human(bytes)),
+        (true, _) => format!("패널 {p}에 이미 있는 파일 {yes}개 선택 ({})", human(bytes)),
+    };
+    if no > 0 {
+        s += &match (ko, partial) {
+            (false, false) => format!(" · {no} not there"),
+            (true, false) => format!(" · 없는 파일 {no}개"),
+            (false, true) => format!(" · {no} not found"),
+            (true, true) => format!(" · 찾지 못함 {no}개"),
+        };
+    }
+    if unsure > 0 {
+        s += &if ko { format!(" · 확인 못 함 {unsure}개") } else { format!(" · {unsure} couldn't be checked") };
+    }
+    if partial {
+        s += if ko { " · 일부만 확인" } else { " · only partly checked" };
+    }
+    if filtered {
+        s += if ko { " · 필터 적용 중" } else { " · filter on" };
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Real files: a copy under another name in a subfolder counts, whatever is in doubt never does.
+    #[test]
+    fn already_in_the_other_folder() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+        let root = std::env::temp_dir().join(format!("grids-have-test-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let (here, there) = (root.join("card"), root.join("backup"));
+        let (deep, bin, sub) = (there.join("2026").join("12"), there.join("bin"), here.join("sub"));
+        for d in [&deep, &bin, &sub] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let big = vec![7u8; HEAD as usize + 10];
+        let mut tail = big.clone();
+        *tail.last_mut().unwrap() = 8; // same first 64 KiB, differs at the end
+        let files: [(&str, &[u8]); 7] = [("a.jpg", b"copied"), ("b.jpg", b"size-01"), ("big.mp4", &big), ("new.txt", b"only here"), ("empty", b""), ("trash.txt", b"in the bin"), ("link.txt", b"one file, two names")];
+        for (n, d) in files {
+            std::fs::write(here.join(n), d).unwrap();
+        }
+        std::fs::write(deep.join("IMG_9.jpg"), b"copied").unwrap();
+        std::fs::write(deep.join("b.jpg"), b"size-02").unwrap(); // same name and size, other content
+        std::fs::write(there.join("big.mp4"), &tail).unwrap();
+        std::fs::write(there.join("empty"), b"").unwrap();
+        std::fs::write(bin.join("trash.txt"), b"in the bin").unwrap();
+        unsafe { SetFileAttributesW(&HSTRING::from(bin.as_os_str()), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) }.unwrap();
+        // a temp folder that is not NTFS can't hold hard links: that file is a plain "not there" then
+        let linked = std::fs::hard_link(here.join("link.txt"), there.join("other name.txt")).is_ok();
+        let names: Vec<String> = files.iter().map(|f| f.0.to_string()).collect();
+        let run = |there: &Path, cap: usize, stop: bool| have_there(&here, &names, there, cap, &|| stop, &mut |_, _, _| {});
+        let full = run(&there, HAVE_CAP, false);
+        let stopped = run(&there, HAVE_CAP, true);
+        let capped = run(&there, 1, false);
+        let overlaps = [&here, &sub, &root].map(|d| run(d, HAVE_CAP, false));
+        let gone = run(&root.join("none"), HAVE_CAP, false);
+        _ = std::fs::remove_dir_all(&root);
+        let want = [Have::Yes(6), Have::No, Have::No, Have::No, Have::Unsure, Have::No, if linked { Have::Unsure } else { Have::No }];
+        assert_eq!(full, Some(Found::Rows { rows: names.iter().cloned().zip(want).collect(), partial: false }));
+        assert_eq!(stopped, None);
+        assert!(matches!(capped, Some(Found::Rows { partial: true, .. })), "{capped:?}");
+        assert!(overlaps.iter().all(|o| *o == Some(Found::Overlap)), "{overlaps:?}");
+        assert_eq!(gone, Some(Found::Unreachable));
+    }
+
+    #[test]
+    fn already_there_selects_only_unchanged_files() {
+        let rows = [("b", Have::Yes(5)), ("a", Have::Yes(7)), ("grown", Have::Yes(5)), ("new", Have::No), ("odd", Have::Unsure), ("gone", Have::Yes(9)), ("X", Have::No)].map(|(n, h)| (n.to_string(), h));
+        let items = [("a", 7), ("b", 5), ("grown", 6), ("new", 1), ("odd", 2), ("x", 3), ("X", 3)].map(|(n, s)| (n.to_string(), Some(s), None));
+        assert_eq!(have_hits(&rows, &items), (vec![0, 1], HaveCount { yes: 2, bytes: 12, no: 2, unsure: 2 }));
+    }
+
+    #[test]
+    fn already_there_notes_both_languages() {
+        let c = |yes, no, unsure| HaveCount { yes, bytes: 2048, no, unsure };
+        assert_eq!(have_note(false, 1, c(2, 14, 0), false, false), "Selected 2 files already in pane 2 (2.0 KB) · 14 not there");
+        assert_eq!(have_note(true, 1, c(2, 14, 0), false, false), "패널 2에 이미 있는 파일 2개 선택 (2.0 KB) · 없는 파일 14개");
+        // not all of it seen: never "not there"
+        assert_eq!(have_note(false, 0, c(1, 3, 4), true, true), "Selected 1 file already in pane 1 (2.0 KB) · 3 not found · 4 couldn't be checked · only partly checked · filter on");
+        assert_eq!(have_note(true, 0, c(1, 3, 4), true, true), "패널 1에 이미 있는 파일 1개 선택 (2.0 KB) · 찾지 못함 3개 · 확인 못 함 4개 · 일부만 확인 · 필터 적용 중");
+        assert_eq!(have_note(false, 1, c(0, 3, 0), false, false), "No files with the same content found in pane 2 · 3 not there");
+        assert_eq!(have_note(true, 1, c(0, 0, 0), false, false), "이 폴더에 확인할 파일이 없습니다");
+    }
 
     fn it(name: &str, sum: &str, size: u64, time: Option<u64>) -> DupItem {
         DupItem { name: name.into(), sum: sum.into(), size, time, id: None }

@@ -1297,25 +1297,26 @@ pub(crate) fn diff_ok(here: &str, there: &str) -> bool {
     is_fs(here) && is_fs(there) && !crate::session::same_dir(here, there)
 }
 
-// The pane rows (pane, menu label, folder it showed) under ID_DIFF_TO, grey where there is nothing to compare.
-pub(crate) unsafe fn diff_rows(menu: HMENU, here: &str, others: &[(usize, HSTRING, String)]) {
+// The pane rows (pane, menu label, folder it showed) under `base` (ID_DIFF_TO, ID_HAVE_TO), grey where there is
+// nothing to compare, and all of them when not `live`.
+unsafe fn diff_rows(menu: HMENU, base: usize, here: &str, others: &[(usize, HSTRING, String)], live: bool) {
     for (k, label, path) in others {
-        let flags = if diff_ok(here, path) { MF_STRING } else { MF_STRING | MF_GRAYED };
-        _ = AppendMenuW(menu, flags, ID_DIFF_TO + k, label);
+        let flags = if live && diff_ok(here, path) { MF_STRING } else { MF_STRING | MF_GRAYED };
+        _ = AppendMenuW(menu, flags, base + k, label);
     }
 }
 
-// The ⇄ menu's submenu (letter I), before the WinMerge lookup so it is there without WinMerge too.
-pub(crate) unsafe fn diff_submenu(menu: HMENU, src: usize, others: &[(usize, HSTRING, String)]) {
+// The ⇄ menu's submenus of them (letters I and `), before the WinMerge lookup so they are there without WinMerge too.
+pub(crate) unsafe fn diff_submenu(menu: HMENU, src: usize, base: usize, title: (&'static str, &'static str), others: &[(usize, HSTRING, String)], live: bool) {
     let here = app(|a| a.s.paths[src].clone());
     let Ok(sub) = CreatePopupMenu() else { return };
-    diff_rows(sub, &here, others);
+    diff_rows(sub, base, &here, others, live);
     if others.is_empty() {
         // a grey filler row (the heading is grey, so it never shows) lets the status line tell what this is
-        _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, ID_DIFF_TO + src, &HSTRING::from(tr2(M_DIFF)));
+        _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, base + src, &HSTRING::from(tr2(title)));
     }
-    let flags = if others.iter().any(|(_, _, p)| diff_ok(&here, p)) { MF_POPUP } else { MF_POPUP | MF_GRAYED };
-    _ = AppendMenuW(menu, flags, sub.0 as usize, &HSTRING::from(tr2(M_DIFF)));
+    let flags = if live && others.iter().any(|(_, _, p)| diff_ok(&here, p)) { MF_POPUP } else { MF_POPUP | MF_GRAYED };
+    _ = AppendMenuW(menu, flags, sub.0 as usize, &HSTRING::from(tr2(title)));
 }
 
 // The other live panes: (pane, shown name, folder, colour label), and this pane's folder.
@@ -1430,7 +1431,7 @@ pub(crate) unsafe fn diff_menu(h: HWND, src: usize) {
     let Ok(menu) = CreatePopupMenu() else { return };
     _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("Compare with (select the files only there or newer):", "비교할 패널 (한쪽에만 있거나 더 새 파일 선택):")));
     _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    diff_rows(menu, &here, &others);
+    diff_rows(menu, ID_DIFF_TO, &here, &others, true);
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu
     for (k, _, _, t) in &rows {
         if let Some(c) = tint_color(*t) {

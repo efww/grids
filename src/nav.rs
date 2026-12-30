@@ -503,14 +503,14 @@ pub(crate) fn live_paths(a: &App) -> Vec<String> {
 }
 
 // Grids' own work that has drive `c`'s files open: a copy or move (COPYING counts them without their folders, and a
-// batch rename's too, so any one counts), a checksum, a duplicate search, a folder size or folder usage being summed.
+// batch rename's too, so any one counts), a checksum, a duplicate search (or for files another pane has), a folder size or usage being summed.
 fn drive_busy(c: u8) -> bool {
     if COPYING.load(Ordering::Relaxed) > 0 {
         return true;
     }
     let mut paths = hash_paths();
     paths.extend(size_summing());
-    paths.extend(dupes_dir());
+    paths.extend(dupes_dirs());
     paths.extend(usage_summing());
     !panes_on_drive(&paths, c).is_empty()
 }
@@ -1696,6 +1696,10 @@ pub(crate) const M_CLIPSEL: (&str, &str) = ("Select items gi&ven in a copied lis
 // '+' in a tail: every letter is taken (P by the pane rows' "Pane 10"), and ';' '[' '-' '=' ','
 pub(crate) const M_MKLIST: (&str, &str) = ("Make folders from the copied list  (&+)", "복사한 목록으로 폴더 만들기(&+)");
 pub(crate) const M_DIFF: (&str, &str) = ("Select the files d&ifferent from  (Shift+F2)", "다른 패널과 비교해 다른 파일 선택(&I)  (Shift+F2)");
+// '`' in a tail: every letter and the other signs typed without Shift are taken
+pub(crate) const M_HAVE: (&str, &str) = ("Select files already in another pane (same content)  (&`)", "다른 패널에 이미 있는 파일 선택(&`) (내용 기준)");
+// in M_DUPES' place while it runs
+pub(crate) const M_HAVE_STOP: (&str, &str) = ("Stop looking &for files already in the other pane ({p}%)", "다른 패널에 이미 있는 파일 찾기 중지(&F) ({p}%)");
 pub(crate) const M_GREP: (&str, &str) = ("Find files b&y the text inside  (Alt+F7)", "파일 내용에서 찾기(&Y)  (Alt+F7)");
 pub(crate) const M_USAGE: (&str, &str) = ("Folder &usage: what takes up space here  (Ctrl+Shift+U)", "이 폴더 용량 분석(&U)  (Ctrl+Shift+U)");
 pub(crate) const M_WM_PAIR: (&str, &str) = ("Compa&re the 2 selected items with WinMerge", "선택한 2개를 WinMerge로 비교(&R)");
@@ -1801,6 +1805,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_unpack_pick(p) || is_pack_pick(p) => MI_UNPACK,
             p if is_skel_pick(p) => MI_SKEL,
             p if is_newer_pick(p) => MI_NEWER,
+            p if is_have_pick(p) => MI_DIFF,
             p if is_org_pick(p) => MI_ORG,
             p if is_photo_pick(p) => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
@@ -1947,7 +1952,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu
     for (k, _, _, t) in &items {
         if let Some(c) = tint_color(*t) {
-            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO] {
+            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_HAVE_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO] {
                 chips.put(menu, base + k, Some(c));
             }
         }

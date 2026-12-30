@@ -790,7 +790,8 @@ mod tests {
             assert_eq!(open_in_pick(ID_SKEL_TO + k), OpenPick::Shell);
             assert_eq!(open_in_pick(ID_PACK_TO + k), OpenPick::Shell);
             assert_eq!(open_in_pick(ID_NEWER_TO + k), OpenPick::Shell);
-            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k]);
+            assert_eq!(open_in_pick(ID_HAVE_TO + k), OpenPick::Shell);
+            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_HAVE_TO + k]);
         }
         let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell {
@@ -816,7 +817,7 @@ mod tests {
         }
         assert_eq!(open_in_pick(0), OpenPick::Nothing);
         // just past each range: never an open in, or a copy / move to, a pane
-        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 800, 817, 900, 917, 949, 967, 970, 987, 989, 991, 1129, 1138, 3116, 5000] {
+        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 737, 800, 817, 900, 917, 949, 967, 970, 987, 989, 991, 1129, 1138, 3116, 5000] {
             assert_eq!(open_in_pick(p), OpenPick::Unknown, "{p}");
         }
         for p in 0..5000 {
@@ -4501,7 +4502,7 @@ mod tests {
         for k in [0, MAXP - 1] {
             open.extend([(ID_OPEN_TO + k, ("", ""), false), (ID_SWAP_TO + k, M_SWAP, true), (ID_COPY_TO + k, M_COPY, true), (ID_MOVE_TO + k, M_MOVE, true)]);
             open.extend([(ID_DIFF_TO + k, M_DIFF, true), (ID_LOCK_TO + k, M_LOCK, true), (ID_WM_PANE + k, M_WM_PANE, true), (ID_UNPACK_TO + k, M_UNPACK, true)]);
-            open.extend([(ID_SKEL_TO + k, M_SKEL, true), (ID_PACK_TO + k, M_PACK, true), (ID_NEWER_TO + k, M_NEWER, true)]);
+            open.extend([(ID_SKEL_TO + k, M_SKEL, true), (ID_PACK_TO + k, M_PACK, true), (ID_NEWER_TO + k, M_NEWER, true), (ID_HAVE_TO + k, M_HAVE, true)]);
         }
         open.push((ID_SKEL_CHOOSE, M_SKEL, true)); // the submenu's first row with no other pane
         open.push((ID_NEWER_CHOOSE, M_NEWER, true));
@@ -4513,7 +4514,7 @@ mod tests {
         let shell = [
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
-            (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_JUNK, M_JUNK), (ID_COMPOSE, M_COMPOSE), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
+            (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_JUNK, M_JUNK), (ID_COMPOSE, M_COMPOSE), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
             (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE),
             (ID_SPLIT_STOP, M_SPLIT_STOP),
@@ -4696,7 +4697,7 @@ mod tests {
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
         let mut open_in = vec![M_CHOOSE];
         for slot in menu_slots() {
-            let plain: Vec<_> = slot.iter().filter(|t| **t != M_HASH_STOP && **t != M_DUPES_STOP && **t != M_SPLIT_STOP && !t.0.contains("{n}")).copied().collect();
+            let plain: Vec<_> = slot.iter().filter(|t| **t != M_HASH_STOP && **t != M_DUPES_STOP && **t != M_HAVE_STOP && **t != M_SPLIT_STOP && !t.0.contains("{n}")).copied().collect();
             open_in.extend(if plain.is_empty() { slot.to_vec() } else { plain });
         }
         let groups = [
@@ -4935,6 +4936,7 @@ mod tests {
             (format!("DIFF_SLACK={DIFF_SLACK}"), cmp_en, format!("(more than {} seconds", exact(DIFF_SLACK, 10_000_000, "DIFF_SLACK")), cmp_ko, format!("새로운({}초 넘게", DIFF_SLACK / 10_000_000)),
             (format!("SEND_MAX={send}"), cmp_en, format!("Up to {} items per pane", commas(send)), cmp_ko, format!("패널마다 {}개까지", commas(send))),
             (format!("dupes::HEAD={}", dupes::HEAD), dup_en, format!("their first {} KiB", exact(dupes::HEAD, 1024, "dupes::HEAD")), dup_ko, format!("앞 {}KiB", dupes::HEAD / 1024)),
+            (format!("HAVE_CAP={HAVE_CAP}"), "- **Files already in another pane**", format!("past {} items", commas(HAVE_CAP as u64)), "- **다른 패널에 이미 있는 파일**", format!("항목이 {}개를 넘거나", commas(HAVE_CAP as u64))),
             (format!("SEND_MAX={send}"), dup_en, format!("Up to {} items. Like", commas(send)), dup_ko, format!("{}개까지. Directory", commas(send))),
             (format!("SEND_MAX={send}"), "| F8 / Shift+F8 |", format!("more than {} items", commas(send)), "| F8 / Shift+F8 |", format!("{} 개를 넘는", man(send))),
             (format!("UNPACK_MAX={UNPACK_MAX}"), "- **Unpack archives**", format!("Up to {UNPACK_MAX} archives at once"), "- **압축 파일 풀기**", format!("한 번에 {UNPACK_MAX}개까지")),
@@ -5004,6 +5006,7 @@ mod tests {
         let (done_en, done_ko) = ("- **Done notice**", "- **복사 끝 알림**");
         let addr = "| Ctrl+L, Alt+D, F4 |";
         let (undel_en, undel_ko) = ("- **Restore items deleted from this folder**", "- **이 폴더에서 지운 항목 되살리기**");
+        let had = dupes::HaveCount { yes: 128, bytes: 3_440_000_000, no: 14, unsure: 0 };
         // (what, line start in README.md, its quote, the code's English, line start in README.ko.md, its quote, the code's Korean, START / IN)
         let rows: Vec<(&str, &str, &str, String, &str, &str, String, bool)> = vec![
             ("empty_text", tool_en, "Nothing here matches the name filter “*pdf*” · Press Ctrl+F, then Esc to clear it", empty_text("*pdf*", false),
@@ -5039,6 +5042,8 @@ mod tests {
                 "- **함께 이동**", "함께 이동: 패널 2에는 'Reports' 폴더가 없음", nav::lock_missing_text(true, 1, r"D:\Work\Reports"), START),
             ("dupes_note", "- **Find duplicate files**", "Selected 7 duplicate copies in 3 groups · 1.2 GB can be freed (the oldest of each kept)", dupes::dupes_note(false, 7, 3, 1_300_000_000, 0, false),
                 "- **중복 파일 찾기**", "중복 사본 7개 선택 (3묶음) · 1.2 GB 확보 가능 (묶음마다 가장 오래된 것은 남김)", dupes::dupes_note(true, 7, 3, 1_300_000_000, 0, false), START),
+            ("have_note", "- **Files already in another pane**", "Selected 128 files already in pane 2 (3.2 GB) · 14 not there", dupes::have_note(false, 1, had, false, false),
+                "- **다른 패널에 이미 있는 파일**", "패널 2에 이미 있는 파일 128개 선택 (3.2 GB) · 없는 파일 14개", dupes::have_note(true, 1, had, false, false), START),
             ("session_foreign_note", "- **Session files open with Grids**", "isn't a Grids session file — nothing changed", sessions_ui::session_foreign_note(false, Path::new(r"C:\Notes\todo.grids")),
                 "- **세션 파일을 Grids로 열기**", "Grids 세션 파일이 아님 — 아무것도 바꾸지 않음", sessions_ui::session_foreign_note(true, Path::new(r"C:\Notes\todo.grids")), IN),
             ("gr_status", "- **Find text in files**", "Done · 17 files · skipped: 3 large, 2 online-only", grep::gr_status(grep::GrState::Done, [900, 3, 2], 17, false),
@@ -5803,8 +5808,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 36] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER],&[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_JUNK], &[M_COMPOSE], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 37] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER],&[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_JUNK], &[M_COMPOSE], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it
