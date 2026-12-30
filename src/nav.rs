@@ -498,6 +498,103 @@ pub(crate) unsafe fn step_off(i: usize, from: &str) -> bool {
     ok
 }
 
+// ---------- folders not connected yet ----------
+// Grids started (or a session loaded) before the VPN was up, the NAS awake or the USB stick in: as a browser started
+// offline keeps its tabs' addresses, the pane waits on This PC with the pulled drive's mark, so the folder stays in
+// grids.ini, and opens it once it is there: a share or mapped drive when net_tick's worker can read it (net_stamped),
+// a USB, local or subst drive when its letter comes (drives_changed). A pane taken elsewhere meanwhile stays there.
+// shortcut: a share that gives its folders no last write time never answers dir_stamp, so the pane only keeps the
+// folder for the next start; needs another probe if one turns up.
+
+/// Whether a folder that didn't open may only be out of reach for now: on a share, a mapped drive, or a drive letter
+/// not there (`kind`: GetDriveTypeW's for its letter). Not a folder missing on a drive that is there, WSL's, a shell
+/// place or a bare \\server.
+pub(crate) fn waits_for(path: &str, kind: u32) -> bool {
+    match drive_bit(path) {
+        Some(_) => matches!(kind, 1 | 4), // DRIVE_NO_ROOT_DIR, DRIVE_REMOTE
+        None => net_look(path),
+    }
+}
+
+/// waits_for with the drive's kind as it is now (Windows' own table, not the network).
+pub(crate) unsafe fn out_of_reach(path: &str) -> bool {
+    let kind = drive_letter(path).map_or(0, |(c, _)| GetDriveTypeW(&HSTRING::from(format!("{}:\\", c as char))));
+    waits_for(path, kind)
+}
+
+/// go_near for a folder out of reach a moment ago: still not there, it stays in the recent folders.
+pub(crate) unsafe fn go_again(i: usize, path: &str) -> bool {
+    let recent = app(|a| a.s.recent.clone());
+    let ok = go_near(i, path);
+    if !ok && out_of_reach(path) {
+        app(|a| a.s.recent = recent);
+    }
+    ok
+}
+
+/// F5, the filter or a view switch reads pane i's folder again, which may raise a navigation's events: on This PC
+/// that is no pick of the user's, so a mark there stays (unplug_step takes the next This PC as its own).
+pub(crate) fn mark_reread(i: usize) {
+    app(|a| a.panes[i].as_mut().and_then(|p| p.unplugged.as_mut()).map(|m| m.1 = false));
+}
+
+/// The marked folders of the panes on This PC, by pane: any mark, a pulled USB drive's too.
+fn marked(a: &App) -> Vec<(usize, String)> {
+    let on = |i: usize| a.s.paths.get(i).is_some_and(|p| p.eq_ignore_ascii_case(THIS_PC));
+    a.panes.iter().enumerate().filter(|(i, _)| on(*i)).filter_map(|(i, p)| Some((i, p.as_ref()?.unplugged.as_ref()?.0.clone()))).collect()
+}
+
+/// The panes that wait for `dir`, readable now.
+pub(crate) fn wait_hits(marked: &[(usize, String)], dir: &str) -> Vec<usize> {
+    marked.iter().filter(|(_, p)| p.eq_ignore_ascii_case(dir)).map(|(i, _)| *i).collect()
+}
+
+/// "Not connected: … · reopens once connected" (5 s), one count for several panes. A warning on show (a safe start,
+/// a crash last time) stays instead.
+pub(crate) unsafe fn say_waiting(path: &str) {
+    // every mark, not `marked`: a pane whose This PC is still opening has its old path or none (any other move drops the mark)
+    let waits: Vec<String> = app(|a| a.panes.iter().flatten().filter_map(|p| Some(p.unplugged.as_ref()?.0.clone())).collect());
+    let n = waits.iter().filter(|p| out_of_reach(p)).count();
+    let text = offline_text(KO.load(Ordering::Relaxed), n, path);
+    app(|a| {
+        if !(note_showing(a, Instant::now()) && note_is_warn(a.note.as_ref(), a.note_warn)) {
+            (a.note, a.lost) = (Some((text, Instant::now() + Duration::from_secs(5))), 0); // update_status shows it
+        }
+    });
+}
+
+pub(crate) fn offline_text(ko: bool, n: usize, path: &str) -> String {
+    match (ko, n) {
+        (false, 0 | 1) => format!("Not connected: {path} · reopens once connected"),
+        (true, 0 | 1) => format!("연결 안 됨: {path} · 연결되면 다시 엽니다"),
+        (false, n) => format!("{n} folders not connected · they reopen once connected"),
+        (true, n) => format!("연결 안 된 폴더 {n}개 · 연결되면 다시 엽니다"),
+    }
+}
+
+pub(crate) fn online_text(ko: bool, path: &str) -> String {
+    let name = short_name(path);
+    if ko { format!("연결되어 다시 엶: {name}") } else { format!("Connected · reopened {name}") }
+}
+
+/// `dir` can be read (net_stamped): the panes waiting for it on This PC open it. One that can't goes on waiting.
+unsafe fn open_waiting(dir: &str) {
+    for i in app(|a| wait_hits(&marked(a), dir)) {
+        // looked at again as the mark is taken: opening pumps messages, and drives_changed may have been first
+        let mark = app(|a| if wait_hits(&marked(a), dir).contains(&i) { a.panes[i].as_mut()?.unplugged.take() } else { None });
+        let Some((p, _)) = mark else { continue };
+        if go_again(i, &p) {
+            set_note(online_text(KO.load(Ordering::Relaxed), &p));
+            continue;
+        }
+        app(|a| {
+            if a.s.paths[i].eq_ignore_ascii_case(THIS_PC) {
+                a.panes[i].as_mut().map(|m| m.unplugged = Some((p, true)));
+            }
+        });
+    }
+}
+
 // The folders of the live panes by index ("" for an empty slot).
 pub(crate) fn live_paths(a: &App) -> Vec<String> {
     (0..a.panes.len()).map(|i| if a.panes[i].is_some() { a.s.paths.get(i).cloned().unwrap_or_default() } else { String::new() }).collect()
@@ -2849,8 +2946,10 @@ pub(crate) fn net_every(idle_ms: u32, saver: bool, pending: bool) -> Duration {
 }
 
 // TIMER_STATUS: a round of stamps once due. Not while minimized or hidden; on screen behind another app, still.
+// The folders panes wait for (first_nav) are asked too, last; with the auto-refresh off, only they are.
 pub(crate) unsafe fn net_tick(h: HWND) {
-    if !app(|a| a.s.net_refresh) || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+    let (on, waits) = app(|a| (a.s.net_refresh, marked(a)));
+    if !on && waits.is_empty() || IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
         return;
     }
     let mut ps = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
@@ -2868,7 +2967,7 @@ pub(crate) unsafe fn net_tick(h: HWND) {
         return;
     }
     app(|a| a.net_at = Some(Instant::now()));
-    let shown: Vec<String> = app(|a| (0..a.panes.len()).filter(|&i| a.panes[i].as_ref().is_some_and(|p| !p.stale)).filter_map(|i| a.s.paths.get(i).cloned()).collect());
+    let shown: Vec<String> = app(|a| (0..a.panes.len()).filter(|&i| on && a.panes[i].as_ref().is_some_and(|p| !p.stale)).filter_map(|i| a.s.paths.get(i).cloned()).collect());
     let mut dirs: Vec<String> = Vec::new();
     for p in shown {
         // GetDriveTypeW here on the UI thread (Windows' own table): the worker gets the paths only
@@ -2876,11 +2975,18 @@ pub(crate) unsafe fn net_tick(h: HWND) {
             dirs.push(p);
         }
     }
+    let watched = !dirs.is_empty();
+    for (_, p) in waits {
+        // never a local drive that is there (being ejected, or locked): drives_changed and drive_unlocked see to it
+        if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&p)) && out_of_reach(&p) && !net_slow(&p) {
+            dirs.push(p);
+        }
+    }
     if dirs.is_empty() {
         return;
     }
     ask_net(dirs);
-    if was == Some(false) && saver {
+    if watched && was == Some(false) && saver {
         let text = tr("Energy saver: network folders refresh once a minute · F5 refreshes now", "에너지 절약 모드: 네트워크 폴더 자동 새로 고침 1분 간격 · F5로 바로 새로 고침");
         app(|a| a.note = Some((text.into(), Instant::now() + Duration::from_secs(5))));
         update_status();
@@ -2900,8 +3006,14 @@ unsafe fn net_held(main: HWND) -> bool {
 }
 
 // WM_NET_STAMP: each answer counts for the panes still on that folder, not kept from another session, done loading.
+// Before that, a folder that can be read now opens in the panes waiting for it (something held: at the next look).
 pub(crate) unsafe fn net_stamped(main: HWND) {
     let got = std::mem::take(&mut net_job().got);
+    for (_, dir, _) in got.iter().filter(|g| g.2.is_some()) {
+        if !net_held(main) {
+            open_waiting(dir);
+        }
+    }
     if got.is_empty() || !app(|a| a.s.net_refresh) {
         return;
     }
@@ -3027,6 +3139,7 @@ pub(crate) unsafe fn sieve_again(i: usize) {
     }
     if let Some(sv) = view_of::<IShellView>(i) {
         app(|a| a.panes[i].as_mut().map(|p| p.pace.at = Some(Instant::now())));
+        mark_reread(i);
         _ = sv.Refresh(); // re-enumerates, asking IncludeObject again
     }
     if let Some(pane) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) {
@@ -5019,6 +5132,41 @@ mod tests {
         for p in [r"\\nas\share", r"\\nas\wsl$", r"\\?\UNC\nas\share", r"\\wslbox\share", r"C:\wsl$", r"\\?\C:\Temp", ""] {
             assert!(!wsl_share(p), "{p}");
         }
+    }
+
+    #[test]
+    fn folders_waited_for() {
+        // GetDriveTypeW: 1 no such letter, 2 removable, 3 fixed, 4 network, 5 CD
+        for (path, kind, want) in [
+            (r"Z:\사진", 4, true),
+            (r"E:\a", 1, true),
+            ("e:", 1, true),
+            (r"E:\a", 2, false), // there: only the folder is missing, or no card is in the reader
+            (r"C:\gone", 3, false),
+            (r"D:\", 5, false),
+            (r"\\nas\photos", 0, true),
+            (r"\\?\UNC\nas\photos\2026", 0, true),
+            (r"\\nas", 0, false),
+            (r"\\nas\", 0, false),
+            (r"\\wsl$\Ubuntu\home", 0, false),
+            (r"\\wsl.localhost\Ubuntu", 0, false),
+            (THIS_PC, 0, false),
+            ("shell:Downloads", 0, false),
+            ("", 0, false),
+        ] {
+            assert_eq!(waits_for(path, kind), want, "{path} {kind}");
+        }
+        // the panes an answer opens: every one waiting for that folder, any case (`marked` lists only panes on This PC)
+        let on = [(0, r"\\NAS\Photos".to_string()), (3, r"Z:\x".to_string()), (5, r"\\nas\photos".to_string())];
+        assert_eq!(wait_hits(&on, r"\\nas\photos"), [0, 5]);
+        assert_eq!(wait_hits(&on, r"z:\X"), [3]);
+        assert!(wait_hits(&on, r"\\nas\photos\2026").is_empty());
+        assert_eq!(offline_text(false, 1, r"\\nas\photos"), r"Not connected: \\nas\photos · reopens once connected");
+        assert_eq!(offline_text(true, 1, r"\\nas\photos"), r"연결 안 됨: \\nas\photos · 연결되면 다시 엽니다");
+        assert_eq!(offline_text(false, 3, ""), "3 folders not connected · they reopen once connected");
+        assert_eq!(offline_text(true, 3, ""), "연결 안 된 폴더 3개 · 연결되면 다시 엽니다");
+        assert_eq!(online_text(false, r"\\nas\photos"), "Connected · reopened photos");
+        assert_eq!(online_text(true, r"Z:\사진\"), "연결되어 다시 엶: 사진");
     }
 
     #[test]

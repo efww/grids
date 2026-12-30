@@ -305,9 +305,10 @@ pub(crate) struct NetJob {
     want: Vec<String>,                                 // its folders not yet read
     asking: Option<Vol>,                               // the share the owner reads now
     pub(crate) got: Vec<(usize, String, Option<u64>)>, // round, folder, last write time (None: not a readable folder)
+    slow: Vec<(Vol, Instant)>, // shares that held a worker over STUCK_MS and gave nothing, and when that ended
 }
 
-static NET: Mutex<NetJob> = Mutex::new(NetJob { round: 0, want: Vec::new(), asking: None, got: Vec::new() });
+static NET: Mutex<NetJob> = Mutex::new(NetJob { round: 0, want: Vec::new(), asking: None, got: Vec::new(), slow: Vec::new() });
 static NET_WAKE: Condvar = Condvar::new();
 
 pub(crate) fn net_job() -> std::sync::MutexGuard<'static, NetJob> {
@@ -337,6 +338,13 @@ pub(crate) fn ask_net(dirs: Vec<String>) -> bool {
     true
 }
 
+// The share `path` is on held a worker for nothing under a minute ago: a pane waiting for a folder there (nav.rs
+// net_tick) doesn't ask again yet, so a server that is off doesn't hold up the looks at live shares.
+pub(crate) fn net_slow(path: &str) -> bool {
+    let vol = vol_key(path);
+    net_job().slow.iter().any(|(v, t)| *v == vol && t.elapsed() < Duration::from_secs(60))
+}
+
 // A folder's last write time (FILETIME as one number); None when it is no folder (a .zip on the share, a folder in
 // one), can't be read, or has none.
 fn dir_stamp(path: &str) -> Option<u64> {
@@ -364,7 +372,15 @@ fn net_worker(me: usize) {
         };
         let vol = vol_key(&path);
         NET_RELAY.busy(me, vol.clone());
+        let asked = Instant::now();
         let stamp = dir_stamp(&path);
+        {
+            let mut j = net_job();
+            j.slow.retain(|s| s.0 != vol);
+            if stamp.is_none() && asked.elapsed() >= Duration::from_millis(STUCK_MS) {
+                j.slow.push((vol.clone(), Instant::now()));
+            }
+        }
         if !NET_RELAY.done(me, &vol) {
             wake_owner(&NET, &NET_WAKE);
             return;

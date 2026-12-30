@@ -15,6 +15,13 @@ pub(crate) fn win_to_save(full: Option<&FullSaved>, was_max: bool, arranged: Opt
     [r.left, r.top, r.right, r.bottom, was_max as i32]
 }
 
+// The folders saved for panes that only show This PC for now: not shown since a sign-in start, still to retry; moved
+// off a pulled drive, or waiting for a share or drive not connected yet, so a start with it there opens them.
+fn kept_folders(a: &App) -> Vec<(usize, String)> {
+    let marked = a.panes.iter().enumerate().filter_map(|(i, p)| Some((i, p.as_ref()?.unplugged.as_ref()?.0.clone())));
+    a.late.iter().cloned().chain(marked).collect()
+}
+
 // grids.ini text for the current state. Views must be saved first (save_view).
 unsafe fn ini_now() -> String {
     let main = app(|a| a.main);
@@ -40,10 +47,7 @@ unsafe fn ini_now() -> String {
             }
             a.place_hold = remember_place(&mut a.s.places, &sig, pos, a.place_hold);
         }
-        // not shown since a sign-in start: folders still to retry; and panes moved to This PC off a pulled drive
-        // keep its folder, so starting with the drive plugged in opens it again
-        let mut keep = a.late.clone();
-        keep.extend(a.panes.iter().enumerate().filter_map(|(i, p)| Some((i, p.as_ref()?.unplugged.as_ref()?.0.clone()))));
+        let keep = kept_folders(a);
         // a quick view on: the showing pane is saved with its own folder, not the one picked last
         let back = a.glance.as_ref().filter(|g| !g.back.is_empty() && g.panes[1] < a.s.paths.len()).map(|g| (g.panes[1], g.back.clone()));
         if keep.is_empty() && back.is_none() {
@@ -410,7 +414,7 @@ pub(crate) unsafe fn write_session(path: &Path) {
     for i in 0..app(|a| a.s.panes()) {
         save_view(i);
     }
-    if let Err((kept, e)) = write_session_file(path, &app(|a| a.s.snapshot())) {
+    if let Err((kept, e)) = write_session_file(path, &app(|a| keep_late(&a.s, &kept_folders(a)).snapshot())) {
         // the io words go after the text, not into {name} (that is cut to one line of 80 characters)
         let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let kind = if kept { Fail::SessionKept } else { Fail::SessionCantSave };

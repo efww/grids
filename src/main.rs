@@ -661,8 +661,7 @@ fn main() -> Result<()> {
             let first = [crashed, unread, hang].into_iter().flatten().reduce(|c, u| safe_note_after(Some(&c), u));
             start_note(app(|a| a.quiet != Quiet::No), safe, first);
         } else if let Some(text) = unread {
-            app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(5))));
-            _ = MessageBeep(MB_ICONWARNING);
+            warn(text); // a warning: a pane's "Not connected" doesn't replace it (say_waiting)
         }
         // a file given to show selected: picked in the active pane (its folder, from apply_args) once the list has it;
         // longer than a search result's wait, as the panes open one by one at start
@@ -5111,6 +5110,10 @@ mod tests {
             ("gone_text", bar_en, "Not found: …", nav::gone_text(false, 1, "…", "…"), bar_ko, "없는 폴더: …", nav::gone_text(true, 1, "…", "…"), START),
             ("unplug_text", "- **Drive removed, drive back**", "Drive E: was removed · moved to This PC", nav::unplug_text(false, false, "E:", 1),
                 "- **드라이브가 빠지면", "E: 드라이브가 빠져 내 PC로 옮김", nav::unplug_text(true, false, "E:", 1), START),
+            ("offline_text", "- **Drive removed, drive back**", "Not connected: … · reopens once connected", nav::offline_text(false, 1, "…"),
+                "- **드라이브가 빠지면", "연결 안 됨: … · 연결되면 다시 엽니다", nav::offline_text(true, 1, "…"), START),
+            ("online_text", "- **Drive removed, drive back**", "Connected · reopened photos", nav::online_text(false, r"\\nas\photos"),
+                "- **드라이브가 빠지면", "연결되어 다시 엶: photos", nav::online_text(true, r"\\nas\photos"), START),
             ("stuck preview", peek_en, "This place is not responding", stuck_en, peek_ko, "이 위치가 응답하지 않습니다", stuck_ko, START),
             ("loading preview", peek_en, "Loading…", load_en, peek_ko, "불러오는 중…", load_ko, START),
             ("wsl_starting", drive_en, "Starting Ubuntu…", window_ui::wsl_starting(false, "Ubuntu"), drive_ko, "Ubuntu 시작 중…", window_ui::wsl_starting(true, "Ubuntu"), START),

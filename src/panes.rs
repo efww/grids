@@ -259,7 +259,11 @@ pub(crate) unsafe fn sync_panes() {
             app(|a| a.panes[i] = Some(p));
             fresh.push(i);
         } else if i >= n && has {
+            let wait: Vec<_> = app(|a| Some((i, a.panes[i].as_ref()?.unplugged.as_ref()?.0.clone()))).into_iter().collect();
             destroy_pane(i);
+            if !wait.is_empty() {
+                app(|a| a.s = keep_late(&a.s, &wait)); // the slot keeps the folder it waited for, not This PC
+            }
         } else if i < n && app(|a| a.panes[i].as_mut().is_some_and(|p| std::mem::take(&mut p.reopen))) {
             fresh.push(i); // kept from the last session: opens its new folder in turn, like a new pane
         }
@@ -398,25 +402,35 @@ pub(crate) unsafe fn post_redo(i: usize) {
 
 // A new pane's first folder: its saved one (or the nearest parent left), else This PC.
 unsafe fn first_nav(i: usize) {
-    let path = app(|a| a.s.paths[i].clone());
-    // minimized sign-in start: a network or USB drive may just not be there yet
-    let recent = app(|a| (a.quiet != Quiet::No).then(|| a.s.recent.clone()));
+    let (path, quiet, recent) = app(|a| (a.s.paths[i].clone(), a.quiet != Quiet::No, a.s.recent.clone()));
+    let mut waits = false;
     if path.is_empty() || !go_near(i, &path) {
         // locked by BitLocker: marked as for a pulled drive, so unlocking it brings the folder back (drive_unlocked)
         let locked = drive_locked(&path);
-        if let Some(recent) = recent.filter(|_| !path.is_empty() && !locked) {
-            // kept as it was, and the folder is tried again when the window is first shown
+        // a NAS, a VPN's share or a drive not there yet: marked too, and opened once it is (net_tick, drives_changed)
+        waits = !quiet && out_of_reach(&path);
+        // minimized sign-in start: the folder is tried again when the window is first shown
+        let late = quiet && !path.is_empty() && !locked;
+        if late || waits {
             app(|a| {
-                a.s.recent = recent;
-                a.late.push((i, path.clone()));
+                a.s.recent = recent; // kept as it was
+                if late {
+                    a.late.push((i, path.clone()));
+                }
             });
         }
-        if !(if locked { step_off(i, &path) } else { navigate(i, THIS_PC) }) {
+        if !(if locked || waits { step_off(i, &path) } else { navigate(i, THIS_PC) }) {
             post_redo(i); // a kept pane: not left on the last session's folder
             return;
         }
     }
     kept_in_place(i);
+    if waits {
+        if tabs_on() {
+            repaint_tabs(i); // This PC now, also where no on_nav said so
+        }
+        say_waiting(&path);
+    }
 }
 
 /// first_nav on a kept pane whose browse was accepted with no OnNavigationPending raised (OnNavigationPending runs
@@ -425,10 +439,15 @@ unsafe fn first_nav(i: usize) {
 /// Else `pending` would stay, save_view skip it for good and new_text_file keep refusing it.
 unsafe fn kept_in_place(i: usize) {
     let Some((h, eb, view, cols)) = app(|a| {
-        let fs = is_fs(&a.s.paths[i]);
-        let (v, own) = (a.s.views[i], a.s.cols[i].clone());
         let p = a.panes.get_mut(i)?.as_mut().filter(|p| p.stale && p.moving.is_none())?;
         p.stale = false;
+        if let Some(m) = p.unplugged.as_mut() {
+            // on This PC already, where it waits for its folder (step_off): reached, as on_nav would note
+            m.1 = true;
+            a.s.paths[i] = THIS_PC.into();
+        }
+        let fs = is_fs(&a.s.paths[i]);
+        let (v, own) = (a.s.views[i], a.s.cols[i].clone());
         let cols = p.pending.take().unwrap_or(own);
         Some((p.hwnd, p.eb.clone(), v, Some(cols).filter(|c| fs && !c.is_empty())))
     }) else {
@@ -2116,12 +2135,21 @@ pub(crate) unsafe fn apply_theme() {
     // every pane at once on a real theme switch (filling panes in turn would read as flicker); at start, when this
     // makes the first panes, the active one first like any other start
     let had = app(|a| a.panes.iter().any(Option::is_some));
+    let marks: Vec<_> = app(|a| a.panes.iter().map(|p| p.as_ref().and_then(|p| p.unplugged.clone())).collect());
     for i in 0..MAXP {
         destroy_pane(i);
     }
     app(|a| a.fill_now = had);
     relayout();
-    app(|a| a.fill_now = false);
+    app(|a| {
+        a.fill_now = false;
+        // a pane waiting on This PC for its drive or share goes on waiting
+        for (i, m) in marks.into_iter().enumerate() {
+            if let (Some(p), Some((folder, _)), true) = (a.panes[i].as_mut(), m, a.s.paths[i] == THIS_PC) {
+                p.unplugged = Some((folder, p.moving.is_none()));
+            }
+        }
+    });
     redraw_all();
     fade_built();
 }
@@ -2834,6 +2862,7 @@ unsafe fn toggle_shell_flag(ssf: SSF_MASK, bit: i32) {
     SHGetSetSettings(Some(&mut ss), ssf, true);
     for i in 0..MAXP {
         if let Some(sv) = view_of::<IShellView>(i) {
+            mark_reread(i);
             _ = sv.Refresh();
         }
     }

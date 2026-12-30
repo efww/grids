@@ -529,8 +529,13 @@ unsafe fn quiet_wake(main: HWND, kind: u32) {
     }
     for (i, p) in late {
         // only a pane still on This PC (or not there yet): anything opened there since is the user's
-        if app(|a| i < a.s.panes() && a.panes[i].is_some() && still_late(&a.s.paths[i])) {
-            go_near(i, &p);
+        if app(|a| i < a.s.panes() && a.panes[i].is_some() && still_late(&a.s.paths[i])) && !go_again(i, &p) && out_of_reach(&p) {
+            // still not connected: waited for on This PC, as after any other start (first_nav)
+            app(|a| {
+                let reached = a.s.paths[i] == THIS_PC;
+                a.panes[i].as_mut().map(|q| q.unplugged = Some((p.clone(), reached)))
+            });
+            say_waiting(&p);
         }
     }
     let pending = SAFE_NOTE.lock().map_or(None, |mut n| n.take());
@@ -1137,5 +1142,13 @@ mod tests {
         assert_eq!((kept.paths[0].as_str(), kept.paths[1].as_str(), kept.paths[2].as_str()), (r"\\nas\share", r"C:\x", THIS_PC));
         assert_eq!(kept.paths[3], r"U:\usb");
         assert_eq!(s.paths[0], THIS_PC); // the live session is untouched
+        // written and read again, the folder waited for is the pane's and its current tab's (grids.ini and Ctrl+S)
+        (s.tabs[0], s.tab[0]) = (v(&[r"C:\a", THIS_PC, r"D:\b"]), 1);
+        let kept = keep_late(&s, &[(0, r"\\nas\photos".into()), (2, r"Z:\사진".into())]);
+        for text in [kept.to_ini(), kept.snapshot()] {
+            let back = Session::parse(&text);
+            assert_eq!((back.paths[0].as_str(), back.paths[2].as_str()), (r"\\nas\photos", r"Z:\사진"));
+            assert_eq!((back.tab_list(0), back.tab[0]), (v(&[r"C:\a", r"\\nas\photos", r"D:\b"]), 1));
+        }
     }
 }

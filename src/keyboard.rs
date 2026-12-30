@@ -401,6 +401,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         KeyRoute::Refresh => {
             resum_sizes();
             if let Some(sv) = view_of::<IShellView>(a) {
+                mark_reread(a);
                 _ = sv.Refresh();
             }
             spin_refresh(a);
