@@ -19,11 +19,12 @@ pub(crate) enum Kind {
     Trim,    // spaces at both ends and doubled ones
     List,    // f0 names, one per line ('|' between them in the field: no name can hold one); see list_names
     Subs,    // no fields: a subtitle takes its video's new name, wherever the rule is in the stack; see sub_pairs
+    Pad,     // f0 digits (empty: as many as the longest number has); mode every number / first / last; see pad_numbers
 }
 
-pub(crate) const KINDS: [Kind; 9] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs];
+pub(crate) const KINDS: [Kind; 10] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad];
 
-const WORDS: [&str; 9] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs"];
+const WORDS: [&str; 10] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad"];
 
 // One rule. The fields are kept as typed, so the editor shows what the user wrote; numbers are read when applied.
 #[derive(Clone, PartialEq, Debug)]
@@ -192,6 +193,48 @@ fn group_refs(rep: &str) -> Cow<'_, str> {
     } else {
         out.push_str(&rep[done..]);
         Cow::Owned(out)
+    }
+}
+
+/// Zeros before the numbers with fewer digits than asked for; longer ones stay. Digits left empty: as many as the
+/// longest number of the group. Every number: those in one folder with the same text before them (any case, numbers
+/// in it alike), so "1080p" further on doesn't count; first or last only: that number of every name in the folder.
+/// `names` are as the rules before left them, with the extension when `ext_too`: it is never padded ("mp3").
+fn pad_numbers(r: &Rule, names: &mut [String], items: &[Src], ext_too: bool) {
+    let fixed = match r.f[0].trim() {
+        "" => None,
+        w => Some(num::<usize>(w).min(20)),
+    };
+    let dirs = dir_ids(items);
+    let mut longest: HashMap<(usize, String), usize> = HashMap::new();
+    let mut found = Vec::new(); // per name: the numbers' places and groups
+    for (k, name) in names.iter().enumerate() {
+        let s = if ext_too { split_ext(name, items[k].is_dir).0 } else { name.as_str() };
+        let (mut runs, mut before, mut at) = (Vec::new(), String::new(), 0);
+        while let Some(a) = s[at..].find(|c: char| c.is_ascii_digit()).map(|n| at + n) {
+            let b = s[a..].find(|c: char| !c.is_ascii_digit()).map_or(s.len(), |n| a + n);
+            before += &s[at..a].to_lowercase();
+            runs.push((a..b, (dirs[k], if r.mode == 0 { before.clone() } else { String::new() })));
+            before.push('0');
+            at = b;
+        }
+        match r.mode {
+            0 => {}
+            1 => runs.truncate(1),
+            _ => _ = runs.drain(..runs.len().saturating_sub(1)),
+        }
+        for (at, group) in &runs {
+            let n = longest.entry(group.clone()).or_default();
+            *n = at.len().max(*n);
+        }
+        found.push(runs);
+    }
+    for (name, runs) in names.iter_mut().zip(found) {
+        // from the end, so the places before stay right
+        for (at, group) in runs.into_iter().rev() {
+            let want = fixed.unwrap_or(longest[&group]);
+            name.insert_str(at.start, &"0".repeat(want.saturating_sub(at.len())));
+        }
     }
 }
 
@@ -427,6 +470,18 @@ fn episode(stem: &str) -> Option<(Option<u32>, u32)> {
     last.map(|no| (None, no))
 }
 
+/// A number per item for the folder it is in (any case; paths not known: one folder).
+fn dir_ids(items: &[Src]) -> Vec<usize> {
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    items
+        .iter()
+        .map(|it| {
+            let (n, dir) = (ids.len(), it.path.rfind(['\\', '/']).map_or("", |k| &it.path[..k]));
+            *ids.entry(dir.to_ascii_lowercase()).or_insert(n)
+        })
+        .collect()
+}
+
 /// Per item, for a subtitle whose video is sure: that video, and what follows the video's name in the new one.
 /// Only within a folder. One that has its video's name already is paired too, so it follows a video other rules rename.
 fn sub_pairs(items: &[Src]) -> Vec<Option<(usize, String)>> {
@@ -438,14 +493,7 @@ fn sub_pairs(items: &[Src]) -> Vec<Option<(usize, String)>> {
         Video(usize),
         Sub(usize, String), // by extension
     }
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    let dirs: Vec<usize> = items
-        .iter()
-        .map(|it| {
-            let (n, dir) = (ids.len(), it.path.rfind(['\\', '/']).map_or("", |k| &it.path[..k]));
-            *ids.entry(dir.to_ascii_lowercase()).or_insert(n)
-        })
-        .collect();
+    let dirs = dir_ids(items);
     let part = |i: usize| split_ext(&items[i].name, items[i].is_dir);
     let kinds: Vec<Option<bool>> = items.iter().map(media).collect();
     let mut seen: HashMap<Key, (usize, usize)> = HashMap::new(); // how many, the first one
@@ -565,7 +613,7 @@ fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ex
             _ => title_case(s),
         },
         Kind::Trim => s.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "),
-        Kind::Subs => s.to_string(), // once every rule has run (new_names)
+        Kind::Subs | Kind::Pad => s.to_string(), // not name by name: see new_names
     }
 }
 
@@ -586,20 +634,32 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
         });
     }
     let n = items.len();
-    let mut names: Vec<String> = items
+    let parts: Vec<(String, &str)> = items
         .iter()
-        .enumerate()
-        .map(|(k, it)| {
+        .map(|it| {
             let (stem, ext) = if ext_too { (it.name.as_str(), "") } else { split_ext(&it.name, it.is_dir) };
-            let start = composed(stem).unwrap_or_else(|| stem.to_string());
-            let mut s = start.clone();
-            for (r, pre) in rules.iter().zip(&res).filter(|(r, _)| r.on) {
-                s = apply_one(r, pre, &s, it, k, n, ext);
-            }
-            let listed = res.iter().any(|p| matches!(p, Pre::List(v) if v[k].is_some()));
-            if s == start && !listed { it.name.clone() } else { s + ext }
+            (composed(stem).unwrap_or_else(|| stem.to_string()), ext)
         })
         .collect();
+    let mut names: Vec<String> = parts.iter().map(|(start, _)| start.clone()).collect();
+    // rule by rule, not name by name: padding looks at every name as the rules before left it
+    for (r, pre) in rules.iter().zip(&res).filter(|(r, _)| r.on) {
+        if r.kind == Kind::Pad {
+            pad_numbers(r, &mut names, items, ext_too);
+            continue;
+        }
+        for (k, s) in names.iter_mut().enumerate() {
+            *s = apply_one(r, pre, s, &items[k], k, n, parts[k].1);
+        }
+    }
+    for (k, s) in names.iter_mut().enumerate() {
+        let listed = res.iter().any(|p| matches!(p, Pre::List(v) if v[k].is_some()));
+        if *s == parts[k].0 && !listed {
+            s.clone_from(&items[k].name);
+        } else {
+            s.push_str(parts[k].1);
+        }
+    }
     if rules.iter().any(|r| r.on && r.kind == Kind::Subs) {
         for (i, p) in sub_pairs(items).into_iter().enumerate() {
             if let Some((v, tail)) = p {
@@ -1272,6 +1332,61 @@ mod tests {
         assert_eq!(run(&[n(["10", "5", "3", " - "], 1)], false, &["a.x", "b.x"]), ["a - 010.x", "b - 015.x"]);
         assert_eq!(run(&[n(["7", "", "0", ""], 2)], false, &["a.x", "b.x"]), ["7.x", "8.x"]);
         assert_eq!(run(&[n(["1", "-1", "2", ""], 2)], false, &["a", "b", "c"]), ["01", "00", "-01"]);
+    }
+
+    #[test]
+    fn padding() {
+        let pad = |digits: &str, mode| rule(Kind::Pad, [digits, "", "", ""], mode);
+        let auto = |names: &[&str], want: &[&str]| assert_eq!(run(&[pad("", 0)], false, names), want);
+        // up to the longest number; one missing in between moves nothing; zeros there already count and stay
+        auto(&["1화.mp4", "2화.mp4", "10화.mp4"], &["01화.mp4", "02화.mp4", "10화.mp4"]);
+        auto(&["1.txt", "3.txt", "007.txt"], &["001.txt", "003.txt", "007.txt"]);
+        auto(&["a.txt", "b 5.txt"], &["a.txt", "b 5.txt"]);
+        // grouped by the text before (any case, its numbers alike): what follows and other places don't count
+        auto(&["강의 1 소개.mp4", "강의 12 변수.mp4"], &["강의 01 소개.mp4", "강의 12 변수.mp4"]);
+        auto(&["Show S1E2.mkv", "show s1e10.mkv", "Show S10E3.mkv"], &["Show S01E02.mkv", "show s01e10.mkv", "Show S10E03.mkv"]);
+        auto(&["1화 1080p.mp4", "10화 1080p.mp4"], &["01화 1080p.mp4", "10화 1080p.mp4"]);
+        // another text before each number: only first / last put them together
+        let mixed = ["소개 1.mp4", "변수 10 v2.mp4"];
+        auto(&mixed, &mixed);
+        assert_eq!(run(&[pad("", 1)], false, &mixed), ["소개 01.mp4", "변수 10 v2.mp4"]);
+        assert_eq!(run(&[pad("", 2)], false, &["소개 1.mp4", "2 변수 10.mp4"]), ["소개 01.mp4", "2 변수 10.mp4"]);
+        // digits given: every number, the first, the last; never fewer, at most 20; 0 or no number changes nothing
+        for (mode, want) in [(0, "s001e002 1080.a1"), (1, "s001e2 1080.a1"), (2, "s1e2 1080.a1")] {
+            assert_eq!(run(&[pad("3", mode)], false, &["s1e2 1080.a1"]), [want], "{mode}");
+        }
+        assert_eq!(run(&[pad("3", 2)], false, &["1 2.a", "없음.a"]), ["1 002.a", "없음.a"]);
+        assert_eq!(run(&[pad("99", 0)], false, &["7"]), [format!("{:020}", 7)]);
+        for w in ["0", "ab", "-3"] {
+            assert_eq!(run(&[pad(w, 0)], false, &["1", "10"]), ["1", "10"], "{w}");
+        }
+        // longer than any integer
+        let long = "9".repeat(45);
+        assert_eq!(run(&[pad("", 0)], false, &["1", &long]), [format!("{}1", "0".repeat(44)), long.clone()]);
+        // the extension stays, included or not; a folder has none
+        for ext in [false, true] {
+            assert_eq!(run(&[pad("3", 0)], ext, &["1.5.mp3"]), ["001.005.mp3"], "{ext}");
+            let dir = Src { is_dir: true, ..src("v1.2") };
+            assert_eq!(new_names(&[pad("2", 0)], ext, &[dir]).unwrap(), ["v01.02"], "{ext}");
+        }
+        // each folder by itself (its case aside)
+        let at = |p: &str| Src { path: p.into(), ..src(p.rsplit('\\').next().unwrap()) };
+        for mode in 0..3 {
+            let items = [at(r"D:\a\1.x"), at(r"d:\A\10.x"), at(r"D:\b\1.x"), at(r"D:\b\100.x")];
+            assert_eq!(new_names(&[pad("", mode)], false, &items).unwrap(), ["01.x", "10.x", "001.x", "100.x"]);
+        }
+        // the names as the rules before left them; a switched-off rule does nothing
+        let cut = rule(Kind::Replace, ["100% ", "", "", ""], 0);
+        assert_eq!(run(&[cut, pad("", 0)], false, &["100% 1.a", "12.a"]), ["01.a", "12.a"]);
+        assert_eq!(run(&[Rule { on: false, ..pad("3", 0) }], false, &["1.a"]), ["1.a"]);
+        // 1 next to 01: the same name, which the check marks
+        let names = ["1화", "01화"];
+        let moves: Vec<Move> = names.iter().zip(run(&[pad("", 0)], false, &names)).map(|(o, n)| (0, o.to_string(), n)).collect();
+        assert_eq!(check(&moves, &|_, n| names.contains(&n), false), [Status::Duplicate, Status::Duplicate]);
+        // through a preset and back
+        let t = preset_text("p", false, &[pad("3", 2)]);
+        assert_eq!(t, "p|0|pad,1,2,0,0,3,,,");
+        assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![pad("3", 2)])));
     }
 
     #[test]

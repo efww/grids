@@ -35,7 +35,7 @@ const ID_CLOSE: i32 = 3027;
 const ID_LIVE: i32 = 3028; // zero size, a polite live region: the counts once typing stops, a batch's start and outcome
 // popup menu picks (TrackPopupMenu returns them, nothing is sent)
 const MENU_ADD: usize = 1120; // + kind
-const MENU_MODE: usize = 1130; // + mode (after MENU_ADD's nine kinds)
+const MENU_MODE: usize = 1130; // + mode (after MENU_ADD's ten kinds: no room for an eleventh)
 const MENU_LOAD: usize = 3050; // + preset
 const MENU_FORGET: usize = 3075; // + preset
 const PRESETS_MAX: usize = 25;
@@ -115,6 +115,7 @@ fn kind_name_in(kd: Kind, ko: bool) -> &'static str {
         Kind::Trim => tr("Trim spaces", "공백 정리"),
         Kind::List => tr("From a list", "목록에서"),
         Kind::Subs => tr("Match subtitles to videos", "자막을 영상에 맞추기"),
+        Kind::Pad => tr("Pad numbers", "번호 자릿수 맞추기"),
     }
 }
 
@@ -175,6 +176,13 @@ fn spec_in(k: Kind, ko: bool) -> Spec {
         // the hint says how many lines and items (list_hint)
         Kind::List => Spec { fields: [tr("Name list", "이름 목록"), "", "", ""], ..none },
         Kind::Subs => none, // the hint counts what it found (subs_hint)
+        Kind::Pad => Spec {
+            fields: [tr("Digits", "자릿수"), "", "", ""],
+            mode: tr("Numbers", "채울 번호"),
+            modes: vec![tr("All numbers", "모든 번호"), tr("First number only", "첫 번째 번호만"), tr("Last number only", "마지막 번호만")],
+            hint: tr("Digits empty: as many as the longest number (1 → 01)", "자릿수를 비우면 가장 긴 번호에 맞춤 (1 → 01)"),
+            ..none
+        },
     }
 }
 
@@ -234,7 +242,8 @@ fn summary_in(r: &Rule, ko: bool) -> String {
         // words only: this line is what screen readers read for the row (rule_speech)
         Kind::Date if r.x => format!("{} · {mode} · {}", r.f[0], lang(ko, "date taken", "찍은 날짜")),
         Kind::Date => format!("{} · {mode}", r.f[0]),
-        Kind::Case => mode.to_string(),
+        Kind::Pad if !r.f[0].trim().is_empty() => format!("{} {} · {mode}", sp.fields[0], r.f[0].trim()),
+        Kind::Case | Kind::Pad => mode.to_string(),
         Kind::Trim | Kind::Subs => String::new(),
         Kind::List => {
             let n = list_count(&r.f[0]);
@@ -2806,6 +2815,10 @@ mod tests {
         assert_eq!(subs_hint(&media, true), "영상 2개 · 자막 1개 · 짝지은 자막 1개");
         assert!(subs_hint(&media[2..], false).contains("nothing selected") && subs_hint(&media[2..], true).contains("영상도"));
         assert_eq!(summary_in(&Rule::new(Kind::Subs), true), "자막을 영상에 맞추기");
+        // the padding rule's: the digits only when given
+        let pad = Rule::new(Kind::Pad);
+        assert_eq!(summary_in(&pad, true), "번호 자릿수 맞추기: 모든 번호");
+        assert_eq!(summary_in(&Rule { f: ["3".into(), String::new(), String::new(), String::new()], mode: 1, ..pad }, false), "Pad numbers: Digits 3 · First number only");
         // the add menu's picks never reach the mode menu's
         assert!(MENU_ADD + KINDS.len() <= MENU_MODE);
     }
