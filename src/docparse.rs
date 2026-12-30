@@ -337,6 +337,10 @@ pub(crate) fn unescape(s: &str) -> String {
             continue;
         };
         let ent = &rest[1..j];
+        if matches!(ent, "zwnj" | "zwj" | "shy") {
+            rest = &rest[j + 1..]; // no width: mails pad their hidden first line with them
+            continue;
+        }
         let c = match ent {
             "amp" => Some('&'),
             "lt" => Some('<'),
@@ -344,6 +348,23 @@ pub(crate) fn unescape(s: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             "nbsp" => Some(' '),
+            "lsquo" => Some('‘'),
+            "rsquo" => Some('’'),
+            "ldquo" => Some('“'),
+            "rdquo" => Some('”'),
+            "ndash" => Some('–'),
+            "mdash" => Some('—'),
+            "hellip" => Some('…'),
+            "bull" => Some('•'),
+            "middot" => Some('·'),
+            "copy" => Some('©'),
+            "reg" => Some('®'),
+            "trade" => Some('™'),
+            "euro" => Some('€'),
+            "laquo" => Some('«'),
+            "raquo" => Some('»'),
+            "times" => Some('×'),
+            "deg" => Some('°'),
             _ => ent
                 .strip_prefix("#x")
                 .or_else(|| ent.strip_prefix("#X"))
@@ -1123,6 +1144,15 @@ pub(crate) fn html_text(html: &str) -> String {
     while let Some(i) = rest.find('<') {
         out.push_str(&unescape(&rest[..i]).replace(['\r', '\n'], " "));
         rest = &rest[i + 1..];
+        if rest.starts_with("!--") {
+            // from right after the '!': "<!-->" is a closed comment too
+            let Some(k) = rest[1..].find("-->") else {
+                rest = ""; // never closed: hides all that follows, as in a browser
+                break;
+            };
+            rest = &rest[k + 4..];
+            continue;
+        }
         let Some(j) = rest.find('>') else { break };
         let tag = lower(&rest[..j]);
         rest = &rest[j + 1..];
@@ -1411,9 +1441,10 @@ fn file_param(v: &str, name: &str) -> Option<String> {
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-/// The readable body of a MIME part: text/plain first, else HTML as text; attachments' names listed.
+/// The readable body of a MIME part and its rank: text/plain 2, HTML as text 1, any other text (a calendar) 0;
+/// None when blank. Attachments' names listed.
 /// `depth`: how many multiparts deep; past MIME_DEPTH the nesting is someone's stack-overflow bomb, not mail.
-fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, depth: u32, ko: bool) -> Option<(bool, String)> {
+fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, depth: u32, ko: bool) -> Option<(u8, String)> {
     let get = |k: &str| head.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let ctype = get("content-type").unwrap_or("text/plain");
     let kind = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -1436,17 +1467,23 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
         }
         let b = param(ctype, "boundary")?;
         let mark = format!("--{b}");
-        let mut best: Option<(bool, String)> = None;
+        let one_of = kind == "multipart/alternative";
+        let mut best: Option<(u8, String)> = None;
         for part in body.split(&mark).skip(1) {
             if part.starts_with("--") {
                 break;
             }
             let (h, b) = split_head(part.trim_start_matches(['\r', '\n']));
-            if let Some((plain, t)) = mime_body(&headers(h), b, files, depth + 1, ko) {
-                // plain beats html; the first of each kind wins
-                if best.as_ref().is_none_or(|(p, _)| !p && plain) {
-                    best = Some((plain, t));
+            let Some((rank, t)) = mime_body(&headers(h), b, files, depth + 1, ko) else { continue };
+            match &mut best {
+                // parts that follow each other (a list's footer, text between pictures) are all the body
+                Some((r, all)) if !one_of && *r > 0 && rank > 0 => {
+                    all.push_str("\n\n");
+                    all.push_str(t.trim_start_matches(['\r', '\n']));
+                    *r = rank.max(*r);
                 }
+                Some((r, _)) if rank <= *r => {} // the first of each kind wins
+                _ => best = Some((rank, t)),
             }
         }
         return best;
@@ -1460,10 +1497,12 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
         _ => latin(body),
     };
     let text = charset_text(&raw, &param(ctype, "charset").unwrap_or_default());
-    match kind.as_str() {
-        "text/html" => Some((false, html_text(&text))),
-        _ => Some((true, text.trim_end().to_string())),
-    }
+    let (rank, text) = match kind.as_str() {
+        "text/plain" => (2, text.trim_end().to_string()),
+        "text/html" => (1, html_text(&text)),
+        _ => (0, text.trim_end().to_string()),
+    };
+    (!text.is_empty()).then_some((rank, text))
 }
 
 /// An .eml as readable text: Subject, From, To, Cc, Date, attachments, then the body.
@@ -1501,7 +1540,7 @@ fn latin_bytes_as_text(v: &str) -> String {
 
 #[cfg(test)]
 mod mail_tests {
-    use super::{eml_text, file_param, mime_words, param};
+    use super::{eml_text, file_param, html_text, mime_words, param, unescape};
 
     fn name(v: &str) -> Option<String> { file_param(v, "filename") }
     // a header value as eml_text reads it: one char per byte
@@ -1567,5 +1606,66 @@ mod mail_tests {
         let single = |disp: &str| eml_text(format!("Subject: s\r\nContent-Disposition: {disp}\r\n\r\nhello").as_bytes(), false);
         assert_eq!(single("attachment"), "Subject: s\n\nhello");
         assert_eq!(single("attachment; filename*=UTF-8''a.txt"), "Subject: s\nAttachments: a.txt\n\nhello");
+    }
+
+    // A multipart/`kind` of (header lines after "Content-Type: ", body) parts, without its own "Content-Type: ".
+    fn multi(kind: &str, mark: &str, parts: &[(&str, &str)]) -> (String, String) {
+        let body: String = parts.iter().map(|(h, b)| format!("--{mark}\r\nContent-Type: {h}\r\n\r\n{b}\r\n")).collect();
+        (format!("multipart/{kind}; boundary={mark}"), format!("{body}--{mark}--\r\n"))
+    }
+
+    #[test]
+    fn body_choice() {
+        const P: &str = "text/plain; charset=utf-8";
+        const H: &str = "text/html; charset=utf-8";
+        const CAL: (&str, &str) = ("text/calendar; method=REQUEST", "BEGIN:VCALENDAR");
+        const PIC: (&str, &str) = ("image/png", "iVBO");
+        let (alt_type, alt_body) = multi("alternative", "A", &[(P, " \r\n"), (H, "<p>inner</p>")]);
+        let (rel_type, rel_body) = multi("related", "R", &[(H, "<p>rel</p>"), PIC]);
+        for (what, kind, parts, want) in [
+            ("blank plain", "alternative", vec![(P, " \r\n\t\r\n"), (H, "<p>html</p>")], "html"),
+            ("both", "alternative", vec![(H, "<p>html</p>"), (P, "plain"), (P, "second")], "plain"),
+            ("blank html", "alternative", vec![(H, "<p>&nbsp;</p>"), CAL], "BEGIN:VCALENDAR"),
+            ("invitation", "alternative", vec![CAL, (H, "<p>meet</p>")], "meet"),
+            ("only a calendar", "mixed", vec![CAL, ("text/x-other", "other")], "BEGIN:VCALENDAR"),
+            ("calendar beside a body", "mixed", vec![CAL, (H, "<p>meet</p>"), CAL], "meet"),
+            ("list footer", "mixed", vec![(H, "<p>html</p>"), (P, "\r\n-- \r\nfooter")], "html\n\n-- \r\nfooter"),
+            ("text around a picture", "mixed", vec![(P, "one"), PIC, (P, ""), (P, "two")], "one\n\ntwo"),
+            // not marked as an attachment: shown after the body, not listed
+            ("inline file", "mixed", vec![(P, "body"), ("text/plain; name=a.log\r\nContent-Disposition: inline; filename=a.log", "log")], "body\n\nlog"),
+            ("html in related", "related", vec![(H, "<p>html</p>"), PIC], "html"),
+            ("nested", "mixed", vec![(alt_type.as_str(), alt_body.as_str()), (P, "footer")], "inner\n\nfooter"),
+            ("related in alternative", "alternative", vec![(P, ""), (rel_type.as_str(), rel_body.as_str())], "rel"),
+            ("nothing", "mixed", vec![(P, " "), PIC], ""),
+        ] {
+            let (ctype, body) = multi(kind, "X", &parts);
+            let t = eml_text(format!("Subject: s\r\nContent-Type: {ctype}\r\n\r\n{body}").as_bytes(), false);
+            assert_eq!(t, format!("Subject: s\n\n{want}"), "{what}");
+        }
+    }
+
+    #[test]
+    fn html_comments() {
+        for (html, want) in [
+            ("a<!--[if mso]><table><tr><td>Button</td></tr></table><![endif]-->b", "ab"),
+            ("a<!--[if !mso]><!--> all <!--<![endif]-->b", "a all b"),
+            ("a<!-- x > y <p>z</p> -->b", "ab"),
+            ("a<!-->b<!--->c<!---->d", "abcd"),
+            ("a<p>b</p><!-- open <p>c</p> > d", "a\nb"),
+            ("a<!DOCTYPE html>b", "ab"),
+        ] {
+            assert_eq!(html_text(html), want, "{html}");
+        }
+        assert_eq!(html_text(&("a".to_string() + &"<!--".repeat(50_000))), "a");
+    }
+
+    #[test]
+    fn named_characters() {
+        let all = "&lsquo;&rsquo;&ldquo;&rdquo;&ndash;&mdash;&hellip;&bull;&middot;&copy;&reg;&trade;&euro;&laquo;&raquo;&times;&deg;";
+        assert_eq!(unescape(all), "‘’“”–—…•·©®™€«»×°");
+        assert_eq!(unescape("a&zwnj;&zwj;&shy;b"), "ab");
+        assert_eq!(unescape("&unknown; &Rsquo; & &rsquo"), "&unknown; &Rsquo; & &rsquo");
+        assert_eq!(unescape("&amp;rsquo; &amp;shy;"), "&rsquo; &shy;"); // unescaped once only
+        assert_eq!(html_text("<div>&zwnj;&nbsp;&zwnj;&nbsp;</div><p>don&rsquo;t</p>"), "don’t");
     }
 }
