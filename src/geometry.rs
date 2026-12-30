@@ -58,6 +58,62 @@ pub(crate) fn drag_ratio(r: &mut [f64], k: usize, pos: i32, start: i32, len: i32
     (r[k], r[k + 1]) = (t, pair - t);
 }
 
+/// Where splitter `d` sticks when dragged near, as `drag_ratio` takes it (the end of the cell before the gap): the other
+/// columns' row boundaries, the even split of its columns (rows), the middle of its two neighbours. Only spots leaving
+/// both neighbours over `min` px. None for the sidebar's edge, a maximized pane or a splitter `g` hasn't got.
+pub(crate) fn snap_spots(g: &Geo, d: Hit, min: i32) -> Vec<i32> {
+    let (own, k, start, len) = match d {
+        Hit::Col(k) => (Some(&g.xs), k, g.gx, g.w - g.pad - g.gx),
+        Hit::Row(c, k) => (g.ys.get(c), k, g.top, g.bot - g.top),
+        Hit::Side => return Vec::new(),
+    };
+    let Some((own, &(a, _), &(_, b))) = own.and_then(|v| Some((v, v.get(k)?, v.get(k + 1)?))).filter(|_| !g.zoom) else {
+        return Vec::new();
+    };
+    // over, not at, `min`: cell ends are rounded, and at the very limit drag_ratio may stop a pixel off
+    let fits = |p: i32| p - a > min && b - p - g.gap > min;
+    let mut spots: Vec<i32> = match d {
+        Hit::Row(c, _) => row_ends(g).filter(|&(o, p)| o != c && fits(p)).map(|(_, p)| p).collect(),
+        _ => Vec::new(),
+    };
+    // through cells(), so to the pixel what a double-click gives; one a pixel off a spot already in is the same place
+    for p in [cells(start, len, &even(own.len()), g.gap)[k].1, cells(a, b - a, &even(2), g.gap)[0].1] {
+        if fits(p) && !spots.iter().any(|s| (s - p).abs() <= 1) {
+            spots.push(p);
+        }
+    }
+    spots
+}
+
+/// Every row boundary: (its column, the end of the row above it).
+fn row_ends(g: &Geo) -> impl Iterator<Item = (usize, i32)> + '_ {
+    g.ys.iter().enumerate().flat_map(|(c, y)| y[..y.len().saturating_sub(1)].iter().map(move |r| (c, r.1)))
+}
+
+/// The spot nearest `pos` within `reach` px, else `pos` itself.
+pub(crate) fn snap_pos(pos: i32, spots: &[i32], reach: i32) -> i32 {
+    spots.iter().copied().filter(|s| (s - pos).abs() <= reach).min_by_key(|s| (s - pos).abs()).unwrap_or(pos)
+}
+
+/// The guide of dragged splitter `d`, and whether it lies exactly on a snap spot. On one it is thicker, and a row
+/// boundary's runs from the first to the last column it lines up with (over any column between that it doesn't).
+pub(crate) fn drag_line(g: &Geo, d: Hit, min: i32, dpi: i32) -> Option<(RECT, bool)> {
+    let end = match d {
+        Hit::Col(k) => g.xs.get(k).map(|x| x.1),
+        Hit::Row(c, k) => g.ys.get(c).and_then(|y| y.get(k)).map(|y| y.1),
+        Hit::Side => None,
+    };
+    let on = end.is_some_and(|e| snap_spots(g, d, min).contains(&e));
+    let t = if on { 5 } else { 3 };
+    let mut r = gap_line(g, d, t * dpi / 96)?;
+    if on && matches!(d, Hit::Row(..)) {
+        for x in row_ends(g).filter(|&(_, p)| Some(p) == end).filter_map(|(c, _)| g.xs.get(c)) {
+            (r.left, r.right) = (r.left.min(x.0), r.right.max(x.1));
+        }
+    }
+    Some((r, on))
+}
+
 /// Shrinks `r` to fit `work` and slides it inside; a rect already inside comes back unchanged.
 pub(crate) fn fit(r: RECT, work: RECT) -> RECT {
     let w = (r.right - r.left).min(work.right - work.left);
@@ -1058,6 +1114,88 @@ mod tests {
         assert!((r[1] - 60.0 / 992.0).abs() < 1e-9);
         drag_ratio(&mut r, 0, -500, 0, 1000, 8, 60);
         assert!((r[0] - 60.0 / 992.0).abs() < 1e-9 && (r[0] + r[1] - 1.0).abs() < 1e-9);
+    }
+
+    // a 1000 x 600 grid without the tree, as geo() lays it out
+    fn grid(colr: &[f64], rowr: &[Vec<f64>], gap: i32) -> Geo {
+        let (w, top, bot, pad) = (1000, 34, 576, gap);
+        Geo {
+            w, h: 600, top, bot, pad, gap, side: 240, tree: false, gx: pad, zoom: false,
+            xs: cells(pad, w - 2 * pad, colr, gap),
+            ys: rowr.iter().map(|r| cells(top, bot - top, r, gap)).collect(),
+        }
+    }
+
+    #[test]
+    fn snap_picks_the_nearest_in_reach() {
+        assert_eq!(snap_pos(103, &[90, 100, 105], 6), 105);
+        assert_eq!(snap_pos(101, &[90, 100, 105], 6), 100);
+        assert_eq!(snap_pos(111, &[90, 100, 105], 6), 105);
+        assert_eq!(snap_pos(112, &[90, 100, 105], 6), 112); // out of reach
+        assert_eq!(snap_pos(50, &[], 6), 50);
+    }
+
+    #[test]
+    fn dragged_rows_line_up_with_the_next_column() {
+        for gap in [8, 4] {
+            // columns of 2 and 3 rows: each boundary of the second one, from either side
+            let rowr = vec![vec![0.5, 0.5], vec![0.27, 0.41, 0.32]];
+            let g = grid(&even(2), &rowr, gap);
+            for j in 0..2 {
+                let to = g.ys[1][j].1;
+                for off in [-6, 0, 6] {
+                    let mut r = rowr.clone();
+                    let pos = snap_pos(to + off, &snap_spots(&g, Hit::Row(0, 0), 60), 6);
+                    drag_ratio(&mut r[0], 0, pos, g.top, g.bot - g.top, gap, 60);
+                    let now = grid(&even(2), &r, gap);
+                    assert_eq!((now.ys[0][0].1, now.ys[0][1].0), (to, g.ys[1][j + 1].0), "gap {gap} row {j} off {off}");
+                    let (line, on) = drag_line(&now, Hit::Row(0, 0), 60, 96).unwrap();
+                    assert_eq!((line.left, line.right, line.bottom - line.top, on), (g.xs[0].0, g.xs[1].1, 5, true));
+                }
+            }
+            // columns: even, as a double-click sets them, and the middle of the two neighbours
+            let g = grid(&[0.5, 0.2, 0.3], &[vec![1.0], vec![1.0], vec![1.0]], gap);
+            let spots = snap_spots(&g, Hit::Col(0), 60);
+            assert_eq!(spots.len(), 2);
+            assert_eq!(spots[0], grid(&even(3), &[], gap).xs[0].1);
+            assert!(((spots[1] - g.xs[0].0) - (g.xs[1].1 - spots[1] - gap)).abs() <= 1, "{spots:?}");
+            // two columns: the middle is the even split, one spot
+            assert_eq!(snap_spots(&grid(&[0.3, 0.7], &[vec![1.0], vec![1.0]], gap), Hit::Col(0), 60).len(), 1);
+        }
+    }
+
+    #[test]
+    fn snap_keeps_the_smallest_pane() {
+        // the second column's first boundary is 45 px down: a row that small is no spot, the even split is
+        let g = grid(&even(2), &[vec![0.5, 0.5], vec![45.0 / 534.0, 489.0 / 534.0]], 8);
+        assert_eq!(g.ys[1][0].1, 34 + 45);
+        assert_eq!(snap_spots(&g, Hit::Row(0, 0), 60), [g.ys[0][0].1]);
+        assert!(snap_spots(&g, Hit::Row(0, 0), 40).contains(&79));
+        // neighbours with no room for two: nothing to stick to
+        assert!(snap_spots(&g, Hit::Row(0, 0), 300).is_empty());
+        // the sidebar's edge, a splitter that is gone, a maximized pane: as before
+        assert!(snap_spots(&g, Hit::Side, 60).is_empty());
+        for d in [Hit::Col(1), Hit::Row(0, 1), Hit::Row(5, 0)] {
+            assert!(snap_spots(&g, d, 60).is_empty() && drag_line(&g, d, 60, 96).is_none(), "{d:?}");
+        }
+        assert!(snap_spots(&Geo { zoom: true, ..g }, Hit::Col(0), 60).is_empty());
+    }
+
+    #[test]
+    fn guide_runs_over_the_columns_in_line() {
+        let span = |rowr: &[Vec<f64>], c: usize| {
+            let g = grid(&even(3), rowr, 8);
+            let (r, on) = drag_line(&g, Hit::Row(c, 0), 60, 96).unwrap();
+            let first = g.xs.iter().position(|x| x.0 == r.left).unwrap();
+            let last = g.xs.iter().position(|x| x.1 == r.right).unwrap();
+            (first, last, r.bottom - r.top, on)
+        };
+        let (a, b) = (vec![0.3, 0.7], vec![0.6, 0.4]);
+        assert_eq!(span(&[a.clone(), a.clone(), b.clone()], 0), (0, 1, 5, true));
+        assert_eq!(span(&[a.clone(), a.clone(), b.clone()], 2), (2, 2, 3, false)); // in line with none: the plain guide
+        assert_eq!(span(&[a.clone(), b.clone(), a.clone()], 2), (0, 2, 5, true)); // meant: over the column between
+        assert_eq!(span(&[a.clone(), a.clone(), b.clone(), a.clone()], 0), (0, 1, 5, true)); // rows of a column that is gone
+        assert_eq!(span(&[vec![0.5, 0.5], a, b], 0), (0, 0, 5, true)); // its own even split: its own column only
     }
 
     #[test]

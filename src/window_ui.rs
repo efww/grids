@@ -604,10 +604,14 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                     let g = geo(a);
                     let min = 60 * a.dpi / 96;
+                    // near another column's boundary or an even split it sticks there; Shift held: anywhere
+                    let spots = if wp.0 & MK_SHIFT.0 as usize == 0 { snap_spots(&g, d, min) } else { Vec::new() };
+                    let reach = 6 * a.dpi / 96;
+                    let to = |p: i32| snap_pos(p - g.gap / 2, &spots, reach);
                     match d {
                         Hit::Side => a.s.side = x - g.pad - g.gap / 2,
-                        Hit::Col(k) => drag_ratio(&mut a.s.colr, k, x - g.gap / 2, g.gx, g.w - g.pad - g.gx, g.gap, min),
-                        Hit::Row(c, k) => drag_ratio(&mut a.s.rowr[c], k, y - g.gap / 2, g.top, g.bot - g.top, g.gap, min),
+                        Hit::Col(k) => drag_ratio(&mut a.s.colr, k, to(x), g.gx, g.w - g.pad - g.gx, g.gap, min),
+                        Hit::Row(c, k) => drag_ratio(&mut a.s.rowr[c], k, to(y), g.top, g.bot - g.top, g.gap, min),
                     }
                     a.s.side = kept_side(a.s.tree, a.s.side, geo(a).side);
                     Some(true)
@@ -1904,8 +1908,8 @@ pub(crate) fn help_text(area: HelpArea, ko: bool) -> &'static str {
             "상태줄: 방금 일어난 일 · 누르면 최근 알림 (Ctrl+Shift+I)",
         ),
         Border => (
-            "Border between panes: drag to resize · double-click: back to even sizes · Ctrl+Alt+← / → / ↑ / ↓: move it from the keys",
-            "패널 사이 경계: 끌어서 크기 조절 · 더블클릭: 같은 크기로 · Ctrl+Alt+← / → / ↑ / ↓: 키보드로 옮기기",
+            "Border between panes: drag to resize (it snaps in line with other panes, hold Shift to move it freely) · double-click: back to even sizes · Ctrl+Alt+← / → / ↑ / ↓: move it from the keys",
+            "패널 사이 경계: 끌어서 크기 조절 (가까이 가면 다른 패널과 줄이 맞게 붙음, Shift를 누르면 자유롭게) · 더블클릭: 같은 크기로 · Ctrl+Alt+← / → / ↑ / ↓: 키보드로 옮기기",
         ),
         Toolbar => (
             "Top toolbar: layout, sessions, favourites, drives and places (in a narrow window the rest behind …) · F6: reach it from the keys · Alt+F1: drives menu",

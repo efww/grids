@@ -662,6 +662,7 @@ Save (Ctrl+S): overwrite the current session file; green dot = unsaved layout ch
 Load (Ctrl+O): pick a saved session by its layout preview; point at a card for its ✕ to delete it, or right-click it to rename, delete or put a shortcut to it on the desktop\n\
 Drive buttons (C, D …): open that drive in the active pane; its drive is underlined; right-click: the drive menu as in Explorer (Eject, Properties …); drop files on one to copy / move them there as in Explorer (same drive moves; Ctrl copies, Shift moves), or on the Recycle Bin button to delete them (Shift: for good)\n\
 Phone / camera buttons: a phone or camera plugged in by USB (no drive letter) gets an icon button after the drive letters; click: open it in the active pane; right-click: the device menu (Import pictures and videos, Properties …)\n\
+Drag a splitter: near another column's boundary or an even split it snaps in line; hold Shift to move it freely\n\
 Double-click a splitter: split evenly\n\
 Status line: click it for the notes it showed lately (newest first; pick one to copy it), as Ctrl+Shift+I\n\
 Update button (blue, top right): a newer Grids is out; click to restart into it (settings, folders and sessions stay)\n\
@@ -775,6 +776,7 @@ Ctrl+Alt+G\t다른 앱의 열기·저장 대화 상자에서: Grids에 열린 �
 불러오기 (Ctrl+O): 저장한 세션을 배치 미리보기로 보고 한 번 클릭, 카드에 마우스를 올리면 ✕로 삭제, 오른쪽 클릭으로 이름 바꾸기·삭제·바탕 화면 바로 가기 만들기\n\
 드라이브 버튼 (C, D …): 지금 패널에서 그 드라이브 열기, 지금 패널의 드라이브에 밑줄, 오른쪽 클릭: 탐색기와 같은 드라이브 메뉴(꺼내기·속성 …), 파일을 끌어다 놓으면 탐색기처럼 그 드라이브로 복사·이동(같은 드라이브는 이동, Ctrl 복사·Shift 이동), 휴지통 버튼에 놓으면 휴지통으로(Shift: 영구 삭제)\n\
 휴대폰·카메라 버튼: USB로 꽂은 휴대폰·카메라(드라이브 문자 없음)는 드라이브 버튼 뒤에 아이콘 버튼으로 생김, 클릭: 지금 패널에서 열기, 오른쪽 클릭: 기기 메뉴(사진 및 동영상 가져오기·속성 …)\n\
+스플리터 끌기: 다른 열의 경계나 균등 위치에 가까이 가면 줄이 맞게 붙음, Shift를 누르면 자유롭게\n\
 스플리터 더블클릭: 균등 분할\n\
 상태줄: 클릭하면 최근에 뜬 알림을 최근 순으로 다시 보기 (고르면 복사), Ctrl+Shift+I와 같음\n\
 업데이트 버튼 (파란색, 오른쪽 위): 새 Grids가 나옴, 누르면 재시작해 업데이트 (설정·폴더·세션 유지)\n\

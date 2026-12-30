@@ -835,12 +835,16 @@ pub(crate) unsafe fn relayout() {
 
 // Splitter drag shows translucent guide bars where the boundaries will land; the panes move once, on release.
 pub(crate) unsafe fn show_bars() {
-    let Some((main, bars, rects)) = app(|a| {
+    let Some((main, bars, rects, alpha)) = app(|a| {
         let d = a.drag.or(a.nudge)?;
         let g = geo(a);
-        let r = gap_line(&g, d, 3 * a.dpi / 96);
+        // dragged onto a snap spot: solid, thicker and across the columns in line; Ctrl+Alt+arrow keeps the plain guide
+        let (r, on) = match a.drag {
+            Some(_) => drag_line(&g, d, 60 * a.dpi / 96, a.dpi).unzip(),
+            None => (gap_line(&g, d, 3 * a.dpi / 96), None),
+        };
         let rects = if matches!(d, Hit::Row(..)) { [None, r] } else { [r, None] };
-        Some((a.main, a.bars, rects))
+        Some((a.main, a.bars, rects, if on == Some(true) { 255 } else { 170 }))
     }) else {
         return;
     };
@@ -849,6 +853,7 @@ pub(crate) unsafe fn show_bars() {
             Some(r) => {
                 let mut p = POINT { x: r.left, y: r.top };
                 _ = ClientToScreen(main, &mut p);
+                _ = SetLayeredWindowAttributes(b, COLORREF(0), alpha, LWA_ALPHA); // every time: none left from the last drag
                 _ = SetWindowPos(b, None, p.x, p.y, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
             None => _ = ShowWindow(b, SW_HIDE),

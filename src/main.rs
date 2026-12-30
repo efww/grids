@@ -567,7 +567,6 @@ fn main() -> Result<()> {
         let mut bars = [HWND::default(); 2];
         for b in &mut bars {
             *b = CreateWindowExW(bar_ex, w!("GridsBar"), w!(""), WS_POPUP, 0, 0, 0, 0, Some(main), None, None, None)?;
-            _ = SetLayeredWindowAttributes(*b, COLORREF(0), 170, LWA_ALPHA);
         }
         // the ring flash_pane puts round a pane picked from the keyboard: see-through, as the bars; none, no ring
         let flash = CreateWindowExW(bar_ex, w!("GridsFlash"), w!(""), WS_POPUP, 0, 0, 0, 0, Some(main), None, None, None).unwrap_or_default();
