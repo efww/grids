@@ -7139,10 +7139,44 @@ mod tests { tr("in", "안") }
         // the list keeps the newest CLOSED_TABS_MAX, newest last
         let mut list = Vec::new();
         for n in 0..CLOSED_TABS_MAX + 5 {
-            note_closed(&mut list, ClosedTab { pane: 0, at: n, path: format!("p{n}") });
+            note_closed(&mut list, closed_tab(n));
         }
         assert_eq!(list.len(), CLOSED_TABS_MAX);
-        assert_eq!((list[0].at, list.last().map(|t| t.at)), (5, Some(CLOSED_TABS_MAX + 4)));
+        assert_eq!((&list[0], list.last()), (&closed_tab(5), Some(&closed_tab(CLOSED_TABS_MAX + 4))));
+    }
+
+    fn closed_tab(n: usize) -> Closed {
+        Closed::Tab(ClosedTab { pane: n % 4, at: n, path: format!("p{n}") })
+    }
+
+    // Ctrl+Shift+T's list with panes in it: one limit for both, the last closed first, only panes with tabs off
+    #[test]
+    fn closed_tabs_and_panes() {
+        let pane = |n: usize| {
+            let spot = PaneSpot { col: 0, row: n, whole: false, share: 0.5 };
+            Closed::Pane(ClosedPane { path: format!("q{n}"), tabs: vec!["a".into(), "old".into()], tab: 1, view: (4, 16), cols: String::new(), tint: 2, spot })
+        };
+        let make = |n: usize| if n % 2 == 0 { pane(n) } else { closed_tab(n) };
+        let mut list = Vec::new();
+        assert_eq!((last_closed(&list, true), last_closed(&list, false)), (None, None));
+        (0..CLOSED_TABS_MAX + 3).for_each(|n| note_closed(&mut list, make(n)));
+        let left = 3..CLOSED_TABS_MAX + 3;
+        assert_eq!(list, left.clone().map(make).collect::<Vec<_>>());
+        let drain = |list: &mut Vec<Closed>, tabs: bool| {
+            let mut got = Vec::new();
+            while let Some(k) = last_closed(list, tabs) {
+                got.push(list.remove(k));
+            }
+            got
+        };
+        assert_eq!(drain(&mut list.clone(), true), left.clone().rev().map(make).collect::<Vec<_>>());
+        // tabs off: the closed tabs stay, in their order
+        assert_eq!(drain(&mut list, false), left.clone().rev().filter(|n| n % 2 == 0).map(pane).collect::<Vec<_>>());
+        assert_eq!(list, left.filter(|n| n % 2 == 1).map(closed_tab).collect::<Vec<_>>());
+        // a renamed folder reaches a tab's path, and a pane's folder and all its tabs; only a tab has a pane number
+        let (mut p, mut t) = (pane(0), closed_tab(6));
+        assert_eq!((p.paths_mut().len(), t.paths_mut().len()), (3, 1));
+        assert_eq!((p.pane_mut(), t.pane_mut()), (None, Some(&mut 2)));
     }
 
     // Ctrl+Enter / Ctrl+Shift+Enter: folders as tabs right after the current one
@@ -9086,9 +9120,9 @@ mod tests { tr("in", "안") }
         // Ctrl+Q: the list's quick view; the boxes keep theirs, Ctrl+Shift+Q is not ours
         assert_eq!((l("Ctrl+Q"), route("addr", "Ctrl+Q"), route("filter", "Ctrl+Q"), l("Ctrl+Shift+Q")), (Glance, BoxKey, BoxKey, Shell));
         assert_eq!(route_with("", "Ctrl+T", false, 9, None), Shell);
-        // Ctrl+Shift+T: from the list and the boxes; tabs off or AltGr+Shift+T: not ours
+        // Ctrl+Shift+T: from the list and the boxes, with tabs off too (closed panes); AltGr+Shift+T: not ours
         assert_eq!((l("Ctrl+Shift+T"), route("addr", "Ctrl+Shift+T"), route("filter", "Ctrl+Shift+T")), (ReopenTab, ReopenTab, ReopenTab));
-        assert_eq!((route_with("", "Ctrl+Shift+T", false, 9, None), l("Ctrl+T")), (Shell, NewTab));
+        assert_eq!((route_with("", "Ctrl+Shift+T", false, 9, None), l("Ctrl+T")), (ReopenTab, NewTab));
         assert_ne!(l("Ctrl+Alt+Shift+T"), ReopenTab);
         assert_eq!(route_with("", "Ctrl+Enter", false, 9, None), Shell);
         assert_eq!((l("Ctrl+Enter"), l("Ctrl+Shift+Enter")), (OpenTabs(false), OpenTabs(true)));

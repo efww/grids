@@ -156,6 +156,7 @@ pub(crate) enum Fail {
     DragCant,
     ClipNoPath,
     NoClosedTab,
+    NoClosedPane,
     DlgBusy,
     ExplorerCant,
     SessionCantSave,
@@ -177,12 +178,12 @@ pub(crate) enum Fail {
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 52] = {
+pub(crate) const FAILS: [Fail; 53] = {
     use Fail::*;
     [
         AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, DriveLocked, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, UngroupEmpty, UngroupCant, UngroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
-        EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
+        EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, NoClosedPane, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
         RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing, TabSamePane,
     ]
@@ -197,7 +198,8 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::AddrElevateCancelled => ("Not run: administrator permission was declined", "실행 안 함: 관리자 권한 요청을 거절함"),
         Fail::FolderCantOpen => ("Can't open {name} · it may be gone or not connected", "{name}을(를) 열 수 없음 · 없어졌거나 연결되지 않았을 수 있음"),
         Fail::LastTab => ("The last tab can't be closed", "마지막 탭은 닫을 수 없음"),
-        Fail::NoClosedTab => ("No closed tab to reopen", "다시 열 닫은 탭이 없음"),
+        Fail::NoClosedTab => ("No closed tab or pane to reopen", "닫은 탭이나 패널이 없음"),
+        Fail::NoClosedPane => ("No closed pane to reopen", "닫은 패널이 없음"),
         Fail::DriveCantOpen => ("Drive {name} has no disc or can't be opened", "{name} 드라이브에 디스크가 없거나 열 수 없음"),
         Fail::DriveLocked => ("Drive {name} is locked by BitLocker · unlock it in File Explorer first", "{name} 드라이브가 BitLocker로 잠겨 있음 · 파일 탐색기에서 먼저 잠금을 푸세요"),
         Fail::SortHere => ("This sort isn't available here", "여기서는 이 정렬을 쓸 수 없음"),

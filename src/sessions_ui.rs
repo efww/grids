@@ -530,7 +530,7 @@ pub(crate) unsafe fn load_session_file(path: &Path) -> bool {
         a.s.take_layout(&other);
         let dropped: Vec<_> = plan.keep.iter().filter_map(|&i| keep_pane(a, i)).collect();
         (a.zoom, a.home, a.focus_req) = (None, [None; MAXP], HWND::default());
-        a.closed_tabs.clear(); // the last session's closed tabs don't come back into this one
+        a.closed.clear(); // the last session's closed tabs and panes don't come back into this one
         a.prev_active = None; // nor Ctrl+`'s pane: a number in the last layout
         a.lock = None; // nor two panes navigating together
         a.glance = None; // nor a quick view

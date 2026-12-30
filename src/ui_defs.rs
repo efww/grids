@@ -564,7 +564,7 @@ Ctrl+Alt+Shift+← / → / ↑ / ↓\tSwap the active pane with the one to the l
 Ctrl+Alt+← / → / ↑ / ↓\tMove the active pane's splitter that way (hold to keep going; the panes follow on release)\n\
 Alt+Shift+-\tSplit the active pane down: a new pane under it opens the same folder and takes the focus (up to 4 in a column)\n\
 Alt+Shift+=\tSplit the active pane right: a new column after it opens the same folder and takes the focus (up to 4 columns)\n\
-Ctrl+Shift+W\tClose the active pane: the pane next to it (above or left first) takes its room and the focus; the others keep their place and size\n\
+Ctrl+Shift+W\tClose the active pane: the pane next to it (above or left first) takes its room and the focus; the others keep their place and size (Ctrl+Shift+T brings it back)\n\
 Ctrl+Shift+M\tMaximize / restore the active pane (or double-click its header); while maximized, a pane key (Ctrl+Tab, Ctrl+1 … 9, Ctrl+`, Alt+Shift+arrows, Ctrl+P) shows that pane maximized\n\
 F11\tFull screen: Grids fills its monitor with no title bar, border or taskbar; F11 again goes back to the size and place it had (maximized if it was)\n\
 Ctrl+Shift+E\tHide / show the folder tree (its width is kept)\n\
@@ -590,7 +590,7 @@ Ctrl+Backspace\tIn the address bar, the filter, find boxes and rename fields: de
 # Tabs\n\
 Ctrl+T / Ctrl+W\tNew tab (same folder) / close tab, with tabs on (View menu)\n\
 Ctrl+K\tDuplicate the current tab\n\
-Ctrl+Shift+T\tReopen the last closed tab at its old place (again: the one before it)\n\
+Ctrl+Shift+T\tReopen the tab or pane closed last at its old place, a pane with its size, folder, tabs and colour label (again: the one closed before it); with tabs off, panes only\n\
 Ctrl+Enter / Ctrl+Shift+Enter\tIn the file list, with tabs on: open the selected folders (or the focused one) as new tabs after this one / open the focused folder in a new tab and go there\n\
 Ctrl+PgDn / Ctrl+PgUp\tNext / previous tab\n\
 Alt+1 … Alt+9\tGo to tab 1–8 of the active pane; Alt+9: its last tab\n\
@@ -677,7 +677,7 @@ Ctrl+Alt+Shift+← / → / ↑ / ↓\t지금 패널을 왼쪽·오른쪽·위·�
 Ctrl+Alt+← / → / ↑ / ↓\t지금 패널의 경계선을 그쪽으로 옮기기 (누르고 있으면 계속, 손을 떼면 패널이 맞춰짐)\n\
 Alt+Shift+-\t지금 패널을 위아래로 나누기: 바로 아래 새 패널에 같은 폴더가 열리고 포커스가 감 (한 열에 4개까지)\n\
 Alt+Shift+=\t지금 패널을 좌우로 나누기: 바로 오른쪽 새 열에 같은 폴더가 열리고 포커스가 감 (열 4개까지)\n\
-Ctrl+Shift+W\t지금 패널 닫기: 이웃 패널(위·왼쪽 먼저)이 그 자리를 채우고 포커스를 받음, 다른 패널의 자리와 크기는 그대로\n\
+Ctrl+Shift+W\t지금 패널 닫기: 이웃 패널(위·왼쪽 먼저)이 그 자리를 채우고 포커스를 받음, 다른 패널의 자리와 크기는 그대로 (Ctrl+Shift+T로 되살리기)\n\
 Ctrl+Shift+M\t선택한 패널 크게 보기 / 복원 (머리줄 더블클릭도 가능), 크게 보는 중 패널 키(Ctrl+Tab, Ctrl+1 … 9, Ctrl+`, Alt+Shift+방향키, Ctrl+P)로 간 패널도 크게 보임\n\
 F11\t전체 화면: 제목 표시줄·테두리·작업 표시줄 없이 Grids가 모니터를 꽉 채움, F11을 다시 누르면 원래 크기와 위치로 (최대화였으면 최대화로)\n\
 Ctrl+Shift+E\t폴더 트리 숨기기 / 보이기 (폭은 그대로 유지)\n\
@@ -703,7 +703,7 @@ Ctrl+Backspace\t주소창·필터·찾기 칸·이름 바꾸기 칸에서 커서
 # 탭\n\
 Ctrl+T / Ctrl+W\t새 탭(같은 폴더) / 탭 닫기, 탭을 켰을 때 (보기 메뉴)\n\
 Ctrl+K\t지금 탭 복제\n\
-Ctrl+Shift+T\t마지막으로 닫은 탭을 원래 자리에 다시 열기 (다시 누르면 그 전에 닫은 탭)\n\
+Ctrl+Shift+T\t마지막으로 닫은 탭이나 패널을 원래 자리에 다시 열기, 패널은 크기·폴더·탭·색 라벨까지 그대로 (다시 누르면 그 전에 닫은 것), 탭을 껐을 때는 패널만\n\
 Ctrl+Enter / Ctrl+Shift+Enter\t파일 목록에서, 탭을 켰을 때: 선택한 폴더(또는 포커스한 폴더)를 지금 탭 뒤에 새 탭으로 열기 / 포커스한 폴더를 새 탭으로 열고 바로 그 탭으로\n\
 Ctrl+PgDn / Ctrl+PgUp\t다음 / 이전 탭\n\
 Alt+1 … Alt+9\t지금 패널의 1~8번째 탭으로 이동, Alt+9는 마지막 탭\n\

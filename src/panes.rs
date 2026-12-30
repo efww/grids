@@ -2576,9 +2576,7 @@ pub(crate) unsafe fn swap_panes(i: usize, j: usize) {
         if let Some(p) = a.prev_active.as_mut() {
             to(p);
         }
-        for c in &mut a.closed_tabs {
-            to(&mut c.pane);
-        }
+        a.closed.iter_mut().filter_map(Closed::pane_mut).for_each(to);
         if let Some(l) = a.lock.as_mut() {
             l.panes.iter_mut().for_each(|k| to(k)); // a linked pane stays linked where it went
         }
@@ -2701,7 +2699,7 @@ pub(crate) fn kept_side(tree: bool, stored: i32, clamped: i32) -> i32 {
 // Panes keep their place on screen (remap); like swap_panes, everything kept by slot moves with them.
 pub(crate) unsafe fn set_layout(h: Vec<usize>) {
     let (perm, home) = app(|a| remap(&a.s.heights, &h, &a.home));
-    apply_layout(h, perm, home, None);
+    apply_layout(h, perm, home, None, None);
 }
 
 // Alt+Shift+- / Alt+Shift+= (`right`): the active pane splits in two, the new one opening the same folder and taking
@@ -2710,30 +2708,69 @@ pub(crate) unsafe fn split_pane(right: bool) {
     let Some(r) = app(|a| a.drag.is_none().then(|| split_layout(&a.s.heights, &a.s.colr, &a.s.rowr, &a.home, a.s.active, right))) else {
         return;
     };
-    regrid(r);
+    regrid(r, None);
 }
 
 // Ctrl+Shift+W: the active pane closes; the one before it takes its room and the focus. Held, it closes one.
+// Noted for Ctrl+Shift+T (reopen_last): its folder, tabs, view, label and place.
 pub(crate) unsafe fn close_pane() {
     let Some(r) = app(|a| a.drag.is_none().then(|| close_layout(&a.s.heights, &a.s.colr, &a.s.rowr, &a.home, a.s.active, a.prev_active))) else {
         return;
     };
-    regrid(r);
+    let closes = r.is_ok();
+    if closes {
+        // on show in a quick view: the pane's own folder (glance_off's way back to it may still be under way)
+        let (i, own) = app(|a| (a.s.active, a.glance.as_ref().filter(|g| g.panes[1] == a.s.active && !g.back.is_empty()).map(|g| g.back.clone())));
+        glance_off(true);
+        save_view(i);
+        app(|a| {
+            // as sync_panes: the folder it waits for, not This PC
+            let wait: Vec<_> = a.panes[i].as_ref().and_then(|p| Some((i, p.unplugged.as_ref()?.0.clone()))).into_iter().collect();
+            let s = keep_late(&a.s, &wait);
+            let spot = pane_spot(&s.heights, &s.colr, &s.rowr, i);
+            let path = own.unwrap_or_else(|| s.paths[i].clone());
+            let pane = ClosedPane { path, tabs: s.tabs[i].clone(), tab: s.tab[i], view: s.views[i], cols: s.cols[i].clone(), tint: s.tints[i], spot };
+            note_closed(&mut a.closed, Closed::Pane(pane));
+        });
+    }
+    regrid(r, None);
+    if closes {
+        set_note(tr("Pane closed · Ctrl+Shift+T brings it back", "패널을 닫음 · Ctrl+Shift+T로 되살리기").into());
+    }
 }
 
-unsafe fn regrid(r: std::result::Result<Regrid, GridLimit>) {
+// Ctrl+Shift+T: the tab or pane closed last comes back. Tabs off: panes only, the closed tabs stay noted.
+pub(crate) unsafe fn reopen_last(i: usize) {
+    let tabs = tabs_on();
+    let Some((k, last)) = app(|a| last_closed(&a.closed, tabs).map(|k| (k, a.closed[k].clone()))) else {
+        return fail(if tabs { Fail::NoClosedTab } else { Fail::NoClosedPane }, "");
+    };
+    let Closed::Pane(p) = last else { return tab_said(i, false, || reopen_closed_tab(i)) };
+    let Some(r) = app(|a| a.drag.is_none().then(|| reopen_layout(&a.s.heights, &a.s.colr, &a.s.rowr, &a.home, &p.spot))) else {
+        return;
+    };
+    // no room (16 panes): it stays noted
+    if r.is_ok() {
+        app(|a| a.closed.remove(k));
+        set_note(tr("Pane brought back", "패널을 되살림").into()); // before it opens: "Not connected: …" may follow
+    }
+    regrid(r, Some(p));
+}
+
+unsafe fn regrid(r: std::result::Result<Regrid, GridLimit>, back: Option<ClosedPane>) {
     match r {
         Ok(g) => {
             let (h, perm, home) = (g.heights.clone(), g.perm, g.home);
-            apply_layout(h, perm, home, Some(g));
+            apply_layout(h, perm, home, Some(g), back);
         }
         Err(e) => set_note(grid_limit_note(e, KO.load(Ordering::Relaxed)).into()),
     }
 }
 
 // The layout `h`, slot j now showing old slot perm[j]. `kept`: a split or close by key, whose ratios stay (not even)
-// and which goes to its `to` cell; its new pane starts on the active pane's folder and view, with no tabs or filter.
-unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Option<Regrid>) {
+// and which goes to its `to` cell; its new pane starts on the active pane's folder and view, with no tabs or filter,
+// or as the closed pane `back` was.
+unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Option<Regrid>, back: Option<ClosedPane>) {
     app(|a| a.focus_req = HWND::default());
     if kept.is_some() {
         glance_off(true); // a split or close ends a quick view; a layout pick keeps it where its panes go
@@ -2741,7 +2778,7 @@ unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Op
     for i in 0..MAXP {
         save_view(i);
     }
-    let fresh = kept.as_ref().and_then(|g| g.fresh.map(|_| g.to)); // the new pane's cell after a split
+    let fresh = kept.as_ref().and_then(|g| g.fresh.map(|_| g.to)); // the new pane's cell after a split or reopen
     let slots = app(|a| {
         a.home = home;
         perm.map(|k| a.panes[k].as_ref().map(|p| p.slot.clone()))
@@ -2786,9 +2823,7 @@ unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Op
         if let Some(d) = a.say_dir.as_mut() {
             to(&mut d.pane);
         }
-        for c in &mut a.closed_tabs {
-            to(&mut c.pane); // Ctrl+Shift+T puts it back at its place in the pane it went with
-        }
+        a.closed.iter_mut().filter_map(Closed::pane_mut).for_each(to); // a closed tab goes back to its place in its pane
         if let Some(l) = a.lock.as_mut() {
             l.panes.iter_mut().for_each(|k| to(k)); // where they went; sync_panes unlinks one the layout leaves out
         }
@@ -2806,8 +2841,13 @@ unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Op
                 // the new pane: the active one's folder and view; what that slot kept from a pane off the grid goes
                 let src = a.s.active;
                 let s = &mut a.s;
-                (s.paths[k], s.views[k], s.cols[k]) = (s.paths[src].clone(), s.views[src], s.cols[src].clone());
-                (s.tabs[k], s.tab[k], s.tints[k]) = (Vec::new(), 0, 0);
+                if let Some(p) = back {
+                    (s.paths[k], s.views[k], s.cols[k]) = (p.path, p.view, p.cols);
+                    (s.tabs[k], s.tab[k], s.tints[k]) = (p.tabs, p.tab, p.tint);
+                } else {
+                    (s.paths[k], s.views[k], s.cols[k]) = (s.paths[src].clone(), s.views[src], s.cols[src].clone());
+                    (s.tabs[k], s.tab[k], s.tints[k]) = (Vec::new(), 0, 0);
+                }
                 a.prev_active = Some(src); // Ctrl+` goes back to the pane split
             }
             a.s.active = g.to;

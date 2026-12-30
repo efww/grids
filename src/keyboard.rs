@@ -192,7 +192,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         }
         KeyRoute::ReopenTab => {
             if !repeat {
-                tab_said(a, false, || reopen_closed_tab(a));
+                reopen_last(a);
             }
         }
         KeyRoute::DupTab => tab_said(a, repeat, || dup_tab(a, app(|x| x.s.tab[a]))),
@@ -979,8 +979,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_SPACE if !ctrl && !shift && !alt && list() && space_peeks(c.typed_ago) => Peek,
         VK_TAB if ctrl => CyclePane(if shift { -1 } else { 1 }),
         VK_T if ctrl && !shift && !alt && tabs => NewTab,
-        // Ctrl+Shift+T: the last closed tab back (a browser's); held, it reopens one
-        VK_T if ctrl && shift && !alt && tabs => ReopenTab,
+        // Ctrl+Shift+T: the tab or pane closed last back (a browser's), with tabs off a pane; held, it reopens one
+        VK_T if ctrl && shift && !alt => ReopenTab,
         VK_W if ctrl && !shift && !alt && tabs => CloseTab,
         VK_K if ctrl && !shift && !alt && tabs => DupTab,
         k @ (VK_NEXT | VK_PRIOR) if ctrl && !shift && !alt && tabs => StepTab(step(k)),

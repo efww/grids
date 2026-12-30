@@ -375,7 +375,7 @@ pub(crate) unsafe fn tab_menu(h: HWND, i: usize, k: usize, at: POINT) {
     let n = app(|a| a.s.tab_list(i).len());
     let Ok(menu) = CreatePopupMenu() else { return };
     let on = |yes: bool| if yes { MF_STRING } else { MF_STRING | MF_GRAYED };
-    let closed = app(|a| !a.closed_tabs.is_empty());
+    let closed = app(|a| a.closed.iter().any(|c| matches!(c, Closed::Tab(_))));
     for (id, en, ko) in TAB_MENU {
         let yes = match id {
             2 => n > 1, // the last tab stays
@@ -426,7 +426,7 @@ pub(crate) unsafe fn close_tab(i: usize, k: usize) -> bool {
     let went = tab_go(i, |s| s.close_tab(i, k));
     // noted only when it did close: a current tab whose neighbour can't be opened stays (tab_go undid it)
     if let Some(path) = list.get(k).filter(|_| app(|a| a.s.tab_list(i).len()) < list.len()) {
-        app(|a| note_closed(&mut a.closed_tabs, ClosedTab { pane: i, at: k, path: path.clone() }));
+        app(|a| note_closed(&mut a.closed, Closed::Tab(ClosedTab { pane: i, at: k, path: path.clone() })));
     }
     went
 }
@@ -439,22 +439,69 @@ pub(crate) struct ClosedTab {
     pub(crate) path: String,
 }
 
-// How many closed tabs Ctrl+Shift+T can bring back (this run only; never saved).
+// A closed pane, for Ctrl+Shift+T: what its slot held in the session (the raw tabs, there with tabs off too) and
+// where it was.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClosedPane {
+    pub(crate) path: String,
+    pub(crate) tabs: Vec<String>,
+    pub(crate) tab: usize,
+    pub(crate) view: (i32, i32),
+    pub(crate) cols: String,
+    pub(crate) tint: u8,
+    pub(crate) spot: PaneSpot,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Closed {
+    Tab(ClosedTab),
+    Pane(ClosedPane),
+}
+
+impl Closed {
+    // The pane a tab was closed in, by number: it follows that pane when panes change slots.
+    pub(crate) fn pane_mut(&mut self) -> Option<&mut usize> {
+        match self {
+            Closed::Tab(t) => Some(&mut t.pane),
+            Closed::Pane(_) => None,
+        }
+    }
+
+    // Every folder in it, for one renamed since (shell_tick).
+    pub(crate) fn paths_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Closed::Tab(t) => vec![&mut t.path],
+            Closed::Pane(p) => p.tabs.iter_mut().chain([&mut p.path]).collect(),
+        }
+    }
+}
+
+// How many closed tabs and panes together Ctrl+Shift+T can bring back (this run only; never saved).
 pub(crate) const CLOSED_TABS_MAX: usize = 20;
 
 // Newest last; past CLOSED_TABS_MAX the oldest goes.
-pub(crate) fn note_closed(list: &mut Vec<ClosedTab>, t: ClosedTab) {
-    list.push(t);
+pub(crate) fn note_closed(list: &mut Vec<Closed>, c: Closed) {
+    list.push(c);
     if list.len() > CLOSED_TABS_MAX {
         list.drain(..list.len() - CLOSED_TABS_MAX);
     }
 }
 
-// Ctrl+Shift+T / the tab menu's Reopen: the last closed tab back in pane i, at its old place when it was closed
-// there (else right after the current tab), made current. Taken off the list even when its folder can't be opened,
-// so it can't block the older ones. True when a browse was started.
+// What Ctrl+Shift+T brings back next: the last one closed; with tabs off the last pane.
+pub(crate) fn last_closed(list: &[Closed], tabs: bool) -> Option<usize> {
+    list.iter().rposition(|c| tabs || matches!(c, Closed::Pane(_)))
+}
+
+// The tab menu's Reopen, and Ctrl+Shift+T when a tab was closed last (reopen_last): the last closed tab, past any
+// panes closed since, back in pane i, at its old place when it was closed there (else right after the current tab),
+// made current. Taken off the list even when its folder can't be opened, so it can't block the older ones. True when
+// a browse was started.
 pub(crate) unsafe fn reopen_closed_tab(i: usize) -> bool {
-    let Some(t) = app(|a| a.closed_tabs.pop()) else {
+    let last = app(|a| {
+        let k = a.closed.iter().rposition(|c| matches!(c, Closed::Tab(_)))?;
+        Some(a.closed.remove(k))
+    });
+    let Some(Closed::Tab(t)) = last else {
         fail(Fail::NoClosedTab, "");
         return false;
     };
