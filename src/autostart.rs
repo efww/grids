@@ -529,9 +529,10 @@ unsafe fn quiet_wake(main: HWND, kind: u32) {
     }
     for (i, p) in late {
         // only a pane still on This PC (or not there yet): anything opened there since is the user's
-        if app(|a| i < a.s.panes() && a.panes[i].is_some() && still_late(&a.s.paths[i])) && !go_again(i, &p) && out_of_reach(&p) {
+        if app(|a| i < a.s.panes() && a.panes[i].is_some() && still_late(&a.s.paths[i])) && !(first_can_open(&p) && go_again(i, &p)) && out_of_reach(&p) {
             // still not connected: waited for on This PC, as after any other start (first_nav)
             app(|a| {
+                a.net_at = None; // net_tick asks about it at its next turn
                 let reached = a.s.paths[i] == THIS_PC;
                 a.panes[i].as_mut().map(|q| q.unplugged = Some((p.clone(), reached)))
             });

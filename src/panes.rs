@@ -448,11 +448,12 @@ pub(crate) unsafe fn post_redo(i: usize) {
     }
 }
 
-// A new pane's first folder: its saved one (or the nearest parent left), else This PC.
+// A new pane's first folder: its saved one (or the nearest parent left), else This PC. A share that doesn't answer
+// isn't browsed to (first_can_open): that would hold the window, at a start before it even shows.
 unsafe fn first_nav(i: usize) {
     let (path, quiet, recent) = app(|a| (a.s.paths[i].clone(), a.quiet != Quiet::No, a.s.recent.clone()));
     let mut waits = false;
-    if path.is_empty() || !go_near(i, &path) {
+    if path.is_empty() || !first_can_open(&path) || !go_near(i, &path) {
         // locked by BitLocker: marked as for a pulled drive, so unlocking it brings the folder back (drive_unlocked)
         let locked = drive_locked(&path);
         // a NAS, a VPN's share or a drive not there yet: marked too, and opened once it is (net_tick, drives_changed)
@@ -477,6 +478,7 @@ unsafe fn first_nav(i: usize) {
         if tabs_on() {
             repaint_tabs(i); // This PC now, also where no on_nav said so
         }
+        app(|a| a.net_at = None); // net_tick asks about it at its next turn
         say_waiting(&path);
     }
 }

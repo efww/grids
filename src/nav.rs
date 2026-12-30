@@ -3305,7 +3305,8 @@ pub(crate) fn wsl_share(path: &str) -> bool {
 // Browsing to a NAS that is off or asleep holds the window's thread for as long as Windows waits for the server. So a
 // tab, a favourite, a recent folder, a drive button, the clipboard's path (window_ui.rs looked), a recent file, an
 // Everything result or a shortcut's original (everything.rs show_looked) has a worker ask first, as a browser's other
-// tabs go on while one site doesn't answer.
+// tabs go on while one site doesn't answer. So does a pane's first folder at a start, a session load or a theme switch
+// (first_can_open); without an answer the pane waits on This PC.
 pub(crate) const LOOK_WAIT: Duration = Duration::from_millis(150); // a share that is up answers well within it
 const LOOK_MAX: usize = 8; // workers still waiting for a server at once
 
@@ -3373,6 +3374,37 @@ pub(crate) fn look(path: &str, wait: Duration, busy: &'static AtomicUsize, probe
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Look::Later,
         _ => Look::Down,
     }
+}
+
+const FIRST_LOOK: Duration = Duration::from_secs(1); // longer than a click's LOOK_WAIT: a NAS or VPN just waking up
+const MUTE_FOR: Duration = Duration::from_secs(10);
+
+/// Whether a pane's first folder may open now, by what `ask` says. A share that gave no answer is kept in `mute` with
+/// its time, and the next panes on it don't ask for MUTE_FOR. One that is Down isn't kept: that answer came at once,
+/// or no worker was free, which says nothing about the share.
+pub(crate) fn first_ok(path: &str, mute: &mut Vec<(Option<String>, Instant)>, now: Instant, ask: impl FnOnce(&str) -> Look) -> bool {
+    if !net_look(path) {
+        return true;
+    }
+    // vol_key takes every \\?\UNC\ path for one share
+    let vol = path.strip_prefix(r"\\?\UNC\").map_or_else(|| vol_key(path), |u| vol_key(&format!(r"\\{u}")));
+    mute.retain(|(_, t)| now.saturating_duration_since(*t) < MUTE_FOR);
+    if mute.iter().any(|(v, _)| *v == vol) {
+        return false;
+    }
+    let got = ask(path);
+    if got == Look::Later {
+        mute.push((vol, now));
+    }
+    got == Look::Now
+}
+
+/// first_ok for first_nav and quiet_wake: holds the window's thread for FIRST_LOOK at most.
+pub(crate) fn first_can_open(path: &str) -> bool {
+    static BUSY: AtomicUsize = AtomicUsize::new(0); // its own, as close_cur's
+    static MUTE: Mutex<Vec<(Option<String>, Instant)>> = Mutex::new(Vec::new());
+    let mut mute = MUTE.lock().unwrap_or_else(|e| e.into_inner());
+    first_ok(path, &mut mute, Instant::now(), |p| look(p, FIRST_LOOK, &BUSY, net_probe, |_| ()))
 }
 
 /// Not refreshed again within NET_GAP of the pane's last own refresh.
@@ -5875,6 +5907,39 @@ mod tests {
             assert_eq!(look(p, Duration::from_secs(30), &BUSY, |_| 53, |_| ()), Look::Now, "{p}");
         }
         assert!(net_look(r"\\nas\share") && net_look(r"\\?\UNC\nas\share"));
+    }
+
+    #[test]
+    fn first_folder_asks_a_mute_share_once() {
+        let t = Instant::now();
+        let mut mute = Vec::new();
+        // (path, seconds in, the answer, may open, asked)
+        for (path, s, answer, open, asked) in [
+            (r"\\nas\share\a", 0, Look::Later, false, true),
+            (r"\\NAS\Share\b", 1, Look::Now, false, false), // the same share: not asked again
+            (r"\\?\UNC\nas\share\c", 2, Look::Now, false, false),
+            (r"\\?\UNC\nas\other", 2, Look::Now, true, true), // another share is
+            (r"\\live\share", 2, Look::Now, true, true),
+            (r"\\live\share", 3, Look::Now, true, true), // one that answered isn't kept
+            (r"\\off\share", 3, Look::Down, false, true),
+            (r"\\off\share", 3, Look::Now, true, true), // nor one that is down, or had no free worker
+            (r"\\nas\share\a", 9, Look::Now, false, false),
+            (r"\\nas\share\a", 10, Look::Now, true, true), // asked again after MUTE_FOR
+            // no share's folder: opens unasked
+            (r"C:\Users", 10, Look::Later, true, false),
+            (r"\\wsl$\Ubuntu", 10, Look::Later, true, false),
+            (r"\\nas", 10, Look::Later, true, false),
+            (THIS_PC, 10, Look::Later, true, false),
+        ] {
+            let mut n = 0;
+            let ask = |_: &str| {
+                n += 1;
+                answer
+            };
+            assert_eq!(first_ok(path, &mut mute, t + Duration::from_secs(s), ask), open, "{path} {s}");
+            assert_eq!(n == 1, asked, "{path} {s}");
+        }
+        assert!(mute.is_empty());
     }
 
     #[test]
