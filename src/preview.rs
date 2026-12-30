@@ -760,9 +760,11 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
         *lost |= short_of(&b, e);
         b.map(|b| decode_text(&b))
     };
-    // tab-stop lists are settings, not tabs; a text box's Fallback repeats its Choice
+    // tab-stop lists are settings, not tabs; a text box's Fallback repeats its Choice; OpenDocument keeps deleted
+    // text (tracked changes) and comments among the body's own
     let text = |xml: String, t: &[&str], p: &[&str]| {
-        xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &["w:tabs", "a:tabLst", "mc:Fallback"])
+        let skip = ["w:tabs", "a:tabLst", "mc:Fallback", "text:tracked-changes", "office:annotation"];
+        xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &skip)
     };
     let body = match ext {
         "docx" | "docm" | "dotx" => text(part("word/document.xml")?, &["w:t"], &["w:p"]),
@@ -774,6 +776,10 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
             })?;
             let formats = xlsx_formats(&part("xl/styles.xml").unwrap_or_default(), &part("xl/workbook.xml").unwrap_or_default());
             let (rows, cut) = xlsx_rows(&sheet, &strings, &formats, 2000, 60);
+            return Some(Body::Table { rows, cut });
+        }
+        "ods" => {
+            let (rows, cut) = ods_rows(&part("content.xml")?, 2000, 60)?;
             return Some(Body::Table { rows, cut });
         }
         "pptx" | "pptm" | "ppsx" | "potx" => {
@@ -1450,7 +1456,12 @@ mod tests {
         assert_eq!(text_of("odp", "odp", &z), "Hello\nworld\nNext");
         let ods = r#"<table:table><table:table-row><table:table-cell office:value-type="string"><text:p>Item</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="3"><text:p>3</text:p></table:table-cell></table:table-row></table:table>"#;
         let z = zip_bytes(&[(b"content.xml", ods.as_bytes(), true, 0x800)]);
-        assert_eq!(text_of("ods", "ods", &z), "Item\n3");
+        let Some(Body::Table { rows, cut: false }) = read_as("ods", "ods", &z) else { panic!("ods: no table") };
+        assert_eq!(rows, [["Item", "3"]]);
+        // deleted text and comments are no part of the body
+        let odt = r#"<office:text><text:tracked-changes><text:changed-region><text:deletion><text:p>gone</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>one<office:annotation office:name="1"><dc:creator>me</dc:creator><text:p>note</text:p></office:annotation> two<office:annotation-end office:name="1"/> three</text:p></office:text>"#;
+        let z = zip_bytes(&[(b"content.xml", odt.as_bytes(), true, 0x800)]);
+        assert_eq!(text_of("odtnotes", "odt", &z), "one two three");
     }
 
     #[test]
@@ -1460,6 +1471,8 @@ mod tests {
         let z = zip_bytes(&[(b"word/styles.xml", b"<w:styles/>", false, 0x800)]);
         assert!(read_as("nobody", "docx", &z).is_none());
         assert!(read_as("noodf", "odt", &z).is_none());
+        let z = zip_bytes(&[(b"content.xml", b"\x01\x02 locked", false, 0x800)]);
+        assert!(read_as("locked", "ods", &z).is_none());
         let gone = std::env::temp_dir().join(format!("grids_office_{}_missing.docx", std::process::id()));
         assert!(office_text(gone.to_str().unwrap(), "docx").is_none());
     }

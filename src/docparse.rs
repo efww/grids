@@ -728,8 +728,13 @@ fn tags(xml: &str) -> impl Iterator<Item = (usize, &str, usize)> + '_ {
 /// A tag's name without its namespace prefix ("x:row" -> "row", as the OpenXML SDK writes them; "rowBreaks" stays
 /// itself), whether it closes ("</c>") and whether it is empty ("<c/>").
 fn tag_name(tag: &str) -> (&str, bool, bool) {
-    let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+    let name = full_name(tag);
     (name.rsplit(':').next().unwrap_or(name), tag.starts_with('/'), tag.trim_end().ends_with('/'))
+}
+
+/// A tag's name with its prefix ("/table:table-row" -> "table:table-row").
+fn full_name(tag: &str) -> &str {
+    tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("")
 }
 
 /// Whether some XML holds a `name` element with something in it (prefix ignored).
@@ -1000,6 +1005,96 @@ pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], formats: &XlsxFormats, 
     (rows, more)
 }
 
+/// The first sheet of an OpenDocument spreadsheet's content.xml as rows of cell text, at most `max_r` x `max_c`,
+/// and whether a cell with a value lies outside those limits. None: no sheet in it (damaged, or password-protected).
+pub(crate) fn ods_rows(xml: &str, max_r: usize, max_c: usize) -> Option<(Vec<Vec<String>>, bool)> {
+    let (mut rows, mut more, mut row) = (Vec::new(), false, 0);
+    // what comes before the first sheet (tracked changes with old cell values) is passed over
+    let (_, tag, after) = tags(xml).find(|(_, t, _)| full_name(t) == "table:table" && !t.starts_with('/'))?;
+    if tag.ends_with('/') {
+        return Some((rows, false));
+    }
+    ods_each(&xml[after..], &["table:table-row"], |tag, body| {
+        let (mut cells, mut col) = (Vec::new(), 0);
+        ods_each(body, &["table:table-cell", "table:covered-table-cell"], |tag, body| {
+            // a cell covered by a merged one holds its place; what it may still hold is not on screen
+            let text = if full_name(tag) == "table:table-cell" { ods_cell(tag, body) } else { String::new() };
+            more |= put_run(&mut cells, &mut col, text, ods_repeat(tag, "table:number-columns-repeated"), max_c);
+        });
+        more |= put_run(&mut rows, &mut row, cells, ods_repeat(tag, "table:number-rows-repeated"), max_r);
+    });
+    Some((rows, more))
+}
+
+/// Calls `f` with the tag and contents of each `names` element, up to the end of the table `xml` is the inside of;
+/// those of a table within a cell are not its own. In a broken file an element ends where the next one starts.
+fn ods_each(xml: &str, names: &[&str], mut f: impl FnMut(&str, &str)) {
+    let mut open: Option<(&str, usize)> = None;
+    let mut inner = 0usize;
+    let mut end = xml.len();
+    for (i, tag, after) in tags(xml) {
+        let (name, close, empty) = (full_name(tag), tag.starts_with('/'), tag.ends_with('/'));
+        if name == "table:table" && !empty {
+            match (close, inner) {
+                (false, _) => inner += 1,
+                (true, 0) => {
+                    end = i;
+                    break;
+                }
+                (true, _) => inner -= 1,
+            }
+        } else if inner == 0 && names.contains(&name) {
+            if let Some((t, from)) = open.take() {
+                f(t, &xml[from..i]);
+            }
+            if empty {
+                f(tag, "");
+            } else if !close {
+                open = Some((tag, after));
+            }
+        }
+    }
+    if let Some((t, from)) = open {
+        f(t, &xml[from..end]);
+    }
+}
+
+fn ods_repeat(tag: &str, name: &str) -> usize {
+    attr(tag, name).and_then(|n| n.trim().parse().ok()).unwrap_or(1).max(1)
+}
+
+/// `n` times `item` from place `*at` on, none past `max`; true when some fell outside. An empty one only moves the
+/// place: a sheet ends in thousands of empty cells and a million empty rows.
+fn put_run<T: Clone + Default + PartialEq>(out: &mut Vec<T>, at: &mut usize, item: T, n: usize, max: usize) -> bool {
+    let start = *at;
+    *at = start.saturating_add(n);
+    if item == T::default() {
+        return false;
+    }
+    if start < max {
+        out.resize(start, T::default());
+        out.resize((*at).min(max), item);
+    }
+    *at > max
+}
+
+/// A cell as the sheet shows it: its paragraphs on one line, without its note or shapes; its value when the program
+/// that wrote it left the paragraphs out.
+fn ods_cell(tag: &str, body: &str) -> String {
+    let skip = ["office:annotation", "draw:frame", "draw:custom-shape", "draw:g"];
+    let mut text = xml_text(body, &["text:p"], &["text:p"], &["text:tab", "text:s"], &["text:line-break"], &skip);
+    // <text:p/>: shown empty on purpose
+    if text.is_empty() && !body.contains("<text:p/>") {
+        text = attr(tag, "office:string-value")
+            .map(unescape)
+            .or_else(|| attr(tag, "office:value").map(tidy_number))
+            .or_else(|| attr(tag, "office:date-value").map(str::to_string))
+            .or_else(|| attr(tag, "office:boolean-value").map(str::to_ascii_uppercase))
+            .unwrap_or_default();
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(CELL_MAX).collect()
+}
+
 /// "0.30000000000000004" -> "0.3": Excel stores doubles; show them the way it would, roughly.
 /// Like Excel's General format, a tiny or huge value is shown in E notation with 6 significant digits
 /// ("5.5511151231257827E-17" -> "5.55112E-17") instead of "0" or digits that were never stored.
@@ -1131,6 +1226,93 @@ mod xlsx_date_tests {
         let (day, n) = ("2026-11-28", "46354");
         assert_eq!(row(&f), [day, day, day, n, n, n, "-1", n, "TRUE", "#N/A"]);
         assert_eq!(row(&xlsx_formats("", "")), [n, n, n, n, n, n, "-1", n, "TRUE", "#N/A"]); // no styles.xml
+    }
+}
+
+#[cfg(test)]
+mod ods_tests {
+    use super::*;
+
+    fn read(rows: &str) -> (Vec<Vec<String>>, bool) {
+        ods_rows(&format!("<table:table>{rows}</table:table>"), 5, 4).unwrap()
+    }
+
+    /// `n` columns of `text`; empty ones without it.
+    fn c(n: &str, text: &str) -> String {
+        let p = if text.is_empty() { String::new() } else { format!("<text:p>{text}</text:p>") };
+        format!(r#"<table:table-cell table:number-columns-repeated="{n}">{p}</table:table-cell>"#)
+    }
+
+    fn r(n: &str, cells: &[String]) -> String {
+        format!(r#"<table:table-row table:number-rows-repeated="{n}">{}</table:table-row>"#, cells.concat())
+    }
+
+    #[test]
+    fn places_and_repeats() {
+        // columns repeat too, but are no cells; the last cells and rows of a sheet are empty ones
+        let head = r#"<table:table-column table:number-columns-repeated="3"/>"#;
+        let end = r#"<table:table-row table:number-rows-repeated="1048576"><table:table-cell table:number-columns-repeated="16384"/></table:table-row>"#;
+        let (one, two) = (r("1", &[c("1", "a"), c("1", "b"), c("16382", "")]), r("1", &[c("1", "1"), c("1", "2")]));
+        let (rows, more) = read(&[head, &one, &two, end].concat());
+        assert_eq!(rows, [["a", "b"], ["1", "2"]]);
+        assert!(!more);
+        // empty cells and rows in between keep their places
+        let (rows, more) = read(&[r("1", &[c("2", ""), c("2", "x")]), r("2", &[]), r("2", &[c("1", "y")])].concat());
+        assert_eq!(rows, [vec!["", "", "x", "x"], vec![], vec![], vec!["y"], vec!["y"]]);
+        assert!(!more);
+        // a merged cell, and what it covers
+        let (rows, _) = read(r#"<table:table-row><table:table-cell table:number-columns-spanned="3"><text:p>wide</text:p></table:table-cell><table:covered-table-cell table:number-columns-repeated="2"><text:p>old</text:p></table:covered-table-cell><table:table-cell><text:p>z</text:p></table:table-cell></table:table-row>"#);
+        assert_eq!(rows, [["wide", "", "", "z"]]);
+    }
+
+    #[test]
+    fn limits_and_broken_files() {
+        assert_eq!(read(&r("1", &[c("4", ""), c("1", "x")])), (vec![], true));
+        assert_eq!(read(&[r("5", &[]), r("1", &[c("1", "x")])].concat()), (vec![], true));
+        let max = usize::MAX.to_string();
+        let (rows, more) = read(&[r(&max, &[c(&max, "x")]), r(&max, &[c("1", "y")])].concat());
+        assert!(more);
+        assert_eq!(rows, vec![vec!["x"; 4]; 5]);
+        for n in ["x", "", "0", "-3", "99999999999999999999999"] {
+            assert_eq!(read(&r(n, &[c(n, "x")])), (vec![vec!["x".to_string()]], false), "{n}");
+        }
+        assert_eq!(read(&r("1", &[c("1", &"가".repeat(CELL_MAX + 9))])).0[0][0].chars().count(), CELL_MAX);
+        // cut anywhere: no panic, and what was read before stays
+        let xml = ["<table:table>".to_string(), r("1", &[c("1", "가")]), r("1", &[c("1", "나")])].concat();
+        for i in (0..=xml.len()).filter(|&i| xml.is_char_boundary(i)) {
+            assert_eq!(ods_rows(&xml[..i], 5, 4).is_some(), i >= "<table:table>".len(), "{i}");
+        }
+        let half = xml.find("나").unwrap();
+        assert_eq!(ods_rows(&xml[..half], 5, 4).unwrap().0, [["가"]]);
+        assert!(ods_rows("<office:spreadsheet/>", 5, 4).is_none());
+        assert_eq!(ods_rows("<table:table/>", 5, 4), Some((vec![], false)));
+    }
+
+    #[test]
+    fn first_sheet_only() {
+        let old = "<table:tracked-changes><table:cell-content-change><table:previous><table:change-track-table-cell><text:p>old</text:p></table:change-track-table-cell></table:previous></table:cell-content-change></table:tracked-changes>";
+        let shapes = "<table:shapes><draw:frame><draw:text-box><text:p>box</text:p></draw:text-box></draw:frame></table:shapes>";
+        let (one, two) = (r("1", &[c("1", "one")]), r("1", &[c("1", "two")]));
+        let xml = format!("{old}<table:table>{shapes}<table:table-header-rows>{one}</table:table-header-rows></table:table><table:table>{two}</table:table>");
+        assert_eq!(ods_rows(&xml, 5, 4), Some((vec![vec!["one".to_string()]], false)));
+    }
+
+    #[test]
+    fn cell_text() {
+        for (attrs, body, want) in [
+            ("", r#"<text:p>a &amp; <text:span>b</text:span></text:p><text:p>c<text:s text:c="3"/>d<text:tab/>e<text:line-break/>f</text:p>"#, "a & b c d e f"),
+            ("", "<office:annotation><dc:creator>me</dc:creator><text:p>note</text:p></office:annotation><text:p>v</text:p>", "v"),
+            ("", "<draw:frame><draw:text-box><text:p>box</text:p></draw:text-box></draw:frame><text:p>v</text:p>", "v"),
+            // the text shown, not the value behind it
+            (r#"office:value-type="date" office:date-value="2026-11-28""#, "<text:p>28.11.26</text:p>", "28.11.26"),
+            (r#"office:value-type="float" office:value="3""#, "<text:p/>", ""),
+            (r#"office:value-type="string" office:string-value="a &lt; b""#, "", "a < b"),
+            (r#"office:value-type="float" office:value="0.30000000000000004""#, "", "0.3"),
+            (r#"office:value-type="date" office:date-value="2026-11-28""#, "", "2026-11-28"),
+            (r#"office:value-type="boolean" office:boolean-value="true""#, "", "TRUE"),
+        ] {
+            assert_eq!(ods_cell(&format!("table:table-cell {attrs}"), body), want, "{attrs} {body}");
+        }
     }
 }
 
