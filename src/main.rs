@@ -9298,55 +9298,9 @@ mod tests { tr("in", "안") }
         }
     }
 
-    // A keycap as the shortcut list writes it ("Ctrl+Shift+PgDn", "Num−", "Ctrl+/") as (vk, ctrl, shift, alt).
-    fn cap_key(cap: &str) -> (VIRTUAL_KEY, bool, bool, bool) {
-        let (mut ctrl, mut shift, mut alt, mut k) = (false, false, false, cap);
-        loop {
-            if let Some(r) = k.strip_prefix("Ctrl+") {
-                (ctrl, k) = (true, r);
-            } else if let Some(r) = k.strip_prefix("Shift+") {
-                (shift, k) = (true, r);
-            } else if let Some(r) = k.strip_prefix("Alt+") {
-                (alt, k) = (true, r);
-            } else {
-                break;
-            }
-        }
-        let f = k.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()).filter(|n| (1..=12).contains(n));
-        let vk = match k {
-            "Tab" => VK_TAB,
-            "Enter" => VK_RETURN,
-            "Esc" => VK_ESCAPE,
-            "Space" => VK_SPACE,
-            "Insert" => VK_INSERT,
-            "Del" => VK_DELETE,
-            "PgDn" => VK_NEXT,
-            "PgUp" => VK_PRIOR,
-            "Home" => VK_HOME,
-            "End" => VK_END,
-            "←" => VK_LEFT,
-            "→" => VK_RIGHT,
-            "↑" => VK_UP,
-            "↓" => VK_DOWN,
-            "/" => VK_OEM_2,
-            "-" => VK_OEM_MINUS,
-            "=" => VK_OEM_PLUS,
-            "`" => VK_OEM_3,
-            "\\" => VK_OEM_5,
-            "Num+" => VK_ADD,
-            "Num\u{2212}" => VK_SUBTRACT,
-            "Num*" => VK_MULTIPLY,
-            "Num/" => VK_DIVIDE,
-            _ if f.is_some() => VIRTUAL_KEY(VK_F1.0 + f.unwrap() - 1),
-            _ if k.len() == 1 && (k.as_bytes()[0].is_ascii_uppercase() || k.as_bytes()[0].is_ascii_digit()) => VIRTUAL_KEY(k.as_bytes()[0] as u16),
-            _ => panic!("can't read the key {cap:?}"),
-        };
-        (vk, ctrl, shift, alt)
-    }
-
     // key_route for a keycap with the focus in `at`: "" the file list, "addr" the address bar, "filter" the filter.
     fn route_with(at: &str, cap: &str, tabs: bool, panes: usize, typed_ago: Option<Duration>) -> KeyRoute {
-        let (vk, ctrl, shift, alt) = cap_key(cap);
+        let (vk, ctrl, shift, alt) = cap_key(cap).unwrap_or_else(|| panic!("can't read the key {cap:?}"));
         let (list, in_main, renaming) = (|| at.is_empty(), || true, || at == "rename");
         key_route(vk, ctrl, shift, alt, &KeyCtx { addr: at == "addr", filt: at == "filter", tabs, panes, typed_ago, slash: true, list: &list, in_main: &in_main, renaming: &renaming })
     }
@@ -9962,7 +9916,7 @@ mod tests { tr("in", "안") }
         };
         let ctx = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &ask, in_main: &ask, renaming: &ask };
         for k in ["Ctrl+Tab", "Ctrl+T", "Alt+←", "Ctrl+L", "Ctrl+Shift+F", "F5", "Ctrl+1", "F1"] {
-            let (vk, ctrl, shift, alt) = cap_key(k);
+            let (vk, ctrl, shift, alt) = cap_key(k).unwrap();
             key_route(vk, ctrl, shift, alt, &ctx);
         }
         assert_eq!(calls.get(), 0);

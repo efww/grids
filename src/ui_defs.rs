@@ -647,7 +647,7 @@ Ctrl+wheel, Ctrl+= / Ctrl+- / Ctrl+0\tIn the preview: zoom a picture or PDF in /
 Tab\tIn the preview: a caret in the text, code, table or list shown: arrow keys read it line by line (screen readers too), Shift+arrows or dragging selects, Ctrl+A all, Ctrl+C copies (table cells paste into Excel as cells); Tab, Esc or F3 goes back to the preview\n\
 # Grids and help\n\
 Ctrl+O\tSaved sessions, the one you're in picked (arrow keys or Home/End to choose, Enter to switch, 1 … 9 opens the numbered card at once, F2 to rename, Del to delete, Esc or Ctrl+O to close)\n\
-Ctrl+/\tKeyboard shortcuts (this list; Ctrl+F or Tab: find box, in English or Korean words; Ctrl+↑/↓: previous / next group; Ctrl+P or the print button: all of them as a printable page in the browser)\n\
+Ctrl+/\tKeyboard shortcuts (this list; Enter or a double-click on a row marked ▶ runs it in the active pane; Ctrl+F or Tab: find box, in English or Korean words; Ctrl+↑/↓: previous / next group; Ctrl+P or the print button: all of them as a printable page in the browser)\n\
 Ctrl+Shift+I\tRecent notifications: the status line's last 15 notes of this run, newest first with how long ago (⚠ marks a failure); pick one to copy its words, or Clear history (or click the status line)\n\
 Alt / F10\tView menu (Alt pressed and let go alone): settings, change layout, light / dark theme, language, help; ↑/↓ and Enter to choose, or let Alt go and press an item's underlined letter (X: Show file name extensions), Esc to close\n\
 Ctrl\tHeld alone for about a second: every button, field and pane number on screen shows its shortcut as a keycap, gone when Ctrl is let go (View > Hold Ctrl to show shortcut hints)\n\
@@ -761,7 +761,7 @@ Ctrl+휠, Ctrl+= / Ctrl+- / Ctrl+0\t미리보기에서: 사진·PDF 확대 / 축
 Tab\t미리보기에서: 보이는 글·코드·표·목록에 커서를 놓기. 방향키로 한 줄씩 읽고(화면 낭독기도), Shift+방향키나 끌기로 선택, Ctrl+A 전체 선택, Ctrl+C 복사(표는 엑셀에 칸대로 붙음). Tab·Esc·F3은 미리보기로 돌아가기\n\
 # Grids·도움말\n\
 Ctrl+O\t저장한 세션 (지금 세션이 골라진 채 열림, 방향키·Home/End 고르기, Enter 바꾸기, 1 … 9는 번호가 붙은 카드 바로 열기, F2 이름 바꾸기, Del 삭제, Esc 또는 Ctrl+O 닫기)\n\
-Ctrl+/\t단축키 목록 (이 창, Ctrl+F 또는 Tab: 찾기 칸, 영어·한국어 낱말 모두, Ctrl+↑/↓: 이전·다음 묶음, Ctrl+P 또는 인쇄 버튼: 전체를 인쇄용 표로 브라우저에서 열기)\n\
+Ctrl+/\t단축키 목록 (이 창, ▶가 붙은 줄은 Enter나 더블클릭으로 지금 패널에서 바로 실행, Ctrl+F 또는 Tab: 찾기 칸, 영어·한국어 낱말 모두, Ctrl+↑/↓: 이전·다음 묶음, Ctrl+P 또는 인쇄 버튼: 전체를 인쇄용 표로 브라우저에서 열기)\n\
 Ctrl+Shift+I\t최근 알림: 이번에 상태줄에 떴던 알림 최근 15개를 최근 순으로, 몇 분 전인지와 함께 (실패 알림은 ⚠), 고르면 그 문구를 복사, 기록 지우기도 가능 (상태줄 클릭도 같음)\n\
 Alt / F10\t보기 메뉴 (Alt는 혼자 눌렀다 떼기): 설정, 레이아웃 바꾸기, 라이트/다크 테마, 언어, 도움말. ↑/↓와 Enter로 고르거나 Alt를 뗀 뒤 밑줄 친 글자 하나로 바로 고르기 (X: 파일 확장명 표시), Esc로 닫기\n\
 Ctrl\t혼자 1초쯤 누르고 있기: 화면의 버튼·칸·패널 번호마다 단축키가 키캡으로 뜨고, Ctrl을 떼면 사라짐 (보기 > Ctrl을 길게 눌러 단축키 보기)\n\

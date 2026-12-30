@@ -65,13 +65,182 @@ pub(crate) fn keys_text(base: &str, users: &[UserKey], ko: bool) -> String {
 
 pub(crate) const USER_KEYS_GROUP: (&str, &str) = ("Your shortcuts", "내 단축키");
 
-// The list's row that edits grids-keys.txt is the chosen one.
-unsafe fn keys_on_edit(h: HWND) -> bool {
-    let cur = SendMessageW(keys_list(h), LB_GETCURSEL, None, None).0;
-    KEYS_LIST.with_borrow(|kl| {
-        let r = kl.as_ref().filter(|kl| kl.none.is_none()).and_then(|kl| kl.rows.get(usize::try_from(cur).ok()?));
-        r.is_some_and(|r| r.keys == ["Ctrl+E"] && r.group == tr(USER_KEYS_GROUP.0, USER_KEYS_GROUP.1))
-    })
+// ---------- running a row (VS Code's command palette): Enter or a double-click ----------
+
+// What Enter on a row does.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RowRun {
+    No,                // Explorer's keys, a range, a box's or the preview's own keys, a mouse row
+    Edit,              // grids-keys.txt in an editor
+    User,              // the user's own key of that cap
+    Keys(Vec<String>), // this key; several that do different things: one of them, picked from a menu
+}
+
+pub(crate) fn row_run(r: &KeyRow) -> RowRun {
+    if r.group == USER_KEYS_GROUP.0 || r.group == USER_KEYS_GROUP.1 {
+        return if r.keys == ["Ctrl+E"] { RowRun::Edit } else { RowRun::User };
+    }
+    let mut caps: Vec<String> = Vec::new();
+    for k in &r.keys {
+        // "Alt+Shift+← / →": a bare arrow keeps the modifiers before it
+        let mods = caps.last().filter(|_| ["←", "→", "↑", "↓"].contains(&k.as_str())).map_or("", |p| &p[..p.rfind('+').map_or(0, |i| i + 1)]);
+        let cap = format!("{mods}{k}");
+        caps.push(cap);
+    }
+    let Some(routes) = caps.iter().map(|c| cap_route(c, true)).collect::<Option<Vec<_>>>() else { return RowRun::No };
+    if routes.iter().all(|r| *r == routes[0]) {
+        caps.truncate(1); // F3, Space (and F6 / Shift+F6: the ring goes forward)
+    }
+    RowRun::Keys(caps)
+}
+
+// The pick menu's lines: each key with its part of the description ("Next / previous pane") when that, its "( … )"
+// asides left out, has as many parts as there are keys; else the keys alone.
+pub(crate) fn pick_labels(desc: &str, caps: &[String]) -> Vec<String> {
+    let mut depth = 0;
+    let mut bare = String::new();
+    for c in desc.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 => bare.push(c),
+            _ => {}
+        }
+    }
+    let parts: Vec<&str> = bare.split(" / ").map(str::trim).collect();
+    let label = |(k, cap): (usize, &String)| if parts.len() == caps.len() { format!("{}\t{cap}", mid_cut(parts[k], 60)).replace('&', "&&") } else { cap.clone() };
+    caps.iter().enumerate().map(label).collect()
+}
+
+// Why a key picked here did nothing, on the status line (the window has closed).
+fn cant_run_note(cap: &str, tabs: bool, ko: bool) -> String {
+    match (!tabs && cap_route(cap, false).is_none(), ko) {
+        (true, false) => format!("{cap}: tabs are off (turn them on in the View menu)"),
+        (true, true) => format!("{cap}: 탭이 꺼져 있음 (보기 메뉴에서 켤 수 있음)"),
+        (false, false) => format!("{cap}: can't run from the shortcut list right now; press the keys in the file list"),
+        (false, true) => format!("{cap}: 지금은 단축키 목록에서 실행할 수 없음, 파일 목록에서 키를 직접 누르세요"),
+    }
+}
+
+const TIMER_KEYS_RUN: usize = 1; // on the window: a double-clicked row waits for the button to be let go
+
+unsafe fn keys_cur(h: HWND) -> isize {
+    SendMessageW(keys_list(h), LB_GETCURSEL, None, None).0
+}
+
+unsafe fn keys_item_rect(h: HWND, at: isize) -> RECT {
+    let mut rc = RECT::default();
+    SendMessageW(keys_list(h), LB_GETITEMRECT, Some(WPARAM(at as usize)), Some(LPARAM(&mut rc as *mut _ as isize)));
+    rc
+}
+
+// Enter let go (pre_translate) in the list where it went down: its row runs. Not at the press: the Enter still down
+// would pick in the menu that opens, or open a file in the list behind.
+pub(crate) unsafe fn keys_enter_up(m: &MSG) -> bool {
+    let h = app(|a| a.keys_popup);
+    if h.0.is_null() || m.hwnd != keys_list(h) || KEYS_RUN.get().is_none() {
+        return false;
+    }
+    keys_run(h);
+    true
+}
+
+// A double-click on a row (not on the empty space below the last): it runs once the button is up, else letting go
+// would pick what the menu then has under the pointer.
+unsafe fn keys_double(h: HWND) {
+    let (at, mut p) = (keys_cur(h), POINT::default());
+    _ = GetCursorPos(&mut p);
+    _ = ScreenToClient(keys_list(h), &mut p);
+    let rc = keys_item_rect(h, at);
+    if p.y >= rc.top && p.y < rc.bottom {
+        KEYS_RUN.set(Some(at));
+        SetTimer(Some(h), TIMER_KEYS_RUN, 10, None);
+    }
+}
+
+// The chosen row, if it still is the one KEYS_RUN remembers: the window closes, the active pane's list takes the
+// focus and the key runs there. A row that can't says so and the window stays.
+unsafe fn keys_run(h: HWND) {
+    let at = keys_cur(h);
+    if KEYS_RUN.take() != Some(at) {
+        return;
+    }
+    let row = KEYS_LIST.with_borrow(|kl| kl.as_ref().filter(|kl| kl.none.is_none())?.rows.get(usize::try_from(at).ok()?).cloned());
+    let Some(row) = row else { return };
+    let to_pane = || {
+        let a = app(|a| a.s.active);
+        _ = DestroyWindow(h);
+        focus_view(a);
+        a
+    };
+    let caps = match row_run(&row) {
+        RowRun::Edit => return keys_edit(),
+        RowRun::User => {
+            if let Some(u) = user_keys().iter().find(|u| u.cap == row.keys[0]) {
+                user_run(to_pane(), u, true);
+            }
+            return;
+        }
+        RowRun::No => {
+            _ = MessageBeep(MB_ICONWARNING);
+            // a mouse row has no group
+            let why = if row.group.is_empty() { tr("This row is done with the mouse", "이 줄은 마우스로 하는 동작입니다") } else { tr("Press this row's keys yourself", "이 줄은 키를 직접 눌러야 합니다") };
+            return keys_note(h, Some(why));
+        }
+        RowRun::Keys(caps) => caps,
+    };
+    let Some(k) = keys_pick(h, at, &row, &caps) else { return };
+    to_pane();
+    if !run_key(&caps[k]) {
+        warn(cant_run_note(&caps[k], tabs_on(), KO.load(Ordering::Relaxed)));
+    }
+    // picked in the menu with Enter: its auto-repeats would open a file in the list
+    if GetKeyState(VK_RETURN.0 as i32) < 0 {
+        app(|a| a.held = Some(VK_RETURN.0));
+    }
+}
+
+// Which of a row's keys: the only one, or the one picked from a menu under the row, its first line lit.
+unsafe fn keys_pick(h: HWND, at: isize, row: &KeyRow, caps: &[String]) -> Option<usize> {
+    if caps.len() == 1 {
+        return Some(0);
+    }
+    let menu = CreatePopupMenu().ok()?;
+    for (k, label) in pick_labels(&row.desc, caps).iter().enumerate() {
+        _ = AppendMenuW(menu, MF_STRING, k + 1, &HSTRING::from(label.as_str()));
+    }
+    let (rc, mut all) = (keys_item_rect(h, at), RECT::default());
+    _ = GetClientRect(keys_list(h), &mut all);
+    let mut p = POINT { x: rc.left + KEYS_PAD * app(|a| a.dpi) / 96, y: rc.bottom.min(all.bottom) };
+    _ = ClientToScreen(keys_list(h), &mut p);
+    _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_DOWN.0 as usize), LPARAM(0)); // taken by the menu's loop
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, None, h, None).0 as usize;
+    _ = DestroyMenu(menu);
+    pick.checked_sub(1).filter(|_| app(|a| a.keys_popup) == h)
+}
+
+// Words in the title's place, read out too, until the next key or pick in the list (None: the title again).
+unsafe fn keys_note(h: HWND, note: Option<&'static str>) {
+    let changed = KEYS_LIST.with_borrow_mut(|kl| kl.as_mut().is_some_and(|kl| std::mem::replace(&mut kl.note, note) != note));
+    if changed {
+        _ = InvalidateRect(Some(h), None, false);
+    }
+    if let Some(t) = note {
+        keys_say(h, t);
+    }
+}
+
+// Read out through the live region.
+unsafe fn keys_say(h: HWND, t: &str) {
+    let live = GetDlgItem(Some(h), ID_KEYS_LIVE).unwrap_or_default();
+    if !live.0.is_null() {
+        _ = SetWindowTextW(live, &HSTRING::from(t));
+        NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, live, OBJID_CLIENT.0, CHILDID_SELF as i32);
+    }
+}
+
+fn keys_title() -> &'static str {
+    tr("Keyboard shortcuts · Enter runs one", "단축키 · Enter로 실행")
 }
 
 // Ctrl+E, or Enter / a double-click on its row: the window closes and the file opens.
@@ -304,6 +473,7 @@ pub(crate) unsafe fn open_page(file: &str, html: &str, ko: bool) -> std::result:
 // One list item per row, as a screen reader reads it: "keys: description". The first item of a section
 // starts with the section's name, the first of a group with the group's; a mouse line's continuation joins
 // it with a space. Same rows as key_rows.
+#[cfg(test)]
 pub(crate) fn key_items(text: &str, names: [&str; 2]) -> Vec<String> {
     let groups: Vec<String> = key_rows(text)[0].iter().map(|r| r.group.clone()).collect();
     named_items(key_texts(text), &groups, names)
@@ -412,6 +582,7 @@ struct KeysList {
     field: RECT,              // the find box's pill in the title bar
     none: Option<(String, i32)>, // nothing matches: the one item's words and height
     found: usize,             // the count last read out
+    note: Option<&'static str>, // in the title's place: why the chosen row can't run
 }
 
 thread_local! {
@@ -419,6 +590,9 @@ thread_local! {
     static KEYS_LIST: RefCell<Option<KeysList>> = const { RefCell::new(None) };
     // set while a wheel over the title bar is being handed to the list
     static KEYS_WHEEL: Cell<bool> = const { Cell::new(false) };
+    // the row Enter went down on or a double-click chose: runs once let go (keys_run). Another key, the list losing
+    // the focus or the window going drops it.
+    static KEYS_RUN: Cell<Option<isize>> = const { Cell::new(None) };
 }
 
 // The list's width less its scrollbar, so items measure and draw the same with or without one.
@@ -467,13 +641,19 @@ pub(crate) unsafe fn open_keys() {
     let prev = GetFocus();
     app(|a| a.keys_prev = prev);
     let bands = keys_bands(&g, dpi);
-    let title = tr("Keyboard shortcuts", "단축키");
+    let title = keys_title();
     let (field, edit) = keys_find_rects(w, dpi, ui_text_size(title).cx, ui_text_size("Ag").cy);
     let rows: Vec<KeyRow> = all.iter().flatten().cloned().collect();
-    let (other, texts) = (key_rows(&other), key_texts(&shown));
+    let (other, mut texts) = (key_rows(&other), key_texts(&shown));
+    // a row that runs says so after its keys, as the drawn ▶ does
+    for (t, _) in texts[0].iter_mut().zip(&all[0]).filter(|(_, r)| row_run(r) != RowRun::No) {
+        t.insert_str(t.find(": ").unwrap_or(0), tr(" (Enter runs it)", " (Enter로 실행)"));
+    }
+    let groups: Vec<String> = all[0].iter().map(|r| r.group.clone()).collect();
+    let items = named_items(texts.clone(), &groups, [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")]);
     let found = rows.len();
     let width = keys_list_w(w, dpi);
-    KEYS_LIST.set(Some(KeysList { g, rows, bands, all, other, texts, width, stacked, field, none: None, found }));
+    KEYS_LIST.set(Some(KeysList { g, rows, bands, all, other, texts, width, stacked, field, none: None, found, note: None }));
     let title = HSTRING::from(title);
     let Ok(p) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsKeys"), &title, WS_POPUP | WS_CLIPCHILDREN, x, y, w, h, Some(main), None, None, None) else {
         KEYS_LIST.set(None);
@@ -488,8 +668,8 @@ pub(crate) unsafe fn open_keys() {
     if DARK_ON.load(Ordering::Relaxed) {
         _ = SetWindowTheme(lb, w!("DarkMode_Explorer"), PCWSTR::null()); // dark scrollbar
     }
-    a11y_name(lb, Some(tr("Shortcut list", "단축키 목록")));
-    for t in key_items(&shown, [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")]) {
+    a11y_name(lb, Some(tr("Shortcut list, Enter runs one", "단축키 목록, Enter로 실행")));
+    for t in items {
         let t = HSTRING::from(t);
         SendMessageW(lb, LB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
     }
@@ -600,15 +780,13 @@ unsafe fn keys_refilter(h: HWND) {
     SendMessageW(lb, WM_SETREDRAW, Some(WPARAM(1)), None);
     // the frame too: a scrollbar that came or went is not left drawn as it was
     _ = RedrawWindow(Some(lb), None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ERASE);
-    let live = GetDlgItem(Some(h), ID_KEYS_LIVE).unwrap_or_default();
-    if let (Some(n), false) = (said, live.0.is_null()) {
+    if let Some(n) = said {
         let t = match &none {
             Some((t, _)) => t.clone(),
             None if KO.load(Ordering::Relaxed) => format!("{n}개 찾음"),
             None => format!("{n} found"),
         };
-        _ = SetWindowTextW(live, &HSTRING::from(t));
-        NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, live, OBJID_CLIENT.0, CHILDID_SELF as i32);
+        keys_say(h, &t);
     }
 }
 
@@ -656,6 +834,8 @@ pub(crate) unsafe fn keys_key(m: &MSG, keys: HWND, ctrl: bool, shift: bool, alt:
     let find = keys_find(keys);
     let in_find = !find.0.is_null() && m.hwnd == find;
     let in_list = m.hwnd == keys_list(keys);
+    KEYS_RUN.set(None);
+    keys_note(keys, None);
     match VIRTUAL_KEY(m.wParam.0 as u16) {
         k @ (VK_DOWN | VK_UP) if in_list && ctrl && !shift && !alt => keys_group_jump(keys, k == VK_DOWN),
         // auto-repeat (bit 30) is swallowed: holding Ctrl+/ toggles once
@@ -670,15 +850,18 @@ pub(crate) unsafe fn keys_key(m: &MSG, keys: HWND, ctrl: bool, shift: bool, alt:
         }
         VK_ESCAPE => close_keys(),
         VK_RETURN | VK_DOWN if in_find && !ctrl && !shift && !alt => keys_to_list(keys),
-        // Ctrl+E anywhere, Enter on its row: grids-keys.txt in an editor (held, once)
+        // Ctrl+E anywhere: grids-keys.txt in an editor (held, once)
         VK_E if ctrl && !shift && !alt => {
             if m.lParam.0 & (1 << 30) == 0 {
                 keys_edit();
             }
         }
-        VK_RETURN if in_list && !ctrl && !shift && !alt && keys_on_edit(keys) => {
-            app(|x| x.held = Some(VK_RETURN.0)); // held down, its repeats don't reach the list behind and open an item
-            keys_edit();
+        // Enter: the row runs when it is let go (keys_enter_up). Not a repeat: the find box's Enter, still down, came here
+        VK_RETURN if in_list && !ctrl && !shift && !alt => {
+            if m.lParam.0 & (1 << 30) == 0 {
+                app(|x| x.held = Some(VK_RETURN.0));
+                KEYS_RUN.set(Some(keys_cur(keys)));
+            }
         }
         VK_TAB if !ctrl && !alt => {
             if in_find {
@@ -727,9 +910,11 @@ pub(crate) unsafe fn paint_keys(h: HWND) {
         fill(dc, rc, pal().card);
         let bar = RECT { bottom: head, ..rc };
         fill(dc, RECT { top: head - 1, ..bar }, pal().line);
-        text(dc, RECT { left: s(KEYS_PAD), ..bar }, tr("Keyboard shortcuts", "단축키"), font, pal().text, DT_LEFT);
+        let shown = KEYS_LIST.with_borrow(|kl| kl.as_ref().map(|kl| (kl.field, kl.note)));
+        let right = shown.map_or(bar.right, |(field, _)| field.left - s(8));
+        text(dc, RECT { left: s(KEYS_PAD), right, ..bar }, shown.and_then(|(_, note)| note).unwrap_or(keys_title()), font, pal().text, DT_LEFT);
         // the find box's field (its borderless edit sits on the same colour)
-        if let Some(field) = KEYS_LIST.with_borrow(|kl| kl.as_ref().map(|kl| kl.field)) {
+        if let Some((field, _)) = shown {
             fill(dc, field, pal().pill);
             frame(dc, field, 1, pal().line);
         }
@@ -780,6 +965,10 @@ unsafe fn draw_key_item(d: &DRAWITEMSTRUCT) {
             if left < g.right {
                 fill(dc, RECT { left, top: mid, right: g.right, bottom: mid + 1 }, pal().line);
             }
+        }
+        // a row Enter runs: ▶ in the margin before its first keycap
+        if gr.sec == 0 && row_run(r) != RowRun::No {
+            text(dc, RECT { left: rc.left + s(3), right: rc.left + s(KEYS_PAD - 2), ..mv(gr.keys[0]) }, "▶", small, if sel { pal().text } else { pal().sub }, DT_CENTER);
         }
         for (k, kr) in r.keys.iter().zip(&gr.keys) {
             let kr = mv(*kr);
@@ -844,7 +1033,18 @@ pub(crate) extern "system" fn keys_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             WM_COMMAND if (wp.0 & 0xffff) as i32 == ID_KEYS_FIND && (wp.0 >> 16) as u32 == EN_CHANGE => keys_refilter(h),
-            WM_COMMAND if (wp.0 & 0xffff) as i32 == ID_KEYS_LIST && (wp.0 >> 16) as u32 == LBN_DBLCLK && keys_on_edit(h) => keys_edit(),
+            WM_COMMAND if (wp.0 & 0xffff) as i32 == ID_KEYS_LIST => match (wp.0 >> 16) as u32 {
+                LBN_DBLCLK => keys_double(h),
+                LBN_SELCHANGE => keys_note(h, None),
+                LBN_KILLFOCUS => KEYS_RUN.set(None),
+                _ => {}
+            },
+            WM_TIMER if wp.0 == TIMER_KEYS_RUN => {
+                if GetKeyState(VK_LBUTTON.0 as i32) >= 0 {
+                    _ = KillTimer(Some(h), TIMER_KEYS_RUN);
+                    keys_run(h);
+                }
+            }
             WM_CTLCOLOREDIT => return edit_colors(wp),
             // Esc, Ctrl+/, Tab, Ctrl+F ... are taken in keys_key (from key() in keyboard.rs)
             WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
@@ -853,10 +1053,81 @@ pub(crate) extern "system" fn keys_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 a11y_name(keys_find(h), None);
                 keys_live(GetDlgItem(Some(h), ID_KEYS_LIVE).unwrap_or_default(), false);
                 KEYS_LIST.set(None);
+                KEYS_RUN.set(None);
                 app(|a| a.keys_popup = HWND::default());
             }
             _ => return DefWindowProcW(h, msg, wp, lp),
         }
         LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Which rows Enter runs and with which key, both languages alike: a row added or reworded must land on the right side.
+    #[test]
+    fn rows_that_run() {
+        let (en, ko) = (key_rows(KEYS_EN), key_rows(KEYS_KO));
+        let runs = |rows: &[KeyRow]| rows.iter().map(row_run).collect::<Vec<_>>();
+        assert_eq!(runs(&en[0]), runs(&ko[0]));
+        assert!(en[1].iter().chain(&ko[1]).all(|r| row_run(r) == RowRun::No)); // mouse & buttons
+        let (mut no, mut many, mut one_of) = (Vec::new(), Vec::new(), Vec::new());
+        for r in &en[0] {
+            match row_run(r) {
+                RowRun::No => no.push(r.keys[0].as_str()),
+                RowRun::Keys(caps) => {
+                    for c in &caps {
+                        assert!(cap_route(c, true).is_some(), "{c}");
+                    }
+                    assert_eq!(caps[0], r.keys[0]);
+                    match (caps.len(), r.keys.len()) {
+                        (1, 1) => {}
+                        (1, _) => one_of.push(r.keys[0].as_str()),
+                        _ => many.push(caps.join(" ")),
+                    }
+                }
+                other => panic!("{:?}: {other:?}", r.keys),
+            }
+        }
+        // Explorer's, ranges, the boxes', the rename box's, the preview's, this window's own, Windows-wide
+        let pressed = [
+            "Ctrl+1 … Ctrl+9", "Enter", "Ctrl+Backspace", "Alt+1 … Alt+9", "Alt+Shift+1 … Alt+Shift+9", "Ctrl+Shift+1 … Ctrl+Shift+8", "F2", "F2", "↓",
+            "Alt+↓ in the filter", "Ctrl+Enter in the filter", "Shift+Enter in the filter", "Del", "Insert", "Ctrl+wheel", "Tab", "Ctrl+/", "Alt", "Ctrl", "Win+Alt+E", "Ctrl+Alt+G",
+        ];
+        assert_eq!(no, pressed);
+        // keys that do the same: the first runs
+        assert_eq!(one_of, ["F6", "Ctrl+L", "Num+", "F3"]);
+        // keys that differ: picked from a menu
+        let picked = [
+            "Ctrl+Tab Ctrl+Shift+Tab", "Alt+Shift+← Alt+Shift+→ Alt+Shift+↑ Alt+Shift+↓", "Ctrl+Alt+Shift+← Ctrl+Alt+Shift+→ Ctrl+Alt+Shift+↑ Ctrl+Alt+Shift+↓",
+            "Ctrl+Alt+← Ctrl+Alt+→ Ctrl+Alt+↑ Ctrl+Alt+↓", "Alt+← Alt+→", "Alt+PgDn Alt+PgUp", "Ctrl+T Ctrl+W", "Ctrl+Enter Ctrl+Shift+Enter", "Ctrl+PgDn Ctrl+PgUp",
+            "Ctrl+Shift+PgDn Ctrl+Shift+PgUp", "Alt+Num+ Alt+Num−", "F8 Shift+F8", "Alt+End Alt+Home", "Alt+Shift+End Alt+Shift+Home", "Ctrl+F3 Ctrl+F5 Ctrl+F6",
+        ];
+        assert_eq!(many, picked);
+        // the user's own keys, then the row that edits them
+        let (users, _) = parse_user_keys("Alt+F12 = wt");
+        for ko in [false, true] {
+            let rows = key_rows(&keys_text(if ko { KEYS_KO } else { KEYS_EN }, &users, ko));
+            assert_eq!(runs(&rows[0][rows[0].len() - 2..]), [RowRun::User, RowRun::Edit]);
+        }
+    }
+
+    #[test]
+    fn row_pick_menu() {
+        let labels = |rows: &[Vec<KeyRow>; 2], key: &str| {
+            let r = rows[0].iter().find(|r| r.keys[0] == key).unwrap();
+            let RowRun::Keys(caps) = row_run(r) else { panic!("{key}") };
+            pick_labels(&r.desc, &caps)
+        };
+        let (en, ko) = (key_rows(KEYS_EN), key_rows(KEYS_KO));
+        assert_eq!(labels(&en, "Ctrl+T"), ["New tab\tCtrl+T", "close tab, with tabs on\tCtrl+W"]);
+        assert_eq!(labels(&ko, "Ctrl+F3"), ["이름\tCtrl+F3", "수정한 날짜\tCtrl+F5", "크기순 정렬\tCtrl+F6"]);
+        // the description doesn't split as the keys do: the keys alone
+        assert_eq!(labels(&ko, "Ctrl+Alt+←"), ["Ctrl+Alt+←", "Ctrl+Alt+→", "Ctrl+Alt+↑", "Ctrl+Alt+↓"]);
+        // why nothing happened: tabs off only for a key that needs them
+        assert!(cant_run_note("Ctrl+T", false, false).contains("tabs are off") && cant_run_note("Ctrl+Enter", false, true).contains("탭이 꺼져"));
+        assert!(!cant_run_note("Ctrl+T", true, false).contains("tabs are off") && !cant_run_note("Ctrl+V", false, false).contains("tabs are off"));
     }
 }

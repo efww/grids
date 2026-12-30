@@ -117,14 +117,28 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             return used;
         }
     }
+    pane_key(m, ctrl, shift, alt, false)
+}
+
+// key()'s pane shortcuts. run: not pressed but picked in the shortcut list (run_key), with that key's Ctrl / Shift /
+// Alt: no tip is marked learned, nothing counts as typed, and Explorer's own keys do nothing (false).
+unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bool {
     if let Some(i) = pane_of(m.hwnd) {
         set_active(i);
     }
     let a = app(|a| a.s.active);
+    let key_used = |tip: usize| {
+        if !run {
+            key_used(tip);
+        }
+    };
     let addr = pane_ctl(a, ID_EDIT) == Some(m.hwnd);
     let filt = pane_ctl(a, ID_FILTER) == Some(m.hwnd);
     // F2, Del, Ctrl+C/V ... are the shell view's accelerators: hand them over.
     let shell = || {
+        if run {
+            return false; // its accelerators read the real Ctrl / Shift / Alt, which are not down
+        }
         let Some(sv) = view_of::<IShellView>(a) else { return false };
         let svh = sv.GetWindow().unwrap_or_default();
         (svh == m.hwnd || IsChild(svh, m.hwnd).as_bool()) && sv.TranslateAccelerator(m) == S_OK
@@ -138,7 +152,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
     };
     let repeat = m.lParam.0 & (1 << 30) != 0; // a held key's auto-repeat: still acts, but isn't read out
     let typed_ago = LAST_TYPED.get().map(|t| t.elapsed());
-    if key_types(vk, ctrl, alt) && list() {
+    if !run && key_types(vk, ctrl, alt) && list() {
         LAST_TYPED.set(Some(Instant::now()));
     }
     let in_main = || {
@@ -161,7 +175,9 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
     let ctx = KeyCtx { addr, filt, tabs: tabs_on(), panes: app(|x| x.s.panes()), typed_ago, slash, list: &list, in_main: &in_main, renaming: &renaming };
     // key_route picks where the key goes; the arms here do it (and say whether it was used)
     let route = key_route(vk, ctrl, shift, alt, &ctx);
-    start_tip_used(route); // a key with a start tip: that tip is not needed any more
+    if !run {
+        start_tip_used(route); // a key with a start tip: that tip is not needed any more
+    }
     match route {
         KeyRoute::Typing => return !(addr || filt) && shell(),
         KeyRoute::Peek => {
@@ -601,10 +617,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once.
         // It comes before Ctrl+Shift+1 … 8's view change (user_key_skip lets those be a user's).
         KeyRoute::Shell | KeyRoute::View(_) => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
-            (Some(u), _) if !repeat => match send_action(&u.what) {
-                Some((mv, dst)) => send_key(a, &u.cap, dst, mv, list()),
-                None => go_text(a, &u.what, false, &u.cap),
-            },
+            (Some(u), _) if !repeat => user_run(a, &u, list()),
             (Some(_), _) => {}
             (None, KeyRoute::View(n)) => {
                 if !repeat {
@@ -615,6 +628,97 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         },
     }
     true
+}
+
+// What a user's own key does in pane i.
+pub(crate) unsafe fn user_run(i: usize, u: &UserKey, in_list: bool) {
+    match send_action(&u.what) {
+        Some((mv, dst)) => send_key(i, &u.cap, dst, mv, in_list),
+        None => go_text(i, &u.what, false, &u.cap),
+    }
+}
+
+// ---------- a listed key run without pressing it (Enter on its row in the shortcut list) ----------
+
+// A keycap as the shortcut list writes it ("Ctrl+Shift+PgDn", "Num−", "Ctrl+/") as (vk, ctrl, shift, alt). None: not
+// one key ("Ctrl+1 … Ctrl+9", "Ctrl+C/X/V", "Alt+↓ in the filter", "Win+Alt+E").
+pub(crate) fn cap_key(cap: &str) -> Option<(VIRTUAL_KEY, bool, bool, bool)> {
+    let (mut ctrl, mut shift, mut alt, mut k) = (false, false, false, cap);
+    loop {
+        if let Some(r) = k.strip_prefix("Ctrl+") {
+            (ctrl, k) = (true, r);
+        } else if let Some(r) = k.strip_prefix("Shift+") {
+            (shift, k) = (true, r);
+        } else if let Some(r) = k.strip_prefix("Alt+") {
+            (alt, k) = (true, r);
+        } else {
+            break;
+        }
+    }
+    let f = k.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()).filter(|n| (1..=12).contains(n));
+    let vk = match k {
+        "Tab" => VK_TAB,
+        "Enter" => VK_RETURN,
+        "Esc" => VK_ESCAPE,
+        "Space" => VK_SPACE,
+        "Insert" => VK_INSERT,
+        "Del" => VK_DELETE,
+        "PgDn" => VK_NEXT,
+        "PgUp" => VK_PRIOR,
+        "Home" => VK_HOME,
+        "End" => VK_END,
+        "←" => VK_LEFT,
+        "→" => VK_RIGHT,
+        "↑" => VK_UP,
+        "↓" => VK_DOWN,
+        "/" => VK_OEM_2,
+        "-" => VK_OEM_MINUS,
+        "=" => VK_OEM_PLUS,
+        "`" => VK_OEM_3,
+        "\\" => VK_OEM_5,
+        "Num+" => VK_ADD,
+        "Num\u{2212}" => VK_SUBTRACT,
+        "Num*" => VK_MULTIPLY,
+        "Num/" => VK_DIVIDE,
+        _ => match (f, k.as_bytes()) {
+            (Some(n), _) => VIRTUAL_KEY(VK_F1.0 + n - 1),
+            (_, &[b]) if b.is_ascii_uppercase() || b.is_ascii_digit() => VIRTUAL_KEY(b as u16),
+            _ => return None,
+        },
+    };
+    Some((vk, ctrl, shift, alt))
+}
+
+// Where a keycap goes from the file list, when that is something Grids does; Ctrl+/, the list's own key, isn't.
+pub(crate) fn cap_route(cap: &str, tabs: bool) -> Option<KeyRoute> {
+    let (vk, ctrl, shift, alt) = cap_key(cap)?;
+    Some(list_route(vk, ctrl, shift, alt, tabs)).filter(|r| !matches!(r, KeyRoute::Shell | KeyRoute::Typing | KeyRoute::BoxKey | KeyRoute::Keys))
+}
+
+// key_route with the focus in the file list and 16 panes, where the most keys are Grids' own.
+fn list_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, tabs: bool) -> KeyRoute {
+    let (yes, no) = (|| true, || false);
+    key_route(vk, ctrl, shift, alt, &KeyCtx { addr: false, filt: false, tabs, panes: 16, typed_ago: None, slash: true, list: &yes, in_main: &yes, renaming: &no })
+}
+
+// The keycap's key as if pressed in the active pane's list (focus_view first), then let go, which is when Ctrl+M's,
+// Alt+F1's, Ctrl+\'s … menus open. key_route decides again with what is so now; false: nothing was done (tabs off,
+// '/' on another layout, a paste only Explorer takes).
+pub(crate) unsafe fn run_key(cap: &str) -> bool {
+    let Some((vk, ctrl, shift, alt)) = cap_key(cap) else { return false };
+    let (main, a) = app(|a| (a.main, a.s.active));
+    // focus_view gives the focus to the view, which hands it to its list; if not yet, the list is looked up
+    let list = view_of::<IShellView>(a).and_then(|v| v.GetWindow().ok()).and_then(|v| {
+        let f = GetFocus();
+        if in_view_list(v, f) {
+            return Some(f);
+        }
+        [w!("DirectUIHWND"), w!("SysListView32")].into_iter().find_map(|c| FindWindowExW(Some(v), None, c, PCWSTR::null()).ok())
+    });
+    let m = MSG { hwnd: list.unwrap_or(main), message: WM_KEYDOWN, wParam: WPARAM(vk.0 as usize), lParam: LPARAM(1), ..Default::default() };
+    let used = pane_key(&m, ctrl, shift, alt, true);
+    pre_translate(&MSG { message: WM_KEYUP, ..m }); // clears `held` too
+    used
 }
 
 // ---------- the user's own shortcuts: grids-keys.txt next to grids.exe, "key = what to do" a line ----------
@@ -729,10 +833,8 @@ pub(crate) fn user_key_skip(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Opti
     if (k == VK_F10 && !ctrl && !alt) || (k == VK_F4 && alt) {
         return Some(KeySkip::Taken);
     }
-    let (yes, no) = (|| true, || false);
-    let c = KeyCtx { addr: false, filt: false, tabs: true, panes: 16, typed_ago: None, slash: true, list: &yes, in_main: &yes, renaming: &no };
     // Ctrl+Shift+1 … 8 (View) could be a user's before Grids had them: a user's still comes first (key())
-    (!matches!(key_route(k, ctrl, shift, alt, &c), KeyRoute::Shell | KeyRoute::View(_))).then_some(KeySkip::Taken)
+    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_))).then_some(KeySkip::Taken)
 }
 
 // The file's keys, and the lines left out as (line number, the key or line, why). A UTF-8 BOM, blank lines and
@@ -1633,6 +1735,10 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             let armed = app(|a| a.held) == Some(VK_M.0);
             let f1 = app(|a| a.held) == Some(VK_F1.0);
             app(|a| a.held = a.held.filter(|&k| k != m.wParam.0 as u16));
+            // Enter let go on the shortcut list's row it went down on: that row runs
+            if VIRTUAL_KEY(m.wParam.0 as u16) == VK_RETURN && keys_enter_up(m) {
+                return true;
+            }
             // Enter let go on the toolbar button it went down on: that button pressed
             if VIRTUAL_KEY(m.wParam.0 as u16) == VK_RETURN && toolbar_enter_up(m) {
                 return true;
