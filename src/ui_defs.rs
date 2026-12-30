@@ -582,6 +582,7 @@ F8 / Shift+F8\tGo to the next / previous selected item without changing the sele
 Ctrl+Shift+X\tShow only the selected items, the rest hidden for now, to see at a glance what a compare, a pattern or duplicate search picked (again, or going to another folder: all of them)\n\
 Ctrl+Shift+Del\tDelete the selected items for good, without the Recycle Bin: much faster than Explorer for folders of many thousand files such as node_modules (asks first; press again to stop; can't be undone)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\tSort by name / date modified / size (again: reverse; the pane keeps it)\n\
+Ctrl+Shift+1 … Ctrl+Shift+8\tView as extra large / large / medium / small icons, list, details, tiles, content (Explorer's numbers; the pane keeps it)\n\
 F7\tNew folder\n\
 Shift+F7\tNew text file (named, selected and ready to rename)\n\
 Ctrl+F7\tMove the selected items into a new folder named after them, ready to rename (Ctrl+Z moves them back)\n\
@@ -686,6 +687,7 @@ F8 / Shift+F8\t선택은 그대로 둔 채 다음 / 이전 선택 항목으로 �
 Ctrl+Shift+X\t선택한 항목만 남기고 나머지는 잠시 숨기기: 비교·패턴·중복 찾기로 고른 것을 한눈에 확인 (다시 누르거나 다른 폴더로 가면 모두 보기)\n\
 Ctrl+Shift+Del\t선택한 항목을 휴지통 없이 영구 삭제: node_modules처럼 파일이 수만 개인 폴더를 탐색기보다 훨씬 빨리 지움 (먼저 물어봄, 다시 누르면 중지, 되돌릴 수 없음)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\t이름 / 수정한 날짜 / 크기순 정렬 (다시 누르면 반대 순서, 패널이 기억)\n\
+Ctrl+Shift+1 … Ctrl+Shift+8\t보기 바꾸기: 아주 큰 / 큰 / 보통 / 작은 아이콘, 목록, 자세히, 타일, 내용 (탐색기와 같은 번호, 패널이 기억)\n\
 F7\t새 폴더\n\
 Shift+F7\t새 텍스트 파일 (이름 짓기 바로 시작)\n\
 Ctrl+F7\t선택한 항목을 공통 이름의 새 폴더로 묶고 이름 짓기 바로 시작 (Ctrl+Z로 이동 되돌리기)\n\

@@ -3394,6 +3394,40 @@ pub(crate) unsafe fn sort_by(i: usize, kind: usize) {
     set_note(tr(n[0], n[1]).into());
 }
 
+// Ctrl+Shift+1 … 8 (Explorer's own keys): view mode, icon size, status note.
+pub(crate) const VIEW_KEYS: [(FOLDERVIEWMODE, i32, [&str; 2]); 8] = [
+    (FVM_ICON, 256, ["View: Extra large icons", "보기: 아주 큰 아이콘"]),
+    (FVM_ICON, 96, ["View: Large icons", "보기: 큰 아이콘"]),
+    (FVM_ICON, 48, ["View: Medium icons", "보기: 보통 아이콘"]),
+    (FVM_SMALLICON, 16, ["View: Small icons", "보기: 작은 아이콘"]),
+    (FVM_LIST, 16, ["View: List", "보기: 목록"]),
+    (FVM_DETAILS, 16, ["View: Details", "보기: 자세히"]),
+    (FVM_TILE, 48, ["View: Tiles", "보기: 타일"]),
+    (FVM_CONTENT, 32, ["View: Content", "보기: 내용"]),
+];
+
+// The view read back is the one asked for; small icons may read back as icons of 16.
+pub(crate) fn view_took(want: (FOLDERVIEWMODE, i32), got: (FOLDERVIEWMODE, i32)) -> bool {
+    got.0 == want.0 || (want.0 == FVM_SMALLICON && got == (FVM_ICON, want.1))
+}
+
+// Shows pane i's list as VIEW_KEYS[n]; the pane keeps it, also when pressed while a folder opens (save_view
+// doesn't read the view then). A place that refuses it (or no view) only says so.
+pub(crate) unsafe fn set_view(i: usize, n: usize) {
+    let (mode, size, note) = VIEW_KEYS[n];
+    save_view(i); // the columns as they are now, before the view changes
+    let (mut m, mut z) = (FOLDERVIEWMODE(0), 0);
+    let took = view_of::<IFolderView2>(i).is_some_and(|fv| {
+        fv.SetViewModeAndIconSize(mode, size).is_ok() && fv.GetViewModeAndIconSize(&mut m, &mut z).is_ok() && view_took((mode, size), (m, z))
+    });
+    if !took {
+        fail(Fail::ViewHere, "");
+        return;
+    }
+    app(|a| a.s.views[i] = (m.0, z));
+    set_note(tr(note[0], note[1]).into());
+}
+
 // A few passes after a folder change (50, 150, 400, 1000 ms) put narrow widths back as the view builds
 // its columns at its own floor; then the pane's columns are read from the view again.
 pub(crate) unsafe fn settle_cols(h: HWND) {

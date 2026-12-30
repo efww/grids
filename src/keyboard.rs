@@ -569,11 +569,17 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             }
         }
         // a key of the user's own (grids-keys.txt): in the list or the tree only, never an Edit box (renaming in
-        // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once
-        KeyRoute::Shell => match user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()) {
-            Some(u) if !repeat => go_text(a, &u.what, false, &u.cap),
-            Some(_) => {}
-            None => return shell(),
+        // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once.
+        // It comes before Ctrl+Shift+1 … 8's view change (user_key_skip lets those be a user's).
+        KeyRoute::Shell | KeyRoute::View(_) => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
+            (Some(u), _) if !repeat => go_text(a, &u.what, false, &u.cap),
+            (Some(_), _) => {}
+            (None, KeyRoute::View(n)) => {
+                if !repeat {
+                    set_view(a, n);
+                }
+            }
+            (None, _) => return shell(),
         },
     }
     true
@@ -643,7 +649,8 @@ pub(crate) fn user_key_skip(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Opti
     }
     let (yes, no) = (|| true, || false);
     let c = KeyCtx { addr: false, filt: false, tabs: true, panes: 16, typed_ago: None, slash: true, list: &yes, in_main: &yes, renaming: &no };
-    (key_route(k, ctrl, shift, alt, &c) != KeyRoute::Shell).then_some(KeySkip::Taken)
+    // Ctrl+Shift+1 … 8 (View) could be a user's before Grids had them: a user's still comes first (key())
+    (!matches!(key_route(k, ctrl, shift, alt, &c), KeyRoute::Shell | KeyRoute::View(_))).then_some(KeySkip::Taken)
 }
 
 // The file's keys, and the lines left out as (line number, the key or line, why). A UTF-8 BOM, blank lines and
@@ -854,6 +861,7 @@ pub(crate) enum KeyRoute {
     Mark,
     NextSel(i32),
     Sort(usize),
+    View(usize),
     CopyPaths,
     Edit,
     Usage,
@@ -1037,6 +1045,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
             VK_F5 => 1,
             _ => 2,
         }),
+        // Ctrl+Shift+1 … 8: the list as large icons … details … content, Explorer's own numbers (VIEW_KEYS); the number
+        // pad stays out
+        k if ctrl && shift && !alt && (VK_1.0..=VK_8.0).contains(&k.0) && list() => View((k.0 - VK_1.0) as usize),
         VK_C if ctrl && shift && !alt && list() => CopyPaths,
         // Ctrl+E: the chosen files in an editor, never run (Total Commander's F4, which is the address bar's here);
         // a pane has no Explorer search box for it to reach. Ctrl+Shift+E stays the tree's (above).
@@ -1728,6 +1739,9 @@ mod tests {
             assert_eq!(parse_user_keys(ex).0.len(), 1, "{ex}");
         }
         assert_eq!(parse_user_keys("").0, vec![]);
+        // the view keys stay a user's to take
+        let (keys, skipped) = parse_user_keys("Ctrl+Shift+1 = ..\nCtrl+Shift+8 = wt\nCtrl+Shift+9 = cmd");
+        assert_eq!((keys.len(), skipped), (3, vec![]));
     }
 
     #[test]

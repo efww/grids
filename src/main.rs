@@ -5611,6 +5611,16 @@ mod tests { tr("in", "안") }
         &src[..cut.unwrap_or(src.len())]
     }
 
+    // Ctrl+Shift+1 … 8: Explorer's numbers, sizes and names; what counts as the view having changed.
+    #[test]
+    fn view_keys() {
+        assert_eq!(VIEW_KEYS.map(|v| (v.0 .0, v.1)), [(1, 256), (1, 96), (1, 48), (2, 16), (3, 16), (4, 16), (6, 48), (8, 32)]);
+        assert_eq!((VIEW_KEYS[1].2, VIEW_KEYS[5].2), (["View: Large icons", "보기: 큰 아이콘"], ["View: Details", "보기: 자세히"]));
+        assert!(VIEW_KEYS.iter().all(|v| v.2[0].starts_with("View: ") && v.2[1].starts_with("보기: ")));
+        assert!(view_took((FVM_ICON, 96), (FVM_ICON, 100)) && view_took((FVM_SMALLICON, 16), (FVM_ICON, 16)));
+        assert!(!view_took((FVM_ICON, 96), (FVM_DETAILS, 16)) && !view_took((FVM_SMALLICON, 16), (FVM_ICON, 48)));
+    }
+
     // Every reason a beep now comes with: both languages, one status line, the name in both, and seen by the
     // pair check above (one ("en", "ko") line each in select_pattern.rs).
     #[test]
@@ -8634,6 +8644,16 @@ mod tests { tr("in", "안") }
         // F2 in a pane's rename box: its selection steps on; the box's Shift+F2 / Ctrl+F2 stay its own
         assert_eq!((route("rename", "F2"), route("rename", "Shift+F2"), route("rename", "Ctrl+F2"), route("addr", "F2")), (RenameCycle, Shell, Shell, BoxKey));
         assert_eq!((l("Ctrl+F3"), l("Ctrl+F5"), l("Ctrl+F6")), (Sort(0), Sort(1), Sort(2)));
+        // Ctrl+Shift+1 … 8: the list's view; 9, 0 and the number pad are not ours, the boxes and a rename box keep theirs
+        for n in 0..8 {
+            assert_eq!(route("", &format!("Ctrl+Shift+{}", n + 1)), View(n));
+        }
+        assert_eq!((l("Ctrl+Shift+9"), l("Ctrl+Shift+0"), l("Ctrl+Alt+Shift+2")), (Shell, Shell, Typing));
+        assert_eq!((route("addr", "Ctrl+Shift+2"), route("filter", "Ctrl+Shift+2"), route("rename", "Ctrl+Shift+2")), (BoxKey, BoxKey, Shell));
+        assert_eq!((l("Ctrl+2"), l("Alt+Shift+2")), (Pane(1), SendTab(1)));
+        let (yes, no) = (|| true, || false);
+        let c = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &yes, in_main: &yes, renaming: &no };
+        assert_eq!(key_route(VK_NUMPAD2, true, true, false, &c), Shell);
         // Ctrl+Q: the list's quick view; the boxes keep theirs, Ctrl+Shift+Q is not ours
         assert_eq!((l("Ctrl+Q"), route("addr", "Ctrl+Q"), route("filter", "Ctrl+Q"), l("Ctrl+Shift+Q")), (Glance, BoxKey, BoxKey, Shell));
         assert_eq!(route_with("", "Ctrl+T", false, 9, None), Shell);
