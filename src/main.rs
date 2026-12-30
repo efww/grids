@@ -8651,6 +8651,42 @@ mod tests { tr("in", "안") }
         assert_eq!(rename_cycle("photo.jpg", false, (9, 6)), (0, 5));
     }
 
+    // Tab in the preview: the words put in the read-only box, by kind of content.
+    #[test]
+    fn peek_read_text() {
+        let s = |t: &str| t.to_string();
+        let text = |t: &str, cut: bool| read_text(&Body::Text { text: s(t), kind: TextKind::Plain, cut }, false);
+        // every line end becomes one CRLF, one already there stays one; a NUL would end the edit's text
+        assert_eq!(text("a\nb\r\nc\rd\0e", false), Some(s("a\r\nb\r\nc\r\nd e")));
+        assert_eq!(text("a", true), Some(s("a\r\n… only the first part")));
+        assert_eq!(text("", false), None);
+        let long = text(&"가".repeat(READ_MAX + 1), false).unwrap();
+        assert_eq!(long.chars().filter(|&c| c == '가').count(), READ_MAX);
+        assert!(long.ends_with("\r\n… only the first part"));
+        assert!(!text(&"가".repeat(READ_MAX), false).unwrap().contains('…'));
+        let doc = Body::Document { pic: Some(Pix { w: 1, h: 1, bgra: vec![0; 4] }), text: s("제목\n| a | b |"), cut: true };
+        assert_eq!(read_text(&doc, true), Some(s("제목\r\n| a | b |\r\n… 앞부분만")));
+        // a tab or line break inside a cell would split it when pasted
+        let table = Body::Table { rows: vec![vec![s("이름"), s("a\tb")], vec![s("x\r\ny"), s("1\n2")]], cut: false, note: String::new() };
+        assert_eq!(read_text(&table, true), Some(s("이름\ta b\r\nx y\t1 2")));
+        let rows = vec![(s("a.txt"), s("3 KB")), (s("sub"), s(""))];
+        for b in [Body::List { head: s("2 items"), rows: rows.clone() }, Body::Card { icon: None, rows }] {
+            assert!(has_text(&b));
+            assert_eq!(read_text(&b, false), Some(s("a.txt\t3 KB\r\nsub\t")));
+        }
+        // no words, so no "Tab" hint either: also a document that is only its picture, and an empty card
+        for b in [
+            Body::Pic(Pix { w: 1, h: 1, bgra: vec![0; 4] }),
+            Body::Pages { pages: Vec::new(), total: 3, all: 3 },
+            Body::Handler(GUID::zeroed()),
+            Body::Document { pic: Some(Pix { w: 1, h: 1, bgra: vec![0; 4] }), text: s(""), cut: false },
+            Body::Card { icon: None, rows: Vec::new() },
+        ] {
+            assert!(!has_text(&b));
+            assert_eq!(read_text(&b, false), None);
+        }
+    }
+
     #[test]
     fn peek_text_size() {
         // one step at a time, stopping at both ends; Ctrl+0 is 100 % from anywhere

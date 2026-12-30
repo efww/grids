@@ -413,6 +413,7 @@ pub(crate) struct PeekView {
     pub(crate) zsent: Option<Sharp>,   // ... and the ones asked for
     pub(crate) drag: Option<Drag>,
     pub(crate) rename: Option<(HWND, Option<&'static str>)>, // the name box in the header, its complaint
+    pub(crate) reader: Option<HWND>, // Tab's read-only box over the content, see open_reader
     pub(crate) busy: bool, // the shell's own dialogs are up: going inactive doesn't close the preview
     pub(crate) settle: i32, // timer ticks waited for the shell's progress window to go
     pub(crate) said: Option<String>, // what a screen reader was last told for the item shown (None: a new item)
@@ -515,7 +516,7 @@ pub(crate) unsafe fn open_peek(i: usize) {
     load_peek(false);
     // the keys, read on opening only: show_item takes them off for the next file
     a11y_role(h, ROLE_SYSTEM_DIALOG);
-    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
+    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Tab: read and copy the text · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Tab: 글 읽기·복사 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
     _ = ShowWindow(h, SW_SHOW);
 }
 
@@ -558,6 +559,7 @@ unsafe fn ask_again(plain: bool, fetch: bool) {
 // From a clean view, at the picture area's size; None: nothing to show but an empty card.
 unsafe fn ask(req: Option<PeekReq>) {
     let (h, dpi) = app(|a| (a.peek, a.dpi));
+    close_reader(); // it holds the last file's words
     unload_handler();
     view(|v| {
         (v.y, v.x, v.layout, v.max_y, v.total, v.edge_at, v.wheel) = (0, 0, None, 0, 0, None, 0);
@@ -825,6 +827,7 @@ unsafe fn start_rename(h: HWND) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
+    close_reader();
     let (font, fh, dpi) = app(|a| (a.font, a.fh, a.dpi));
     let (_, r) = rename_rects(geo_of(h).title, fh, dpi);
     let edit = child(h, w!("EDIT"), PCWSTR(HSTRING::from(name.as_str()).as_ptr()), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), 1, font);
@@ -880,6 +883,99 @@ unsafe fn apply_rename(h: HWND) {
     _ = InvalidateRect(Some(h), None, false);
 }
 
+// ---------- Tab: the text shown, to select, copy and read line by line ----------
+
+// shortcut: longer text is cut here, as an edit wraps one endless line slowly; raise it if longer reads are missed
+pub(crate) const READ_MAX: usize = 256 * 1024;
+
+/// Whether Tab has any words to show, without building them: the header's hint asks on every paint.
+pub(crate) fn has_text(body: &Body) -> bool {
+    match body {
+        Body::Text { text, .. } | Body::Document { text, .. } => !text.is_empty(),
+        Body::Table { rows, .. } => rows.iter().flatten().any(|c| !c.is_empty()),
+        Body::List { rows, .. } | Body::Card { rows, .. } => rows.iter().any(|(a, b)| !a.is_empty() || !b.is_empty()),
+        Body::Pic(_) | Body::Pages { .. } | Body::Handler(_) => false,
+    }
+}
+
+/// The words of the content shown, for the edit Tab opens; None: a picture, a preview handler's, or empty.
+pub(crate) fn read_text(body: &Body, ko: bool) -> Option<String> {
+    if !has_text(body) {
+        return None;
+    }
+    let cell = |s: &String| s.replace("\r\n", " ").replace(['\t', '\r', '\n'], " ");
+    let pairs = |rows: &[(String, String)]| rows.iter().map(|(a, b)| format!("{}\t{}", cell(a), cell(b))).collect::<Vec<_>>().join("\n");
+    let (text, mut cut) = match body {
+        Body::Text { text, cut, .. } | Body::Document { text, cut, .. } => (text.clone(), *cut),
+        Body::Table { rows, cut, .. } => (rows.iter().map(|r| r.iter().map(cell).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"), *cut),
+        Body::List { rows, .. } | Body::Card { rows, .. } => (pairs(rows), false),
+        Body::Pic(_) | Body::Pages { .. } | Body::Handler(_) => return None,
+    };
+    let mut text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', " ");
+    if let Some((at, _)) = text.char_indices().nth(READ_MAX) {
+        text.truncate(at);
+        cut = true;
+    }
+    if cut {
+        text += if ko { "\n… 앞부분만" } else { "\n… only the first part" };
+    }
+    Some(text.replace('\n', "\r\n"))
+}
+
+// Windows' own edit over the content: caret, selection, copy, and what screen readers and Magnifier follow.
+// Made here, not by child(): its Ctrl+Backspace would delete from a read-only box too.
+unsafe fn open_reader(h: HWND) {
+    if let Some(edit) = view(|v| v.reader) {
+        _ = SetFocus(Some(edit));
+        return;
+    }
+    // code and tables: fixed-width and not wrapped. Only copied under the lock
+    let words = peek_job().done.as_ref().and_then(|d| {
+        let wide = matches!(d.body, Body::Table { .. } | Body::Text { kind: TextKind::Code, .. });
+        read_text(&d.body, KO.load(Ordering::Relaxed)).map(|t| (t, wide))
+    });
+    let Some((words, wide)) = words else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return a11y_say(h, tr("No text to select in this preview", "이 미리보기에는 고를 수 있는 글이 없음"), true);
+    };
+    let (font, dpi, name) = app(|a| (a.font, a.dpi, a.peek_name.clone()));
+    let dc = GetDC(Some(h));
+    let b = body_fonts(dc, dpi, font);
+    ReleaseDC(Some(h), dc);
+    let r = geo_of(h).inner;
+    let mut style = WS_CHILD | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32);
+    if wide {
+        style |= WS_HSCROLL | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+    }
+    let Ok(edit) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), style, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(h), None, None, None) else {
+        return;
+    };
+    if DARK_ON.load(Ordering::Relaxed) {
+        _ = SetWindowTheme(edit, w!("DarkMode_Explorer"), PCWSTR::null()); // dark scrollbars
+    }
+    // the font first, so the text is wrapped once
+    let font = if wide { b.styled[0] } else { b.base };
+    SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
+    _ = SetWindowTextW(edit, &HSTRING::from(words));
+    a11y_name(edit, Some(&format!("{name}, {}", tr("text", "본문"))));
+    a11y_desc(edit, Some(tr("Tab or Esc: back to the preview", "Tab 또는 Esc: 미리보기로 돌아가기")));
+    view(|v| v.reader = Some(edit));
+    _ = ShowWindow(edit, SW_SHOW);
+    _ = SetFocus(Some(edit));
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+unsafe fn close_reader() {
+    let Some(edit) = view(|v| v.reader.take()) else { return };
+    let h = app(|a| a.peek);
+    if GetFocus() == edit {
+        _ = SetFocus(Some(h));
+    }
+    a11y_clear(edit);
+    _ = DestroyWindow(edit);
+    _ = InvalidateRect(Some(h), None, false);
+}
+
 // Keys for the preview: false sends them on to it (none of the panes' shortcuts act behind it); the name box
 // takes Enter and Esc here, as a one-line edit would only beep at them.
 pub(crate) unsafe fn peek_key(m: &MSG) -> Option<bool> {
@@ -889,6 +985,21 @@ pub(crate) unsafe fn peek_key(m: &MSG) -> Option<bool> {
     }
     if m.hwnd == peek {
         return Some(false);
+    }
+    if view(|v| v.reader) == Some(m.hwnd) {
+        let held = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+        match VIRTUAL_KEY(m.wParam.0 as u16) {
+            // the Tab that opened it, still held down, must not close it again
+            VK_TAB | VK_ESCAPE | VK_F3 => {
+                if m.message == WM_KEYDOWN && m.lParam.0 & (1 << 30) == 0 {
+                    close_reader();
+                }
+            }
+            // not every Windows does this in a box of several lines
+            VK_A if held(VK_CONTROL) && !held(VK_MENU) => _ = SendMessageW(m.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))),
+            _ => return Some(false),
+        }
+        return Some(true);
     }
     view(|v| v.rename.map(|r| r.0)).filter(|&e| e == m.hwnd)?;
     match VIRTUAL_KEY(m.wParam.0 as u16) {
@@ -1053,6 +1164,7 @@ unsafe fn size_text(h: HWND, by: Option<i32>) {
         Some(text_pct(new))
     });
     let Some(pct) = pct else { return };
+    close_reader(); // its font goes with the old size
     _ = InvalidateRect(Some(h), None, false);
     let gen = peek_job().gen;
     let Some(mut speech) = shown_speech(gen) else { return };
@@ -1370,6 +1482,7 @@ fn md_inline(s: &str) -> String {
 // line heights measured with them, and move an open name box onto the new font. apply_font calls this
 // before it deletes the old font.
 pub(crate) unsafe fn refont() {
+    close_reader();
     let (old, rename) = view(|v| (v.fonts.take(), v.rename.map(|r| r.0)));
     view(|v| v.layout = None);
     for x in old.map(|(_, f)| f).into_iter().flatten() {
@@ -1949,7 +2062,7 @@ unsafe fn paint_pages(dc: HDC, area: RECT, pages: &[Pix], sharp: &[(u32, Pix)], 
 
 pub(crate) unsafe fn paint_peek(h: HWND) {
     let (dpi, font, icon_font, name, ilist, fh, accent) = app(|a| (a.dpi, a.font, a.icon_font, a.peek_name.clone(), a.ilist.clone(), a.fh, a.s.accent_now()));
-    let (hosted, hover, hot, steps, pct, renaming) = view(|v| (v.hosted, v.hover, v.hot, v.zoom, text_pct(v.text), v.rename.map(|r| r.1)));
+    let (hosted, hover, hot, steps, pct, renaming, reading) = view(|v| (v.hosted, v.hover, v.hot, v.zoom, text_pct(v.text), v.rename.map(|r| r.1), v.reader.is_some()));
     let k = zoom_k(steps);
     let mut want = None;
     // each body says again what it scrolls: loading or a preview handler never shows the last file's bars
@@ -2007,7 +2120,16 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
                     ZoomOf::Text if pct != 100 => meta.push(text_note(pct, KO.load(Ordering::Relaxed))),
                     _ => {}
                 }
-                text(dc, facts, &meta.join("   ·   "), font, pal().sub, DT_LEFT);
+                let mut line = meta.join("   ·   ");
+                // drawn only, and only where it fits: a screen reader has it from open_peek, not with every file
+                if has_text(&p.body) {
+                    meta.push(if reading { tr("Esc: back", "Esc: 돌아가기") } else { tr("Tab: select and copy text", "Tab: 글 선택·복사") }.to_string());
+                    let more = meta.join("   ·   ");
+                    if text_w(dc, &more, font) <= facts.right - facts.left {
+                        line = more;
+                    }
+                }
+                text(dc, facts, &line, font, pal().sub, DT_LEFT);
             }
         }
         if hot == Hot::Close {
@@ -2065,6 +2187,9 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
             }
         }
         drop(j);
+        if reading {
+            view(|v| (v.content, v.page) = ((0, 0), (0, 0))); // the box has its own scrollbars
+        }
         let (canvas, page, content, sx, sy) = view(|v| (v.canvas, v.page, v.content, v.x, v.y));
         // over a picture the thumb needs a track to stand out; on the plate it is alone in the margin
         let track = canvas != Canvas::None;
@@ -2198,6 +2323,13 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_TIMER if wp.0 == ZOOM_TIMER => want_sharper(h),
             WM_TIMER if wp.0 == SETTLE_TIMER => settle(h),
             WM_CTLCOLOREDIT => return edit_colors(wp),
+            // Tab's read-only box: on the plate, not on a field
+            WM_CTLCOLORSTATIC => {
+                let brush = edit_colors(wp);
+                SetBkColor(HDC(wp.0 as _), cref(pal().card));
+                SetDCBrushColor(HDC(wp.0 as _), cref(pal().card));
+                return brush;
+            }
             WM_MOUSEMOVE => {
                 let hot = peek_hit(&geo_of(h), (lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
                 let (first, changed) = view(|v| {
@@ -2240,6 +2372,8 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     zoom_peek(h, Some(steps), Some(pt));
                 }
             }
+            // passed up by Tab's box at its end: it must not move to another file under a selection
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if view(|v| v.reader.is_some()) => {}
             WM_MOUSEWHEEL if (wp.0 & 0xffff) as u32 & MK_SHIFT.0 != 0 => scroll_peek(h, 0, -notch(wp.0)),
             WM_MOUSEWHEEL => wheel_peek(h, (wp.0 >> 16) as i16 as i32),
             // tilting the wheel: previous / next file, like the arrows
@@ -2254,6 +2388,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 // an online-only file's card: download it now, for this item only
                 VK_RETURN if lp.0 & (1 << 30) == 0 && peek_job().done.as_ref().is_some_and(|d| d.cloud) => ask_again(false, true),
                 VK_F2 => start_rename(h),
+                VK_TAB if lp.0 & (1 << 30) == 0 && GetKeyState(VK_CONTROL.0 as i32) >= 0 => open_reader(h),
                 k if GetKeyState(VK_CONTROL.0 as i32) < 0 => match k {
                     VK_OEM_PLUS | VK_ADD => zoom_peek(h, Some(1), None),
                     VK_OEM_MINUS | VK_SUBTRACT => zoom_peek(h, Some(-1), None),
@@ -2274,6 +2409,9 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 _ = KillTimer(Some(h), ZOOM_TIMER);
                 _ = KillTimer(Some(h), SETTLE_TIMER);
                 view(|v| (v.rename, v.drag, v.zoom, v.zwant, v.zsent, v.busy, v.settle, v.picking) = (None, None, 0, None, None, false, 0, false));
+                if let Some(edit) = view(|v| v.reader.take()) {
+                    a11y_clear(edit); // the box itself goes with the popup
+                }
                 unload_handler();
                 want_peek(None);
                 view(|v| (v.layout, v.y, v.x, v.said) = (None, 0, 0, None));
