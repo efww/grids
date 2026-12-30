@@ -1833,6 +1833,9 @@ pub(crate) const M_SAME: (&str, &str) = ("&Find the same photo in other sizes an
 pub(crate) const M_RECODE: (&str, &str) = ("Fix garbled text files (UTF-8 copies)  (&!)", "글자 깨지는 텍스트 파일 고치기(&!) (UTF-8 사본)");
 // Z, in a tail as Korean does: every letter of its words is taken (O and P by the unmarked title and pane rows)
 pub(crate) const M_TOUCH: (&str, &str) = ("Change the date modified of the selected files  (&Z)", "선택한 파일의 수정한 날짜 바꾸기(&Z)");
+// '@' in a tail: every letter and the other signs are taken
+pub(crate) const M_PRINT: (&str, &str) = ("Print the selected documents…  (&@)", "선택한 문서 모두 인쇄…(&@)");
+pub(crate) const M_PRINT_STOP: (&str, &str) = ("Stop sending to the printer  (&@)", "인쇄 보내기 중지(&@)");
 // Q, in a tail too: the last letter left
 pub(crate) const M_UNBLOCK: (&str, &str) = ("Unblock files downloaded from the internet  (&Q)", "인터넷에서 받은 파일 차단 해제(&Q)");
 // ';' in a tail: every letter, '-' and '=' are taken. Its submenu: H here, then the pane digits.
@@ -2007,6 +2010,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_LINK => MI_SHORTCUT,
             ID_DOCCMP => MI_DIFF,
             ID_RECODE => MI_RECODE,
+            ID_PRINT => MI_PRINT,
             p if is_unpack_pick(p) || is_pack_pick(p) => MI_UNPACK,
             p if is_skel_pick(p) => MI_SKEL,
             p if is_newer_pick(p) => MI_NEWER,
@@ -5425,7 +5429,7 @@ mod tests {
         // the ⇄ menu with `others` other panes, all rows showing: (rows, places of the four titles)
         let menu = |others: usize| {
             let first = 10 + others;
-            (first + 45, [first, first + 18, first + 29, first + 39])
+            (first + 46, [first, first + 19, first + 30, first + 40])
         };
         for panes in [1, 4, 16] {
             let (rows, starts) = menu(panes - 1);
@@ -5437,12 +5441,12 @@ mod tests {
                 assert!([0].iter().chain(&at).zip(ends).all(|(a, b)| b - a <= fit), "{panes} panes, {fit}");
             }
         }
-        // a screen of 30 rows: two columns, and three with 16 panes
+        // a screen of 31 rows: two columns, and three with 16 panes
         let at = |panes: usize, fit: usize| menu_breaks(menu(panes - 1).0, &menu(panes - 1).1, fit);
-        assert_eq!(at(1, 30), Some(vec![28]));
-        assert_eq!(at(4, 30), Some(vec![31]));
-        assert_eq!(at(16, 30), Some(vec![25, 43]));
-        assert_eq!(at(16, 45), Some(vec![43])); // the shorter of the two splits that fit
+        assert_eq!(at(1, 31), Some(vec![29]));
+        assert_eq!(at(4, 31), Some(vec![32]));
+        assert_eq!(at(16, 31), Some(vec![25, 44]));
+        assert_eq!(at(16, 46), Some(vec![44])); // the shorter of the two splits that fit
         assert_eq!(at(4, 16), None); // the first group alone is taller: one column that scrolls
         assert_eq!(menu_breaks(40, &[], 30), None);
         assert_eq!(menu_breaks(10, &[9], 8), Some(vec![9])); // a group of one row

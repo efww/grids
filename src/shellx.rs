@@ -963,7 +963,7 @@ pub(crate) unsafe fn shell_run(verb: PCWSTR, file: &str, params: Option<&str>, a
 }
 
 // The command `verb` runs for files of type `ext` (".bat"), as registered.
-unsafe fn assoc_command(ext: &str, verb: PCWSTR) -> Option<String> {
+pub(crate) unsafe fn assoc_command(ext: &str, verb: PCWSTR) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut n = buf.len() as u32;
     let hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOTRUNCATE, ASSOCSTR_COMMAND, &HSTRING::from(ext), verb, Some(PWSTR(buf.as_mut_ptr())), &mut n);
@@ -975,10 +975,16 @@ unsafe fn has_edit_verb(ext: &str) -> bool {
     assoc_command(ext, w!("edit")).is_some_and(|e| !e.trim().is_empty() && assoc_command(ext, w!("open")).is_none_or(|o| !o.eq_ignore_ascii_case(&e)))
 }
 
+// What Windows perceives the type as: text, image …; the default (unspecified) when it doesn't say.
+pub(crate) unsafe fn perceived(ext: &str) -> PERCEIVED {
+    let (mut kind, mut flag) = (PERCEIVED::default(), 0u32);
+    let ok = !ext.is_empty() && AssocGetPerceivedType(&HSTRING::from(ext), &mut kind, &mut flag, None).is_ok();
+    if ok { kind } else { PERCEIVED::default() }
+}
+
 // Windows perceives the type as text (.txt, .log, .md, .csv … however the user's editor is set up).
 unsafe fn text_type(ext: &str) -> bool {
-    let (mut kind, mut flag) = (PERCEIVED::default(), 0u32);
-    !ext.is_empty() && AssocGetPerceivedType(&HSTRING::from(ext), &mut kind, &mut flag, None).is_ok() && kind == PERCEIVED_TYPE_TEXT
+    perceived(ext) == PERCEIVED_TYPE_TEXT
 }
 
 // WM_EDITED on the main window: how many went to an editor (not whether it is up yet: that isn't known), or why
@@ -1383,7 +1389,7 @@ pub(crate) fn menu_args(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
-unsafe fn reg_text(key: &str, name: Option<&str>) -> Option<String> {
+pub(crate) unsafe fn reg_text(key: &str, name: Option<&str>) -> Option<String> {
     let (mut buf, mut n) = ([0u16; 1024], 2048u32);
     let name = name.map(HSTRING::from);
     let v = name.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
@@ -1994,6 +2000,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     recode_menu(menu, recode_ok(picked, no_dirs, &here));
     let photos = picked.as_ref().is_ok_and(|p| p.iter().any(|f| photo_ext(f)));
     touch_menu(menu, org_ok(picked, no_dirs, &here), photos, &here);
+    print_menu(menu, picked, no_dirs); // while it sends, the same place stops it
     split_menu(menu, picked.as_ref().ok().filter(|p| p.len() == 1 && no_dirs && !stale(src)).map(|p| p[0].as_str()));
     let label = match picked {
         Ok(p) if group_ok(p, &here) => {
@@ -2295,7 +2302,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_SAME || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_SAME || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -2317,6 +2324,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (p, picked, _) if is_photo_pick(p) => shrink_photos(src, p - ID_PHOTO, picked),
         (ID_SAME, _, _) => same_pick(src), // whatever is selected: the folder the pane shows now, checked again there
         (ID_RECODE, picked, _) => recode_pick(src, picked), // checked again there
+        (ID_PRINT, picked, _) => print_pick(src, picked), // there too (or stops the run)
         (p, picked, _) if is_touch_pick(p) => touch_pick(src, p - ID_TOUCH, picked),
         (p, picked, _) if is_split_pick(p) => split_pick(src, p, picked), // checked again there (or stops the run)
         // no selection needed: the folder the pane shows now, checked again there

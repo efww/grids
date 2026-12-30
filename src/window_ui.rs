@@ -937,6 +937,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_QUERYENDSESSION => {
                 PHOTOS_STOP.store(true, Ordering::Relaxed);
                 RECODE_STOP.store(true, Ordering::Relaxed); // UTF-8 copies of text files: the same
+                PRINT_STOP.store(true, Ordering::Relaxed); // documents to the printer: no more after this one
                 return query_end_session(h, lp);
             }
             WM_ENDSESSION if wp.0 != 0 => {
