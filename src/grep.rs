@@ -7,7 +7,8 @@ use windows::Win32::UI::Controls::{EM_SETCUEBANNER, MEASUREITEMSTRUCT};
 // ---------- Alt+F7: find text inside the files of this folder and its subfolders ----------
 // Total Commander's Find text (Alt+F7), VS Code's Ctrl+Shift+F: every other finder in Grids looks at names only.
 // One worker walks the pane's folder and, with up to three helpers, reads its files a batch at a time (ripgrep, VS Code);
-// each search has a generation, so a newer one, or closing, stops the last.
+// each search has a generation, so a newer one, or closing, stops the last. The rows of a finished one, or of one
+// left by Enter, stay in GR_JOB for the next Alt+F7 (KEPT).
 // Rows come through GR_JOB (a lock, never a pointer in a message), read by the popup on a timer: a late worker's go
 // nowhere. The popup is the Ctrl+P one's frame with a progress line under it.
 
@@ -35,9 +36,9 @@ const BINARY: [&str; 28] = ["exe", "dll", "sys", "msi", "obj", "lib", "pdb", "jp
 pub(crate) struct GrHit { pub(crate) name: String, pub(crate) dir: String, pub(crate) rel: String, pub(crate) line: Option<usize>, pub(crate) cut: [String; 3], pub(crate) more: usize }
 
 /// Capped: stopped at GR_FILES_MAX or GR_HITS_MAX, not everything was looked at. Wait: an earlier worker still
-/// hangs, this search starts once it lets go.
+/// hangs, this search starts once it lets go. Left: Enter or a click on a row went to a file before the end.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum GrState { #[default] Idle, Run, Done, Capped, Wait }
+pub(crate) enum GrState { #[default] Idle, Run, Done, Capped, Wait, Left }
 
 /// The counts the progress line shows: files looked at, too large, online-only; folders not read (to their end).
 type Counts = [usize; 4];
@@ -207,7 +208,8 @@ fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
         _ => gr_text(&it.path).and_then(|t| gr_lines(&t, &q, true)),
     };
     let flush = |batch: &mut Vec<Item>| gr_flush(std::mem::take(batch), workers, gen, &read);
-    let unread = || job(|j| j.n[3] += (j.gen == gen) as usize);
+    // stopped: a list kept for the next Alt+F7 stays as it was
+    let unread = || job(|j| j.n[3] += (j.gen == gen && GR_GEN.load(Ordering::Relaxed) == gen) as usize);
     let mut stack = vec![root.clone()];
     let mut batch: Vec<Item> = Vec::new();
     let (mut seen, mut reads, mut since) = (0, 0, Instant::now()); // reads, since: this batch's
@@ -263,8 +265,19 @@ pub(crate) fn gr_status(st: GrState, [seen, big, online, unread]: Counts, hits: 
         (GrState::Done, true) => format!("끝 · {files}{skip}"),
         (GrState::Capped, false) => format!("Stopped at the limit (50,000 files or 500 results) · {files}{skip}"),
         (GrState::Capped, true) => format!("상한에서 멈춤 (파일 5만 개 또는 결과 500개) · {files}{skip}"),
+        (GrState::Left, false) => format!("Stopped early · {files}{skip}"),
+        (GrState::Left, true) => format!("찾다 멈춤 · {files}{skip}"),
         (GrState::Wait, false) => "The previous search isn't responding yet (a slow share?) — waiting".into(),
         (GrState::Wait, true) => "이전 검색이 아직 응답 없음 (느린 공유 폴더?) — 기다리는 중".into(),
+    }
+}
+
+/// The progress line of a list brought back (`kept`: the folder it was searched in) says so first.
+fn gr_said(kept: Option<&str>, status: String, ko: bool) -> String {
+    match kept.map(short_name) {
+        Some(dir) if ko => format!("지난 결과 · {dir} 폴더 · {status}"),
+        Some(dir) => format!("Last results · {dir} · {status}"),
+        None => status,
     }
 }
 
@@ -279,13 +292,29 @@ pub(crate) fn gr_line(h: &GrHit, ko: bool) -> String {
 }
 
 // the popup; `last`: the text the running (or last) search was started with, `gen` its generation; `icons`: each
-// extension's icon (lower case; -1: none to be had), asked of the shell once
+// extension's icon (lower case; -1: none to be had), asked of the shell once; `kept`: the rows are the last popup's;
+// `went`: the row Enter or a click went to, closing the popup; `at`: the folder the pane shows once it closes
 #[derive(Default)]
-struct Gr { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, w: i32, last: Option<String>, gen: u64, hits: Vec<GrHit>, st: GrState, n: Counts, icons: std::collections::HashMap<String, i32> }
+struct Gr { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, at: String, w: i32, last: Option<String>, gen: u64, hits: Vec<GrHit>, st: GrState, n: Counts, icons: std::collections::HashMap<String, i32>, kept: bool, went: Option<usize> }
 
-thread_local! { static GR: RefCell<Gr> = RefCell::new(Gr::default()); }
+// What the closed popup leaves for the next one: the folder and text searched, the folder the pane was left in (`at`),
+// and the row. Its rows stay in GR_JOB, under generation `gen`.
+#[derive(Clone)]
+struct Kept { root: String, at: String, q: String, gen: u64, row: usize }
+
+thread_local! {
+    static GR: RefCell<Gr> = RefCell::new(Gr::default());
+    static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+}
 fn gr<R>(f: impl FnOnce(&mut Gr) -> R) -> R { GR.with(|s| f(&mut s.borrow_mut())) }
 pub(crate) fn grep_hwnd() -> HWND { gr(|s| s.h) }
+
+/// Whether the results of search `gen` in `root` come back over a pane showing `here`: that folder, or `at`, the one
+/// the pane was left in (Enter took it there), and the job still that search's, ended. Any other folder under `root`
+/// starts empty: new text there is for that folder, not for all of `root`.
+fn gr_back(root: &str, at: &str, gen: u64, here: &str, job_gen: u64, ended: bool) -> bool {
+    ended && job_gen == gen && (same_dir(here, root) || same_dir(here, at))
+}
 
 fn gr_geo(fh: i32, dpi: i32, w: i32) -> (SwGeo, RECT) {
     let g = sw_geo(fh, dpi, w, GR_ROWS);
@@ -295,7 +324,8 @@ fn gr_geo(fh: i32, dpi: i32, w: i32) -> (SwGeo, RECT) {
 }
 
 /// Alt+F7 / the ⇄ menu: the popup over pane i, for its folder and the folders under it. Only a folder on a disk
-/// or a share (not This PC, a library, a ZIP): the status line says why otherwise.
+/// or a share (not This PC, a library, a ZIP): the status line says why otherwise. In the folder last searched, or
+/// the one Enter went to, the last results come back (VS Code's result list), and new text searches the first folder.
 pub(crate) unsafe fn open_grep(i: usize) {
     let open = gr(|s| s.edit);
     if !open.0.is_null() {
@@ -306,6 +336,9 @@ pub(crate) unsafe fn open_grep(i: usize) {
     if !disk_folder(&root) {
         return warn(tr("Find in files: only in a folder on a disk or a network share", "파일 내용에서 찾기: 디스크나 네트워크 공유의 폴더에서만 됩니다").into());
     }
+    let kept = KEPT.with(|k| k.borrow().clone()).filter(|k| job(|j| gr_back(&k.root, &k.at, k.gen, &root, j.gen, j.end.is_some())));
+    let at_dir = root.clone();
+    let root = kept.as_ref().map_or(root, |k| k.root.clone());
     let s = |v: i32| v * dpi / 96;
     let (mut cr, mut pr) = (RECT::default(), RECT::default());
     _ = GetClientRect(main, &mut cr);
@@ -318,7 +351,7 @@ pub(crate) unsafe fn open_grep(i: usize) {
     let prev = GetFocus();
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsGrep"), w!(""), WS_POPUP | WS_CLIPCHILDREN, at.left, at.top, at.right - at.left, at.bottom - at.top, Some(main), None, None, None) else { return };
     popup_chrome(h);
-    gr(|x| *x = Gr { h, prev, pane: i, root: root.clone(), w: g.w, ..Gr::default() });
+    gr(|x| *x = Gr { h, prev, pane: i, root: root.clone(), at: at_dir, w: g.w, ..Gr::default() });
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), GR_EDIT, font);
     _ = MoveWindow(edit, g.edit.left, g.edit.top, g.edit.right - g.edit.left, g.edit.bottom - g.edit.top, false);
     let cue = HSTRING::from(format!("{}  ({})", tr("Text to find inside files here and in subfolders", "이 폴더와 하위 폴더의 파일 안에서 찾을 글자"), short_name(&root)));
@@ -334,6 +367,14 @@ pub(crate) unsafe fn open_grep(i: usize) {
     gr(|x| (x.edit, x.list) = (edit, list));
     _ = ShowWindow(h, SW_SHOW);
     _ = SetFocus(Some(edit));
+    let Some(k) = kept else { return };
+    _ = SetWindowTextW(edit, &HSTRING::from(k.q.as_str()));
+    _ = KillTimer(Some(h), TIMER_TYPE); // set by EN_CHANGE just now: it would search again
+    gr(|x| (x.last, x.gen, x.kept) = (Some(k.q), k.gen, true));
+    gr_poll();
+    let n = gr(|x| x.hits.len());
+    SendMessageW(list, LB_SETCURSEL, Some(WPARAM(k.row.min(n.saturating_sub(1)))), None);
+    SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); // typing replaces it
 }
 
 // Typing stopped (2 characters or more) or Enter: a new search; the one before stops at its next file.
@@ -354,7 +395,7 @@ unsafe fn gr_start() {
     _ = ShowWindow(list, SW_HIDE);
     _ = InvalidateRect(Some(h), None, false);
     // the new generation already: a poll still due drops the last search's rows
-    gr(|s| (s.gen, s.hits) = (g, Vec::new()));
+    gr(|s| (s.gen, s.hits, s.kept) = (g, Vec::new(), false));
     if GR_LIVE.load(Ordering::Relaxed) > GR_STUCK_MAX {
         gr(|s| (s.st, s.last) = (GrState::Wait, None));
         SetTimer(Some(h), TIMER_TYPE, 500, None); // tried again until one lets go
@@ -396,7 +437,8 @@ unsafe fn gr_poll() {
     _ = InvalidateRect(Some(h), None, false);
     if end.is_some() {
         _ = KillTimer(Some(h), TIMER_POLL);
-        say_only(&gr_status(st, n, count, ko));
+        let kept = gr(|s| s.kept.then(|| s.root.clone()));
+        say_only(&gr_said(kept.as_deref(), gr_status(st, n, count, ko), ko));
     }
 }
 
@@ -457,7 +499,12 @@ unsafe fn gr_close(back: bool) {
 // Enter / a click on row k: the pane the search was made in shows the file's folder with the file selected. A name
 // filter there would hide it: emptied first, and the status line says so.
 unsafe fn gr_go(k: usize) {
-    let (hit, i) = gr(|s| (s.hits.get(k).cloned(), s.pane));
+    let (hit, i) = gr(|s| {
+        s.went = Some(k); // WM_DESTROY keeps the rows, even of a search still running
+        let hit = s.hits.get(k).cloned();
+        if let Some(h) = &hit { s.at = h.dir.clone(); }
+        (hit, s.pane)
+    });
     gr_close(false);
     let Some(hit) = hit else { return };
     if i >= app(|a| a.s.panes()) || app(|a| a.panes[i].is_none()) {
@@ -544,7 +591,8 @@ unsafe fn gr_draw(d: &DRAWITEMSTRUCT) {
 
 unsafe fn gr_paint(h: HWND) {
     let (dpi, fh, font, small, icon_font, accent) = app(|a| (a.dpi, a.fh, a.font, a.small_font, a.icon_font, a.s.accent_now()));
-    let (w, st, n, count) = gr(|s| (s.w, s.st, s.n, s.hits.len()));
+    let (w, st, n, count, kept) = gr(|s| (s.w, s.st, s.n, s.hits.len(), s.kept.then(|| s.root.clone())));
+    let ko = KO.load(Ordering::Relaxed);
     let (g, status) = gr_geo(fh, dpi, w);
     buffered(h, |dc, rc| {
         fill(dc, rc, pal().card);
@@ -559,8 +607,8 @@ unsafe fn gr_paint(h: HWND) {
         };
         if count == 0 { text(dc, g.list, none, font, pal().sub, DT_CENTER); }
         fill(dc, RECT { bottom: status.top + 1, ..status }, pal().line);
-        let ink = if matches!(st, GrState::Capped | GrState::Wait) { accent_ink(accent, pal().card, pal().text) } else { pal().sub };
-        text(dc, status, &gr_status(st, n, count, KO.load(Ordering::Relaxed)), small, ink, DT_LEFT);
+        let ink = if matches!(st, GrState::Capped | GrState::Wait | GrState::Left) { accent_ink(accent, pal().card, pal().text) } else { pal().sub };
+        text(dc, status, &gr_said(kept.as_deref(), gr_status(st, n, count, ko), ko), small, ink, DT_LEFT);
     });
 }
 
@@ -598,8 +646,19 @@ pub(crate) extern "system" fn gr_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_SW_REFOCUS => _ = SetFocus(Some(gr(|s| s.edit))),
             WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             WM_DESTROY => {
-                GR_GEN.fetch_add(1, Ordering::Relaxed); // the worker stops at its next file; its rows go nowhere
-                job(|j| *j = Job::default());
+                // nothing searched in this popup: what an earlier one left stays
+                let (last, root, at, gen, went, list) = gr(|s| (s.last.take(), s.root.clone(), s.at.clone(), s.gen, s.went, s.list));
+                if let Some(q) = last {
+                    GR_GEN.fetch_add(1, Ordering::Relaxed); // the worker stops at its next file; its rows go nowhere
+                    let keep = job(|j| {
+                        if went.is_some() { j.end = j.end.or(Some(GrState::Left)); }
+                        let keep = j.gen == gen && j.end.is_some() && !j.hits.is_empty();
+                        if !keep { *j = Job::default(); }
+                        keep
+                    });
+                    let row = went.unwrap_or_else(|| SendMessageW(list, LB_GETCURSEL, None, None).0.max(0) as usize);
+                    KEPT.with(|k| *k.borrow_mut() = keep.then_some(Kept { root, at, q, gen, row }));
+                }
                 for c in gr(|s| [s.edit, s.list]) { a11y_name(c, None); }
                 gr(|s| *s = Gr::default());
             }
@@ -697,9 +756,28 @@ mod tests {
         assert_eq!(gr_status(Done, [0, 0, 0, 1], 0, true), "끝 · 0개 파일 · 건너뜀: 못 읽은 폴더 1");
         // a search cut short never reads as finished
         assert!(gr_status(Capped, [50_000, 0, 0, 0], 3, false).starts_with("Stopped at the limit") && gr_status(Capped, [50_000, 0, 0, 0], 3, true).starts_with("상한에서 멈춤"));
+        // nor one left by Enter, as finished or at the limit
+        assert_eq!((gr_status(Left, [90, 1, 0, 0], 12, false), gr_status(Left, [90, 0, 0, 0], 12, true)), ("Stopped early · 12 files · skipped: 1 large".into(), "찾다 멈춤 · 12개 파일".into()));
+        let said = |kept, st, ko| gr_said(kept, gr_status(st, [90, 0, 0, 0], 12, ko), ko);
+        let p = Some(r"C:\Work\Projects");
+        assert_eq!((said(p, Done, false), said(p, Done, true)), ("Last results · Projects · Done · 12 files".into(), "지난 결과 · Projects 폴더 · 끝 · 12개 파일".into()));
+        assert_eq!((said(p, Left, true), said(None, Done, true)), ("지난 결과 · Projects 폴더 · 찾다 멈춤 · 12개 파일".into(), "끝 · 12개 파일".into()));
         let hit = GrHit { name: "a.rs".into(), dir: r"C:\p\src".into(), rel: "src".into(), line: Some(12), cut: ["x ".into(), "TODO".into(), " y".into()], more: 2 };
         assert_eq!(gr_line(&hit, false), "a.rs · line 12 · x TODO y · 2 more · src");
         assert_eq!(gr_line(&GrHit { line: None, more: 0, rel: String::new(), ..hit }, true), "a.rs · x TODO y");
+    }
+
+    #[test]
+    fn grep_results_come_back() {
+        // searched in Projects, Enter went to app\src
+        let back = |here| gr_back(r"C:\Work\Projects", r"C:\Work\Projects\app\src", 7, here, 7, true);
+        assert!(back(r"C:\Work\Projects") && back(r"c:\work\projects\app\src"));
+        // the other folders under it are searched on their own
+        assert!(!back(r"C:\Work\Projects\app") && !back(r"C:\Work\Projects\app\src\ui") && !back(r"C:\Work\Projects\docs"));
+        assert!(!back(r"C:\Work\Projects2") && !back(r"C:\Work") && !back(r"D:\Work\Projects") && !back(""));
+        // closed where it was searched; another search's job, or one that never ended
+        let there = |here, job_gen, ended| gr_back(r"C:\", r"C:\", 7, here, job_gen, ended);
+        assert!(there(r"C:\", 7, true) && !there(r"C:\Users", 7, true) && !there(r"C:\", 8, true) && !there(r"C:\", 7, false));
     }
 
     // The walk itself, on a real folder: one test, in order, as GR_GEN and GR_JOB are the process's own
@@ -780,7 +858,8 @@ mod tests {
         job(|j| *j = Job { gen: g, ..Job::default() });
         GR_GEN.fetch_add(1, Ordering::Relaxed);
         gr_walk(root.clone(), "needle".into(), false, g, 4);
-        assert_eq!(job(|j| (j.hits.len(), j.end)), (0, None));
+        gr_walk(root.join("gone"), "needle".into(), false, g, 4); // nor is its unreadable folder counted
+        assert_eq!(job(|j| (j.hits.len(), j.n, j.end)), (0, [0; 4], None));
         let g = GR_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         job(|j| *j = Job { gen: g + 1, ..Job::default() });
         gr_walk(root.clone(), "needle".into(), false, g, 4);
