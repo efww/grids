@@ -1,4 +1,6 @@
 use crate::*;
+use windows::Win32::Storage::EnhancedStorage::PKEY_DateModified;
+use windows::Win32::UI::Controls::{LVM_GETVIEW, LV_VIEW_DETAILS};
 
 // ---------- panes ----------
 
@@ -1454,6 +1456,11 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
     if stage == CDDS_PREPAINT.0 {
         // every pane's list, the keyboard's or not: the row under the mouse takes hover_tint
         let plain = cd.dwItemType != LVCDI_GROUP && !HC_ON.load(Ordering::Relaxed);
+        if cd.dwItemType != LVCDI_GROUP {
+            let lv = cd.nmcd.hdr.hwndFrom;
+            let col = if plain && KIND_ON.load(Ordering::Relaxed) { date_col(lv) } else { None };
+            DATE_COL.set(col.map(|c| (lv, c, local_now())));
+        }
         let post = if dimmed(cd) { CDRF_NOTIFYPOSTPAINT as isize } else { 0 };
         return if dark || plain { LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize | post) } else { r };
     }
@@ -1465,18 +1472,26 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
         if dark {
             (cd.clrText, cd.clrTextBk) = (cref(pal().text), cref(pal().card));
         }
-        // the kind's colour on the name only: the other cells get back the colour they had (looked up once a row)
+        // the kind's colour on the name only, today's green on the date only: the other cells get back the colour
+        // they had (looked up once a row)
         let (lv, n) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.dwItemSpec);
         let ink = match sub {
             false => {
-                let ink = kind_ink(cd).map(|c| (c, cd.clrText));
-                INKED.set(ink.map(|(c, was)| (lv, n, c, was)));
+                let (name, date) = row_ink(cd);
+                let ink = (name.is_some() || date.is_some()).then_some((lv, n, name, date, cd.clrText));
+                INKED.set(ink);
                 ink
             }
-            true => INKED.get().filter(|&(h, k, ..)| h == lv && k == n).map(|(.., c, was)| (c, was)),
+            true => INKED.get().filter(|&(h, k, ..)| h == lv && k == n),
         };
-        if let Some((c, was)) = ink {
-            cd.clrText = if !sub || cd.iSubItem == 0 { c } else { was };
+        if let Some((_, _, name, date, was)) = ink {
+            cd.clrText = if !sub || cd.iSubItem == 0 {
+                name.unwrap_or(was)
+            } else if date == Some(cd.iSubItem) {
+                cref(KIND_INK[dark as usize][5])
+            } else {
+                was
+            };
         }
         let sel = list_sel(cd);
         let hot = list_hot(cd);
@@ -1522,8 +1537,11 @@ thread_local! {
     // each pane's classic list and the view it shows (keep_view_list): what a row is, read while it is drawn
     // without borrowing App (the list paints while Grids may hold it)
     static VIEW_LISTS: RefCell<Vec<(HWND, IFolderView2)>> = const { RefCell::new(Vec::new()) };
-    // the row last coloured: (list, row, colour, the colour it had), for its other cells
-    static INKED: Cell<Option<(HWND, usize, COLORREF, COLORREF)>> = const { Cell::new(None) };
+    // the row last coloured: (list, row, its name's colour, the date column if modified today, the colour it had),
+    // for its other cells
+    static INKED: Cell<Option<(HWND, usize, Option<COLORREF>, Option<i32>, COLORREF)>> = const { Cell::new(None) };
+    // the list being drawn, its Date modified column and today's date; None: no such column shown, or colours off
+    static DATE_COL: Cell<Option<(HWND, i32, [u16; 6])>> = const { Cell::new(None) };
     // the active pane when a list was last drawn (dimmed)
     static ACTIVE_PANE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
@@ -1596,20 +1614,58 @@ pub(crate) unsafe fn drop_dead_lists() {
     drop(gone);
 }
 
-// The name colour of an unselected file row by its kind (KIND_INK); None for a folder (a .zip is a file
-// here), a selected or drop-target row (the name being edited is selected), an unlisted kind, high contrast,
-// the setting off, or a row the view can't name. The real name is read, so hidden extensions don't matter.
-unsafe fn kind_ink(cd: &NMLVCUSTOMDRAW) -> Option<COLORREF> {
-    if !KIND_ON.load(Ordering::Relaxed) || HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM {
+fn local_now() -> [u16; 6] {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond]
+}
+
+// Whether two local dates (local_date) are the same calendar day; a failed conversion ([0; 6]) is no day at all.
+fn same_day(a: [u16; 6], b: [u16; 6]) -> bool {
+    a[0] != 0 && a[..3] == b[..3]
+}
+
+// The view a list belongs to, cloned out so that no COM call runs inside the borrow.
+unsafe fn list_view(lv: HWND) -> Option<IFolderView2> {
+    VIEW_LISTS.with_borrow(|v| v.iter().find(|(h, _)| *h == lv).map(|(_, f)| f.clone()))
+}
+
+// The index of a list's Date modified column, found by its title (as put_widths does); None outside Details or
+// when the column isn't shown. A photo folder's Date is another property (ItemDate) with another title.
+unsafe fn date_col(lv: HWND) -> Option<i32> {
+    if SendMessageW(lv, LVM_GETVIEW, None, None).0 as u32 != LV_VIEW_DETAILS {
         return None;
+    }
+    let cm: IColumnManager = list_view(lv)?.cast().ok()?;
+    let mut ci = CM_COLUMNINFO { cbSize: size_of::<CM_COLUMNINFO>() as u32, dwMask: CM_MASK_NAME.0 as u32, ..Default::default() };
+    cm.GetColumnInfo(&PKEY_DateModified, &mut ci).ok()?;
+    let name = String::from_utf16_lossy(&ci.wszName[..ci.wszName.iter().position(|&c| c == 0).unwrap_or(0)]);
+    list_titles(lv).iter().position(|t| !name.is_empty() && *t == name).map(|c| c as i32)
+}
+
+// An unselected row's colours: its name's by kind (kind_ink), and the date column (DATE_COL) if the file or
+// folder was modified today. Neither for a selected or drop-target row (the name being edited is selected), in
+// high contrast, with the setting off, or for a row the view can't give.
+unsafe fn row_ink(cd: &NMLVCUSTOMDRAW) -> (Option<COLORREF>, Option<i32>) {
+    if !KIND_ON.load(Ordering::Relaxed) || HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM {
+        return (None, None);
     }
     let lv = cd.nmcd.hdr.hwndFrom;
     let mask = LVIS_SELECTED.0 | LVIS_DROPHILITED.0;
     if SendMessageW(lv, LVM_GETITEMSTATE, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(mask as isize))).0 as u32 & mask != 0 {
-        return None;
+        return (None, None);
     }
-    let fv = VIEW_LISTS.with_borrow(|v| v.iter().find(|(h, _)| *h == lv).map(|(_, f)| f.clone()))?;
-    let it = fv.GetItem::<IShellItem>(i32::try_from(cd.nmcd.dwItemSpec).ok()?).ok()?;
+    let (Some(fv), Ok(n)) = (list_view(lv), i32::try_from(cd.nmcd.dwItemSpec)) else { return (None, None) };
+    let Ok(it) = fv.GetItem::<IShellItem>(n) else { return (None, None) };
+    let date = DATE_COL.get().filter(|&(h, _, today)| {
+        let read = || it.cast::<IShellItem2>().and_then(|i| i.GetFileTime(&PKEY_DateModified));
+        h == lv && read().is_ok_and(|ft| same_day(local_date(filetime_u64(ft)), today))
+    });
+    (kind_ink(&it), date.map(|(_, col, _)| col))
+}
+
+// A file's name colour by its kind (KIND_INK); None for a folder (a .zip is a file here) or an unlisted kind.
+// The real name is read, so hidden extensions don't matter.
+unsafe fn kind_ink(it: &IShellItem) -> Option<COLORREF> {
     if real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).ok()?.0) {
         return None;
     }
@@ -2927,6 +2983,16 @@ pub(crate) unsafe fn toggle_extensions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // today's green date: the calendar day counts, not 24 hours, and a failed date is never today
+    #[test]
+    fn same_day_is_the_calendar_day() {
+        let now = [2026, 3, 8, 12, 30, 0];
+        assert!(same_day([2026, 3, 8, 0, 0, 0], now) && same_day([2026, 3, 8, 23, 59, 59], now));
+        assert!(!same_day([2026, 3, 7, 23, 59, 59], now));
+        assert!(!same_day([2025, 3, 8, 12, 30, 0], now));
+        assert!(!same_day([0; 6], now) && !same_day(now, [0; 6]) && !same_day([0; 6], [0; 6]));
+    }
 
     // Dim background panes: the veil's bytes are B, G, R, A, and a list's empty background keeps its exact colour
     #[test]

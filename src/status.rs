@@ -1839,7 +1839,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_TREE_QUICK => ("Explorer's Quick access (pinned folders) at the top of the tree", "트리 맨 위에 탐색기 빠른 액세스(고정 폴더)를 둡니다"),
         ID_TABS => ("A tab strip on each pane, for several folders in one", "패널마다 탭 줄을 달아 폴더 여러 개를 엽니다"),
         ID_COMPACT => ("Thinner gaps between panes and tab strips, so lists show more", "패널 사이 여백과 탭 줄을 줄여 목록을 더 넓게 봅니다"),
-        ID_KIND_INK => ("Pictures, videos, music, docs, archives, programs: each its own name colour", "사진·동영상·음악·문서·압축·프로그램 이름을 종류별 색으로 보입니다"),
+        ID_KIND_INK => ("Name colour: type (picture, video, music, doc…); green date: modified today", "이름 칸은 종류별 색(사진·문서 등), 오늘 수정한 항목은 날짜 칸이 초록입니다"),
         ID_DIM_IDLE => ("File lists fade in every pane but the active one, so it stands out", "지금 패널만 또렷하게, 나머지 패널의 파일 목록은 옅게 보입니다"),
         ID_FULL => ("Grids fills the monitor, no title bar or taskbar; F11 again to go back", "제목 표시줄·작업 표시줄 없이 모니터를 꽉 채웁니다 (F11로 복귀)"),
         ID_HIDDEN => ("Hidden files show; a Windows setting, so Explorer too", "숨김 파일을 보입니다 (Windows 설정이라 탐색기도 같이)"),
