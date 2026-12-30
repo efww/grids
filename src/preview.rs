@@ -953,9 +953,10 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
         b.map(|b| decode_text(&b))
     };
     // tab-stop lists are settings, not tabs; a text box's Fallback repeats its Choice; OpenDocument keeps deleted
-    // text (tracked changes) and comments among the body's own
+    // text (tracked changes) and comments among the body's own; Word keeps deleted runs, and moved ones in their old
+    // place too
     let text = |xml: String, t: &[&str], p: &[&str]| {
-        let skip = ["w:tabs", "a:tabLst", "mc:Fallback", "text:tracked-changes", "office:annotation"];
+        let skip = ["w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "office:annotation"];
         xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &skip)
     };
     // a tab in front stays: a table's first row whose first cell is empty starts with one
@@ -1665,6 +1666,23 @@ mod tests {
         for ext in ["docx", "docm", "dotx"] {
             assert_eq!(text_of("word", ext, &z), "A\tB\nC\nD & E", "{ext}");
         }
+    }
+
+    // Track Changes: moved text only in its new place, nothing of a deleted run; the empty marks of a paragraph's
+    // end hide nothing. A non-breaking hyphen is a plain one, a soft hyphen is none.
+    #[test]
+    fn office_word_changes_and_hyphens() {
+        let doc = concat!(
+            "<w:document><w:body>",
+            r#"<w:p><w:r><w:t>하나</w:t></w:r><w:moveFromRangeStart w:id="1"/><w:moveFrom w:id="2"><w:r><w:t>옮긴 글</w:t><w:noBreakHyphen/></w:r></w:moveFrom><w:moveFromRangeEnd w:id="1"/></w:p>"#,
+            r#"<w:p><w:r><w:t>둘</w:t></w:r><w:del w:id="3"><w:r><w:delText>지운 글</w:delText><w:tab/><w:br/></w:r></w:del><w:ins w:id="4"><w:r><w:t>더한 글</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="5"/><w:moveFrom w:id="6"/></w:rPr></w:pPr><w:r><w:t>셋</w:t></w:r></w:p>"#,
+            r#"<w:p><w:moveTo w:id="7"><w:r><w:t>옮긴 글</w:t></w:r></w:moveTo></w:p>"#,
+            "<w:p><w:r><w:t>010</w:t><w:noBreakHyphen/><w:t>1234 per</w:t><w:softHyphen/><w:t>tinent</w:t></w:r></w:p>",
+            "</w:body></w:document>"
+        );
+        let z = zip_bytes(&[(b"word/document.xml", doc.as_bytes(), true, 0x800)]);
+        assert_eq!(text_of("wordchanges", "docx", &z), "하나\n둘더한 글\n셋\n옮긴 글\n010-1234 pertinent");
     }
 
     #[test]

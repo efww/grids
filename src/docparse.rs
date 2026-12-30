@@ -472,6 +472,10 @@ pub(crate) fn xml_text(xml: &str, text: &[&str], para: &[&str], tab: &[&str], br
         if !close && br.contains(&name) {
             out.push('\n');
         }
+        // Word's Ctrl+Shift+- is an element, not a character; w:softHyphen shows only at a line's end, so it stays out
+        if !close && name == "w:noBreakHyphen" {
+            out.push('-');
+        }
         if ROW.contains(&name) && !empty {
             if let Some(cells) = row.take().filter(|_| close) {
                 join_row(&mut out, &cells);
