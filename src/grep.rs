@@ -731,6 +731,7 @@ mod tests {
         u16le.extend("x Needle".encode_utf16().flat_map(u16::to_le_bytes));
         put(r"sub\b.md", &u16le);
         put(r"sub\c.txt", b"\xB9\xD9\xB4\xC3 needle"); // CP949 "바늘 needle"
+        put(r"sub\cut.log", &"한글 로그를 여러 줄 적어 둔 파일의 앞부분입니다\n바늘 needle".as_bytes()[1..]); // starts inside a character
         put("tool.exe", b"needle"); // known binaries: never opened
         put("x.pdf", b"needle");
         put("bin.dat", b"needle\0\0\0"); // a NUL: opened, then left out
@@ -754,20 +755,22 @@ mod tests {
         };
         let pair = |rel: &str, name: &str| (rel.to_string(), name.to_string());
         let (hits, n, end) = run(&root, false);
-        assert_eq!(names(&hits), [pair("", "a.txt"), pair("sub", "b.md"), pair("sub", "c.txt")]);
-        assert_eq!((n, end), ([8, 1, 0, 0], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, tool.exe, x.pdf, b.md, c.txt
+        assert_eq!(names(&hits), [pair("", "a.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log")]);
+        assert_eq!((n, end), ([9, 1, 0, 0], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, tool.exe, x.pdf, b.md, c.txt, cut.log
         let a = hits.iter().find(|h| h.name == "a.txt").unwrap();
         assert_eq!((a.line, a.cut[1].as_str(), a.more, a.dir.as_str()), (Some(2), "needle", 1, root.to_str().unwrap()));
         let b = hits.iter().find(|h| h.name == "b.md").unwrap();
         assert_eq!((b.line, b.cut[1].as_str(), b.dir.as_str()), (Some(1), "Needle", root.join("sub").to_str().unwrap()));
         let c = hits.iter().find(|h| h.name == "c.txt").unwrap();
         assert_eq!((c.cut[0].as_str(), c.cut[1].as_str()), (decode_text(b"\xB9\xD9\xB4\xC3 ").as_str(), "needle")); // in the system's code page
+        let cut = hits.iter().find(|h| h.name == "cut.log").unwrap();
+        assert_eq!((cut.line, cut.cut[0].as_str(), cut.cut[1].as_str()), (Some(2), "바늘 ", "needle")); // UTF-8 all the same
         assert!(gr_status(GrState::Done, n, hits.len(), false).contains("skipped: 1 large"));
 
         // hidden items shown: the hidden file and folder join in
         let (hits, n, end) = run(&root, true);
-        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt")]);
-        assert_eq!((n, end), ([9, 1, 0, 0], Some(GrState::Done)));
+        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log")]);
+        assert_eq!((n, end), ([10, 1, 0, 0], Some(GrState::Done)));
 
         // a folder that can't be read is counted, and the search still ends; never in a newer search's job (below)
         assert_eq!(run(&root.join("gone"), false), (Vec::new(), [0, 0, 0, 1], Some(GrState::Done)));

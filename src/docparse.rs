@@ -4,8 +4,9 @@ use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS, M
 
 // ---------- reading documents for the preview: text, CSV, ZIP, XML, mail (no Windows UI here) ----------
 
-/// Bytes as text: a BOM decides, else UTF-8 if it is (a character cut at the end is fine), else the old
-/// code page Windows tools write here: Korean with the Korean UI, else the system's (`legacy_cp`).
+/// Bytes as text: a BOM decides, else UTF-8 if it is (a character cut at the end is fine, a few broken bytes
+/// show as �), else the old code page Windows tools write here: Korean with the Korean UI, else the system's
+/// (`legacy_cp`).
 pub(crate) fn decode_text(b: &[u8]) -> String {
     decode_text_cp(b, legacy_cp())
 }
@@ -28,7 +29,28 @@ pub(crate) fn decode_text_cp(b: &[u8], cp: u32) -> String {
         Err(e) if e.error_len().is_none() && !b[..e.valid_up_to()].is_ascii() => {
             String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned()
         }
+        Err(_) if mostly_utf8(b) => String::from_utf8_lossy(uncut(b)).into_owned(),
         Err(_) => ansi(b, cp),
+    }
+}
+
+/// UTF-8 with a few broken bytes (a log cut at its start, a damaged subtitle file), not old text some of whose
+/// bytes happen to pair up as UTF-8: over 8 good multi-byte characters for each broken place.
+pub(crate) fn mostly_utf8(b: &[u8]) -> bool {
+    let (mut good, mut bad) = (0, 0);
+    for c in uncut(b).utf8_chunks() {
+        good += c.valid().chars().filter(|c| !c.is_ascii()).count();
+        bad += !c.invalid().is_empty() as usize;
+    }
+    good > 8 * bad
+}
+
+/// `b` without a UTF-8 character cut off at its end.
+fn uncut(b: &[u8]) -> &[u8] {
+    let tail = b.utf8_chunks().last().map_or(&b[..0], |c| c.invalid());
+    match std::str::from_utf8(tail) {
+        Err(e) if e.error_len().is_none() => &b[..b.len() - tail.len()],
+        _ => b,
     }
 }
 

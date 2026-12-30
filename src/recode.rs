@@ -62,6 +62,7 @@ fn recode(b: &[u8], cp: u32) -> Recoded {
     match std::str::from_utf8(b) {
         Ok(_) => made(b, false),
         Err(e) if e.error_len().is_none() && !b[..e.valid_up_to()].is_ascii() => Recoded::Bad, // UTF-8 cut at the end
+        Err(_) if mostly_utf8(b) => Recoded::Bad, // broken UTF-8: 1252 would take nearly any byte and save it garbled
         // undefined single bytes come out as C1 controls or U+F8F0…, even when asked to be strict
         Err(_) => match ansi_strict(b, cp) {
             Some(s) if !s.contains(|c| matches!(c, '\u{80}'..='\u{9F}' | '\u{F8F0}'..='\u{F8FF}')) => made(s.as_bytes(), true),
@@ -225,6 +226,10 @@ mod tests {
             assert_eq!(recode(bad, 949), Recoded::Bad, "{bad:?}");
         }
         assert_eq!(recode(b"caf\xE9 \x81", 1252), Recoded::Bad); // undefined in 1252: a C1 control
+        // UTF-8 with a broken byte, though every byte is defined in 1252; with fewer good characters it is old text
+        let broken = |n: usize| ["é".repeat(n).as_bytes(), b"\xE9 "].concat();
+        assert_eq!(recode(&broken(9), 1252), Recoded::Bad);
+        assert_eq!(recode(&broken(8), 1252), made(&format!("{}é ", "Ã©".repeat(8)), true));
     }
 
     #[test]

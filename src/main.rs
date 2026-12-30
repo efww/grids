@@ -7809,6 +7809,34 @@ mod tests { tr("in", "안") }
         assert_eq!(decode_text_cp(&[0xC7, 0xD1, 0xB1, 0xDB], 949), "한글"); // cp949
         assert_eq!(decode_text_cp(b"caf\xE9", 1252), "café"); // an English Windows' CSV
         assert_eq!(decode_text_cp("한글".as_bytes(), 1252), "한글"); // UTF-8 still wins
+        // UTF-8 with a few broken bytes: only those places show as �
+        let log = "한글 로그 ".repeat(5);
+        let broken = [log.as_bytes(), b"\xEA\xB8 ", "끝".as_bytes()].concat(); // a character's last byte is missing
+        let accents = |n: usize| ["é".repeat(n).as_bytes(), b"\xE9 "].concat();
+        for cp in [949, 1252] {
+            assert_eq!(decode_text_cp(&log.as_bytes()[1..], cp), format!("��{}", &log[3..])); // starts inside a character
+            assert_eq!(decode_text_cp(&broken, cp), format!("{log}� 끝"));
+            assert_eq!(decode_text_cp(&[&broken[..], b"\xED\x95"].concat(), cp), format!("{log}� 끝")); // and cut at the end
+            assert_eq!(decode_text_cp(&accents(9), cp), format!("{}� ", "é".repeat(9)));
+        }
+        // over 8 good characters for each broken place, no fewer; a cut end is no broken place, nor a good character
+        assert_eq!(decode_text_cp(&accents(8), 1252), format!("{}é ", "Ã©".repeat(8)));
+        assert!(mostly_utf8(&accents(9)) && !mostly_utf8(&accents(8)));
+        assert!(!mostly_utf8(b"") && !mostly_utf8(b"plain") && !mostly_utf8(b"caf\xE9"));
+        assert_eq!((decode_text(b""), decode_text(b"plain")), (String::new(), "plain".into()));
+        // old text stays old text, also where some of its bytes pair up as UTF-8
+        for (cp, b, want) in [
+            (949, &b"\xB9\xD9\xB4\xC3"[..], "바늘"),
+            (949, b"\xB9\xD9\xB4\xC3\xC0\xBA \xC7\xD1\xB1\xDB\xC0\xCC\xB4\xD9", "바늘은 한글이다"),
+            (1252, b"Cr\xE8me br\xFBl\xE9e", "Crème brûlée"),
+            (932, b"\x93\xFA\x96\x7B\x8C\xEA\x83\x65\x83\x58\x83\x67", "日本語テスト"),
+            (932, b"\xC3\xBD\xC4 \xC2\xB1\xB0 \xC4\xB3\xB7\xAE\xB3", "ﾃｽﾄ ﾂｱｰ ﾄｳｷｮｳ"), // half-width kana
+            (936, b"\xD5\xE2\xCA\xC7\xD6\xD0\xCE\xC4\xCE\xC4\xBC\xFE,\xC4\xE3\xBA\xC3", "这是中文文件,你好"),
+            (1251, b"\xCF\xF0\xE8\xE2\xE5\xF2, \xEC\xE8\xF0", "Привет, мир"),
+        ] {
+            assert!(!mostly_utf8(b), "{want}");
+            assert_eq!(decode_text_cp(b, cp), want);
+        }
         // old text's code page: Korean UI -> Korean; else the system's, then its locale's, then Western
         for (ko, sys, locale, want) in [
             (true, 1252, 1252, 949),
