@@ -912,6 +912,25 @@ fn qp(b: &[u8], header: bool) -> Vec<u8> {
     out
 }
 
+/// %XX as the byte it stands for; a '%' without two hex digits stays as it is.
+pub(crate) fn unpercent(b: &[u8]) -> Vec<u8> {
+    let hex = |k: usize| b.get(k).and_then(|&c| (c as char).to_digit(16));
+    let (mut out, mut k) = (Vec::with_capacity(b.len()), 0);
+    while k < b.len() {
+        match (b[k], hex(k + 1), hex(k + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h << 4 | l) as u8);
+                k += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                k += 1;
+            }
+        }
+    }
+    out
+}
+
 fn charset_text(b: &[u8], charset: &str) -> String {
     match charset_cp(charset).filter(|&cp| cp_ok(cp)) {
         Some(cp) => ansi(b, cp),
@@ -953,14 +972,21 @@ pub(crate) fn charset_cp(charset: &str) -> Option<u32> {
     })
 }
 
-/// "=?UTF-8?B?7JWI64WV?= there" -> "안녕 there".
+/// "=?UTF-8?B?7JWI64WV?= there" -> "안녕 there". Words next to each other in one charset become text
+/// together: mailers cut long ones in the middle of a character.
 pub(crate) fn mime_words(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     let mut last_word = false;
+    let mut run = ("", Vec::new()); // charset and bytes of the words not yet in `out`
+    let flush = |out: &mut String, run: &mut (&str, Vec<u8>)| {
+        out.push_str(&charset_text(&run.1, run.0));
+        run.1.clear();
+    };
     while let Some(i) = rest.find("=?") {
         let gap = &rest[..i];
         if !(last_word && gap.trim().is_empty()) {
+            flush(&mut out, &mut run);
             out.push_str(gap);
         }
         let w = &rest[i + 2..];
@@ -968,16 +994,23 @@ pub(crate) fn mime_words(s: &str) -> String {
         let Some(end) = parts.get(2).and_then(|t| t.find("?=")) else {
             // no "?=" anywhere after this one, so no later word can close either: the rest is plain text
             // (searching again from each "=?" was quadratic on a header of unclosed ones)
+            flush(&mut out, &mut run);
             out.push_str("=?");
             out.push_str(w);
             return out;
         };
         let (cs, enc, text) = (parts[0], parts[1], &parts[2][..end]);
         let raw = if enc.eq_ignore_ascii_case("b") { b64(text) } else { qp(&latin(text), true) };
-        out.push_str(&charset_text(&raw, cs.split('*').next().unwrap_or(cs)));
+        let cs = cs.split('*').next().unwrap_or(cs);
+        if !cs.eq_ignore_ascii_case(run.0) {
+            flush(&mut out, &mut run);
+            run.0 = cs;
+        }
+        run.1.extend(raw);
         rest = &parts[2][end + 2..];
         last_word = true;
     }
+    flush(&mut out, &mut run);
     out.push_str(rest);
     out
 }
@@ -1006,24 +1039,106 @@ fn headers(h: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A header value's parameters as (lowercase name, value). A quoted value may hold ';', \" and \\;
+/// one never closed runs to the end.
+fn params(v: &str) -> Vec<(String, String)> {
+    fn after_semi(s: &str) -> &str { s.split_once(';').map_or("", |(_, r)| r) }
+    let mut out = Vec::new();
+    let mut rest = after_semi(v);
+    while !rest.is_empty() {
+        let end = rest.find([';', '=']).unwrap_or(rest.len());
+        let key = rest[..end].trim().to_ascii_lowercase();
+        let Some(val) = rest[end..].strip_prefix('=') else {
+            rest = after_semi(rest);
+            continue;
+        };
+        let val = val.trim_start();
+        let mut text = String::new();
+        if let Some(q) = val.strip_prefix('"') {
+            rest = "";
+            let mut it = q.char_indices();
+            while let Some((i, c)) = it.next() {
+                match c {
+                    '"' => {
+                        rest = after_semi(&q[i + 1..]);
+                        break;
+                    }
+                    // any other backslash is the name's own ("C:\dir\a.pdf")
+                    '\\' if q[i + 1..].starts_with(['"', '\\']) => text.extend(it.next().map(|(_, c)| c)),
+                    _ => text.push(c),
+                }
+            }
+        } else {
+            text.push_str(val.split(';').next().unwrap_or("").trim().trim_matches('"'));
+            rest = after_semi(val);
+        }
+        out.push((key, text));
+    }
+    out
+}
+
 fn param(v: &str, name: &str) -> Option<String> {
-    v.split(';').skip(1).find_map(|p| {
-        let (k, val) = p.split_once('=')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| val.trim().trim_matches('"').to_string())
-    })
+    params(v).into_iter().find(|(k, _)| k == name).map(|(_, val)| val)
+}
+
+/// A file name parameter: name*=UTF-8''%EB… or its numbered pieces name*0*=…; name*1=… (RFC 2231), else plain name=.
+fn file_param(v: &str, name: &str) -> Option<String> {
+    let ps = params(v);
+    let get = |k: &str| ps.iter().find(|(n, _)| n == k).map(|(_, val)| val.as_str());
+    let star = format!("{name}*");
+    // (number, %XX-encoded, value)
+    let mut pieces: Vec<(usize, bool, &str)> = match get(&star) {
+        Some(val) => vec![(0, true, val)],
+        None => ps
+            .iter()
+            .filter_map(|(k, val)| {
+                let n = k.strip_prefix(&star)?;
+                let num = n.strip_suffix('*').unwrap_or(n);
+                Some((num.parse().ok()?, num != n, val.as_str()))
+            })
+            .collect(),
+    };
+    pieces.sort_by_key(|p| p.0); // stable: of two with one number, the first stays
+    pieces.dedup_by_key(|p| p.0);
+    let (mut raw, mut charset) = (Vec::new(), "");
+    for (i, &(num, coded, mut val)) in pieces.iter().enumerate() {
+        if num != i {
+            break; // one is missing
+        }
+        if !coded {
+            raw.extend(latin(val));
+            continue;
+        }
+        if i == 0 {
+            // charset'language'text
+            if let Some((cs, (_, text))) = val.split_once('\'').and_then(|(cs, r)| Some((cs, r.split_once('\'')?))) {
+                (charset, val) = (cs, text);
+            }
+        }
+        raw.extend(unpercent(&latin(val)));
+    }
+    let text = if raw.is_empty() { mime_words(&latin_bytes_as_text(get(name)?)) } else { charset_text(&raw, charset) };
+    let text = text.replace(char::is_control, " "); // names are listed on one line
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 /// The readable body of a MIME part: text/plain first, else HTML as text; attachments' names listed.
 /// `depth`: how many multiparts deep; past MIME_DEPTH the nesting is someone's stack-overflow bomb, not mail.
-fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, depth: u32) -> Option<(bool, String)> {
+fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, depth: u32, ko: bool) -> Option<(bool, String)> {
     let get = |k: &str| head.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let ctype = get("content-type").unwrap_or("text/plain");
     let kind = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let disp = get("content-disposition").unwrap_or("");
-    if let Some(name) = param(disp, "filename").or_else(|| param(ctype, "name")) {
-        if disp.to_ascii_lowercase().starts_with("attachment") || !kind.starts_with("text/") {
-            files.push(mime_words(&name));
-            return None;
+    let is_text = kind.starts_with("text/");
+    let attached = disp.to_ascii_lowercase().starts_with("attachment");
+    if attached || !is_text {
+        let unnamed = || (attached && depth > 0).then(|| String::from(if ko { "(이름 없음)" } else { "(unnamed)" }));
+        if let Some(name) = file_param(disp, "filename").or_else(|| file_param(ctype, "name")).or_else(unnamed) {
+            files.push(name);
+            // a mail that is nothing but one text "attachment" still shows that text
+            if depth > 0 || !is_text {
+                return None;
+            }
         }
     }
     if kind.starts_with("multipart/") {
@@ -1038,7 +1153,7 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
                 break;
             }
             let (h, b) = split_head(part.trim_start_matches(['\r', '\n']));
-            if let Some((plain, t)) = mime_body(&headers(h), b, files, depth + 1) {
+            if let Some((plain, t)) = mime_body(&headers(h), b, files, depth + 1, ko) {
                 // plain beats html; the first of each kind wins
                 if best.as_ref().is_none_or(|(p, _)| !p && plain) {
                     best = Some((plain, t));
@@ -1047,7 +1162,7 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
         }
         return best;
     }
-    if !kind.starts_with("text/") {
+    if !is_text {
         return None;
     }
     let raw = match get("content-transfer-encoding").map(|e| e.to_ascii_lowercase()) {
@@ -1076,7 +1191,7 @@ pub(crate) fn eml_text(raw: &[u8], ko: bool) -> String {
         }
     }
     let mut files = Vec::new();
-    let text = mime_body(&head, body, &mut files, 0).map(|(_, t)| t).unwrap_or_default();
+    let text = mime_body(&head, body, &mut files, 0, ko).map(|(_, t)| t).unwrap_or_default();
     if !files.is_empty() {
         out += &format!("{}: {}\n", label("Attachments", "첨부"), files.join(", "));
     }
@@ -1093,4 +1208,75 @@ fn latin(s: &str) -> Vec<u8> {
 // A header value read byte-per-char: raw UTF-8 (allowed by newer mailers) back to text.
 fn latin_bytes_as_text(v: &str) -> String {
     decode_text(&latin(v))
+}
+
+#[cfg(test)]
+mod mail_tests {
+    use super::{eml_text, file_param, mime_words, param};
+
+    fn name(v: &str) -> Option<String> { file_param(v, "filename") }
+    // a header value as eml_text reads it: one char per byte
+    fn bytes(s: &str) -> String { s.bytes().map(|b| b as char).collect() }
+
+    #[test]
+    fn quoted_params() {
+        assert_eq!(name(r#"attachment; filename="a; b.pdf"; size=3"#).unwrap(), "a; b.pdf");
+        assert_eq!(name(r#"attachment; filename="a \"b\" \\ c.pdf""#).unwrap(), r#"a "b" \ c.pdf"#);
+        assert_eq!(name(r#"attachment; filename="C:\dir\a.pdf""#).unwrap(), r"C:\dir\a.pdf");
+        assert_eq!(name(r#"attachment; filename="open; end.pdf"#).unwrap(), "open; end.pdf");
+        let v = r#"multipart/mixed; x; name="p; boundary=no"; Boundary = "b=1" ; charset=utf-8;"#;
+        assert_eq!((param(v, "boundary").unwrap(), param(v, "charset").unwrap()), ("b=1".into(), "utf-8".into()));
+        assert_eq!(param("text/plain", "charset"), None);
+    }
+
+    #[test]
+    fn attachment_names() {
+        assert_eq!(name("attachment; filename*=UTF-8''%ED%95%9C%EA%B8%80%20a.pdf").unwrap(), "한글 a.pdf");
+        assert_eq!(name("attachment; filename=\"__.pdf\"; filename*=utf-8'ko'%ED%95%9C.pdf").unwrap(), "한.pdf");
+        // out of order, cut inside a character, one piece not encoded
+        let v = "attachment; filename*2=\"100%25.pdf\"; filename*1*=%9C; filename*0*=UTF-8''%ED%95";
+        assert_eq!(name(v).unwrap(), "한100%25.pdf");
+        assert_eq!(name(&bytes("attachment; filename=\"한글.pdf\"")).unwrap(), "한글.pdf");
+        assert_eq!(name("attachment; filename=\"=?UTF-8?B?7ZWc?=.pdf\"").unwrap(), "한.pdf");
+        assert_eq!(name("attachment; filename*=UTF-8''a%0D%0Ab%00.pdf").unwrap(), "a  b .pdf");
+        assert_eq!((name("attachment"), name("attachment; filename=\"\"")), (None, None));
+    }
+
+    #[cfg(windows)] // needs Windows' code pages
+    #[test]
+    fn korean_code_page_name() {
+        assert_eq!(name("attachment; filename*=EUC-KR''%C7%D1%B1%DB.pdf").unwrap(), "한글.pdf");
+    }
+
+    #[test]
+    fn odd_names_end() {
+        assert_eq!(name("attachment; filename*=UTF-8''100%+f%zz%4").unwrap(), "100%+f%zz%4");
+        assert_eq!(name("attachment; filename*0=a; filename*0=x; filename*2=c; filename*4000000000=d").unwrap(), "a");
+        assert_eq!(name("attachment; filename*1=b; filename=whole.txt").unwrap(), "whole.txt");
+        let many: String = (0..50_000).rev().map(|i| format!("; filename*{i}*=%41")).collect();
+        assert_eq!(name(&format!("attachment{many}")).unwrap(), "A".repeat(50_000));
+    }
+
+    #[test]
+    fn words_cut_inside_a_character() {
+        // 안녕 = EC 95 88 EB 85 95, cut after the fourth byte
+        assert_eq!(mime_words("=?UTF-8?B?7JWI6w==?=\t=?utf-8?Q?=85=95?= hi"), "안녕 hi");
+        assert_eq!(mime_words("=?UTF-8?Q?a?= - =?UTF-8?Q?b?= =?us-ascii?Q?c?="), "a - bc");
+    }
+
+    #[test]
+    fn attached_text_is_not_the_body() {
+        let mail = |part: &str| {
+            format!("Subject: s\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: text/html\r\n\r\n<p>body</p>\r\n--X\r\n{part}\r\n\r\nfile text\r\n--X--\r\n").into_bytes()
+        };
+        let named = mail("Content-Type: text/plain\r\nContent-Disposition: attachment;\r\n filename*=UTF-8''%ED%95%9C.txt");
+        assert_eq!(eml_text(&named, false), "Subject: s\nAttachments: 한.txt\n\nbody");
+        let unnamed = mail("Content-Type: text/plain\r\nContent-Disposition: attachment");
+        assert_eq!(eml_text(&unnamed, false), "Subject: s\nAttachments: (unnamed)\n\nbody");
+        assert_eq!(eml_text(&unnamed, true), "제목: s\n첨부: (이름 없음)\n\nbody");
+        // a mail that is one text part keeps showing it
+        let single = |disp: &str| eml_text(format!("Subject: s\r\nContent-Disposition: {disp}\r\n\r\nhello").as_bytes(), false);
+        assert_eq!(single("attachment"), "Subject: s\n\nhello");
+        assert_eq!(single("attachment; filename*=UTF-8''a.txt"), "Subject: s\nAttachments: a.txt\n\nhello");
+    }
 }

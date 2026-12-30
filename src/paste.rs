@@ -554,22 +554,7 @@ fn file_url(rest: &str) -> Option<String> {
         },
         None => rest.trim_start_matches('/').to_string(),
     };
-    let b = path.as_bytes();
-    let (mut out, mut k) = (Vec::with_capacity(b.len()), 0);
-    while k < b.len() {
-        let hex = path.get(k + 1..k + 3).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()));
-        match hex.filter(|_| b[k] == b'%').and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(v) => {
-                out.push(v);
-                k += 3;
-            }
-            None => {
-                out.push(b[k]);
-                k += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok().filter(|p| !p.is_empty())
+    String::from_utf8(unpercent(path.as_bytes())).ok().filter(|p| !p.is_empty())
 }
 
 // Less a trailing ":line" / ":line:col" (and gcc's last ':'), never the drive's colon, then a closing . , ;
