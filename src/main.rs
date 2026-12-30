@@ -867,7 +867,7 @@ mod tests {
             WM_HASH, WM_SHELL_CHANGE, WM_GROUPED, WM_TOUR, WM_TRAY, WM_COPY_DONE, WM_USAGE, WM_FONT_SYNC, WM_BIN_COUNT, WM_BIN_CHANGE,
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
             WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE, WM_DBL_PRESS,
-            WM_UNGROUPED, WM_MADE, WM_QUICK_PINS, WM_UNSYNCED, WM_CONFLICTS,
+            WM_UNGROUPED, WM_MADE, WM_QUICK_PINS, WM_UNSYNCED, WM_CONFLICTS, WM_NET_MAPPED,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
@@ -1741,8 +1741,8 @@ mod tests {
         assert_eq!(t(Some(Some(Crumb::Kids(r"c:\users\public\".into(), None)))), Some(AddrMenu::Here));
         // edit showing or off the pill: the colour menu as before
         assert_eq!(t(None), None);
-        // the colour rows added to a shell menu (None + six) stay past the shell's ids and within a menu id
-        assert!(SHELL_EXTRA > 0x7fff && SHELL_EXTRA + 6 <= 0xffff);
+        // the rows added to a shell menu (the colours: None + six, then Map network drive) stay past the shell's ids and within a menu id
+        assert!(SHELL_EXTRA > 0x7fff && ADDR_MAP > SHELL_EXTRA + 6 && ADDR_MAP <= 0xffff);
     }
 
     #[test]
@@ -4290,19 +4290,20 @@ mod tests {
         others[0] = "R&D share".into();
         for ko in [false, true] {
             let rows = place_rows(&drives, &others, ko);
-            assert_eq!(rows.len(), 3 + 1 + 11 + 1 + 1);
+            assert_eq!(rows.len(), 3 + 1 + 11 + 1 + 2);
             let keys: Vec<Option<char>> = rows.iter().flatten().map(|r| go_letter(&r.replace("&&", ""))).collect();
             let mut seen: Vec<char> = keys.iter().flatten().copied().collect();
             let n = seen.len();
             seen.sort();
             seen.dedup();
             assert_eq!(n, seen.len(), "a key is used twice");
-            assert_eq!(seen, ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', 'E', 'Z']);
+            assert_eq!(seen, ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '=', 'C', 'E', 'Z']);
             for r in rows.iter().flatten().filter(|r| go_letter(&r.replace("&&", "")).is_none()) {
                 assert!(!r.chars().next().unwrap().is_alphanumeric(), "{r}");
             }
             assert_eq!((rows[3].as_deref(), rows[15].as_deref()), (None, None));
-            assert_eq!(rows[16].as_deref(), Some(if ko { "&0  휴지통" } else { "&0  Recycle Bin" }));
+            assert_eq!(rows[16].as_deref(), Some(if ko { "&=  네트워크 드라이브 연결…" } else { "&=  Map network drive…" }));
+            assert_eq!(rows[17].as_deref(), Some(if ko { "&0  휴지통" } else { "&0  Recycle Bin" }));
         }
         let en = place_rows(&drives, &others, false);
         assert_eq!(en[0].as_deref(), Some("&C:  Local disk\t120.0 GB free of 500.0 GB"));
@@ -4312,8 +4313,34 @@ mod tests {
         let locked = |ko| place_rows(&[(b'E', 2, None, true)], &[], ko)[0].clone().unwrap();
         assert_eq!(locked(false), "&E:  Removable drive\tLocked (BitLocker) — click to unlock");
         assert_eq!(locked(true), "&E:  이동식 드라이브\t잠김 (BitLocker) — 누르면 잠금 해제");
-        // nothing but the bin: no stray separator
-        assert_eq!(place_rows(&[], &[], false), vec![Some("&0  Recycle Bin".to_string())]);
+        // no drives or places: no stray separator
+        assert_eq!(place_rows(&[], &[], false), vec![Some("&=  Map network drive…".to_string()), Some("&0  Recycle Bin".to_string())]);
+    }
+
+    // Map network drive: the share filled in for the pane's folder, and what Windows' window answers.
+    #[test]
+    fn map_network_drive() {
+        for (path, root) in [
+            (r"\\nas\photos", Some(r"\\nas\photos")),
+            (r"\\nas\photos\2024\May", Some(r"\\nas\photos")),
+            (r"\\nas\photos\", Some(r"\\nas\photos")),
+            (r"\\nas", None),
+            (r"\\nas\", None),
+            (r"\\wsl$\Ubuntu\home", None),
+            (r"\\WSL.localhost\Ubuntu", None),
+            (r"\\?\C:\Users", None),
+            (r"\\.\pipe\x", None),
+            (r"C:\Users", None),
+            ("", None),
+        ] {
+            assert_eq!(share_root(path).as_deref(), root, "{path}");
+        }
+        assert_eq!((map_outcome(0, 1), map_outcome(0, 26)), (Mapped::Drive(b'A'), Mapped::Drive(b'Z')));
+        for dev in [0, 27, u32::MAX] {
+            assert_eq!(map_outcome(0, dev), Mapped::NoLetter, "{dev}");
+        }
+        assert_eq!(map_outcome(u32::MAX, 0), Mapped::Cancelled);
+        assert_eq!((map_outcome(53, 0), map_outcome(86, 26)), (Mapped::Failed, Mapped::Failed)); // no such server, wrong password
     }
 
     // Ctrl+\'s menu: nearest first on 1 … 9, the drive or share always on '\', This PC on 0; each row with the folder

@@ -509,6 +509,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_PANE_REDO => redo_stale(HWND(lp.0 as _)),
             WM_MENDED => mended(),
             WM_WSL_UP => wsl_up(wp.0, lp.0 as i32),
+            WM_NET_MAPPED => net_mapped(wp.0 as u32, lp.0 as u32),
             WM_TIMER if wp.0 == TIMER_WSL => {
                 _ = KillTimer(Some(h), TIMER_WSL);
                 wsl_slow();
@@ -2113,8 +2114,8 @@ pub(crate) fn drive_kind(kind: u32, ko: bool) -> &'static str {
 
 // Alt+F1's rows in the toolbar's order: each drive underlined by its letter, with its kind and a local drive's free
 // space (or that BitLocker has it locked, the last of a drive's four); then the phones, WSL, network locations and
-// clouds (`others`' names) numbered 1 … 9, later ones with no key (a figure space first, so Windows' first-letter match can't take a missing drive's letter); then the Recycle Bin
-// on 0. None: a separator.
+// clouds (`others`' names) numbered 1 … 9, later ones with no key (a figure space first, so Windows' first-letter match can't take a missing drive's letter); then
+// Map network drive… on = (no Shift, unlike +) and the Recycle Bin on 0. None: a separator.
 pub(crate) fn place_rows(drives: &[(u8, u32, Option<(u64, u64)>, bool)], others: &[String], ko: bool) -> Vec<Option<String>> {
     let mut rows: Vec<Option<String>> = drives
         .iter()
@@ -2137,6 +2138,7 @@ pub(crate) fn place_rows(drives: &[(u8, u32, Option<(u64, u64)>, bool)], others:
     if !rows.is_empty() {
         rows.push(None);
     }
+    rows.push(Some(if ko { "&=  네트워크 드라이브 연결…" } else { "&=  Map network drive…" }.into()));
     rows.push(Some(format!("&0  {}", bin_label(ko))));
     rows
 }
@@ -2147,6 +2149,7 @@ enum PlaceGo {
     Drive(u8),
     Folder(String, String),      // a phone or cloud folder: name, path
     Wake(String, String, String), // a WSL distribution or network location: name, path, the "starting…" note
+    Map,                          // Windows' Map network drive window (map_drive)
     Bin,
 }
 
@@ -2205,6 +2208,8 @@ pub(crate) unsafe fn place_menu(i: usize, at: Option<POINT>) {
     // each row's place and icon, in rows' order (separators left out)
     let mut goes: Vec<(PlaceGo, i32)> = drives.iter().map(|d| (PlaceGo::Drive(d.0), drive_icon(d.1))).collect();
     goes.extend(others.into_iter().map(|o| (o.1, o.2)));
+    cache_drive_icon(4); // the network drive's stock icon: asked once, no drive looked at
+    goes.push((PlaceGo::Map, drive_icon(4)));
     goes.push((PlaceGo::Bin, bin_icon()));
     let mut icons = MenuIcons::new(dpi); // dropped after DestroyMenu
     let Ok(menu) = CreatePopupMenu() else { return };
@@ -2238,6 +2243,7 @@ pub(crate) unsafe fn place_menu(i: usize, at: Option<POINT>) {
         PlaceGo::Drive(c) => open_drive(c),
         PlaceGo::Folder(name, path) => open_cloud_at(&name, &path),
         PlaceGo::Wake(name, path, note) => wake_place(name, path, note, None),
+        PlaceGo::Map => map_drive(i, share_root(&app(|a| a.s.paths[i].clone()))),
         PlaceGo::Bin => open_bin(),
     }
 }
@@ -2386,7 +2392,10 @@ pub(crate) unsafe fn set_space(c: u8, v: Option<(u64, u64)>, locked: bool) {
 
 // Left click, and Open / Explore in the drive menu: the drive in the active pane.
 pub(crate) unsafe fn open_drive(c: u8) {
-    let i = app(|a| a.s.active);
+    open_drive_in(app(|a| a.s.active), c);
+}
+
+unsafe fn open_drive_in(i: usize, c: u8) {
     if looked(i, &format!("{}:\\", c as char), Fail::DriveCantOpen, &format!("{}:", c as char), move || open_drive_now(i, c)) {
         open_drive_now(i, c);
     }
@@ -2472,6 +2481,11 @@ pub(crate) fn unlock_pane(panes: &[Option<(usize, usize)>], want: (usize, usize)
     panes.iter().position(|p| *p == Some(want))
 }
 
+unsafe fn waiting_pane(want: (usize, usize)) -> Option<usize> {
+    let panes: Vec<_> = app(|a| a.panes.iter().enumerate().map(|(i, p)| p.as_ref().map(|p| (p.hwnd.0 as usize, pane_gen(i)))).collect());
+    unlock_pane(&panes, want)
+}
+
 // TIMER_UNLOCK: asks again, and once more as the wait ends: after 5 minutes, or the drive or the pane gone.
 pub(crate) unsafe fn unlock_tick() {
     let locked = app(|a| a.locked);
@@ -2489,8 +2503,7 @@ unsafe fn drive_unlocked(c: u8) {
     let wait = if UNLOCK.with_borrow(|w| w.as_ref().is_some_and(|w| w.c == c)) { unlock_end() } else { None };
     drives_changed(0, 1 << (c - b'A'), true);
     let Some(w) = wait else { return };
-    let panes: Vec<_> = app(|a| a.panes.iter().enumerate().map(|(i, p)| p.as_ref().map(|p| (p.hwnd.0 as usize, pane_gen(i)))).collect());
-    let Some(i) = unlock_pane(&panes, w.pane) else { return };
+    let Some(i) = waiting_pane(w.pane) else { return };
     if !navigate(i, &format!("{}:\\", c as char)) {
         fail(Fail::DriveCantOpen, &format!("{}:", c as char));
     } else if app(|a| a.s.active == i && a.main == GetForegroundWindow()) {
@@ -2737,6 +2750,7 @@ unsafe fn shell_menu(parse: &str, at: POINT, skip: &[&str], on_open: impl FnOnce
 
 // Ids of the rows a caller adds after the shell's: past its 1..0x7fff, so they never reach the shell.
 pub(crate) const SHELL_EXTRA: usize = 0x8000;
+pub(crate) const ADDR_MAP: usize = SHELL_EXTRA + 7; // the address menu's Map network drive row, after the colours' 0..=6
 
 // shell_menu for an item in hand. `extra` appends the caller's own rows (ids from SHELL_EXTRA) after the shell's.
 // `drive`: a drive button's letter, whose Eject first moves the panes off it (eject_held).
@@ -2780,7 +2794,7 @@ unsafe fn shell_menu_of(item: &IShellItem, at: POINT, skip: &[&str], drive: Opti
 }
 
 // Right-click on the address pill (icon, crumbs, its empty space): Explorer's menu of that folder, as XYplorer's
-// and Total Commander's path bars give, with the pane colour rows in a submenu at the bottom. Delete / Cut are left
+// and Total Commander's path bars give, with the pane colour rows in a submenu at the bottom (inside a share, Map network drive above it). Delete / Cut are left
 // off (a parent crumb's would bin the pane's folder without a word); Open / Explore stay in the pane. False: not on
 // the pill, or the shell made no menu for it (a search, some shell places): the caller shows the colour menu.
 unsafe fn addr_menu(h: HWND, i: usize, p: POINT, screen: POINT) -> bool {
@@ -2794,6 +2808,9 @@ unsafe fn addr_menu(h: HWND, i: usize, p: POINT, screen: POINT) -> bool {
         AddrMenu::Dir(d) => SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(d.as_str()), None).ok(),
     };
     let Some(item) = item else { return false };
+    let dir = if let AddrMenu::Dir(d) = &target { d } else { &here };
+    // not on the share itself: Explorer's menu of it can have its own Map network drive row
+    let share = share_root(dir).filter(|s| dir.trim().trim_end_matches('\\').len() > s.len());
     set_active(i);
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after shell_menu_of's DestroyMenu
     let mut open = false;
@@ -2801,11 +2818,15 @@ unsafe fn addr_menu(h: HWND, i: usize, p: POINT, screen: POINT) -> bool {
         let Ok(sub) = CreatePopupMenu() else { return };
         tint_rows(sub, &mut chips, i, SHELL_EXTRA);
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        if share.is_some() {
+            _ = AppendMenuW(menu, MF_STRING, ADDR_MAP, &HSTRING::from(tr("Map this share as a network drive…", "이 공유를 네트워크 드라이브로 연결…")));
+        }
         _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(tr("Pane colour", "패널 색")));
     };
     let shown = shell_menu_of(&item, screen, &["delete", "cut"], None, colours, || open = true);
     match shown {
         None => return false,
+        Some(Some(ADDR_MAP)) => map_drive(i, share),
         Some(Some(id)) if id - SHELL_EXTRA <= 6 => set_tint(h, i, (id - SHELL_EXTRA) as u8),
         _ => {}
     }
@@ -3586,10 +3607,8 @@ pub(crate) fn net_list(raw: Vec<NetReg>, mapped: &[String]) -> Vec<NetReg> {
         .into_iter()
         .filter_map(|mut n| {
             let p = n.path.trim().trim_end_matches('\\').to_string();
-            let mut parts = p.strip_prefix(r"\\")?.split('\\');
-            let (host, share) = (parts.next()?, parts.next()?);
-            let bad = host.is_empty() || share.is_empty() || matches!(host, "?" | ".") || ["wsl$", "wsl.localhost"].iter().any(|w| host.eq_ignore_ascii_case(w));
-            if bad || cloud_mark(&p, mapped.iter().map(String::as_str)).is_some() {
+            share_root(&p)?;
+            if cloud_mark(&p, mapped.iter().map(String::as_str)).is_some() {
                 return None;
             }
             n.name = n.name.trim().to_string();
@@ -3610,6 +3629,14 @@ pub(crate) fn net_list(raw: Vec<NetReg>, mapped: &[String]) -> Vec<NetReg> {
     });
     v.truncate(MAX_NET);
     v
+}
+
+// The \\server\share `path` is on. None: a local path, a device path (\\?\, \\.\), a server alone, or WSL's own share.
+pub(crate) fn share_root(path: &str) -> Option<String> {
+    let mut parts = path.trim().strip_prefix(r"\\")?.split('\\');
+    let (host, share) = (parts.next()?, parts.next()?);
+    let bad = host.is_empty() || share.is_empty() || matches!(host, "?" | ".") || ["wsl$", "wsl.localhost"].iter().any(|w| host.eq_ignore_ascii_case(w));
+    (!bad).then(|| format!(r"\\{host}\{share}"))
 }
 
 pub(crate) fn net_tip(name: &str, path: &str) -> String {
@@ -3705,6 +3732,90 @@ pub(crate) unsafe fn refresh_net() -> bool {
     app(|a| a.nets = made);
     mark_drive();
     true
+}
+
+// ---------- Map network drive (Alt+F1's menu, the address bar's right-click menu) ----------
+// Windows' own window, as Explorer's and Total Commander's command: it takes the address, the letter, the account and
+// the password; Grids only fills in the share the pane is on. On its own thread, as connecting can take long; main is
+// its owner, so it stays in front of Grids and Grids waits under it.
+
+pub(crate) const WM_NET_MAPPED: u32 = WM_APP + 85; // that window closed: wParam = its result, lParam = dwDevNum
+
+thread_local! {
+    // the pane it was asked in (its window and pane_gen) while the window is up: one at a time
+    static MAPPING: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Mapped {
+    Drive(u8),
+    NoLetter, // connected without a drive letter
+    Cancelled,
+    Failed,
+}
+
+// What WNetConnectionDialog1W's result and dwDevNum (1 = A:, -1 = no letter) say.
+pub(crate) fn map_outcome(code: u32, dev: u32) -> Mapped {
+    match (code, dev) {
+        (0, 1..=26) => Mapped::Drive(b'A' + (dev - 1) as u8),
+        (0, _) => Mapped::NoLetter,
+        (u32::MAX, _) => Mapped::Cancelled,
+        _ => Mapped::Failed,
+    }
+}
+
+unsafe fn map_drive(i: usize, share: Option<String>) {
+    use windows::Win32::NetworkManagement::WNet::{WNetConnectionDialog1W, CONNDLG_USE_MRU, CONNECTDLGSTRUCTW, NETRESOURCEW, RESOURCETYPE_DISK};
+    let Some((main, h)) = app(|a| Some((a.main.0 as usize, a.panes[i].as_ref()?.hwnd.0 as usize))) else { return };
+    if MAPPING.get().is_some() {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    MAPPING.set(Some((h, pane_gen(i))));
+    let up = std::thread::Builder::new().spawn(move || {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let mut name: Option<Vec<u16>> = share.map(|s| s.encode_utf16().chain([0]).collect());
+        let mut res = NETRESOURCEW { dwType: RESOURCETYPE_DISK, ..Default::default() };
+        let mut dlg = CONNECTDLGSTRUCTW { cbStructure: size_of::<CONNECTDLGSTRUCTW>() as u32, hwndOwner: HWND(main as _), ..Default::default() };
+        match &mut name {
+            Some(n) => res.lpRemoteName = PWSTR(n.as_mut_ptr()), // no CONNDLG_RO_PATH, so it can be edited
+            None => dlg.dwFlags = CONNDLG_USE_MRU, // CONNECTDLGSTRUCTW's Remarks: no address and neither flag means CONNDLG_RO_PATH
+        }
+        dlg.lpConnRes = &mut res;
+        let code = WNetConnectionDialog1W(&mut dlg).0;
+        _ = PostMessageW(Some(HWND(main as _)), WM_NET_MAPPED, WPARAM(code as usize), LPARAM(dlg.dwDevNum as isize));
+        if com {
+            CoUninitialize();
+        }
+    });
+    if up.is_err() {
+        net_mapped(ERROR_NOT_ENOUGH_MEMORY.0, 0);
+    }
+}
+
+// WM_NET_MAPPED: the new drive's button, and the drive in the pane it was asked in if that is still where it was.
+pub(crate) unsafe fn net_mapped(code: u32, dev: u32) {
+    let Some(pane) = MAPPING.take() else { return };
+    let c = match map_outcome(code, dev) {
+        Mapped::Cancelled => return,
+        Mapped::Failed => {
+            let why = why_text(KO.load(Ordering::Relaxed), HRESULT::from_win32(code), false);
+            return warn(format!("{}{why}", tr("Mapping the network drive failed: ", "네트워크 드라이브를 연결하지 못했습니다: ")));
+        }
+        Mapped::Drive(c) => Some(c),
+        Mapped::NoLetter => None,
+    };
+    // now, not at WM_DRIVES: that window was Grids' own, so WM_ACTIVATEAPP may not come
+    if !app(|a| a.drag.is_some() || a.sizing) && refresh_drives() | refresh_clouds() | refresh_wsl() | refresh_net() {
+        relayout();
+        redraw_all();
+    }
+    let Some(c) = c else { return };
+    let (enabled, menu, busy) = hold_state(app(|a| a.main));
+    match waiting_pane(pane).filter(|_| !defer_args(enabled, menu, busy)) {
+        Some(i) => open_drive_in(i, c),
+        None => set_note(format!("{}: {}", c as char, tr("connected", "연결됨"))),
+    }
 }
 
 // ---------- phone / camera buttons (top toolbar) ----------
