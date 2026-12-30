@@ -1575,13 +1575,12 @@ pub(crate) unsafe fn open_help() {
 
 pub(crate) unsafe fn about(owner: HWND) {
     let text = format!(
-        "Grids {}\n{}\n\n{}\n{HOME}\n\n{}",
+        "Grids {}\n{}\n\n{}\n{HOME}",
         env!("CARGO_PKG_VERSION"),
         tr("Fast multi-pane file manager for Windows", "Windows용 빠른 다중 패널 파일 관리자"),
         tr("MIT License · © 2026 efww", "MIT 라이선스 · © 2026 efww"),
-        tr("Open the project page?", "프로젝트 페이지를 열까요?"),
     );
-    if MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from(tr("About Grids", "Grids 정보")), MB_YESNO | MB_ICONINFORMATION) == IDYES {
+    if ask_do(Some(owner), tr("About Grids", "Grids 정보"), &text, tr("&Open project page", "프로젝트 페이지 열기(&O)"), tr("Close", "닫기"), false, true) {
         ShellExecuteW(None, w!("open"), &HSTRING::from(HOME), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
 }

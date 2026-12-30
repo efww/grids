@@ -268,7 +268,7 @@ pub(crate) unsafe fn fastdel_key(i: usize) {
         Err(why) => return warn(tr2(why).into()),
     };
     let (main, ko) = (app(|a| a.main), KO.load(Ordering::Relaxed));
-    if MessageBoxW(Some(main), &HSTRING::from(ask_text(ko, &all)), w!("Grids"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+    if !ask_do(Some(main), "Grids", &ask_text(ko, &all), tr2(YES_GONE), tr2(NO_CANCEL), true, false) {
         return;
     }
     if RUNNING.swap(true, Ordering::SeqCst) {

@@ -238,6 +238,9 @@ pub(crate) unsafe fn organize(src: usize, level: usize, picked: std::result::Res
     }
 }
 
+const YES_BIN: (&str, &str) = ("&Yes, send to Recycle Bin", "휴지통으로 보내기(&Y)");
+pub(crate) const YES_GONE: (&str, &str) = ("&Yes, delete for good", "영구 삭제(&Y)");
+
 // Worker thread: dates (or kinds), one question, the folders, then the move.
 unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     let by_kind = level == ORG_KIND;
@@ -281,9 +284,8 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     }
     let names: Vec<String> = groups.iter().map(|(n, _)| n.clone()).collect();
     let files: usize = groups.iter().map(|(_, f)| f.len()).sum();
-    let ask = HSTRING::from(ask_text(ko, files, &names, undated.len(), by_kind));
-    let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
-    if MessageBoxW(None, &ask, w!("Grids"), flags) != IDYES {
+    let ask = ask_text(ko, files, &names, undated.len(), by_kind);
+    if !ask_do(None, "Grids", &ask, tr("&Yes, move", "옮기기(&Y)"), tr2(NO_CANCEL), false, false) {
         return;
     }
     // only the folders that aren't there yet; any failure: nothing is moved, the ones just made go again
@@ -530,7 +532,7 @@ unsafe fn tidy(src: usize, looking: &str, work: unsafe fn(&Path, bool)) {
     }
 }
 
-// Worker thread: the plan, one question (No by default), each folder checked again, then one undoable delete.
+// Worker thread: the plan, one question (Cancel by default), each folder checked again, then one undoable delete.
 unsafe fn empty_work(root: &Path, ko: bool) {
     let note = |text: String| *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
     let none = || if ko { "빈 폴더 없음" } else { "No empty folders" }.to_string();
@@ -540,9 +542,8 @@ unsafe fn empty_work(root: &Path, ko: bool) {
         return;
     }
     let names: Vec<String> = plan.tops.iter().map(|(p, _)| p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned()).collect();
-    let ask = HSTRING::from(empty_ask_text(ko, plan.total(), &names, plan.partial));
-    let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
-    if MessageBoxW(None, &ask, w!("Grids"), flags) != IDYES {
+    let ask = empty_ask_text(ko, plan.total(), &names, plan.partial);
+    if !ask_do(None, "Grids", &ask, tr2(YES_BIN), tr2(NO_CANCEL), false, false) {
         return;
     }
     // anything that turned up meanwhile keeps its folder
@@ -755,7 +756,7 @@ pub(crate) unsafe fn remove_junk(src: usize) {
     tidy(src, tr("Looking for junk files…", "찌꺼기 파일 찾는 중…"), junk_work);
 }
 
-// Worker thread: the plan, one question (No by default), each file checked again, then one undoable delete.
+// Worker thread: the plan, one question (Cancel by default), each file checked again, then one undoable delete.
 unsafe fn junk_work(root: &Path, ko: bool) {
     let plan = junk_plan(root, EMPTY_CAP);
     if plan.files.is_empty() {
@@ -765,9 +766,8 @@ unsafe fn junk_work(root: &Path, ko: bool) {
         return;
     }
     let no_bin = no_bin(&root.to_string_lossy());
-    let ask = HSTRING::from(junk_ask_text(ko, &plan, root, no_bin));
-    let icon = if no_bin { MB_ICONWARNING } else { MB_ICONQUESTION };
-    if MessageBoxW(None, &ask, w!("Grids"), MB_YESNO | icon | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) != IDYES {
+    let ask = junk_ask_text(ko, &plan, root, no_bin);
+    if !ask_do(None, "Grids", &ask, tr2(if no_bin { YES_GONE } else { YES_BIN }), tr2(NO_CANCEL), no_bin, false) {
         return;
     }
     let found = plan.files.len();
@@ -960,7 +960,7 @@ pub(crate) unsafe fn compose_names(src: usize) {
     tidy(src, tr("Looking for split-up names…", "풀어진 이름 찾는 중…"), compose_work);
 }
 
-// Worker thread: the plan, one question (No by default), then the renames.
+// Worker thread: the plan, one question (Cancel by default), then the renames.
 unsafe fn compose_work(root: &Path, ko: bool) {
     let mut names = Vec::new();
     let partial = loose_names(root, 0, EMPTY_CAP, &mut 0, &mut names);
@@ -970,9 +970,8 @@ unsafe fn compose_work(root: &Path, ko: bool) {
         save_note(if partial { format!("{none} · {cap}") } else { none.to_string() }, false);
         return;
     }
-    let ask = HSTRING::from(compose_ask_text(ko, &names, partial));
-    let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
-    if MessageBoxW(None, &ask, w!("Grids"), flags) != IDYES {
+    let ask = compose_ask_text(ko, &names, partial);
+    if !ask_do(None, "Grids", &ask, tr("&Yes, fix names", "이름 고치기(&Y)"), tr2(NO_CANCEL), false, false) {
         return;
     }
     let counts = join_names(&names);

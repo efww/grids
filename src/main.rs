@@ -5543,6 +5543,22 @@ mod tests { tr("in", "안") }
         assert!(at.len() == 1 && at[0].starts_with("src/paste.rs:"), "OpenClipboard( outside clip_open_with: use clip_open instead\n{}", at.join("\n"));
     }
 
+    // A question's buttons say what they do (ask_do, shellx.rs). MB_YESNO is left in its fallback and in
+    // ask_restart, asked before the language is known.
+    #[test]
+    fn yes_no_boxes_only_two() {
+        let mut at = Vec::new();
+        for (file, src) in SOURCES {
+            for (k, l) in app_code(src).lines().enumerate() {
+                if l.split("//").next().unwrap().contains("MB_YESNO") {
+                    at.push(format!("src/{file}:{}", k + 1));
+                }
+            }
+        }
+        let only = |f: &str| at.iter().filter(|a| a.starts_with(f)).count() == 1;
+        assert!(at.len() == 2 && only("src/shellx.rs:") && only("src/sessions_ui.rs:"), "MB_YESNO outside ask_do and ask_restart: use ask_do instead\n{}", at.join("\n"));
+    }
+
     // A pane's selection is read as paths in one place, sel_paths (paste.rs, under pane_picked): a command that
     // copied the read could change GetSelection's flag or the display name and act on a different list.
     // `collect_all(` in the app code: its definition and sel_paths' one call, both in paste.rs.

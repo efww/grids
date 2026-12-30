@@ -8,7 +8,7 @@ use std::os::windows::fs::MetadataExt;
 // "<file>:Zone.Identifier" stream: Office opens it in Protected View, a .chm shows blank pages, PowerShell won't run
 // the script, the preview pane won't show it. Explorer clears it one file at a time (Properties, Unblock; the box
 // isn't there with several files selected). This clears it for the selected files and everything in the selected
-// folders, after one question (No by default), leaving the date modified and the read-only flag as they were.
+// folders, after one question (Cancel by default), leaving the date modified and the read-only flag as they were.
 // Like PowerShell's Unblock-File, NirSoft's AlternateStreamView, Directory Opus' Zone.Identifier removal.
 
 // ⇄ menu command (1164–1166 are ID_TOUCH's, 1167 / 1168 the view menu's, 1170 a timer)
@@ -374,7 +374,7 @@ fn progress(looking: bool, k: usize, n: usize, shown: &mut Instant) {
     }
 }
 
-// Worker thread: the files with a mark, one question, then the marks. None: No was pressed.
+// Worker thread: the files with a mark, one question, then the marks. None: cancelled.
 unsafe fn unblock_work(items: &[String], ko: bool) -> Option<UnblockCount> {
     let mut c = UnblockCount::default();
     let mut tops = Vec::new();
@@ -413,8 +413,7 @@ unsafe fn unblock_work(items: &[String], ko: bool) -> Option<UnblockCount> {
     let mut hosts: Vec<(String, usize)> = hosts.into_iter().collect();
     hosts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let ask = unblock_ask_text(ko, plan.len(), &from_text(ko, &hosts, unknown), risky_n, restricted, &c);
-    let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
-    if MessageBoxW(None, &HSTRING::from(ask), w!("Grids"), flags) != IDYES {
+    if !ask_do(None, "Grids", &ask, tr("&Yes, unblock", "차단 풀기(&Y)"), tr2(NO_CANCEL), true, false) {
         return None;
     }
     let mut shown = Instant::now();

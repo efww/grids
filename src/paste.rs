@@ -1085,7 +1085,7 @@ pub(crate) unsafe fn queue_copy(srcs: Vec<String>, dst: String, rename: bool, mv
     let waits = turn_waits(turn.as_ref());
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
-        // before CopyRun and the wait: an unanswered question holds no sleep off; "No" or nothing left lets the
+        // before CopyRun and the wait: an unanswered question holds no sleep off; Cancel or nothing left lets the
         // turn go at once (dropped with the closure)
         let Some(srcs) = fat_check(srcs, &dst, mv) else { return };
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -1457,8 +1457,8 @@ fn fat_scan(srcs: &[&String], cap: u64) -> (Vec<TooBig>, bool) {
 }
 
 // On the copy's worker, before it waits its turn: to a FAT32 drive, files it can't hold are named first.
-// Some(sources to copy): as given, or without the picked files over the cap; None = nothing to do (answered
-// No, or every item picked is such a file: said in the status line's warning chip). Anything unsure goes as before.
+// Some(sources to copy): as given, or without the picked files over the cap; None = nothing to do
+// (cancelled, or every item picked is such a file: said in the status line's warning chip). Anything unsure goes as before.
 unsafe fn fat_check(srcs: Vec<String>, dst: &str, mv: bool) -> Option<Vec<String>> {
     let Some((root, fs, cap)) = fat_volume(dst) else { return Some(srcs) };
     let look = fat_look(&srcs, dst, &root);
@@ -1475,8 +1475,14 @@ unsafe fn fat_check(srcs: Vec<String>, dst: &str, mv: bool) -> Option<Vec<String
             None
         }
         FatPlan::Ask(text, rest) => {
-            let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND;
-            (MessageBoxW(None, &HSTRING::from(text), w!("Grids"), flags) == IDYES).then_some(rest)
+            // "copy" alone would read as all of them when some are left out
+            let yes = match (rest.len() < srcs.len(), mv) {
+                (true, false) => tr("&Yes, copy the rest", "나머지만 복사(&Y)"),
+                (true, true) => tr("&Yes, move the rest", "나머지만 이동(&Y)"),
+                (false, false) => tr("&Yes, copy anyway", "그래도 복사(&Y)"),
+                (false, true) => tr("&Yes, move anyway", "그래도 이동(&Y)"),
+            };
+            ask_do(None, "Grids", &text, yes, tr2(NO_CANCEL), true, false).then_some(rest)
         }
     }
 }

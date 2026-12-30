@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // ---------- ⇄ menu: the selected files' date modified ----------
 // Photos copied off a phone, a cloud folder, a mail or a ZIP carry the day they were copied as their date modified,
 // so every sort by date mixes them up. This sets the date modified (only it: created and accessed stay) to each
-// photo's date taken, or to now (touch), after one question (No by default). SetFileTime has no Explorer undo, so
+// photo's date taken, or to now (touch), after one question (Cancel by default). SetFileTime has no Explorer undo, so
 // the last run is kept in memory until Grids closes: "Undo" puts back only the files still at the date Grids wrote.
 // Like Directory Opus' Set date from metadata, XYplorer's Timestamp, Total Commander's Change attributes, Unix touch.
 
@@ -249,7 +249,7 @@ fn progress(ko: bool, k: usize, n: usize, shown: &mut Instant) {
     }
 }
 
-// Worker thread: each file's new date, one question, then the dates. None: nothing done (No, or nothing to do and said so).
+// Worker thread: each file's new date, one question, then the dates. None: nothing done (cancelled, or nothing to do and said so).
 unsafe fn touch_work(files: &[String], dir: &str, taken: bool, ko: bool) -> Option<TouchCount> {
     let mut c = TouchCount::default();
     let mut plan: Vec<(&String, u64, Option<u64>)> = Vec::new(); // (file, date modified now, date taken)
@@ -303,11 +303,10 @@ unsafe fn touch_work(files: &[String], dir: &str, taken: bool, ko: bool) -> Opti
         None => (None, date_min(local_date(time_ft(SystemTime::now())))),
     };
     let ask = touch_ask_text(ko, plan.len(), from, &to, &c, old.len().saturating_sub(kept));
-    let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
-    if MessageBoxW(None, &HSTRING::from(ask), w!("Grids"), flags) != IDYES {
+    if !ask_do(None, "Grids", &ask, tr("&Yes, change dates", "날짜 바꾸기(&Y)"), tr2(NO_CANCEL), false, false) {
         return None;
     }
-    let now_ft = time_ft(SystemTime::now()); // "now" is when Yes was pressed
+    let now_ft = time_ft(SystemTime::now()); // "now" is when the question was answered
     // files already at their date taken that the last run wrote stay undoable
     let mut stamps: Vec<Stamp> = same.iter().filter_map(|(f, now)| by_path.get(&f.to_lowercase()).filter(|s| s.put == *now).map(|s| (*s).clone())).collect();
     let mut shown = Instant::now();

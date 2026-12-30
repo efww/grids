@@ -318,8 +318,8 @@ unsafe fn undelete_list(h: HWND, src: usize, dir: &str, scan: BinScan) {
     drop(icons);
     let items = match pick {
         ID_UNDEL_ALL => {
-            let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
-            if total > shown && MessageBoxW(Some(app(|a| a.main)), &HSTRING::from(undel_ask_text(total, ko)), w!("Grids"), flags) != IDYES {
+            let yes = tr("&Yes, restore all", "모두 되살리기(&Y)");
+            if total > shown && !ask_do(Some(app(|a| a.main)), "Grids", &undel_ask_text(total, ko), yes, tr2(NO_CANCEL), false, false) {
                 return;
             }
             scan.items

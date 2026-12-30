@@ -3,7 +3,6 @@ use std::io::Cursor;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 use windows::Win32::System::Threading::{OpenEventW, EVENT_MODIFY_STATE};
-use windows::Win32::UI::Controls::{TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW};
 
 // ---------- updates: a blue "Update" button at the right of the toolbar when GitHub has a newer release ----------
 // A background thread asks for the latest release 5 s after start and then every 6 hours, and again when Grids
@@ -744,27 +743,9 @@ pub(crate) unsafe fn update_click() {
     });
 }
 
-// A question with its two answers in the UI language (MessageBox's Yes / No follow Windows'). True: the first.
+// ask_do with the big line and the text apart, over a window of Grids, the first button the default.
 pub(crate) unsafe fn ask(owner: HWND, title: &HSTRING, body: &HSTRING, yes: &str, no: &str) -> bool {
-    let (yes, no) = (HSTRING::from(yes), HSTRING::from(no));
-    let buttons = [
-        TASKDIALOG_BUTTON { nButtonID: IDOK.0, pszButtonText: PCWSTR(yes.as_ptr()) },
-        TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(no.as_ptr()) },
-    ];
-    let cfg = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        pszWindowTitle: w!("Grids"),
-        pszMainInstruction: PCWSTR(title.as_ptr()),
-        pszContent: PCWSTR(body.as_ptr()),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: IDOK.0,
-        ..Default::default()
-    };
-    let mut pressed = 0;
-    TaskDialogIndirect(&cfg, Some(&mut pressed), None, None).is_ok() && pressed == IDOK.0
+    ask_do(Some(owner), "Grids", &format!("{title}\n\n{body}"), yes, no, false, true)
 }
 
 unsafe fn update_failed(f: UpFail) {

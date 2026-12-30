@@ -8,8 +8,8 @@ use std::os::windows::fs::MetadataExt;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::{PERCEIVED, PERCEIVED_TYPE_TEXT};
 use windows::Win32::UI::Controls::{
-    TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
-    TD_INFORMATION_ICON, TD_WARNING_ICON,
+    TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
+    TDF_POSITION_RELATIVE_TO_WINDOW, TDF_SIZE_TO_CONTENT, TDN_CREATED, TD_INFORMATION_ICON, TD_WARNING_ICON,
 };
 
 // Small shell extras: Shift+F7 new text file, "which program is using this?", Compare with WinMerge (⇄ menu).
@@ -528,9 +528,9 @@ pub(crate) unsafe fn make_from_list(i: usize) {
     if names.len() > 1 {
         let eg: Vec<String> = names.iter().take(3).map(|n| cut40(n)).collect();
         let more = if names.len() > 3 { " …" } else { "" };
-        let ask = tr("Make {n} folders in\n{dir}?\n\nFor example: {eg}{more}", "아래 폴더에 폴더 {n}개를 만들까요?\n{dir}\n\n예: {eg}{more}");
+        let ask = tr("Make {n} folders here?\n\n{dir}\nFor example: {eg}{more}", "여기에 폴더 {n}개를 만들까요?\n\n{dir}\n예: {eg}{more}");
         let ask = ask.replace("{n}", &names.len().to_string()).replace("{dir}", &dir).replace("{eg}", &eg.join(", ")).replace("{more}", more);
-        if MessageBoxW(Some(main), &HSTRING::from(ask), w!("Grids"), MB_YESNO | MB_ICONQUESTION) != IDYES {
+        if !ask_do(Some(main), "Grids", &ask, tr("&Yes, make folders", "폴더 만들기(&Y)"), tr2(NO_CANCEL), false, true) {
             return;
         }
     }
@@ -1136,6 +1136,65 @@ pub(crate) unsafe fn task_dialog(cfg: &TASKDIALOGCONFIG) -> Option<(i32, i32)> {
     f(cfg, &mut btn, &mut radio, std::ptr::null_mut()).is_ok().then_some((btn, radio))
 }
 
+// The other button of a question: N stays its key, as in the Yes / No box these questions used to be.
+pub(crate) const NO_CANCEL: (&str, &str) = ("&No, cancel", "취소(&N)");
+
+// A question's big line and the rest, cut at the first blank line; without one all of it is the question.
+pub(crate) fn ask_split(text: &str) -> (&str, &str) {
+    text.split_once("\n\n").unwrap_or((text, ""))
+}
+
+// A question whose buttons say what they do, in the UI language (MessageBox's Yes / No follow Windows').
+// True only for `yes`: `no`, Esc and × are false. Without an owner (a worker thread, which must not block the
+// main window) the box comes to the front and stays on top. Where TaskDialog fails, the plain Yes / No box asks.
+pub(crate) unsafe fn ask_do(owner: Option<HWND>, title: &str, text: &str, yes: &str, no: &str, warn: bool, default_yes: bool) -> bool {
+    unsafe extern "system" fn created(h: HWND, msg: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, alone: isize) -> HRESULT {
+        if msg == TDN_CREATED && alone != 0 {
+            _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            _ = SetForegroundWindow(h);
+        }
+        S_OK
+    }
+    let (head, body) = ask_split(text);
+    let [title, head, body, yes_h, no_h] = [title, head, body, yes, no].map(HSTRING::from);
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: IDOK.0, pszButtonText: PCWSTR(yes_h.as_ptr()) },
+        TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(no_h.as_ptr()) },
+    ];
+    let place = if owner.is_some() { TDF_POSITION_RELATIVE_TO_WINDOW } else { Default::default() };
+    let mut cfg = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner.unwrap_or_default(),
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT | place,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszMainInstruction: PCWSTR(head.as_ptr()),
+        pszContent: PCWSTR(body.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: if default_yes { IDOK.0 } else { IDCANCEL.0 },
+        pfCallback: Some(created),
+        lpCallbackData: owner.is_none() as isize,
+        ..Default::default()
+    };
+    if warn {
+        cfg.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+    }
+    if let Some((pressed, _)) = task_dialog(&cfg) {
+        return pressed == IDOK.0;
+    }
+    let mut flags = MB_YESNO | if warn { MB_ICONWARNING } else { MB_ICONQUESTION };
+    if !default_yes {
+        flags |= MB_DEFBUTTON2;
+    }
+    if owner.is_none() {
+        flags |= MB_SETFOREGROUND | MB_TOPMOST;
+    }
+    // what Yes and No stand for: not every text ends in a question
+    let plain = |s: &str| s.split("(&").next().unwrap_or(s).replace('&', "");
+    let keys = tr("Yes: {yes}    No: {no}", "예: {yes}    아니요: {no}").replace("{yes}", &plain(yes)).replace("{no}", &plain(no));
+    MessageBoxW(owner, &HSTRING::from(format!("{text}\n\n{keys}")), &title, flags) == IDYES
+}
+
 // "Which program is using this?" for files; also for later callers (say, after a sharing violation).
 // Retry checks again, Switch brings the program forward, Close asks it politely to quit (never forced).
 // Returns true when, at the end, no program holds the files any more.
@@ -1217,8 +1276,8 @@ pub(crate) unsafe fn who_uses(owner: HWND, paths: &[String]) -> bool {
                     MessageBoxW(Some(owner), &HSTRING::from(tr("Grids does not close Windows Explorer, system processes or itself.", "Grids는 Windows 탐색기, 시스템 프로세스, 자기 자신은 닫지 않습니다.")), &title, MB_ICONWARNING);
                     continue;
                 }
-                let ask = HSTRING::from(format!("{}\n\n{}", tr("Ask this program to close? Unsaved work there may prompt you.", "이 프로그램에 닫기를 요청할까요? 저장하지 않은 작업이 있으면 그 프로그램이 물어봅니다."), h.name));
-                if MessageBoxW(Some(owner), &ask, &title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+                let ask = format!("{}\n\n{}", tr("Ask this program to close? Unsaved work there may prompt you.", "이 프로그램에 닫기를 요청할까요? 저장하지 않은 작업이 있으면 그 프로그램이 물어봅니다."), h.name);
+                if !ask_do(Some(owner), "Grids", &ask, tr("&Yes, ask it to close", "닫기 요청(&Y)"), tr2(NO_CANCEL), false, false) {
                     continue;
                 }
                 close_politely(h);
@@ -2284,6 +2343,14 @@ mod tests {
             _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(v as _)));
             out
         }
+    }
+
+    #[test]
+    fn ask_split_at_first_blank_line() {
+        assert_eq!(ask_split("Copy?"), ("Copy?", ""));
+        assert_eq!(ask_split("Copy?\n(e.g. a)"), ("Copy?\n(e.g. a)", ""));
+        assert_eq!(ask_split("옮길까요?\n\nC:\\a\n예: b"), ("옮길까요?", "C:\\a\n예: b"));
+        assert_eq!(ask_split("Copy?\n\none\n\ntwo"), ("Copy?", "one\n\ntwo"));
     }
 
     // The one quote_arg (jump list and WinMerge) read back by the real Windows rules, not a look-alike.
