@@ -304,7 +304,7 @@ pub(crate) fn looks_like_list(text: &str) -> bool {
 // After FileBot's episode matching and the subtitle renamers: players show a subtitle by itself only when it is
 // named as its video. Whatever isn't sure keeps its name.
 
-const SUBTITLES: &[&str] = &["smi", "srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
+pub(crate) const SUBTITLES: &[&str] = &["smi", "srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
 // what may follow the video's name in a subtitle's (".ko", ".en.forced"): kept
 const SUB_MARKS: &[&str] = &[
     "ko", "kor", "kr", "ko-kr", "en", "eng", "en-us", "en-gb", "ja", "jpn", "jp", "ja-jp", "zh", "chi", "chs", "cht", "zh-cn", "zh-tw", "zh-hans",
