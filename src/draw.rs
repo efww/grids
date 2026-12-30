@@ -174,7 +174,7 @@ pub(crate) unsafe fn text(dc: HDC, mut r: RECT, s: &str, font: HFONT, rgb: u32, 
 }
 
 /// text(), and the letters it put on screen: `s` itself, or as DrawTextW shortened it.
-unsafe fn text_shown(dc: HDC, mut r: RECT, s: &str, font: HFONT, rgb: u32, align: DRAW_TEXT_FORMAT) -> String {
+pub(crate) unsafe fn text_shown(dc: HDC, mut r: RECT, s: &str, font: HFONT, rgb: u32, align: DRAW_TEXT_FORMAT) -> String {
     let mut w: Vec<u16> = s.encode_utf16().collect();
     let n = w.len();
     if n == 0 {

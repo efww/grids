@@ -1224,6 +1224,7 @@ pub(crate) unsafe fn paint_accent(c: u32) {
     }
     status_dirty(); // the note chip and the drive bar
     redraw_tree_pill(); // the bar on the tree's selected row
+    rename_repaint(); // the preview's chips and rows
     // the selected files of the list that has the keyboard (the others keep Windows' grey)
     let f = GetFocus();
     let mut c = [0u16; 32];
@@ -1620,7 +1621,7 @@ unsafe fn list_sel(cd: &NMLVCUSTOMDRAW) -> Option<(u32, bool)> {
 
 // The selection colour on screen, read without a second borrow of App (the list paints while Grids may hold
 // it): the one last painted (paint_accent) when it is held.
-unsafe fn cur_accent() -> Option<u32> {
+pub(crate) unsafe fn cur_accent() -> Option<u32> {
     match APP.with(|a| a.try_borrow().ok().map(|a| a.s.accent_now())) {
         Some(c) => {
             set_sel_accent(c);
@@ -1640,7 +1641,7 @@ const LVM_GETHOTITEM: u32 = 0x103D;
 
 // Whether the row being drawn is the list's hot item (under the mouse), in any pane. Asked of the list, not
 // the draw state: the item stage clears CDIS_HOT before the cell stages come.
-unsafe fn list_hot(cd: &NMLVCUSTOMDRAW) -> bool {
+pub(crate) unsafe fn list_hot(cd: &NMLVCUSTOMDRAW) -> bool {
     !HC_ON.load(Ordering::Relaxed)
         && cd.dwItemType == LVCDI_ITEM
         && SendMessageW(cd.nmcd.hdr.hwndFrom, LVM_GETHOTITEM, None, None).0 == cd.nmcd.dwItemSpec as isize

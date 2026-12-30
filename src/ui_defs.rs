@@ -379,6 +379,14 @@ pub(crate) fn match_chip(accent: u32, card: u32, text: u32, dark: bool, sel: boo
     blend(accent, if on_color(accent) == INK { 0xFFFFFF } else { 0 }, 0.4)
 }
 
+// The chip under the letters of a name that go or come (batch rename's preview): `hue` mixed into the row's ground
+// as sel_tint does. Where that hardly leaves the ground (a gray on a selected row), the colour of an outline too.
+pub(crate) fn diff_chip(hue: u32, ground: u32, text: u32, dark: bool) -> (u32, Option<u32>) {
+    let chip = sel_tint(hue, ground, text, dark);
+    let apart = [16, 8, 0].iter().any(|sh| (chip >> sh & 0xFF).abs_diff(ground >> sh & 0xFF) >= 16);
+    (chip, (!apart).then(|| blend(ground, text, 0.5)))
+}
+
 fn sel_mix(accent: u32, card: u32, text: u32, dark: bool) -> f32 {
     let mut t: f32 = if dark { 0.55 } else { 0.4 };
     while t > 0.0 && contrast(text, blend(card, accent, t)) < 4.5 {

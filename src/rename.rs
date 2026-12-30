@@ -1,13 +1,14 @@
 use crate::*;
 use crate::rename_rules::*;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::os::windows::fs::MetadataExt;
 use windows::Win32::Storage::FileSystem::{CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Controls::{
     LVCOLUMNW, LVCF_TEXT, LVCF_WIDTH, LVIF_TEXT, LVM_INSERTCOLUMNW, LVM_SETITEMCOUNT, LVN_GETDISPINFOW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
     LVS_NOSORTHEADER, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, MEASUREITEMSTRUCT, NMLVDISPINFOW, ODS_DISABLED, ODS_FOCUS, ODT_LISTBOX,
-    CDRF_NEWFONT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETLIMITTEXT,
+    CDRF_NEWFONT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETLIMITTEXT, LVIR_BOUNDS, LVIR_LABEL, LVM_GETSUBITEMRECT,
 };
 
 // ---------- batch rename (Ctrl+Shift+R): rule stack, live preview, two-phase rename, undo, presets ----------
@@ -1120,10 +1121,129 @@ unsafe fn paint(h: HWND) {
 // Warning ink: the red that reads on the backdrop (also on a black or white contrast theme, where DARK_ON
 // stays false); the text colour when neither red reaches 4.5:1.
 fn red() -> u32 {
-    let p = pal();
+    red_on(&pal())
+}
+
+fn red_on(p: &Palette) -> u32 {
     let worst = |c: u32| contrast(c, p.bg).min(contrast(c, p.card));
     let c = if worst(0xC0392B) >= worst(0xF08080) { 0xC0392B } else { 0xF08080 };
     if worst(c) >= 4.5 { c } else { p.text }
+}
+
+// A problem row's ink on its own ground: the text colour where the red reads under 4.5:1 (a selected row).
+fn problem_ink(p: &Palette, ground: u32) -> u32 {
+    let c = red_on(p);
+    if contrast(c, ground) >= 4.5 { c } else { p.text }
+}
+
+// The selection colour changed by itself (paint_accent): the preview and the rule list show it.
+pub(crate) unsafe fn rename_repaint() {
+    let h = rn(|r| r.h);
+    if !h.0.is_null() {
+        _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+fn row_ink(st: Option<Status>) -> u32 {
+    match st {
+        Some(s) if s.blocks() => red(),
+        Some(Status::Same) => pal().sub,
+        _ => pal().text,
+    }
+}
+
+// A preview row's ground. The keyboard is mostly in a rule's field, so a selected row is quiet until the list has it.
+fn row_ground(accent: u32, p: &Palette, dark: bool, sel: bool, keys: bool, hot: bool) -> u32 {
+    match (sel, keys) {
+        (true, true) => sel_tint(accent, p.card, p.text, dark),
+        (true, false) => sel_tint(quiet_accent(accent, p.card), p.card, p.text, dark),
+        _ if hot => hover_tint(accent, p.card, p.text, dark),
+        _ => p.card,
+    }
+}
+
+// The preview's custom draw (not in high contrast): the row's ground, then both names drawn here, the letters that
+// go or come on chips; the Problem column by the list, in the row's colours. Returns the CDRF_ answer.
+unsafe fn draw_row(cd: &mut NMLVCUSTOMDRAW) -> u32 {
+    let stage = cd.nmcd.dwDrawStage.0;
+    let cell = stage == CDDS_ITEMPREPAINT.0 | CDDS_SUBITEM.0;
+    if !cell && stage != CDDS_ITEMPREPAINT.0 && stage != CDDS_ITEMPOSTPAINT.0 {
+        return 0;
+    }
+    let (lv, k, dc) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.dwItemSpec, cd.nmcd.hdc);
+    // copied out first: the list may ask for a row's text (rn() again) while it answers the messages below
+    let Some((old, new, st)) = rn(|r| r.items.get(k).zip(r.rows.get(k)).map(|((_, s), (n, st))| (s.name.clone(), n.clone(), *st))) else {
+        return 0;
+    };
+    let (p, dark) = (pal(), DARK_ON.load(Ordering::Relaxed));
+    let accent = cur_accent().unwrap_or(p.accents[0].1);
+    let mask = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
+    let state = SendMessageW(lv, LVM_GETITEMSTATE, Some(WPARAM(k)), Some(LPARAM(mask as isize))).0 as u32;
+    let keys = GetFocus() == lv;
+    let ground = row_ground(accent, &p, dark, state & LVIS_SELECTED.0 != 0, keys, list_hot(cd));
+    let outline = keys && state & LVIS_FOCUSED.0 != 0;
+    let mut row = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+    SendMessageW(lv, LVM_GETITEMRECT, Some(WPARAM(k)), Some(LPARAM(&mut row as *mut _ as isize)));
+    let dpi = GetDpiForWindow(lv) as i32;
+    if stage == CDDS_ITEMPOSTPAINT.0 {
+        if outline {
+            frame(dc, row, (dpi / 96).max(1), accent);
+        }
+        return 0;
+    }
+    // the theme would draw its own selection, hover and focus over it
+    cd.nmcd.uItemState = NMCUSTOMDRAW_DRAW_STATE_FLAGS(cd.nmcd.uItemState.0 & !(CDIS_SELECTED.0 | CDIS_HOT.0 | CDIS_FOCUS.0));
+    let ink = if st.blocks() { problem_ink(&p, ground) } else { row_ink(Some(st)) };
+    (cd.clrText, cd.clrTextBk) = (cref(ink), cref(ground));
+    if !cell {
+        fill(dc, row, ground);
+        return CDRF_NOTIFYSUBITEMDRAW | if outline { CDRF_NOTIFYPOSTPAINT } else { 0 };
+    }
+    let col = cd.iSubItem;
+    if col > 1 {
+        return CDRF_NEWFONT;
+    }
+    let mut rc = RECT { left: LVIR_LABEL as i32, top: col, ..Default::default() };
+    if SendMessageW(lv, LVM_GETSUBITEMRECT, Some(WPARAM(k)), Some(LPARAM(&mut rc as *mut _ as isize))).0 == 0 {
+        return CDRF_NEWFONT;
+    }
+    if col == 0 {
+        rc.left = row.left; // the label starts further in than the column, and than its header's text
+    }
+    let pad = 7 * dpi / 96; // as draw_header_item
+    let r = RECT { left: rc.left + pad, right: rc.right - pad, ..rc };
+    let (gone, come) = if st == Status::Ok { name_diff(&old, &new) } else { Default::default() };
+    let (name, spans, hue) = if col == 0 { (old, gone, red()) } else { (new, come, accent) };
+    let font = HFONT(SendMessageW(lv, WM_GETFONT, None, None).0 as _);
+    draw_name(dc, r, &name, font, ink, ground, diff_chip(hue, ground, p.text, dark), &spans, dpi);
+    CDRF_SKIPDEFAULT
+}
+
+// One name on its row's ground: `spans` of it on chips (fill, outline), then all of it in one go, so no letter moves.
+unsafe fn draw_name(dc: HDC, r: RECT, s: &str, font: HFONT, ink: u32, ground: u32, (chip, ring): (u32, Option<u32>), spans: &[Range<usize>], dpi: i32) {
+    if r.left >= r.right {
+        return;
+    }
+    if !spans.is_empty() {
+        // drawn once to learn where it is cut short, and painted over: a change past that is marked under the dots
+        let shown = text_shown(dc, r, s, font, ink, DT_LEFT);
+        fill(dc, r, ground);
+        let cut = if shown == s { s.len() } else { shown.strip_suffix("...").map_or(0, str::len) };
+        let w = |t: &str| if t.is_empty() { 0 } else { text_w(dc, t, font) }; // never an empty text to GDI
+        let x = |at: usize, past: &str| r.left + if at <= cut { w(&s[..at]) } else { w(past) };
+        let (gap, radius) = ((dpi / 96).max(1), 3 * dpi / 96);
+        for sp in spans {
+            let c = RECT { left: x(sp.start, &shown[..cut]), top: r.top + gap, right: x(sp.end, &shown).min(r.right), bottom: r.bottom - gap };
+            if c.left >= c.right {
+                continue;
+            }
+            round_fill(dc, c, radius, chip, ground);
+            if let Some(ring) = ring {
+                round_ring(dc, c, gap, radius, ring, ground, chip);
+            }
+        }
+    }
+    text(dc, r, s, font, ink, DT_LEFT);
 }
 
 unsafe fn draw_item(d: &DRAWITEMSTRUCT) {
@@ -2234,14 +2354,12 @@ pub(crate) extern "system" fn rename_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
                     if stage == CDDS_PREPAINT.0 {
                         return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
                     }
+                    if !HC_ON.load(Ordering::Relaxed) {
+                        return LRESULT(draw_row(cd) as isize);
+                    }
                     if stage == CDDS_ITEMPREPAINT.0 {
                         let st = rn(|r| r.rows.get(cd.nmcd.dwItemSpec).map(|x| x.1));
-                        let ink = match st {
-                            Some(s) if s.blocks() => red(),
-                            Some(Status::Same) => pal().sub,
-                            _ => pal().text,
-                        };
-                        (cd.clrText, cd.clrTextBk) = (cref(ink), cref(pal().card));
+                        (cd.clrText, cd.clrTextBk) = (cref(row_ink(st)), cref(pal().card));
                         return LRESULT(CDRF_NEWFONT as isize);
                     }
                 }
@@ -2302,6 +2420,81 @@ pub(crate) extern "system" fn rename_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The preview's chips on every ground a row can have: the name reads at 4.5:1 on them, and they stand off the row
+    // by their colour or an outline; by colour alone on the plain plate. A problem row reads too, in red on the plate.
+    #[test]
+    fn diff_chips_read() {
+        for (theme, p, dark) in [("light", &LIGHT, false), ("dark", &DARK, true)] {
+            for (name, accent) in p.accents {
+                for (what, sel, keys, hot) in [("plate", false, false, false), ("selected", true, true, false), ("quiet", true, false, false), ("hover", false, false, true)] {
+                    let ground = row_ground(accent, p, dark, sel, keys, hot);
+                    let ink = problem_ink(p, ground);
+                    assert!(contrast(ink, ground) >= 4.5, "{theme} {name} {what} problem: {:.2}", contrast(ink, ground));
+                    assert!(what != "plate" || ink != p.text, "{theme}: a problem is not red on the plate");
+                    for (side, hue) in [("gone", red_on(p)), ("come", accent)] {
+                        let tag = format!("{theme} {name} {what} {side}");
+                        let (chip, ring) = diff_chip(hue, ground, p.text, dark);
+                        assert!(contrast(p.text, chip) >= 4.5, "{tag}: {:.2}", contrast(p.text, chip));
+                        match ring {
+                            Some(c) => assert!(what != "plate" && contrast(c, ground) >= 1.5, "{tag}: outline {c:06X} on {ground:06X}"),
+                            None => assert_ne!(chip, ground, "{tag}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Draws a name in the ground's own colour, so all that shows is the chips: only under the letters that change, and
+    // within the cell; one past the cut of a long name is under its dots.
+    #[test]
+    fn name_chips_stay_in_place() {
+        const GROUND: u32 = 0xFFFFFF;
+        unsafe {
+            for dpi in [96, 144, 192] {
+                let s = |v: i32| v * dpi / 96;
+                let (w, h) = (s(400), s(20));
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+                    ..Default::default()
+                };
+                let dc = CreateCompatibleDC(None);
+                let mut bits = std::ptr::null_mut();
+                let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("DIB");
+                let old = SelectObject(dc, bmp.into());
+                let font = CreateFontIndirectW(&logfont("Segoe UI", s(12)));
+                // the columns and rows (first, past the last) with anything on them
+                let marked = |name: &str, right: i32, spans: &[Range<usize>]| {
+                    fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, GROUND);
+                    draw_name(dc, RECT { left: s(7), top: 0, right, bottom: h }, name, font, GROUND, GROUND, (0x40C0E0, None), spans, dpi);
+                    _ = GdiFlush();
+                    let px = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+                    let on: Vec<(i32, i32)> = (0..w * h).filter(|&i| px[i as usize] & 0xFFFFFF != GROUND).map(|i| (i % w, i / w)).collect();
+                    let ends = |f: fn(&(i32, i32)) -> i32| on.iter().map(f).min().zip(on.iter().map(f).max().map(|m| m + 1));
+                    ends(|p| p.0).zip(ends(|p| p.1))
+                };
+                let (from, to) = ("IMG_20260412_0031.jpg", "IMG_trip_0031.jpg");
+                let (gone, come) = name_diff(from, to);
+                for (name, spans) in [(from, &gone), (to, &come)] {
+                    assert_eq!(spans.len(), 1, "{name}");
+                    let x = |at: usize| s(7) + text_w(dc, &name[..at], font);
+                    let want = ((x(spans[0].start), x(spans[0].end)), (s(1), h - s(1)));
+                    assert_eq!(marked(name, w - s(7), spans), Some(want), "dpi {dpi}: {name}");
+                    assert_eq!(marked(name, w - s(7), &[]), None, "dpi {dpi}: {name}");
+                }
+                let long = "a name too long for its column_0001";
+                let right = s(7) + text_w(dc, long, font) / 2;
+                let ((l, r), _) = marked(long, right, &[long.len() - 5..long.len()]).expect("nothing under the dots");
+                assert!(l > right / 2 && r <= right, "dpi {dpi}: {l}..{r} in a cell to {right}");
+                assert_eq!(marked(long, s(7), &[0..4]), None, "dpi {dpi}: no room");
+                SelectObject(dc, old);
+                _ = DeleteObject(font.into());
+                _ = DeleteObject(bmp.into());
+                _ = DeleteDC(dc);
+            }
+        }
+    }
 
     #[test]
     fn preset_menu_text_and_ids() {

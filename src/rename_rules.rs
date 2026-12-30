@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Kind {
@@ -384,6 +385,82 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
         .collect())
 }
 
+// ---------- what changes in a name, for the preview's chips ----------
+
+const DIFF_MAX: usize = 256; // letters compared one by one between what both names start and end with
+const DIFF_RUN: usize = 3; // a shorter run in both is chance: marked with what is round it
+
+/// The byte ranges of `old` that go and of `new` that come, never cutting a letter from its marks. None for a name
+/// with right-to-left letters: the width before a letter doesn't say where it is drawn.
+pub(crate) fn name_diff(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let rtl = |c: char| {
+        matches!(c, '\u{590}'..='\u{8FF}' | '\u{200F}' | '\u{202B}' | '\u{202E}' | '\u{2067}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFE}'
+            | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
+    };
+    if old.chars().chain(new.chars()).any(rtl) {
+        return (Vec::new(), Vec::new());
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (ma, mb) = (&a[head..], &b[head..]);
+    let tail = ma.iter().rev().zip(mb.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (ma, mb) = (&ma[..ma.len() - tail], &mb[..mb.len() - tail]);
+    let mut kept = vec![(0, 0, head)]; // (start in old, start in new, letters)
+    if ma.len().max(mb.len()) <= DIFF_MAX {
+        common_runs(ma, mb, (head, head), &mut kept);
+    }
+    kept.push((a.len() - tail, b.len() - tail, tail));
+    let gaps = |f: fn(&(usize, usize, usize)) -> usize| kept.windows(2).map(|w| f(&w[0]) + w[0].2..f(&w[1])).collect();
+    (byte_spans(&a, gaps(|k| k.0)), byte_spans(&b, gaps(|k| k.1)))
+}
+
+// The longest run of letters both have, then the same before and after it.
+fn common_runs(a: &[char], b: &[char], at: (usize, usize), out: &mut Vec<(usize, usize, usize)>) {
+    let (mut n, mut i, mut j) = (0, 0, 0); // its length, and where it ends in each
+    let mut row = vec![0; b.len() + 1]; // per letter of b: the run ending there and at a's current letter
+    for (x, ca) in a.iter().enumerate() {
+        let mut diag = 0;
+        for (y, cb) in b.iter().enumerate() {
+            let run = if ca == cb { diag + 1 } else { 0 };
+            diag = std::mem::replace(&mut row[y + 1], run);
+            if run > n {
+                (n, i, j) = (run, x + 1, y + 1);
+            }
+        }
+    }
+    if n < DIFF_RUN {
+        return;
+    }
+    common_runs(&a[..i - n], &b[..j - n], at, out);
+    out.push((at.0 + i - n, at.1 + j - n, n));
+    common_runs(&a[i..], &b[j..], (at.0 + i, at.1 + j), out);
+}
+
+// Letter ranges as byte ranges, the empty ones dropped, each widened to whole letters: a Mac's Hangul jamo, accents,
+// emoji joined or varied by the letter after.
+fn byte_spans(s: &[char], gaps: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let joins = |c: char| matches!(c, '\u{300}'..='\u{36F}' | '\u{1160}'..='\u{11FF}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}');
+    let glued = |i: usize| i > 0 && i < s.len() && (joins(s[i]) || s[i - 1] == '\u{200D}');
+    let byte = |i: usize| s[..i].iter().map(|c| c.len_utf8()).sum::<usize>();
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for Range { mut start, mut end } in gaps {
+        if start >= end {
+            continue;
+        }
+        while glued(start) {
+            start -= 1;
+        }
+        while glued(end) {
+            end += 1;
+        }
+        match out.last_mut() {
+            Some(l) if byte(start) <= l.end => l.end = l.end.max(byte(end)),
+            _ => out.push(byte(start)..byte(end)),
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Status {
     Same,
@@ -681,6 +758,36 @@ mod tests {
     }
     fn run(rules: &[Rule], ext: bool, names: &[&str]) -> Vec<String> {
         new_names(rules, ext, &names.iter().map(|n| src(n)).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn name_diffs() {
+        let diff = |a: &str, b: &str| {
+            let (x, y) = name_diff(a, b);
+            let cut = |s: &str, v: Vec<Range<usize>>| v.into_iter().map(|r| s[r].to_string()).collect::<Vec<_>>();
+            (cut(a, x).join("|"), cut(b, y).join("|"))
+        };
+        let same = |a: &str, b: &str, old: &str, new: &str| assert_eq!(diff(a, b), (old.to_string(), new.to_string()), "{a:?} -> {b:?}");
+        same("a.txt", "x_a.txt", "", "x_");
+        same("a.txt", "a_01.txt", "", "_01");
+        same("IMG_2026_x.jpg", "IMG_x.jpg", "2026_", "");
+        same("Photo trip 01 final.jpg", "Image trip 02 final.jpg", "Photo|1", "Image|2");
+        same("abc", "xyz", "abc", "xyz");
+        same("a.txt", "a.txt", "", "");
+        same("", "", "", "");
+        // two letters in common by chance don't split it
+        same("abxcd", "cdxab", "abxcd", "cdxab");
+        // whole letters: Hangul and emoji, Hangul in a Mac's parts, an accent, an emoji of several
+        same("사진 1.jpg", "그림 1.jpg", "사진", "그림");
+        same("a😀.txt", "a😁.txt", "😀", "😁");
+        same("\u{1100}\u{1161}.txt", "\u{1100}\u{1161}\u{11A8}.txt", "", "\u{1100}\u{1161}\u{11A8}");
+        same("cafe\u{301}.txt", "cafe.txt", "e\u{301}", "");
+        same("👩\u{200D}💻.txt", "👩.txt", "👩\u{200D}💻", "");
+        // right-to-left: nothing marked
+        same("שלום 1", "שלום 2", "", "");
+        // past DIFF_MAX the middle is one piece, whatever is in it
+        let long = |c: &str| format!("{c}{}{c}", "m".repeat(300));
+        same(&long("x"), &long("y"), &long("x"), &long("y"));
     }
 
     #[test]
