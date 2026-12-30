@@ -4734,6 +4734,88 @@ mod tests {
         }
     }
 
+    // A grey ⇄ item says what is missing now, in the order its menu function asks; where the state doesn't tell for
+    // sure it says nothing (open_in_help's line stays). Every line keeps the menu help's rules.
+    #[test]
+    fn grey_reasons() {
+        let fine = OpenInState { picked: Ok(1), no_dirs: true, archive: true, on_disk: true, alone: false, busy: false, no_unblock: false };
+        let none = OpenInState { picked: Err(Pick::Empty), no_dirs: false, archive: false, ..fine };
+        let ko = |id: usize, head: bool, s: OpenInState| grey_why(id, head, &s, true).unwrap_or("");
+        // nothing selected: every item that needs a selection says so, headings too
+        let needs = [
+            (ID_INUSE, false), (ID_CLIPADD, false), (ID_PRINT, false), (ID_HASH, false), (ID_DOCCMP, false), (ID_UNBLOCK, false), (ID_RECODE, false),
+            (ID_GROUP, false), (ID_UNGROUP, false), (ID_STAMP, false), (ID_PACK_TO, true), (ID_UNPACK_TO, true), (ID_SKEL_CHOOSE, true), (ID_NEWER_CHOOSE, true),
+            (ID_SPLIT, true), (ID_ORG, true), (ID_TOUCH, true), (ID_TOUCH, false), (ID_TOUCH_DIRS, false), (ID_PHOTO, false),
+        ];
+        for (id, head) in needs {
+            assert!(ko(id, head, none).starts_with("지금은 고른 항목이 없음"), "{id}");
+            assert!(ko(id, head, OpenInState { picked: Err(Pick::TooMany), ..none }).contains("1만 개"), "{id}");
+            assert!(ko(id, head, OpenInState { picked: Err(Pick::Unreadable), ..none }).contains("디스크 파일이 아닌"), "{id}");
+            // grey for a reason the state doesn't hold
+            if ![ID_DOCCMP, ID_SKEL_CHOOSE].contains(&id) {
+                assert_eq!(ko(id, head, fine), "", "{id}");
+            }
+        }
+        // the checksum: folders, then the count, then the job under way
+        let many = OpenInState { picked: Ok(HASH_MAX + 1), busy: true, ..fine };
+        assert!(ko(ID_HASH, false, OpenInState { no_dirs: false, ..many }).starts_with("폴더가 섞여"));
+        assert!(ko(ID_HASH, false, many).contains(&format!("{HASH_MAX}개까지")));
+        assert!(grey_why(ID_HASH, false, &many, false).unwrap().contains(&format!("up to {HASH_MAX}")));
+        assert!(ko(ID_HASH, false, OpenInState { picked: Ok(HASH_MAX), ..many }).contains("도는 중"));
+        // 2 documents: with 2 selected it is their kind, or a comparison under way
+        assert!(ko(ID_DOCCMP, false, OpenInState { picked: Ok(3), ..fine }).contains("정확히 2개"));
+        assert_eq!(ko(ID_DOCCMP, false, OpenInState { picked: Ok(2), ..fine }), "");
+        assert!(ko(ID_UNPACK_TO, true, OpenInState { archive: false, ..fine }).contains("ZIP·7z·RAR"));
+        assert!(ko(ID_SPLIT, true, OpenInState { picked: Ok(2), ..fine }).contains("하나만"));
+        assert!(ko(ID_SPLIT, true, OpenInState { no_dirs: false, ..fine }).contains("하나만"));
+        // only the folder structure needs a folder
+        assert!(ko(ID_SKEL_CHOOSE, true, fine).contains("폴더를 고르세요"));
+        assert_eq!(ko(ID_SKEL_CHOOSE, true, OpenInState { no_dirs: false, ..fine }), "");
+        // This PC, the Recycle Bin: the place comes before the selection, but not where only the selection counts
+        let away = OpenInState { on_disk: false, ..none };
+        for id in [ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_UNDELETE, ID_GREP, ID_USAGE, ID_CLIPSEL, ID_MKLIST, ID_DUPES, ID_SAME, ID_GROUP, ID_UNBLOCK] {
+            assert!(ko(id, false, away).starts_with("여기서는 못 씀"), "{id}");
+        }
+        assert!(ko(ID_PHOTO, true, away).starts_with("여기서는 못 씀"));
+        assert!(ko(ID_INUSE, false, away).starts_with("지금은 고른 항목이 없음"));
+        // the other pane: only the headings, a grey row inside keeps its own line
+        let alone = OpenInState { alone: true, on_disk: false, busy: true, ..fine };
+        for id in [ID_SWAP_TO, ID_LOCK_TO, ID_DIFF_TO, ID_HAVE_TO, ID_WM_PANE] {
+            assert!(ko(id, true, alone).starts_with("패널이 하나뿐"), "{id}");
+            assert_eq!((ko(id, false, alone), ko(id, true, fine)), ("", ""), "{id}");
+        }
+        let busy = OpenInState { busy: true, ..none };
+        for (id, head) in [(ID_DUPES, false), (ID_SAME, false), (ID_HAVE_TO, true)] {
+            assert!(ko(id, head, busy).contains("도는 중"), "{id}");
+        }
+        // left to open_in_help on purpose, and title rows
+        let worst = OpenInState { alone: true, on_disk: false, busy: true, no_unblock: true, ..none };
+        for id in [0, ID_AGAIN, ID_OPEN_TO, ID_COPY_TO, ID_MOVE_TO, ID_UNSYNCED, ID_CONFLICTS, ID_LINK, ID_EXPLORER, ID_WT_TABS, ID_LIST, ID_RESTORE, ID_KEEP_CHOOSE, ID_UNBLOCK, ID_TOUCH + 2] {
+            assert_eq!(ko(id, false, worst), "", "{id}");
+        }
+        // every line there is, in both languages
+        let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
+        let mut seen = std::collections::BTreeSet::new();
+        for picked in [Err(Pick::Empty), Err(Pick::TooMany), Err(Pick::Unreadable), Ok(1), Ok(HASH_MAX + 1)] {
+            for bits in 0..32 {
+                let on = |b: usize| bits >> b & 1 == 1;
+                let s = OpenInState { picked, no_dirs: on(0), archive: on(1), on_disk: on(2), alone: on(3), busy: on(4), no_unblock: false };
+                for (id, head) in (0..2000).flat_map(|id| [(id, false), (id, true)]) {
+                    let (en, ko) = (grey_why(id, head, &s, false), grey_why(id, head, &s, true));
+                    assert_eq!(en.is_some(), ko.is_some(), "{id}");
+                    seen.extend(en.zip(ko));
+                }
+            }
+        }
+        assert_eq!(seen.len(), 12);
+        for (en, ko) in seen {
+            assert!(!en.chars().any(hangul) && ko.chars().any(hangul), "{en} / {ko}");
+            for text in [en, ko] {
+                assert!(!text.contains(['&', '{', '\t']) && wide(text) <= 80, "{} {text}", wide(text));
+            }
+        }
+    }
+
     // Shift+F1's explanations: every part has an English and a Korean line naming the same keys, each key in the
     // shortcut window's list.
     #[test]

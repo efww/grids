@@ -1815,7 +1815,19 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderV
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum HelpMenu {
     View,
-    OpenIn,
+    OpenIn(OpenInState),
+}
+
+// What greys the ⇄ menu's items, as it stood when the menu opened (open_in_menu): grey_why tells the reason from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OpenInState {
+    pub(crate) picked: std::result::Result<usize, Pick>, // how many are selected
+    pub(crate) no_dirs: bool,    // none of them is a folder
+    pub(crate) archive: bool,    // one of them is an archive, by name
+    pub(crate) on_disk: bool,    // the pane's folder: is_fs
+    pub(crate) alone: bool,      // no other pane
+    pub(crate) busy: bool,       // a checksum or a search for the same content runs
+    pub(crate) no_unblock: bool, // hidden by an administrator's policy
 }
 
 thread_local! {
@@ -2133,6 +2145,52 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
     Some(if ko { k } else { en })
 }
 
+// Why a grey item of the ⇄ menu can't be used now and what to do about it, by the same conditions its menu function
+// greys it with (change one, change it here too). None where the state doesn't tell for sure (a job under way, a
+// file kind, a pane row that can't be a target): open_in_help's line stays.
+pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Option<&'static str> {
+    let alone = ("Only one pane is open: choose a layout with 2 or more", "패널이 하나뿐임: 레이아웃에서 2개 이상으로 늘리세요");
+    let off_disk = ("Not available here: open a folder on a drive", "여기서는 못 씀: 드라이브 안의 폴더를 여세요");
+    let busy = ("A checksum or same-content search is running: wait until it ends", "체크섬이나 같은 내용 찾기가 도는 중: 끝나면 쓸 수 있음");
+    let unpicked = s.picked.err().map(|why| match why {
+        Pick::Empty => ("Nothing is selected now: select items in the list first", "지금은 고른 항목이 없음: 목록에서 먼저 고르세요"),
+        Pick::TooMany => ("More than 10,000 items are selected: select fewer", "고른 항목이 1만 개를 넘음: 줄여서 고르세요"),
+        Pick::Unreadable => ("Some selected items aren't on a drive: select only files and folders there", "디스크 파일이 아닌 항목이 섞임: 드라이브의 파일·폴더만 고르세요"),
+    });
+    let n = s.picked.unwrap_or(0);
+    let when = |on: bool, why: (&'static str, &'static str)| on.then_some(why);
+    let why = match open_in_pick(id) {
+        OpenPick::Swap(_) | OpenPick::Lock(_) if head => when(s.alone, alone),
+        OpenPick::Diff(_) if head => when(s.alone, alone).or(when(!s.on_disk, off_disk)),
+        OpenPick::Shell => match id {
+            p if (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p) && head => when(s.alone, alone),
+            p if is_have_pick(p) && head => when(s.alone, alone).or(when(!s.on_disk, off_disk)).or(when(s.busy, busy)),
+            // the folder, whatever is selected
+            ID_EMPTY | ID_JUNK | ID_COMPOSE | ID_UNDELETE | ID_GREP | ID_USAGE | ID_CLIPSEL | ID_MKLIST => when(!s.on_disk, off_disk),
+            ID_DUPES | ID_SAME => when(!s.on_disk, off_disk).or(when(s.busy, busy)),
+            // the selection, wherever it is
+            ID_INUSE | ID_CLIPADD | ID_PRINT => unpicked,
+            p if is_pack_pick(p) || is_newer_pick(p) => unpicked,
+            p if is_unpack_pick(p) => unpicked.or(when(!s.archive, ("No archive is selected: select ZIP, 7z or RAR files", "고른 압축 파일이 없음: ZIP·7z·RAR 파일을 고르세요"))),
+            p if is_skel_pick(p) => unpicked.or(when(s.no_dirs, ("Only files are selected: select a folder", "파일만 골랐음: 폴더를 고르세요"))),
+            p if is_split_pick(p) => unpicked.or(when(n != 1 || !s.no_dirs, ("Select just one file, not a folder", "폴더가 아닌 파일을 하나만 고르세요"))),
+            ID_DOCCMP => unpicked.or(when(n != 2, ("Select exactly 2 documents", "문서를 정확히 2개 고르세요"))),
+            ID_HASH => unpicked
+                .or(when(!s.no_dirs, ("A folder is selected too: select only files", "폴더가 섞여 있음: 파일만 고르세요")))
+                .or(when(n > HASH_MAX, ("More than 50 files are selected: select up to 50", "고른 파일이 50개를 넘음: 50개까지만 고르세요")))
+                .or(when(s.busy, busy)),
+            // the selection, in a folder on disk
+            ID_UNBLOCK if s.no_unblock => None,
+            p if p == ID_TOUCH + 2 => None, // undo: needs no selection, only a change to undo
+            ID_UNBLOCK | ID_RECODE | ID_GROUP | ID_UNGROUP | ID_STAMP => when(!s.on_disk, off_disk).or(unpicked),
+            p if is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) => when(!s.on_disk, off_disk).or(unpicked),
+            _ => None,
+        },
+        _ => None,
+    };
+    why.map(|(en, k)| if ko { k } else { en })
+}
+
 // What a pane's address (ID_EDIT) or name filter (ID_FILTER) takes, on the status line while it is typed in
 // (Chrome's "Search or type URL", VS Code's quick open): the ways in that the edit itself doesn't show.
 pub(crate) fn field_help_text(id: i32, ko: bool) -> &'static str {
@@ -2199,7 +2257,10 @@ pub(crate) unsafe fn menu_select(wp: WPARAM, lp: LPARAM) {
         let ko = KO.load(Ordering::Relaxed);
         match which {
             HelpMenu::View => view_help(id, head, ko),
-            HelpMenu::OpenIn => open_in_help(id, head, ko),
+            HelpMenu::OpenIn(s) => {
+                let why = if flags & MF_GRAYED.0 != 0 { grey_why(id, head, &s, ko) } else { None };
+                why.or_else(|| open_in_help(id, head, ko))
+            }
         }
     };
     let text = if menu.is_invalid() || flags == 0xffff || flags & MF_SEPARATOR.0 != 0 {

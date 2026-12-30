@@ -248,7 +248,7 @@ pub(crate) fn send_mode(srcs: &[String], dst: &str, mv: bool) -> Option<bool> {
 // The ⇄ menu sends a whole selection or nothing: never a partial list from a capped or unreadable read.
 pub(crate) const SEND_MAX: u32 = 10_000;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Pick {
     Empty,
     TooMany,

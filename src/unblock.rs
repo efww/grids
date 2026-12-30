@@ -316,7 +316,7 @@ pub(crate) fn unblock_done_text(ko: bool, c: &UnblockCount) -> String {
 
 // An administrator hid the Unblock box of the Properties window (Attachment Manager policy
 // HideZoneInfoOnProperties = 1): the menu item stays grey, so Grids is no way around it.
-unsafe fn zone_policy_hidden() -> bool {
+pub(crate) unsafe fn zone_policy_hidden() -> bool {
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
     let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments");
     [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().any(|root| {

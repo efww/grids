@@ -2266,7 +2266,16 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
         _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_DOWN.0 as usize), LPARAM(0)); // taken by the menu's loop
     }
     // the lit item's help on the status line while it's up (Ctrl+M opens it here too)
-    let pick = with_menu_help(HelpMenu::OpenIn, || TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0);
+    let state = OpenInState {
+        picked: picked.as_ref().map(|p| p.len()).map_err(|why| *why),
+        no_dirs,
+        archive: picked.as_ref().is_ok_and(|p| p.iter().any(|f| archive_name(f))),
+        on_disk: is_fs(&here),
+        alone: items.is_empty(),
+        busy: hash_busy().is_some() || dupes_busy().is_some(),
+        no_unblock: zone_policy_hidden(),
+    };
+    let pick = with_menu_help(HelpMenu::OpenIn(state), || TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0);
     // picked with Enter: its auto-repeats would open a file in the list that gets the focus next
     if GetKeyState(VK_RETURN.0 as i32) < 0 {
         app(|a| a.held = Some(VK_RETURN.0));
