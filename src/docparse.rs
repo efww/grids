@@ -158,10 +158,45 @@ pub(crate) fn csv_rows(text: &str, sep: char, max: usize) -> (Vec<Vec<String>>, 
     (rows, false)
 }
 
-/// ',' unless the first line has none and has ';' (European Excel).
-pub(crate) fn csv_sep(text: &str) -> char {
-    let first = text.lines().next().unwrap_or("");
-    if !first.contains(',') && first.contains(';') { ';' } else { ',' }
+/// The separator of a .csv and the text to read as rows: Excel's "sep=;" line names it and is left out,
+/// else the one of ',' ';' tab seen most in the first record with any outside quotes (a tie: in that order).
+pub(crate) fn csv_sep(text: &str) -> (char, &str) {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    if let Some(s) = first.strip_suffix('\r').unwrap_or(first).strip_prefix("sep=") {
+        let mut it = s.chars();
+        // csv_rows never splits at '"'
+        if let (Some(c), None) = (it.next().filter(|&c| c != '"'), it.next()) {
+            return (c, rest);
+        }
+    }
+    const SEPS: [char; 3] = ['\t', ';', ',']; // max_by_key keeps the last of equals
+    let mut n = [0usize; 3];
+    // quotes as in csv_rows, with any of the three ending a cell
+    let (mut empty, mut quoted) = (true, false);
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '"' if quoted && it.peek() == Some(&'"') => {
+                empty = false;
+                it.next();
+            }
+            '"' if quoted => quoted = false,
+            '"' if empty => quoted = true,
+            _ if quoted => empty = false,
+            '\r' => {}
+            '\n' if n != [0; 3] => break,
+            '\n' => empty = true,
+            c => {
+                let i = SEPS.iter().position(|&s| s == c);
+                empty = i.is_some();
+                if let Some(i) = i {
+                    n[i] += 1;
+                }
+            }
+        }
+    }
+    let i = (0..3).max_by_key(|&i| n[i]).unwrap_or(2);
+    (SEPS[i], text)
 }
 
 // ---------- ZIP (central directory, stored and deflated entries) ----------

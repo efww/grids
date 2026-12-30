@@ -395,8 +395,8 @@ pub(crate) unsafe fn content_of(req: &PeekReq, online: Option<&WIN32_FIND_DATAW>
         Reader::Pdf => pdf_first(path, req),
         Reader::Table => read_head(path, TEXT_MAX).filter(|(b, _)| looks_text(b)).map(|(b, cut)| {
             let text = decode_text(&b);
-            let sep = if e == "tsv" { '\t' } else { csv_sep(&text) };
-            let (rows, more) = csv_rows(&text, sep, 2000);
+            let (sep, body) = if e == "tsv" { ('\t', text.as_str()) } else { csv_sep(&text) };
+            let (rows, more) = csv_rows(body, sep, 2000);
             Body::Table { rows, cut: cut || more }
         }),
         Reader::Markdown => text_body(path, TextKind::Markdown),

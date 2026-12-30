@@ -7447,7 +7447,48 @@ mod tests { tr("in", "안") }
         assert_eq!(csv_rows("x\n\"multi\nline\",y", ',', 100).0[1], vec!["multi\nline", "y"]);
         let (rows, more) = csv_rows("1\n2\n3\n", ',', 2);
         assert!(rows.len() == 2 && more);
-        assert_eq!((csv_sep("a;b;c\n"), csv_sep("a,b;c\n")), (';', ','));
+    }
+
+    // The separator picked for a .csv, and the cells it gives.
+    #[test]
+    fn csv_separator() {
+        let cases: &[(&str, char, &[&[&str]])] = &[
+            ("a,b,c\n1,2,3\n", ',', &[&["a", "b", "c"], &["1", "2", "3"]]),
+            ("a;b;c\n", ';', &[&["a", "b", "c"]]),
+            ("a\tb\r\n1,5\t2\r\n", '\t', &[&["a", "b"], &["1,5", "2"]]),
+            // separators inside quotes don't count
+            ("\"Name, Vorname\";Alter\n\"Kim, A\";3\n", ';', &[&["Name, Vorname", "Alter"], &["Kim, A", "3"]]),
+            ("a;\"b,c,d\"", ';', &[&["a", "b,c,d"]]),
+            ("\"a \"\"b, c\"\", d\";x\n", ';', &[&["a \"b, c\", d", "x"]]),
+            ("\"a,\r\nb,c\";x\n", ';', &[&["a,\r\nb,c", "x"]]),
+            ("\"\";\"a,b,c\"\n", ';', &[&["", "a,b,c"]]),
+            // a quote inside a cell is a letter
+            ("5\" disk;x\n", ';', &[&["5\" disk", "x"]]),
+            // a title and blank lines before the table; only its first record decides
+            ("Report\n\na;b\n1,2,3;4\n", ';', &[&["Report"], &[""], &["a", "b"], &["1,2,3", "4"]]),
+            ("Name,Value\nx,a;b;c;d\n", ',', &[&["Name", "Value"], &["x", "a;b;c;d"]]),
+            // Excel's sep= line is not a row
+            ("sep=;\na,b;c\n", ';', &[&["a,b", "c"]]),
+            ("sep=;\r\na,b;c\r\n", ';', &[&["a,b", "c"]]),
+            ("sep=|\na|b,c\n", '|', &[&["a", "b,c"]]),
+            ("sep=§\na§b\n", '§', &[&["a", "b"]]),
+            ("sep=;", ';', &[]),
+            // not one: no letter, two, or a quote
+            ("sep=\r\na;b\n", ';', &[&["sep="], &["a", "b"]]),
+            ("sep=;;\na,b\n", ';', &[&["sep=", "", ""], &["a,b"]]),
+            ("sep=\"\na;b\n", ';', &[&["sep=\""], &["a", "b"]]),
+            // a tie, none, nothing, a quote never closed
+            ("a,b;c\n", ',', &[&["a", "b;c"]]),
+            ("a;b\tc\n", ';', &[&["a", "b\tc"]]),
+            ("one\ntwo\n", ',', &[&["one"], &["two"]]),
+            ("", ',', &[]),
+            ("\"a;b\nc;d\n", ',', &[&["a;b\nc;d\n"]]),
+        ];
+        for (text, sep, rows) in cases {
+            let (s, body) = csv_sep(text);
+            assert_eq!(s, *sep, "{text:?}");
+            assert_eq!(csv_rows(body, s, 100).0, *rows, "{text:?}");
+        }
     }
 
     // Whether rows were left out at the limit: 1999, 2000 and 2001 rows, with and without the last line break.
