@@ -1,6 +1,6 @@
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(windows)]
-use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 
 // ---------- reading documents for the preview: text, CSV, ZIP, XML, mail (no Windows UI here) ----------
 
@@ -113,6 +113,20 @@ pub(crate) fn ansi(b: &[u8], cp: u32) -> String {
 
 #[cfg(not(windows))]
 pub(crate) fn ansi(b: &[u8], _cp: u32) -> String { String::from_utf8_lossy(b).into_owned() }
+
+/// `ansi` for text that gets saved: None when a byte doesn't fit the code page (or there are none).
+#[cfg(windows)]
+pub(crate) fn ansi_strict(b: &[u8], cp: u32) -> Option<String> {
+    unsafe {
+        let n = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, b, None);
+        let mut w = vec![0u16; usize::try_from(n).ok().filter(|&n| n > 0)?];
+        let n = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, b, Some(&mut w));
+        String::from_utf16(&w).ok().filter(|_| n as usize == w.len())
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn ansi_strict(b: &[u8], _cp: u32) -> Option<String> { String::from_utf8(b.to_vec()).ok() }
 
 /// Text, not a binary: no NUL in the first 8 KB (UTF-16 has a BOM, then NULs are its own).
 pub(crate) fn looks_text(b: &[u8]) -> bool {

@@ -1819,6 +1819,8 @@ pub(crate) const M_HASH: (&str, &str) = ("Chec&ksum (SHA-256) of the selected fi
 pub(crate) const M_HASH_STOP: (&str, &str) = ("Stop the chec&ksum ({p}%)", "체크섬 계산 중지(&K) ({p}%)");
 pub(crate) const M_ORG: (&str, &str) = ("Sort the selected files into &date, kind or name folders", "선택한 파일을 날짜·종류·이름별 폴더로 정리(&D)");
 pub(crate) const M_PHOTO: (&str, &str) = ("Make smaller copies of the selected p&hotos", "선택한 사진의 크기 줄인 사본 만들기(&H)");
+// '!' in a tail: every letter and the signs the other rows use are taken
+pub(crate) const M_RECODE: (&str, &str) = ("Fix garbled text files (UTF-8 copies)  (&!)", "글자 깨지는 텍스트 파일 고치기(&!) (UTF-8 사본)");
 // Z, in a tail as Korean does: every letter of its words is taken (O and P by the unmarked title and pane rows)
 pub(crate) const M_TOUCH: (&str, &str) = ("Change the date modified of the selected files  (&Z)", "선택한 파일의 수정한 날짜 바꾸기(&Z)");
 // Q, in a tail too: the last letter left
@@ -1983,6 +1985,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_WT_TABS => MI_WT,
             ID_LINK => MI_SHORTCUT,
             ID_DOCCMP => MI_DIFF,
+            ID_RECODE => MI_RECODE,
             p if is_unpack_pick(p) || is_pack_pick(p) => MI_UNPACK,
             p if is_skel_pick(p) => MI_SKEL,
             p if is_newer_pick(p) => MI_NEWER,

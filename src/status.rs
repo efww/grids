@@ -2074,6 +2074,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_UNBLOCK => ("Clears the downloaded-from-the-internet mark from the selection; asks first", "선택한 파일·폴더의 '인터넷에서 받음' 표시를 지웁니다 (먼저 물어봄)"),
             ID_WM_PAIR => ("Compares the 2 selected items side by side in WinMerge", "선택한 2개를 WinMerge로 나란히 비교합니다"),
             ID_DOCCMP => ("What changed between two HWP, Word, PowerPoint or text files, in the browser", "한글·워드·파워포인트·텍스트 파일 2개의 바뀐 글을 나란히 봅니다"),
+            ID_RECODE => ("UTF-8 copies beside them that Excel and other devices read right; originals stay", "엑셀·다른 기기에서도 글자가 제대로 보이는 사본을 옆에 만듭니다 (원본 그대로)"),
             ID_HASH => ("SHA-256 of up to 50 selected files, no folders; again stops it", "파일 50개까지 SHA-256 (폴더 제외, 다시 누르면 중지)"),
             ID_GROUP => ("Puts the selected items in a new folder to name; Ctrl+Z undoes it", "선택한 항목을 새 폴더에 넣고 이름을 정합니다 (Ctrl+Z로 되돌림)"),
             ID_UNGROUP => ("Moves what's inside up into this folder, then removes the empty folder", "폴더 안의 항목을 이 폴더로 꺼내고 빈 폴더를 지웁니다"),

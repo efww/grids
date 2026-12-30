@@ -934,6 +934,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // Smaller photo copies stop after the one being made, so they hold the restart only that long.
             WM_QUERYENDSESSION => {
                 PHOTOS_STOP.store(true, Ordering::Relaxed);
+                RECODE_STOP.store(true, Ordering::Relaxed); // UTF-8 copies of text files: the same
                 return query_end_session(h, lp);
             }
             WM_ENDSESSION if wp.0 != 0 => {
