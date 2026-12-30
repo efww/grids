@@ -951,7 +951,8 @@ pub(crate) fn recent_items(list: &[String], cur: &str) -> Vec<String> {
 }
 
 // Address bar text that names no path and runs nothing: the recent (newest first), then favourite folder whose
-// name is it, else starts with it, else holds it; never the folder on display. Like zoxide's `z name`.
+// name is it, else starts with it, else holds it, else has its Korean initials (name_has); never the folder on display.
+// Like zoxide's `z name`.
 pub(crate) fn jump_pick<'a>(q: &str, recent: &'a [String], favs: &'a [String], cur: &str) -> Option<&'a str> {
     let q = q.trim().to_lowercase();
     if q.is_empty() || q.contains(['\\', '/', ':', '"']) {
@@ -959,7 +960,7 @@ pub(crate) fn jump_pick<'a>(q: &str, recent: &'a [String], favs: &'a [String], c
     }
     let score = |p: &str| {
         let n = short_name(p).to_lowercase();
-        if n == q { Some(0) } else if n.starts_with(&q) { Some(1) } else { n.contains(&q).then_some(2) }
+        if n == q { Some(0) } else if n.starts_with(&q) { Some(1) } else if n.contains(&q) { Some(2) } else { name_has(&n, &q).then_some(3) }
     };
     let all = recent.iter().chain(favs).filter(|p| is_fs(p) && !same_dir(p, cur));
     all.filter_map(|p| Some((score(p)?, p.as_str()))).min_by_key(|(s, _)| *s).map(|(_, p)| p)

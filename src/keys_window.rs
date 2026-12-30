@@ -366,7 +366,7 @@ pub(crate) const KEYS_ITEM_MAX: i32 = 255;
 // Korean, so "zip" finds the compress row on a Korean screen too. An empty box keeps every row.
 pub(crate) fn keys_match(query: &str, en: &KeyRow, ko: &KeyRow) -> bool {
     let hay = [en, ko].iter().flat_map(|r| r.keys.iter().chain([&r.desc])).map(|t| t.to_lowercase()).collect::<Vec<_>>().join("\n");
-    query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
+    query.split_whitespace().all(|w| name_has(&hay, &w.to_lowercase()))
 }
 
 // The rows of each section that match, by number. shown and other are the same rows in the two languages

@@ -5998,6 +5998,9 @@ mod tests { tr("in", "안") }
         let hit = keys_filter("RENAME", &ko, &en);
         assert!(hit[0].contains(&ren) && hit == keys_filter("rename", &en, &ko));
         assert!(keys_filter("일괄", &en, &ko)[0].contains(&ren));
+        // Korean initials narrow the list too
+        let hit = keys_filter("ㅇㄱ ㅇㄹ", &ko, &en);
+        assert!(hit[0].contains(&ren) && hit[0].len() < ko[0].len(), "{} rows", hit[0].len());
 
         // A filtered list: the key column as for the whole list, an empty section without its title or gap.
         let dpi = 144;

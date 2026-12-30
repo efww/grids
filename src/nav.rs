@@ -4318,7 +4318,8 @@ impl ICommDlgBrowser_Impl for Host_Impl {
             if filter_keeps_unnamed(sf.GetAttributesOf(&[pidl], &mut attr).ok().map(|_| attr)) {
                 return Ok(()); // folders stay, so a filtered pane can still be navigated
             }
-            if PathMatchSpecW(&HSTRING::from(child_name(&sf, pidl)?), &HSTRING::from(spec)).as_bool() {
+            let name = child_name(&sf, pidl)?;
+            if PathMatchSpecW(&HSTRING::from(name.as_str()), &HSTRING::from(spec.as_str())).as_bool() || spec_initials(&spec, &name) {
                 Ok(())
             } else {
                 Err(S_FALSE.into())

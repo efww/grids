@@ -16,6 +16,60 @@ pub(crate) fn qf_hay(disp: &str, parse: &str) -> String {
     if extra { format!("{disp}\n{parse}") } else { disp.to_string() }.to_lowercase()
 }
 
+const INITIALS: &str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"; // a syllable's first consonant, in Unicode's syllable order
+// The input method joins two consonants typed in a row into one of these.
+const JOINED: [(char, &str); 11] = [
+    ('ㄳ', "ㄱㅅ"),
+    ('ㄵ', "ㄴㅈ"),
+    ('ㄶ', "ㄴㅎ"),
+    ('ㄺ', "ㄹㄱ"),
+    ('ㄻ', "ㄹㅁ"),
+    ('ㄼ', "ㄹㅂ"),
+    ('ㄽ', "ㄹㅅ"),
+    ('ㄾ', "ㄹㅌ"),
+    ('ㄿ', "ㄹㅍ"),
+    ('ㅀ', "ㄹㅎ"),
+    ('ㅄ', "ㅂㅅ"),
+];
+
+fn has_initial(s: &str) -> bool {
+    s.contains(|c| ('ㄱ'..='ㅎ').contains(&c))
+}
+
+/// `word` is in `hay` (both lower case) as typed, or with its lone Korean consonants standing for syllables that
+/// start with them: ㅂㄱㅅ finds 보고서.
+pub(crate) fn name_has(hay: &str, word: &str) -> bool {
+    if hay.contains(word) {
+        return true;
+    }
+    if !has_initial(word) {
+        return false;
+    }
+    let mut want = String::new();
+    for c in word.chars() {
+        match JOINED.iter().find(|j| j.0 == c) {
+            Some(j) => want.push_str(j.1),
+            None => want.push(c),
+        }
+    }
+    let fits = |c: char, w: char| c == w || ('가'..='힣').contains(&c) && INITIALS.chars().nth((c as usize - 0xAC00) / 588) == Some(w);
+    hay.char_indices().any(|(at, _)| {
+        let mut rest = hay[at..].chars();
+        want.chars().all(|w| rest.next().is_some_and(|c| fits(c, w)))
+    })
+}
+
+/// The name filter's second look, for a name PathMatchSpec turned down: a plain word of `spec` (filter_spec's
+/// "*word*") with Korean initials in it matches as name_has; other patterns stay PathMatchSpec's alone.
+pub(crate) fn spec_initials(spec: &str, name: &str) -> bool {
+    if !has_initial(spec) {
+        return false; // most filters: nothing more is done per file
+    }
+    let name = name.to_lowercase();
+    let word = |t: &str| t.strip_prefix('*').and_then(|t| t.strip_suffix('*')).is_some_and(|w| !w.contains(['*', '?']) && name_has(&name, w));
+    spec.to_lowercase().split(';').any(word)
+}
+
 /// The match of `query` (every word, any case, anywhere in the name) from item `from` in `hay`: dir 0 at `from` or
 /// after, 1 after it, -1 before it; past an end it wraps. (item, which match counting from 1, how many match)
 pub(crate) fn quick_find(hay: &[String], query: &str, from: usize, dir: i32) -> Option<(usize, usize, usize)> {
@@ -23,7 +77,7 @@ pub(crate) fn quick_find(hay: &[String], query: &str, from: usize, dir: i32) -> 
     if words.is_empty() {
         return None;
     }
-    let hits: Vec<usize> = (0..hay.len()).filter(|&k| words.iter().all(|w| hay[k].contains(w.as_str()))).collect();
+    let hits: Vec<usize> = (0..hay.len()).filter(|&k| words.iter().all(|w| name_has(&hay[k], w))).collect();
     if hits.is_empty() {
         return None;
     }
@@ -402,6 +456,72 @@ mod tests {
         assert_eq!(quick_find(&h, "   ", 0, 1), None);
         assert_eq!(quick_find(&h, "zzz", 0, 0), None);
         assert_eq!(quick_find(&[], "a", 0, 0), None);
+    }
+
+    #[test]
+    fn korean_initials() {
+        for (name, word) in [
+            ("분기보고서.hwp", "ㅂㄱㅅ"),
+            ("분기보고서.hwp", "ㅂㄱㅂㄱㅅ"),
+            ("보고서", "보ㄱㅅ"), // mixed, as pasted
+            ("보고서", "ㅂㄱ서"),
+            ("감사.txt", "ㄳ"), // the input method joined ㄱ, ㅅ
+            ("검색", "ㄳ"),
+            ("img_2024_여권.jpg", "ㅇㄱ"),
+            ("img_2024_여권.jpg", "4_ㅇㄱ.jpg"),
+            ("ㅋㅋ.txt", "ㅋㅋ"), // the letters themselves
+            ("ㄳ.txt", "ㄳ"),
+            ("힣", "ㅎ"),
+            ("꿈", "ㄲ"),
+        ] {
+            assert!(name_has(name, word), "{word} in {name}");
+        }
+        for (name, word) in [
+            ("보고서", "ㅂㅅ"), // in a row only
+            ("보고", "ㅂㄱㅅ"),
+            ("보 고서", "ㅂㄱ"),
+            ("꿈", "ㄱ"), // a double consonant is its own
+            ("감", "ㄲ"),
+            ("아이", "ㅏ"), // vowels and Latin letters: as typed only
+            ("보고서", "bgs"),
+            ("보고서", "보가"),
+        ] {
+            assert!(!name_has(name, word), "{word} in {name}");
+        }
+        for (joined, two) in JOINED {
+            assert!(two.chars().count() == 2 && two.chars().all(|c| INITIALS.contains(c)) && !INITIALS.contains(joined));
+        }
+        let h = hay(&["여권 사본.pdf", "보고서 최종.hwp", "보고서.hwp"]);
+        assert_eq!(quick_find(&h, "ㅂㄱㅅ", 0, 0), Some((1, 1, 2)));
+        assert_eq!(quick_find(&h, "ㅊㅈ ㅂㄱㅅ", 0, 0), Some((1, 1, 1)));
+        assert_eq!(quick_find(&h, "ㅎㅎ", 0, 0), None);
+    }
+
+    #[test]
+    fn filter_initials() {
+        for (typed, name, want) in [
+            ("ㅂㄱㅅ", "분기보고서.HWP", true),
+            ("*.pdf; ㅂㄱㅅ", "보고서.hwp", true),
+            ("IMGㅇㄱ", "img여권.jpg", true),
+            ("ㅂㄱㅅ", "사진.jpg", false),
+            ("ㅂㄱㅅ*", "보고서.hwp", false), // a pattern typed as one
+            ("ㅂ?ㅅ", "보고서.hwp", false),
+            ("보고", "보고서.hwp", false), // no initials: PathMatchSpec alone decides
+            ("*.pdf", "a.pdf", false),
+        ] {
+            assert_eq!(spec_initials(&filter_spec(typed), name), want, "{typed} / {name}");
+        }
+    }
+
+    #[test]
+    fn address_jump_initials() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (recent, favs) = (v(&[r"D:\보고서", r"D:\내 ㅂㄱㅅ"]), v(&[r"D:\ㅂㄱㅅ"]));
+        // the name as typed comes before its initials, however recent
+        assert_eq!(jump_pick("ㅂㄱㅅ", &recent, &favs, ""), Some(r"D:\ㅂㄱㅅ"));
+        assert_eq!(jump_pick("ㅂㄱㅅ", &recent, &[], ""), Some(r"D:\내 ㅂㄱㅅ"));
+        assert_eq!(jump_pick("ㅂㄱㅅ", &recent[..1], &[], ""), Some(r"D:\보고서"));
+        assert_eq!(jump_pick("ㅅㅈ", &recent, &favs, ""), None);
     }
 
     #[test]

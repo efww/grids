@@ -59,7 +59,7 @@ fn sw_words(query: &str) -> Vec<String> {
 /// The rows the find box keeps: every word typed (any case) is in the name or the path, as the shortcut list's find.
 pub(crate) fn sw_filter(items: &[SwItem], query: &str) -> Vec<usize> {
     let words = sw_words(query);
-    (0..items.len()).filter(|&k| words.iter().all(|w| items[k].hay.contains(w.as_str()))).collect()
+    (0..items.len()).filter(|&k| words.iter().all(|w| name_has(&items[k].hay, w))).collect()
 }
 
 /// The row picked first (its place in `shown`): with nothing typed the next pane's folder on display (its current
@@ -553,6 +553,7 @@ mod tests {
         assert_eq!(sw_line(&items[0], false), "1 · Recycle Bin · tab 1 of 2");
         assert_eq!(sw_line(&sw_items(&panes, 1, true, true)[0], true), "1 · 휴지통 · 탭 1/2");
         assert_eq!(sw_filter(&items, "휴지통"), [0]);
+        assert_eq!(sw_filter(&items, "ㅎㅈㅌ"), [0]);
         assert_eq!(sw_filter(&items, "recycle"), [0]);
         assert_eq!(sw_filter(&items, "내 pc"), [1]);
         assert_eq!(sw_filter(&items, "this pc"), [1]);
