@@ -15,11 +15,12 @@ pub(crate) enum Kind {
     Case,    // mode lower / UPPER / Title
     Trim,    // spaces at both ends and doubled ones
     List,    // f0 names, one per line ('|' between them in the field: no name can hold one); see list_names
+    Subs,    // no fields: a subtitle takes its video's new name, wherever the rule is in the stack; see sub_pairs
 }
 
-pub(crate) const KINDS: [Kind; 8] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List];
+pub(crate) const KINDS: [Kind; 9] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs];
 
-const WORDS: [&str; 8] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list"];
+const WORDS: [&str; 9] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs"];
 
 // One rule. The fields are kept as typed, so the editor shows what the user wrote; numbers are read when applied.
 #[derive(Clone, PartialEq, Debug)]
@@ -299,6 +300,209 @@ pub(crate) fn looks_like_list(text: &str) -> bool {
     names.len() >= 2 && !lines.iter().any(|l| l.contains("://")) && names.iter().all(|n| invalid(n) != Some(Status::BadChar))
 }
 
+// ---------- "Match subtitles to videos": a subtitle takes the name of its episode's video ----------
+// After FileBot's episode matching and the subtitle renamers: players show a subtitle by itself only when it is
+// named as its video. Whatever isn't sure keeps its name.
+
+const SUBTITLES: &[&str] = &["smi", "srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
+// what may follow the video's name in a subtitle's (".ko", ".en.forced"): kept
+const SUB_MARKS: &[&str] = &[
+    "ko", "kor", "kr", "ko-kr", "en", "eng", "en-us", "en-gb", "ja", "jpn", "jp", "ja-jp", "zh", "chi", "chs", "cht", "zh-cn", "zh-tw", "zh-hans",
+    "zh-hant", "es", "spa", "fr", "fre", "de", "ger", "ita", "pt", "por", "pt-br", "ru", "rus", "forced", "sdh", "cc", "default",
+];
+
+/// Some(true): a video, Some(false): a subtitle.
+fn media(it: &Src) -> Option<bool> {
+    let ext = split_ext(&it.name, it.is_dir).1.trim_start_matches('.').to_ascii_lowercase();
+    let is = |list: &[&str]| list.contains(&ext.as_str());
+    if is(crate::preview::VIDEOS) { Some(true) } else { is(SUBTITLES).then_some(false) }
+}
+
+/// "Show 3.ko.forced" -> ("Show 3", ".ko.forced")
+fn sub_marks(stem: &str) -> (&str, &str) {
+    let mut at = stem.len();
+    while let Some(k) = stem[..at].rfind('.').filter(|&k| k > 0 && SUB_MARKS.contains(&stem[k + 1..at].to_ascii_lowercase().as_str())) {
+        at = k;
+    }
+    stem.split_at(at)
+}
+
+// A whole number of 1 to `max` digits.
+fn int(t: &str, max: usize) -> Option<u32> {
+    (t.len() <= max && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse().ok()).flatten()
+}
+
+/// (season, episode) read from a name without its extension: S01E03 / 1x03, then 3화 / 제3회 / EP03 / E03, then the
+/// last number of 1 to 3 digits standing on its own outside brackets (not a date, 5.1 sound or H.264).
+fn episode(stem: &str) -> Option<(Option<u32>, u32)> {
+    let s = stem.to_ascii_lowercase();
+    // runs of ASCII letters and digits: (what is between it and the run before, the run, all that follows)
+    let mut runs: Vec<(&str, &str, &str)> = Vec::new();
+    let mut rest = s.as_str();
+    while let Some(a) = rest.find(|c: char| c.is_ascii_alphanumeric()) {
+        let b = rest[a..].find(|c: char| !c.is_ascii_alphanumeric()).map_or(rest.len(), |n| a + n);
+        runs.push((&rest[..a], &rest[a..b], &rest[b..]));
+        rest = &rest[b..];
+    }
+    let lead = |t: &str| t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len(); // digits it starts with
+    for (_, t, _) in &runs {
+        let se = t.strip_prefix('s').and_then(|t| t.split_once('e')).map(|(a, b)| (a, &b[..lead(b)], 4));
+        // 1x03, not 1920x1080 or the 1x264 of "5.1x264"
+        let x = || t.split_once('x').map(|(a, b)| (a, &b[..lead(b)], 3)).filter(|(_, b, _)| b.len() > 1 && !matches!(*b, "264" | "265"));
+        if let Some((season, no)) = se.or_else(x).and_then(|(a, b, max)| int(a, 2).zip(int(b, max))) {
+            return Some((Some(season), no));
+        }
+    }
+    let ver = |t: &str| t.find('v').filter(|&k| k > 0 && int(&t[k + 1..], 1).is_some()).unwrap_or(t.len()); // "03v2": up to the v
+    for (i, (sep, t, after)) in runs.iter().enumerate() {
+        let no = if after.starts_with(['화', '회']) {
+            // "12.5화" and "1-2화" are no single episode
+            if i > 0 && int(runs[i - 1].1, 3).is_some() && int(t, 4).is_some() && (matches!(*sep, "-" | "~") || (*sep == "." && t.len() == 1)) {
+                return None;
+            }
+            int(t.trim_start_matches(|c: char| !c.is_ascii_digit()), 4)
+        } else {
+            t.strip_prefix("ep").or(t.strip_prefix('e')).and_then(|d| int(&d[..ver(d)], 4))
+        };
+        if let Some(no) = no {
+            return Some((None, no));
+        }
+    }
+    let mut depth = 0usize;
+    runs.retain(|(sep, _, _)| {
+        for c in sep.chars() {
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        depth == 0
+    });
+    let run = |k: usize| runs.get(k).copied().unwrap_or_default();
+    // run k ends in a digit and ".n" follows, n one digit ("5.1", "ddp5.1", "12.5", "5.1ch"): both digits
+    let dotted = |k: usize| {
+        let ((_, a, _), (sep, b, _)) = (run(k), run(k + 1));
+        a.bytes().last().filter(|c| c.is_ascii_digit() && sep == "." && lead(b) == 1).map(|c| (c, b.as_bytes()[0]))
+    };
+    let sound = |k: usize| {
+        let a = run(k).1;
+        (a.len() == 1 || int(a, 9).is_none()) && matches!(dotted(k), Some((b'1' | b'2', b'0') | (b'2' | b'5' | b'6' | b'7', b'1')))
+    };
+    let date = |k: usize| {
+        let ((_, y, _), (a, m, _), (b, d, _)) = (run(k), run(k + 1), run(k + 2));
+        let year = int(y, 4).is_some_and(|n| y.len() == 2 || (1900..2100).contains(&n));
+        let within = |t: &str, max: u32| int(t, 2).is_some_and(|n| (1..=max).contains(&n) && (y.len() == 4 || t.len() == 2));
+        year && a == b && matches!(a, "." | "-" | "_") && within(m, 12) && within(d, 31)
+    };
+    let (mut last, mut k) = (None, 0);
+    while k < runs.len() {
+        let (sep, t, after) = runs[k];
+        if date(k) {
+            k += 3;
+            continue;
+        }
+        if sound(k) {
+            k += 2;
+            continue;
+        }
+        if int(t, 3).is_some() && dotted(k).is_some() && !sound(k + 1) {
+            return None; // "12.5": no whole episode
+        }
+        let glued = sep.ends_with(char::is_alphanumeric) || after.starts_with(char::is_alphanumeric); // "시즌2"
+        let codec = k > 0 && matches!(run(k - 1).1, "h" | "x") && matches!(t, "264" | "265");
+        if !glued && !codec && !matches!(run(k + 1).1, "bit" | "fps" | "ch") {
+            last = int(&t[..ver(t)], 3).or(last);
+        }
+        k += 1;
+    }
+    last.map(|no| (None, no))
+}
+
+/// Per item, for a subtitle whose video is sure: that video, and what follows the video's name in the new one.
+/// Only within a folder. One that has its video's name already is paired too, so it follows a video other rules rename.
+fn sub_pairs(items: &[Src]) -> Vec<Option<(usize, String)>> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Key {
+        Stem(usize, String),
+        Season(usize, u32, u32),
+        Episode(usize, u32),
+        Video(usize),
+        Sub(usize, String), // by extension
+    }
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let dirs: Vec<usize> = items
+        .iter()
+        .map(|it| {
+            let (n, dir) = (ids.len(), it.path.rfind(['\\', '/']).map_or("", |k| &it.path[..k]));
+            *ids.entry(dir.to_ascii_lowercase()).or_insert(n)
+        })
+        .collect();
+    let part = |i: usize| split_ext(&items[i].name, items[i].is_dir);
+    let kinds: Vec<Option<bool>> = items.iter().map(media).collect();
+    let mut seen: HashMap<Key, (usize, usize)> = HashMap::new(); // how many, the first one
+    let mut season = vec![None; items.len()];
+    for i in 0..items.len() {
+        let (d, (stem, ext)) = (dirs[i], part(i));
+        let mut add = |k: Key| seen.entry(k).or_insert((0, i)).0 += 1;
+        match kinds[i] {
+            Some(true) => {
+                add(Key::Video(d));
+                add(Key::Stem(d, stem.to_lowercase()));
+                if let Some((s, no)) = episode(stem) {
+                    add(Key::Episode(d, no));
+                    if let Some(s) = s {
+                        add(Key::Season(d, s, no));
+                    }
+                    season[i] = s;
+                }
+            }
+            Some(false) => add(Key::Sub(d, ext.to_ascii_lowercase())),
+            None => {}
+        }
+    }
+    let one = |k: Key| seen.get(&k).filter(|(n, _)| *n == 1).map(|&(_, i)| i);
+    let pair = |i: usize| {
+        let (d, (stem, ext)) = (dirs[i], part(i));
+        let (base, marks) = sub_marks(stem);
+        let v = one(Key::Stem(d, stem.to_lowercase())).or_else(|| one(Key::Stem(d, base.to_lowercase()))).or_else(|| match episode(base) {
+            Some((Some(s), no)) => one(Key::Season(d, s, no)).or_else(|| one(Key::Episode(d, no)).filter(|&v| season[v].is_none())),
+            Some((None, no)) => one(Key::Episode(d, no)),
+            None => one(Key::Sub(d, ext.to_ascii_lowercase())).and(one(Key::Video(d))), // a film and its subtitle
+        })?;
+        // named after its video already: all that follows stays
+        let video = part(v).0;
+        let own = stem.get(..video.len()).filter(|h| h.to_lowercase() == video.to_lowercase()).map(|h| &stem[h.len()..]);
+        Some((v, own.filter(|t| !t.starts_with(char::is_alphanumeric)).unwrap_or(marks).to_string()))
+    };
+    let mut out: Vec<Option<(usize, String)>> = (0..items.len()).map(|i| (kinds[i] == Some(false)).then(|| pair(i)).flatten()).collect();
+    // a name another item has now, or that two subtitles would get: they keep theirs, so the rest can still go
+    let target = |i: usize, p: &Option<(usize, String)>| p.as_ref().map(|(v, tail)| key(dirs[i], &format!("{}{tail}{}", part(*v).0, part(i).1)));
+    let now: HashMap<_, usize> = (0..items.len()).map(|i| (key(dirs[i], &items[i].name), i)).collect();
+    for i in 0..out.len() {
+        if target(i, &out[i]).and_then(|t| now.get(&t)).is_some_and(|&j| j != i) {
+            out[i] = None;
+        }
+    }
+    let targets: Vec<_> = out.iter().enumerate().map(|(i, p)| target(i, p)).collect();
+    let mut times: HashMap<_, usize> = HashMap::new();
+    for t in targets.iter().flatten() {
+        *times.entry(t).or_default() += 1;
+    }
+    for (p, t) in out.iter_mut().zip(&targets) {
+        if t.as_ref().is_some_and(|t| times[t] > 1) {
+            *p = None;
+        }
+    }
+    out
+}
+
+/// Videos, subtitles, and the subtitles paired, for the rule's hint.
+pub(crate) fn sub_counts(items: &[Src]) -> [usize; 3] {
+    let count = |video: bool| items.iter().filter(|it| media(it) == Some(video)).count();
+    [count(true), count(false), sub_pairs(items).iter().flatten().count()]
+}
+
 // What a rule needs worked out once per batch, not per item.
 enum Pre<'a> {
     None,
@@ -353,6 +557,7 @@ fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ex
             _ => title_case(s),
         },
         Kind::Trim => s.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "),
+        Kind::Subs => s.to_string(), // once every rule has run (new_names)
     }
 }
 
@@ -371,7 +576,7 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
         });
     }
     let n = items.len();
-    Ok(items
+    let mut names: Vec<String> = items
         .iter()
         .enumerate()
         .map(|(k, it)| {
@@ -382,7 +587,15 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
             }
             s + ext
         })
-        .collect())
+        .collect();
+    if rules.iter().any(|r| r.on && r.kind == Kind::Subs) {
+        for (i, p) in sub_pairs(items).into_iter().enumerate() {
+            if let Some((v, tail)) = p {
+                names[i] = format!("{}{tail}{}", split_ext(&names[v], false).0, split_ext(&items[i].name, false).1);
+            }
+        }
+    }
+    Ok(names)
 }
 
 // ---------- what changes in a name, for the preview's chips ----------
@@ -915,6 +1128,86 @@ mod tests {
         assert_eq!(t, "p|0|list,1,0,0,0,,,,|trim,1,0,0,0,,,,");
         assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![list(""), rule(Kind::Trim, ["", "", "", ""], 0)])));
         assert_eq!(parse_preset(&t.replace("list,", "later,")), Some(("p".into(), false, vec![rule(Kind::Trim, ["", "", "", ""], 0)])));
+    }
+
+    #[test]
+    fn subtitles_to_videos() {
+        // what is read from a name
+        for (n, want) in [
+            ("Drama.S01E03.1080p.WEB-DL.DDP5.1.H.264", Some((Some(1), 3))),
+            ("show s02e10v2", Some((Some(2), 10))),
+            ("Show 1x03 1920x1080", Some((Some(1), 3))),
+            ("Movie 1920x1080", None),
+            ("Movie.5.1x264", None),
+            ("드라마 3화", Some((None, 3))),
+            ("드라마 시즌2 제12회 240105", Some((None, 12))),
+            ("드라마.2024.3화", Some((None, 3))),
+            ("드라마 12.5화", None),
+            ("드라마 1-2화", None),
+            ("Show EP03 [720p]", Some((None, 3))),
+            ("Show_E1080", Some((None, 1080))),
+            ("Some03 LINE03", None),
+            ("[Grp] Show - 03 (1080p) [1E03A2B4]", Some((None, 3))),
+            ("Show 2 - 03v2", Some((None, 3))),
+            ("Show.03.2160p.AAC2.0.H.265", Some((None, 3))),
+            ("Show.03.5.1.x264", Some((None, 3))),
+            ("Show 03 10 bit 60fps", Some((None, 3))),
+            ("Show 12.5", None),
+            ("Show.2024.01.05", None),
+            ("Show 24.01.05", None),
+            ("Show.2024.03", Some((None, 3))),
+            ("시즌2", None),
+            ("", None),
+        ] {
+            assert_eq!(episode(n), want, "{n}");
+        }
+        assert_eq!(sub_marks("a.b.ko.Forced"), ("a.b", ".ko.Forced"));
+        assert_eq!(sub_marks(".ko"), (".ko", ""));
+
+        let subs = [Rule::new(Kind::Subs)];
+        let same = |names: &[&str], want: &[&str]| assert_eq!(run(&subs, false, names), want);
+        // one missing in the middle moves nothing; the subtitle's own extension and marks stay
+        same(
+            &["D.S01E01.1080p.mkv", "D.S01E02.1080p.mkv", "D.S01E03.1080p.mkv", "드라마 1화.smi", "드라마 3화.ko.SRT", "드라마 3화.en.srt", "a.txt"],
+            &["D.S01E01.1080p.mkv", "D.S01E02.1080p.mkv", "D.S01E03.1080p.mkv", "D.S01E01.1080p.smi", "D.S01E03.1080p.ko.SRT", "D.S01E03.1080p.en.srt", "a.txt"],
+        );
+        same(&["[G] Show - 03 (1080p) [1E05A2B4].mkv", "Show 03.ass"], &["[G] Show - 03 (1080p) [1E05A2B4].mkv", "[G] Show - 03 (1080p) [1E05A2B4].ass"]);
+        // seasons: the same one, or a lone video of that episode when only one side says it
+        same(&["A.S01E03.mkv", "A.S02E03.mkv", "x 2x03.srt", "y 3화.smi"], &["A.S01E03.mkv", "A.S02E03.mkv", "A.S02E03.srt", "y 3화.smi"]);
+        same(&["A.S01E03.mkv", "x S02E03.srt"], &["A.S01E03.mkv", "x S02E03.srt"]);
+        same(&["A 03.mkv", "x S02E03.srt"], &["A 03.mkv", "A 03.srt"]);
+        // two videos it could be, or two subtitles for one name: all as they are
+        same(&["A.E03.1080p.mkv", "A.E03.720p.mkv", "3화.smi"], &["A.E03.1080p.mkv", "A.E03.720p.mkv", "3화.smi"]);
+        same(&["A.E03.mkv", "b 3화.smi", "c 3화.smi"], &["A.E03.mkv", "b 3화.smi", "c 3화.smi"]);
+        // the name is another item's now (any case): kept, and nothing blocks the batch
+        let names = ["A.E03.mkv", "a.e03.smi", "b 3화.smi", "A.E04.mkv", "b 4화.smi", "A.E04.YTS.srt"];
+        let new = run(&subs, false, &names);
+        assert_eq!(new[2..], ["b 3화.smi", "A.E04.mkv", "A.E04.smi", "A.E04.YTS.srt"]);
+        let moves: Vec<Move> = names.iter().zip(&new).map(|(o, n)| (0, o.to_string(), n.clone())).collect();
+        assert!(!check(&moves, &|_, n| names.iter().any(|x| x.to_lowercase() == n), false).iter().any(|s| s.blocks()));
+        // a film and its subtitle; not with two of either
+        same(&["Film.2024.mkv", "영화.smi", "영화.srt"], &["Film.2024.mkv", "Film.2024.smi", "Film.2024.srt"]);
+        same(&["Film.mkv", "Other.mkv", "영화.smi"], &["Film.mkv", "Other.mkv", "영화.smi"]);
+        same(&["Film.mkv", "가.smi", "나.smi"], &["Film.mkv", "가.smi", "나.smi"]);
+        // folders apart (their case aside); a folder is neither a video nor a subtitle
+        let at = |p: &str| Src { path: p.into(), ..src(p.rsplit('\\').next().unwrap()) };
+        let items = [at(r"D:\a\V.E01.mkv"), at(r"D:\b\1화.smi"), at(r"d:\A\1화.smi"), Src { is_dir: true, ..at(r"D:\b\W.E01.mkv") }];
+        assert_eq!(new_names(&subs, false, &items).unwrap(), ["V.E01.mkv", "1화.smi", "V.E01.smi", "W.E01.mkv"]);
+        assert_eq!(sub_counts(&items), [1, 2, 1]);
+        // with other rules, before or after it, extension included or not: the subtitle follows its video's new name
+        let cut = rule(Kind::Replace, [".1080p", "", "", ""], 0);
+        let count = rule(Kind::Number, ["1", "1", "", "_"], 0);
+        let files = ["V.E01.1080p.mkv", "V.E02.1080p.mkv", "1화.smi", "V.E02.1080p.ko.smi"];
+        for rules in [[cut.clone(), count.clone(), subs[0].clone()], [subs[0].clone(), cut, count]] {
+            for ext in [false, true] {
+                assert_eq!(run(&rules, ext, &files), ["1_V.E01.mkv", "2_V.E02.mkv", "1_V.E01.smi", "2_V.E02.ko.smi"], "{ext}");
+            }
+        }
+        assert_eq!(run(&[Rule { on: false, ..subs[0].clone() }], false, &files), files);
+        // through a preset and back
+        let t = preset_text("p", false, &subs);
+        assert_eq!(t, "p|0|subs,1,0,0,0,,,,");
+        assert_eq!(parse_preset(&t), Some(("p".into(), false, subs.to_vec())));
     }
 
     #[test]

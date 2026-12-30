@@ -35,7 +35,7 @@ const ID_CLOSE: i32 = 3027;
 const ID_LIVE: i32 = 3028; // zero size, a polite live region: the counts once typing stops, a batch's start and outcome
 // popup menu picks (TrackPopupMenu returns them, nothing is sent)
 const MENU_ADD: usize = 1120; // + kind
-const MENU_MODE: usize = 1130; // + mode (after MENU_ADD's eight kinds)
+const MENU_MODE: usize = 1130; // + mode (after MENU_ADD's nine kinds)
 const MENU_LOAD: usize = 3050; // + preset
 const MENU_FORGET: usize = 3075; // + preset
 const PRESETS_MAX: usize = 25;
@@ -114,6 +114,7 @@ fn kind_name_in(kd: Kind, ko: bool) -> &'static str {
         Kind::Case => tr("Case", "대소문자"),
         Kind::Trim => tr("Trim spaces", "공백 정리"),
         Kind::List => tr("From a list", "목록에서"),
+        Kind::Subs => tr("Match subtitles to videos", "자막을 영상에 맞추기"),
     }
 }
 
@@ -173,6 +174,7 @@ fn spec_in(k: Kind, ko: bool) -> Spec {
         Kind::Trim => Spec { hint: tr("Spaces at both ends and doubled spaces", "양 끝 공백과 겹친 공백"), ..none },
         // the hint says how many lines and items (list_hint)
         Kind::List => Spec { fields: [tr("Name list", "이름 목록"), "", "", ""], ..none },
+        Kind::Subs => none, // the hint counts what it found (subs_hint)
     }
 }
 
@@ -193,6 +195,17 @@ fn list_hint(text: &str, items: &[Src], ko: bool) -> String {
         (false, 1) => format!("{l} {lw} · {i} {iw} — 1 keeps its name"),
         (false, _) => format!("{l} {lw} · {i} {iw} — {k} keep their names"),
     }
+}
+
+// The subtitle rule's hint: what it found, or that the videos are missing.
+fn subs_hint(items: &[Src], ko: bool) -> String {
+    let [v, s, paired] = sub_counts(items);
+    if v == 0 {
+        return lang(ko, "Select the videos too, or open this with nothing selected", "영상도 함께 고르거나, 아무것도 고르지 않고 여세요").into();
+    }
+    let (vw, sw) = (if v == 1 { "video" } else { "videos" }, if s == 1 { "subtitle" } else { "subtitles" });
+    let (v, s, paired) = (group_digits(v as u64), group_digits(s as u64), group_digits(paired as u64));
+    if ko { format!("영상 {v}개 · 자막 {s}개 · 짝지은 자막 {paired}개") } else { format!("{v} {vw} · {s} {sw} · {paired} matched") }
 }
 
 // One line in the rule list.
@@ -222,7 +235,7 @@ fn summary_in(r: &Rule, ko: bool) -> String {
         Kind::Date if r.x => format!("{} · {mode} · {}", r.f[0], lang(ko, "date taken", "찍은 날짜")),
         Kind::Date => format!("{} · {mode}", r.f[0]),
         Kind::Case => mode.to_string(),
-        Kind::Trim => String::new(),
+        Kind::Trim | Kind::Subs => String::new(),
         Kind::List => {
             let n = list_count(&r.f[0]);
             let first: String = list_lines(&r.f[0]).iter().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with("Name\t") && !l.starts_with("이름\t")).unwrap_or("").replace('\t', " · ").chars().take(30).collect();
@@ -1075,8 +1088,11 @@ unsafe fn paint(h: HWND) {
     let run = rn(|r| r.running.as_ref().map(|x| (x.undo, x.prog.done.load(Ordering::Relaxed), x.prog.total.load(Ordering::Relaxed))));
     let reading = rn(|r| r.reading);
     let ko = KO.load(Ordering::Relaxed);
-    let list_hint = rn(|r| r.rules.get(r.cur).filter(|x| x.kind == Kind::List).map(|x| {
+    let live_hint = rn(|r| r.rules.get(r.cur).filter(|x| matches!(x.kind, Kind::List | Kind::Subs)).map(|x| {
         let srcs: Vec<Src> = r.items.iter().map(|(_, s)| s.clone()).collect();
+        if x.kind == Kind::Subs {
+            return subs_hint(&srcs, ko);
+        }
         let hint = list_hint(&x.f[0], &srcs, ko);
         match &r.list_why {
             Some(why) => format!("{why} — {hint}"),
@@ -1111,7 +1127,7 @@ unsafe fn paint(h: HWND) {
             if !sp.modes.is_empty() {
                 text(dc, g.labels[4], sp.mode, font, pal().sub, DT_LEFT);
             }
-            wrap_text(dc, g.hint, list_hint.as_deref().unwrap_or(sp.hint), small, pal().sub, false);
+            wrap_text(dc, g.hint, live_hint.as_deref().unwrap_or(sp.hint), small, pal().sub, false);
         }
         fill(dc, g.pname, pal().pill);
         text(dc, g.note, &note, font, pal().text, DT_LEFT);
@@ -2781,6 +2797,12 @@ mod tests {
         assert_eq!(summary_in(&r("first one | b"), false), "From a list: 2 lines · first \"first one\"");
         assert_eq!(summary_in(&r("a\tb"), true), "목록에서: 1줄 · 첫 줄 \"a · b\"");
         assert_eq!(summary_in(&r(""), false), "From a list: empty");
+        // the subtitle rule's: counts, or how to bring the videos in
+        let media: Vec<Src> = ["A.S01E01.mkv", "A.S01E02.mkv", "가 2화.smi"].iter().map(|n| Src { name: n.to_string(), ..Default::default() }).collect();
+        assert_eq!(subs_hint(&media, false), "2 videos · 1 subtitle · 1 matched");
+        assert_eq!(subs_hint(&media, true), "영상 2개 · 자막 1개 · 짝지은 자막 1개");
+        assert!(subs_hint(&media[2..], false).contains("nothing selected") && subs_hint(&media[2..], true).contains("영상도"));
+        assert_eq!(summary_in(&Rule::new(Kind::Subs), true), "자막을 영상에 맞추기");
         // the add menu's picks never reach the mode menu's
         assert!(MENU_ADD + KINDS.len() <= MENU_MODE);
     }
