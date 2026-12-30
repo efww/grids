@@ -2288,6 +2288,77 @@ pub(crate) unsafe fn recent_menu(i: usize) {
     focus_view(i);
 }
 
+// ---------- Ctrl+\: the folders above (Finder's Cmd+click on the title, Explorer's folded address bar) ----------
+
+pub(crate) struct UpRow {
+    pub(crate) label: String,
+    pub(crate) path: String,
+    pub(crate) child: Option<String>, // the folder in it on the way down here, selected there
+}
+
+// The folders above `path`, nearest first: 1 … 9, later ones with no key (a figure space, as place_rows), the drive or
+// share always on '\' and This PC on 0. Empty for shell places (This PC, the Recycle Bin, search results …).
+pub(crate) fn up_rows(path: &str, ko: bool) -> Vec<UpRow> {
+    let c = crumbs(path);
+    if c.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<UpRow> = (0..c.len() - 1)
+        .rev()
+        .enumerate()
+        .map(|(n, k)| {
+            let name = c[k].0.replace('&', "&&");
+            let label = match n {
+                _ if k == 0 => format!("&\\  {name}"),
+                0..=8 => format!("&{}  {name}", n + 1),
+                _ => format!("\u{2007}  {name}"),
+            };
+            UpRow { label, path: c[k].1.clone(), child: Some(c[k + 1].0.clone()) }
+        })
+        .collect();
+    rows.push(UpRow { label: format!("&0  {}", if ko { "내 PC" } else { "This PC" }), path: THIS_PC.into(), child: None });
+    rows
+}
+
+// Ctrl+\ in pane i: its menu opens when the keys are let go (UP_KEY); a place with no folders above says so.
+pub(crate) unsafe fn up_key(i: usize) {
+    if app(|a| crumbs(&a.s.paths[i]).is_empty()) {
+        warn(tr("No parent folders to list here", "이 위치에는 상위 폴더 목록이 없음").into());
+    } else {
+        UP_KEY.set(Some(i));
+    }
+}
+
+// Pane i's folders above as a menu under its address bar; nothing is read from a disk or share to show it. The picked
+// one opens as a recent folder does, with the folder come up from selected.
+pub(crate) unsafe fn up_menu(i: usize) {
+    let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) else { return };
+    let (rows, ix, main, dpi) = app(|a| {
+        let rows = up_rows(&a.s.paths[i], KO.load(Ordering::Relaxed));
+        let ix: Vec<i32> = rows.iter().map(|r| menu_icon_of(a, &r.path, -1)).collect();
+        (rows, ix, a.main, a.dpi)
+    });
+    let mut icons = MenuIcons::new(dpi); // dropped after DestroyMenu
+    let Ok(menu) = CreatePopupMenu() else { return };
+    for (k, r) in rows.iter().enumerate() {
+        _ = AppendMenuW(menu, MF_STRING, k + 1, &HSTRING::from(r.label.as_str()));
+        icons.put(menu, k + 1, ix[k]);
+    }
+    let mut rc = RECT::default();
+    if let Some(e) = pane_ctl(i, ID_EDIT) {
+        _ = GetWindowRect(e, &mut rc);
+    }
+    let (pick, (how, off)) = menu_pick(|| TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0);
+    _ = DestroyMenu(menu);
+    let row = rows.get((pick as usize).wrapping_sub(1));
+    let went = row.is_some_and(|r| open_folder_as(i, &r.path, how, off));
+    focus_view(i);
+    // only once it opened in this tab: not a new tab, nor a share that hasn't answered yet
+    if let Some(UpRow { path, child: Some(name), .. }) = row.filter(|_| went && how == Open::Here) {
+        pick_later(main, i, path.clone(), name.clone(), Duration::from_secs(5));
+    }
+}
+
 // Ctrl+G: Windows' own folders, as Finder's Go menu or Directory Opus' Go. None in a row is a separator.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum GoTarget {

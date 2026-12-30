@@ -558,6 +558,7 @@ F6 / Shift+F6\tMove between file list, address bar, filter, folder tree and the 
 # Going to folders\n\
 Alt+← / Alt+→\tBack / forward\n\
 Alt+↑\tParent folder\n\
+Ctrl+\\\tFolders above this one as a menu under the address bar: 1 … 9 goes that many levels up at once, \\ to the top of the drive or share, 0 to This PC; the folder you came up from is selected there. With tabs on, Ctrl+click opens one in a new tab behind this one, Ctrl+Shift+click in a new tab and goes there\n\
 Alt+PgDn / Alt+PgUp\tNext / previous folder in the same parent folder (Explorer's order; the status line shows which one, e.g. Folder 4/12)\n\
 Alt+↓\tRecent folders (all panes, newest first; right-click ← / → too); with tabs on, Ctrl+click one to open it in a new tab behind this one, Ctrl+Shift+click to go there (the address bar's › folder lists too)\n\
 Ctrl+G\tGo to a Windows folder in the active pane: Home, Desktop, Documents, Downloads, Pictures, Music, Videos, This PC, Recycle Bin, Temporary folder, AppData, or Recent files: files other apps opened lately, shown selected in their folder, or New downloads and screenshots: the newest files in the Downloads and Screenshots folders, or Running apps: the install folder of an app open on the taskbar, its program file selected, or Windows folders: Startup, All users' startup, Start menu programs, All users' Start menu, Send to, Local AppData, ProgramData, Program Files, Windows (then its underlined letter, e.g. L for Downloads, F for Recent files, N for New downloads and screenshots, S for Running apps, W and then a digit 1–9 for Windows folders; not Ctrl+Alt+G, the file dialog jump)\n\
@@ -668,6 +669,7 @@ F6 / Shift+F6\t파일 목록·주소창·필터·폴더 트리·상단 도구줄
 # 폴더 이동\n\
 Alt+← / Alt+→\t뒤로 / 앞으로\n\
 Alt+↑\t상위 폴더\n\
+Ctrl+\\\t\\ (₩ 키): 지금 폴더의 상위 폴더들을 주소 칸 아래 메뉴로. 이어서 1 … 9는 그만큼 위 폴더로 한 번에, \\는 드라이브·공유 맨 위로, 0은 내 PC로. 도착한 폴더에는 올라온 쪽 폴더가 선택됨. 탭을 켰을 때 Ctrl+클릭하면 지금 탭 뒤에 새 탭으로, Ctrl+Shift+클릭하면 새 탭으로 열고 바로 그 탭으로\n\
 Alt+PgDn / Alt+PgUp\t같은 상위 폴더 안의 다음 / 이전 폴더 (탐색기 순서, 상태줄에 '폴더 4/12'처럼 몇 번째인지 표시)\n\
 Alt+↓\t최근 폴더 (모든 패널, 최근 순, ← / → 오른쪽 클릭도 가능). 탭을 켰을 때 Ctrl+클릭하면 지금 탭 뒤에 새 탭으로, Ctrl+Shift+클릭하면 새 탭으로 열고 바로 그 탭으로 (주소창 › 폴더 목록도 같음)\n\
 Ctrl+G\t지금 패널을 Windows 기본 폴더로 이동: 홈·바탕 화면·문서·다운로드·사진·음악·동영상·내 PC·휴지통·임시 폴더·AppData, 또는 최근 파일: 다른 앱에서 최근에 연 파일을 그 폴더에서 선택해 보여 줌, 또는 새로 받은 파일·캡처: 다운로드·스크린샷 폴더에 새로 생긴 파일을 최신순으로 보여 줌, 또는 실행 중인 앱: 작업 표시줄에 열린 앱의 설치 폴더를 열고 실행 파일 선택, 또는 Windows 폴더: 시작 프로그램·모든 사용자 시작 프로그램·시작 메뉴 프로그램·모든 사용자 시작 메뉴·보내기·로컬 AppData·ProgramData·Program Files·Windows (이어서 밑줄 글자, 예: L은 다운로드, F는 최근 파일, N은 새로 받은 파일·캡처, S는 실행 중인 앱, W 다음 숫자 1~9는 Windows 폴더, 파일 대화 상자용 Ctrl+Alt+G와는 다른 키)\n\

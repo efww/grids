@@ -4241,6 +4241,25 @@ mod tests {
         assert_eq!(place_rows(&[], &[], false), vec![Some("&0  Recycle Bin".to_string())]);
     }
 
+    // Ctrl+\'s menu: nearest first on 1 … 9, the drive or share always on '\', This PC on 0; each row with the folder
+    // on the way down, selected there.
+    #[test]
+    fn up_menu_rows() {
+        let rows = |p: &str| up_rows(p, false).into_iter().map(|r| format!("{}|{}|{}", r.label, r.path, r.child.unwrap_or_default())).collect::<Vec<_>>();
+        let pc = format!("&0  This PC|{THIS_PC}|");
+        let pc = pc.as_str();
+        assert_eq!(rows(r"D:\Work\R&D\A\draft"), [r"&1  A|D:\Work\R&D\A|draft", r"&2  R&&D|D:\Work\R&D|A", r"&3  Work|D:\Work|R&D", r"&\  D:|D:\|Work", pc]);
+        assert_eq!(rows(r"D:\Work"), [r"&\  D:|D:\|Work", pc]);
+        assert_eq!(rows("D:\\"), [pc]);
+        assert_eq!(rows(r"\\srv\share\a\b"), [r"&1  a|\\srv\share\a|b", r"&\  \\srv\share|\\srv\share|a", pc]);
+        assert_eq!(rows(r"\\srv\share"), [pc]);
+        assert!(up_rows(THIS_PC, false).is_empty() && up_rows(RECYCLE_BIN, true).is_empty());
+        // 11 folders above: past 9 no key, the drive still on '\'
+        let deep = up_rows(r"C:\a\b\c\d\e\f\g\h\i\j\k", true);
+        let labels: Vec<&str> = deep.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels[7..], ["&8  c", "&9  b", "\u{2007}  a", r"&\  C:", "&0  내 PC"]);
+    }
+
     // Ctrl+G, F: Recent Items' shortcuts read newest first; folders, paths without a folder and repeats left out.
     #[test]
     fn recent_files_list() {
@@ -8769,6 +8788,7 @@ mod tests { tr("in", "안") }
             "-" => VK_OEM_MINUS,
             "=" => VK_OEM_PLUS,
             "`" => VK_OEM_3,
+            "\\" => VK_OEM_5,
             "Num+" => VK_ADD,
             "Num\u{2212}" => VK_SUBTRACT,
             "Num*" => VK_MULTIPLY,
@@ -8867,6 +8887,9 @@ mod tests { tr("in", "안") }
         // Alt+F1: the drives and places menu from the list and the boxes; F1 stays Help, Shift+F1 is "What's this?"
         assert_eq!((l("Alt+F1"), route("addr", "Alt+F1"), route("filter", "Alt+F1")), (DriveMenu, DriveMenu, DriveMenu));
         assert_eq!((l("F1"), route("addr", "F1"), l("Ctrl+Shift+F1")), (Help, Help, Help));
+        // Ctrl+\: the folders above, from the list and the boxes; AltGr+\ (Ctrl+Alt) types, Ctrl+Shift+\ is not ours
+        assert_eq!((l("Ctrl+\\"), route("addr", "Ctrl+\\"), route("filter", "Ctrl+\\")), (UpMenu, UpMenu, UpMenu));
+        assert_eq!((l("Ctrl+Alt+\\"), route("addr", "Ctrl+Alt+\\"), l("Ctrl+Shift+\\"), l("\\")), (Typing, Typing, Shell, Shell));
         assert_eq!((l("Shift+F1"), route("addr", "Shift+F1"), route("filter", "Shift+F1")), (WhatsThis, WhatsThis, WhatsThis));
         assert_eq!((l("F5"), route("addr", "F5")), (Refresh, Refresh));
         assert_eq!((l("Shift+F5"), route("addr", "Shift+F5"), l("Ctrl+Shift+F5")), (Stamp, BoxKey, Shell));

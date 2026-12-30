@@ -399,6 +399,11 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 go_menu(a);
             }
         }
+        // held, it opens once
+        KeyRoute::UpMenu => {
+            app(|x| x.held = Some(VK_OEM_5.0));
+            up_key(a);
+        }
         // Alt+F1: the drives and places menu, opened when F1 is let go (as Ctrl+M's), so F1's repeats can't pick in
         // it and Alt may go up first or after; held, it opens once
         KeyRoute::DriveMenu => {
@@ -871,6 +876,7 @@ pub(crate) enum KeyRoute {
     FocusRing,
     KindMenu,
     GoMenu,
+    UpMenu,
     DriveMenu,
     Refresh,
     NoteLog,
@@ -1030,6 +1036,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_DOWN if alt && !ctrl && !shift && filt => KindMenu, // a combo box's Alt+↓
         // Ctrl+G: Windows' own folders, from the list, the address bar, the filter or the tree; held, it opens once
         VK_G if ctrl && !shift && !alt => GoMenu,
+        // Ctrl+\: the folders above, one digit away (Total Commander's Ctrl+\ goes to the root), from the same places
+        VK_OEM_5 if ctrl && !shift && !alt => UpMenu,
         // the view leaves F5 to its frame, as Explorer's does: reload the active pane from anywhere in the window
         VK_F5 if !ctrl && !alt && !shift => Refresh,
         // F11: Grids fills its monitor (Explorer's, a browser's), from the list, the boxes, the tree, the toolbar or
@@ -1430,6 +1438,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         MENU_ARM.set(None);
         DIFF_KEY.set(None);
         LOCK_KEY.set(None);
+        UP_KEY.set(None);
         ctrl_hint_off(); // Ctrl+click, Ctrl+drag, Ctrl+wheel: no keycaps, and the input goes on as ever
         kbd_tip_hide(); // nor the tooltip of a toolbar button picked from the keys
     }
@@ -1493,6 +1502,10 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             // Ctrl+Shift+Y's pane list the same way: Y held with Ctrl or Shift, or their repeats, keep it
             if !((vk == VK_Y.0 && (repeat || mods[0] || mods[1])) || ((vk == VK_SHIFT.0 || vk == VK_CONTROL.0) && repeat)) {
                 LOCK_KEY.set(None);
+            }
+            // and Ctrl+\'s menu of the folders above
+            if !((vk == VK_OEM_5.0 && (repeat || mods[0])) || (vk == VK_CONTROL.0 && repeat)) {
+                UP_KEY.set(None);
             }
             let (armed, _) = menu_key_step(MENU_ARM.get(), true, vk, repeat, mods);
             MENU_ARM.set(armed.filter(|_| in_main));
@@ -1588,6 +1601,13 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
                     return up == VK_Y;
                 }
             }
+            // Ctrl+\: the folders above once Ctrl and \ are both up, so a digit picked there isn't Ctrl+digit
+            if matches!(up, VK_OEM_5 | VK_CONTROL) && !down(VK_OEM_5) && !down(VK_CONTROL) {
+                if let Some(i) = UP_KEY.take().filter(|&i| app(|a| i < a.s.panes() && a.panes[i].is_some())) {
+                    up_menu(i);
+                    return up == VK_OEM_5;
+                }
+            }
             // Ctrl+Alt+arrow: the panes take the moved splitter once the arrow, Ctrl or Alt is let go
             if matches!(VIRTUAL_KEY(m.wParam.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_CONTROL | VK_MENU) {
                 end_nudge();
@@ -1636,6 +1656,8 @@ thread_local! {
     pub(crate) static MENU_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // the pane Alt+F1 was pressed in: its drives and places menu opens when F1 is released
     pub(crate) static PLACE_KEY: Cell<Option<usize>> = const { Cell::new(None) };
+    // the pane Ctrl+\ was pressed in: its menu of the folders above opens once Ctrl and \ are both up
+    pub(crate) static UP_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // Alt or F10 pressed alone: the view menu opens when it is let go (menu_key_step)
     pub(crate) static MENU_ARM: Cell<Option<u16>> = const { Cell::new(None) };
 }
