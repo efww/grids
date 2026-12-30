@@ -2070,6 +2070,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             None => return None,
         },
         OpenPick::Shell => match id {
+            _ if LOOKING.load(Ordering::SeqCst) == id => ("Stops looking; nothing has been changed yet", "찾기를 멈춥니다 (아직 바꾼 것은 없음)"),
             ID_INUSE => ("Shows which programs hold the selected files open", "선택한 파일을 열고 있는 프로그램을 보여 줍니다"),
             ID_UNBLOCK => ("Clears the downloaded-from-the-internet mark from the selection; asks first", "선택한 파일·폴더의 '인터넷에서 받음' 표시를 지웁니다 (먼저 물어봄)"),
             ID_WM_PAIR => ("Compares the 2 selected items side by side in WinMerge", "선택한 2개를 WinMerge로 나란히 비교합니다"),

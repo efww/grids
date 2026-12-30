@@ -601,9 +601,10 @@ pub(crate) fn live_paths(a: &App) -> Vec<String> {
 }
 
 // Grids' own work that has drive `c`'s files open: a copy or move (COPYING counts them without their folders, and a
-// batch rename's too, so any one counts), a checksum, a duplicate search (or for files another pane has), a folder size or usage being summed.
+// batch rename's too, so any one counts), a checksum, a duplicate search (or for files another pane has), a folder size or usage being summed,
+// a look for empty folders, junk files or split-up names (LOOKING, without its folder too).
 fn drive_busy(c: u8) -> bool {
-    if COPYING.load(Ordering::Relaxed) > 0 {
+    if COPYING.load(Ordering::Relaxed) > 0 || LOOKING.load(Ordering::SeqCst) != 0 {
         return true;
     }
     let mut paths = hash_paths();
@@ -1846,6 +1847,10 @@ pub(crate) const M_UNGROUP: (&str, &str) = ("Take out what's in the selected fol
 pub(crate) const M_STAMP_N: (&str, &str) = ("Make a dated &backup copy of {n} selected items  (Shift+F5)", "선택한 {n}개의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
 pub(crate) const M_STAMP: (&str, &str) = ("Make a dated &backup copy of the selected items  (Shift+F5)", "선택한 항목의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
 pub(crate) const M_EMPTY: (&str, &str) = ("Remove &empty folders in this folder…", "이 폴더 안의 빈 폴더 지우기…(&E)");
+// in the place of M_EMPTY, M_JUNK and M_COMPOSE while that one looks through its folder
+pub(crate) const M_EMPTY_STOP: (&str, &str) = ("Stop looking for &empty folders", "빈 폴더 찾기 중지(&E)");
+pub(crate) const M_JUNK_STOP: (&str, &str) = ("Stop looking for junk files  (&\\)", "찌꺼기 파일 찾기 중지(&\\)");
+pub(crate) const M_COMPOSE_STOP: (&str, &str) = ("Stop looking for split-up names  (&0)", "풀어진 이름 찾기 중지(&0)");
 // '\' in a tail (the ₩ key on a Korean keyboard): every letter and the other signs are taken
 pub(crate) const M_JUNK: (&str, &str) = ("Remove junk files in this folder…  (&\\)", "이 폴더의 찌꺼기 파일 지우기…(&\\)");
 // '0' in a tail: every letter is taken, and the pane rows number 1–9 only

@@ -39,10 +39,15 @@ pub(crate) fn org_level(p: usize) -> usize {
 
 // a run is under way: another ⇄ click meanwhile only beeps
 static ORGANIZING: AtomicBool = AtomicBool::new(false);
+// tidy's: the ⇄ command (ID_EMPTY, ID_JUNK, ID_COMPOSE) whose folder is being looked through, 0 = none. Its row stops it.
+pub(crate) static LOOKING: AtomicUsize = AtomicUsize::new(0);
+// Set by that row, and as Grids closes (main.rs): the look ends at its next item, and nothing is asked or changed.
+pub(crate) static TIDY_STOP: AtomicBool = AtomicBool::new(false);
 
 struct OrganizingDone;
 impl Drop for OrganizingDone {
     fn drop(&mut self) {
+        LOOKING.store(0, Ordering::SeqCst);
         ORGANIZING.store(false, Ordering::SeqCst);
     }
 }
@@ -477,7 +482,7 @@ pub(crate) fn keep_dir(attr: u32) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct EmptyPlan {
     pub(crate) tops: Vec<(PathBuf, usize)>, // the outermost empty folders, each with how many empty folders it is (itself included)
-    pub(crate) partial: bool,               // stopped at the cap or by a listing cut off: whatever wasn't seen to the end counts as not empty
+    pub(crate) partial: bool,               // stopped at the cap, by `stop` or by a listing cut off: whatever wasn't seen to the end counts as not empty
 }
 
 impl EmptyPlan {
@@ -487,20 +492,21 @@ impl EmptyPlan {
 }
 
 // The empty folders under `root` (never `root` itself): a\b\c all empty is one entry, a, counted as 3.
-pub(crate) fn empty_plan(root: &Path, cap: usize) -> EmptyPlan {
+// `stop` (junk_plan's and loose_names' too) gets the items seen so far, at each one; true ends the walk, and must stay true.
+pub(crate) fn empty_plan(root: &Path, cap: usize, stop: &mut dyn FnMut(usize) -> bool) -> EmptyPlan {
     let (mut seen, mut partial) = (0, false);
-    let (_, mut tops) = walk_empty(root, 0, cap, &mut seen, &mut partial);
+    let (_, mut tops) = walk_empty(root, 0, cap, &mut seen, &mut partial, stop);
     tops.sort_by_key(|t| t.0.to_string_lossy().to_lowercase());
     EmptyPlan { tops, partial }
 }
 
 // (dir is empty, the empty folders found in it). An empty dir hands back its children; the caller takes dir instead.
-fn walk_empty(dir: &Path, depth: usize, cap: usize, seen: &mut usize, partial: &mut bool) -> (bool, Vec<(PathBuf, usize)>) {
+fn walk_empty(dir: &Path, depth: usize, cap: usize, seen: &mut usize, partial: &mut bool, stop: &mut dyn FnMut(usize) -> bool) -> (bool, Vec<(PathBuf, usize)>) {
     let Ok(list) = std::fs::read_dir(dir) else { return (false, Vec::new()) };
     let (mut empty, mut tops) = (true, Vec::new());
     for e in list {
         *seen += 1;
-        if *seen > cap {
+        if *seen > cap || stop(*seen) {
             *partial = true;
         }
         if *partial {
@@ -526,7 +532,7 @@ fn walk_empty(dir: &Path, depth: usize, cap: usize, seen: &mut usize, partial: &
             empty = false;
             continue;
         }
-        let (sub_empty, sub_tops) = walk_empty(&path, depth + 1, cap, seen, partial);
+        let (sub_empty, sub_tops) = walk_empty(&path, depth + 1, cap, seen, partial, stop);
         if sub_empty && !*partial {
             let n = 1 + sub_tops.iter().map(|t| t.1).sum::<usize>();
             tops.push((path, n));
@@ -543,7 +549,7 @@ fn still_empty(dir: &Path) -> bool {
     // its own handle: 0x4_0000 is FILE_ATTRIBUTE_EA here, not RECALL_ON_OPEN as in a listing (held_cloud_only)
     let plain = std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_attributes() & 0x10 != 0 && !keep_dir(m.file_attributes() & !0x4_0000));
     let (mut seen, mut partial) = (0, false);
-    plain && walk_empty(dir, 0, EMPTY_CAP, &mut seen, &mut partial).0 && !partial
+    plain && walk_empty(dir, 0, EMPTY_CAP, &mut seen, &mut partial, &mut |_| false).0 && !partial
 }
 
 // "Send 12 empty folders (counting the empty ones inside them) to the Recycle Bin?" with the first 4 named.
@@ -573,35 +579,73 @@ pub(crate) fn empty_ask_text(ko: bool, total: usize, names: &[String], partial: 
 }
 
 // "Remove empty folders in this folder…", "Remove junk files in this folder…" and "Join split-up letters …": live for a
-// file system folder while no date sort / removal / joining runs.
+// file system folder while no date sort / removal / joining runs. While one looks through its folder, its row stops it.
 pub(crate) unsafe fn empty_menu(menu: HMENU, ok: bool) {
     let flags = if ok && !ORGANIZING.load(Ordering::SeqCst) { MF_STRING } else { MF_STRING | MF_GRAYED };
-    _ = AppendMenuW(menu, flags, ID_EMPTY, &HSTRING::from(tr2(M_EMPTY)));
-    _ = AppendMenuW(menu, flags, ID_JUNK, &HSTRING::from(tr2(M_JUNK)));
-    _ = AppendMenuW(menu, flags, ID_COMPOSE, &HSTRING::from(tr2(M_COMPOSE)));
+    for (id, label, stop) in [(ID_EMPTY, M_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE, M_COMPOSE_STOP)] {
+        let (flags, label) = if LOOKING.load(Ordering::SeqCst) == id { (MF_STRING, stop) } else { (flags, label) };
+        _ = AppendMenuW(menu, flags, id, &HSTRING::from(tr2(label)));
+    }
+}
+
+// The status line while tidy looks: "Looking for empty folders · 12,345 checked · Ctrl+M, E stops it".
+fn look_text(ko: bool, id: usize, seen: usize) -> String {
+    let (what, key) = match id {
+        ID_EMPTY => (("empty folders", "빈 폴더"), 'E'),
+        ID_JUNK => (("junk files", "찌꺼기 파일"), '\\'),
+        _ => (("split-up names", "풀어진 이름"), '0'),
+    };
+    let n = crate::preview::group_digits(seen as u64);
+    match ko {
+        true => format!("{} 찾는 중 · {n}개 확인 · Ctrl+M, {key}로 중지", what.1),
+        false => format!("Looking for {} · {n} checked · Ctrl+M, {key} stops it", what.0),
+    }
+}
+
+// The look is over: its row stops nothing from here on. True when it was stopped: what it found is only a part, so the
+// caller asks nothing and changes nothing.
+fn look_stopped(ko: bool) -> bool {
+    LOOKING.store(0, Ordering::SeqCst);
+    let stopped = TIDY_STOP.load(Ordering::SeqCst);
+    if stopped {
+        save_note(if ko { "찾기를 멈춤 · 바꾼 것 없음" } else { "Stopped looking · nothing changed" }.to_string(), false);
+    }
+    stopped
 }
 
 // Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
 pub(crate) unsafe fn remove_empty(src: usize) {
-    tidy(src, tr("Looking for empty folders…", "빈 폴더 찾는 중…"), empty_work);
+    tidy(src, ID_EMPTY, empty_work);
 }
 
-// Runs `work` (the folder, Korean UI) on a worker thread, one at a time with the date sort.
-unsafe fn tidy(src: usize, looking: &str, work: unsafe fn(&Path, bool)) {
+// Runs `work` (the folder, Korean UI, its walk's `stop`) on a worker thread, one at a time with the date sort; picked
+// again while it looks, stops it. Looking only reads, so it isn't Busy: `work` is, once the user said yes.
+unsafe fn tidy(src: usize, id: usize, work: unsafe fn(&Path, bool, &mut dyn FnMut(usize) -> bool)) {
+    if LOOKING.load(Ordering::SeqCst) == id {
+        return TIDY_STOP.store(true, Ordering::SeqCst);
+    }
     let root = app(|a| a.s.paths[src].clone());
     if !is_fs(&root) || ORGANIZING.swap(true, Ordering::SeqCst) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
     let done = OrganizingDone; // released when the worker ends, or right away if it can't start
-    set_note(looking.to_string());
+    TIDY_STOP.store(false, Ordering::SeqCst);
+    LOOKING.store(id, Ordering::SeqCst);
     let ko = KO.load(Ordering::Relaxed);
-    let busy = Busy::new();
+    set_note(look_text(ko, id, 0));
     let job = std::thread::Builder::new().spawn(move || {
-        let _busy = busy;
         let _done = done;
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        work(Path::new(&root), ko);
+        let mut shown = Instant::now();
+        work(Path::new(&root), ko, &mut |seen| {
+            // the status line at most once a second: each new note is read out by screen readers
+            if shown.elapsed() >= Duration::from_secs(1) {
+                shown = Instant::now();
+                save_note(look_text(ko, id, seen), false);
+            }
+            TIDY_STOP.load(Ordering::SeqCst)
+        });
         if com {
             CoUninitialize();
         }
@@ -613,10 +657,13 @@ unsafe fn tidy(src: usize, looking: &str, work: unsafe fn(&Path, bool)) {
 }
 
 // Worker thread: the plan, one question (Cancel by default), each folder checked again, then one undoable delete.
-unsafe fn empty_work(root: &Path, ko: bool) {
+unsafe fn empty_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) {
     let note = |text: String| *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
     let none = || if ko { "빈 폴더 없음" } else { "No empty folders" }.to_string();
-    let plan = empty_plan(root, EMPTY_CAP);
+    let plan = empty_plan(root, EMPTY_CAP, stop);
+    if look_stopped(ko) {
+        return;
+    }
     if plan.tops.is_empty() {
         note(none());
         return;
@@ -626,6 +673,7 @@ unsafe fn empty_work(root: &Path, ko: bool) {
     if !ask_do(None, "Grids", &ask, tr2(YES_BIN), tr2(NO_CANCEL), false, false) {
         return;
     }
+    let _busy = Busy::new();
     // anything that turned up meanwhile keeps its folder
     let tops: Vec<(PathBuf, usize)> = plan.tops.into_iter().filter(|(p, _)| still_empty(p)).collect();
     if tops.is_empty() {
@@ -697,7 +745,7 @@ pub(crate) struct JunkFile {
 #[derive(Debug, Default)]
 pub(crate) struct JunkPlan {
     pub(crate) files: Vec<JunkFile>,
-    pub(crate) partial: bool, // stopped at the cap, or a listing was cut off midway
+    pub(crate) partial: bool, // stopped at the cap or by `stop`, or a listing was cut off midway
 }
 
 // The JUNK_KINDS entry a file is, None for the user's own. `apple`: starts with AppleDouble's mark (asked only for a
@@ -722,14 +770,14 @@ fn apple_double(f: &mut std::fs::File) -> bool {
     f.read_exact(&mut head).is_ok() && head == [0x00, 0x05, 0x16, 0x07]
 }
 
-pub(crate) fn junk_plan(root: &Path, cap: usize) -> JunkPlan {
+pub(crate) fn junk_plan(root: &Path, cap: usize, stop: &mut dyn FnMut(usize) -> bool) -> JunkPlan {
     let mut plan = JunkPlan::default();
     let (mut seen, mut cut, mut todo) = (0, false, vec![(root.to_path_buf(), 0)]);
     'walk: while let Some((dir, depth)) = todo.pop() {
         let Ok(list) = std::fs::read_dir(&dir) else { continue };
         for e in until_err(list, &mut cut) {
             seen += 1;
-            if seen > cap {
+            if seen > cap || stop(seen) {
                 plan.partial = true;
                 break 'walk;
             }
@@ -834,12 +882,15 @@ pub(crate) fn junk_done_text(ko: bool, gone: usize, bytes: u64, left: usize) -> 
 
 // Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
 pub(crate) unsafe fn remove_junk(src: usize) {
-    tidy(src, tr("Looking for junk files…", "찌꺼기 파일 찾는 중…"), junk_work);
+    tidy(src, ID_JUNK, junk_work);
 }
 
 // Worker thread: the plan, one question (Cancel by default), each file checked again, then one undoable delete.
-unsafe fn junk_work(root: &Path, ko: bool) {
-    let plan = junk_plan(root, EMPTY_CAP);
+unsafe fn junk_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) {
+    let plan = junk_plan(root, EMPTY_CAP, stop);
+    if look_stopped(ko) {
+        return;
+    }
     if plan.files.is_empty() {
         let none = if ko { "찌꺼기 파일 없음" } else { "No junk files" };
         let cap = if ko { CAP_NOTE.1 } else { CAP_NOTE.0 };
@@ -851,6 +902,7 @@ unsafe fn junk_work(root: &Path, ko: bool) {
     if !ask_do(None, "Grids", &ask, tr2(if no_bin { YES_GONE } else { YES_BIN }), tr2(NO_CANCEL), no_bin, false) {
         return;
     }
+    let _busy = Busy::new();
     let found = plan.files.len();
     let files: Vec<JunkFile> = plan.files.into_iter().filter(still_junk).collect();
     let mut failed = false;
@@ -928,14 +980,14 @@ pub(crate) struct LooseName {
     pub(crate) dir: bool,
 }
 
-// The names to join under `dir` (never its own) into `out`; true when not all was seen (LOOSE_NOTE). What is inside a folder comes
+// The names to join under `dir` (never its own) into `out`; true when not all was seen (LOOSE_NOTE, or `stop`). What is inside a folder comes
 // before the folder, so each path still holds when its turn comes; a folder's own files come together, after its subfolders.
-pub(crate) fn loose_names(dir: &Path, depth: usize, cap: usize, seen: &mut usize, out: &mut Vec<LooseName>) -> bool {
+pub(crate) fn loose_names(dir: &Path, depth: usize, cap: usize, seen: &mut usize, out: &mut Vec<LooseName>, stop: &mut dyn FnMut(usize) -> bool) -> bool {
     let Ok(list) = std::fs::read_dir(dir) else { return false };
     let (mut files, mut partial) = (Vec::new(), false);
     for e in until_err(list, &mut false) {
         *seen += 1;
-        if *seen > cap {
+        if *seen > cap || stop(*seen) {
             partial = true;
             break;
         }
@@ -948,7 +1000,7 @@ pub(crate) fn loose_names(dir: &Path, depth: usize, cap: usize, seen: &mut usize
                 continue;
             }
             // too deep: not entered, but its own name is still joined
-            partial |= depth >= EMPTY_DEPTH || loose_names(&path, depth + 1, cap, seen, out);
+            partial |= depth >= EMPTY_DEPTH || loose_names(&path, depth + 1, cap, seen, out, stop);
             out.extend(to.map(|to| LooseName { path, to, dir: true }));
             if *seen > cap {
                 break;
@@ -1038,13 +1090,16 @@ pub(crate) fn compose_done_text(ko: bool, (done, there, failed): (usize, usize, 
 
 // Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
 pub(crate) unsafe fn compose_names(src: usize) {
-    tidy(src, tr("Looking for split-up names…", "풀어진 이름 찾는 중…"), compose_work);
+    tidy(src, ID_COMPOSE, compose_work);
 }
 
 // Worker thread: the plan, one question (Cancel by default), then the renames.
-unsafe fn compose_work(root: &Path, ko: bool) {
+unsafe fn compose_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) {
     let mut names = Vec::new();
-    let partial = loose_names(root, 0, EMPTY_CAP, &mut 0, &mut names);
+    let partial = loose_names(root, 0, EMPTY_CAP, &mut 0, &mut names, stop);
+    if look_stopped(ko) {
+        return;
+    }
     if names.is_empty() {
         let none = if ko { "풀어진 이름 없음" } else { "No split-up names" };
         let cap = if ko { LOOSE_NOTE.1 } else { LOOSE_NOTE.0 };
@@ -1055,6 +1110,7 @@ unsafe fn compose_work(root: &Path, ko: bool) {
     if !ask_do(None, "Grids", &ask, tr("&Yes, fix names", "이름 고치기(&Y)"), tr2(NO_CANCEL), false, false) {
         return;
     }
+    let _busy = Busy::new();
     let counts = join_names(&names);
     save_note(compose_done_text(ko, counts), counts.2 > 0);
 }
@@ -1635,23 +1691,72 @@ mod tests {
         unsafe { SetFileAttributesW(&HSTRING::from(root.join(".git").as_os_str()), FILE_ATTRIBUTE_HIDDEN).unwrap() };
         mk(r"w\.git\refs\tags"); // a .git without its hidden bit (unzipped): still left alone, and so is w
         file("x.txt");
-        let plan = empty_plan(&root, EMPTY_CAP);
+        let plan = empty_plan(&root, EMPTY_CAP, &mut |_| false);
         let tops: Vec<(String, usize)> = plan.tops.iter().map(|(p, n)| (p.strip_prefix(&root).unwrap().to_string_lossy().into_owned(), *n)).collect();
         assert_eq!(tops, [("a".to_string(), 3), (r"e\f".into(), 1), ("h".into(), 1)]);
         assert!(!plan.partial && plan.total() == 5);
         assert!(still_empty(&root.join("a")) && !still_empty(&root.join("e")) && !still_empty(&root.join(".git")));
         // the pane's own folder is never on the list, even when empty
-        assert!(empty_plan(&root.join("h"), EMPTY_CAP).tops.is_empty());
+        assert!(empty_plan(&root.join("h"), EMPTY_CAP, &mut |_| false).tops.is_empty());
         // the cap: a\b\c is 3 items; stopping at 2 leaves the whole chain alone
         let chain = root.join("a");
-        assert_eq!(empty_plan(&chain, 1).tops.len(), 0);
-        assert!(empty_plan(&chain, 1).partial);
-        let two = empty_plan(&chain, 2);
+        assert_eq!(empty_plan(&chain, 1, &mut |_| false).tops.len(), 0);
+        assert!(empty_plan(&chain, 1, &mut |_| false).partial);
+        let two = empty_plan(&chain, 2, &mut |_| false);
         assert_eq!((two.tops.len(), two.partial), (1, false)); // b (with c), all seen
-        let short = empty_plan(&root, 4);
+        let short = empty_plan(&root, 4, &mut |_| false);
         assert!(short.partial && short.tops.iter().all(|(p, _)| still_empty(p)));
         _ = unsafe { SetFileAttributesW(&HSTRING::from(root.join(".git").as_os_str()), FILE_ATTRIBUTE_NORMAL) };
         _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The three looks of tidy, stopped at the third item: none goes on through the other folders, and each says it saw only
+    // a part. The check right before a delete doesn't listen to the Stop row.
+    #[test]
+    fn tidy_look_stops() {
+        type Stop<'a> = &'a mut dyn FnMut(usize) -> bool;
+        let root = std::env::temp_dir().join(format!("grids-tidystop-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        for k in 0..30 {
+            std::fs::create_dir_all(root.join(format!(r"d{}\e{k}", k % 5))).unwrap(); // 5 folders, 6 empty ones in each
+        }
+        let empty = |stop: Stop| empty_plan(&root, EMPTY_CAP, stop).partial;
+        let junk = |stop: Stop| junk_plan(&root, EMPTY_CAP, stop).partial;
+        let loose = |stop: Stop| loose_names(&root, 0, EMPTY_CAP, &mut 0, &mut Vec::new(), stop);
+        for (what, look) in [("empty", &empty as &dyn Fn(Stop) -> bool), ("junk", &junk), ("loose", &loose)] {
+            let mut last = 0;
+            let partial = look(&mut |n| {
+                last = n;
+                n >= 3
+            });
+            // one more at most: the folder above asks again before it leaves
+            assert!(partial && (3..=4).contains(&last), "{what}: {partial} {last}");
+            let partial = look(&mut |n| {
+                last = n;
+                false
+            });
+            assert_eq!((partial, last), (false, 35), "{what}");
+        }
+        // a folder seen halfway isn't taken for an empty one
+        assert!(empty_plan(&root, EMPTY_CAP, &mut |n| n >= 3).tops.iter().all(|(p, _)| p.parent() != Some(root.as_path())));
+        TIDY_STOP.store(true, Ordering::SeqCst);
+        let still = still_empty(&root.join("d0"));
+        TIDY_STOP.store(false, Ordering::SeqCst);
+        assert!(still);
+        _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The progress line names the key its own Stop row has in the ⇄ menu.
+    #[test]
+    fn tidy_look_words() {
+        assert_eq!(look_text(false, ID_EMPTY, 12345), "Looking for empty folders · 12,345 checked · Ctrl+M, E stops it");
+        assert_eq!(look_text(true, ID_EMPTY, 12345), "빈 폴더 찾는 중 · 12,345개 확인 · Ctrl+M, E로 중지");
+        for (id, stop) in [(ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE_STOP)] {
+            for (ko, label) in [(false, stop.0), (true, stop.1)] {
+                let key = label.split_once('&').unwrap().1[..1].to_uppercase();
+                assert!(look_text(ko, id, 0).contains(&format!("Ctrl+M, {key}")), "{label}");
+            }
+        }
     }
 
     // ⇄ "Copy only the selected folders' structure": folders only, parents first, keep_dir's and .git left out and
@@ -1759,11 +1864,11 @@ mod tests {
         file(r"hid\.DS_Store", b"x");
         attr("hid", FILE_ATTRIBUTE_HIDDEN);
         file(r"w\.git\.DS_Store", b"x");
-        let plan = junk_plan(&root, EMPTY_CAP);
+        let plan = junk_plan(&root, EMPTY_CAP, &mut |_| false);
         let got: Vec<(String, u64, usize)> = plan.files.iter().map(|f| (f.path.strip_prefix(&root).unwrap().to_string_lossy().into_owned(), f.size, f.kind)).collect();
         assert_eq!(got, [(r"a\.DS_Store".to_string(), 1, 0), (r"a\b\._p.jpg".into(), 6, 1), (r"a\b\~$r.docx".into(), 162, 3), ("Thumbs.db".into(), 2, 2)]);
         assert!(!plan.partial && plan.files.iter().all(still_junk));
-        assert!(junk_plan(&root, 2).partial);
+        assert!(junk_plan(&root, 2, &mut |_| false).partial);
         // open somewhere (a document being edited): stays; changed since: stays
         let held = std::fs::File::open(&plan.files[2].path).unwrap();
         assert!(!still_junk(&plan.files[2]));
@@ -1841,12 +1946,12 @@ mod tests {
         attr(root.join("hid"), FILE_ATTRIBUTE_HIDDEN);
         attr(root.join("w").join(LOOSE), FILE_ATTRIBUTE_HIDDEN);
         let mut names = Vec::new();
-        assert!(!loose_names(&root, 0, EMPTY_CAP, &mut 0, &mut names));
+        assert!(!loose_names(&root, 0, EMPTY_CAP, &mut 0, &mut names, &mut |_| false));
         assert_eq!(names.len(), 5, "{names:?}");
-        assert!(loose_names(&root, 0, 2, &mut 0, &mut Vec::new()));
+        assert!(loose_names(&root, 0, 2, &mut 0, &mut Vec::new(), &mut |_| false));
         // at the depth limit: the folder isn't entered, its own name is still listed, and it counts as partly checked
         let mut top = Vec::new();
-        assert!(loose_names(&root, EMPTY_DEPTH, EMPTY_CAP, &mut 0, &mut top));
+        assert!(loose_names(&root, EMPTY_DEPTH, EMPTY_CAP, &mut 0, &mut top, &mut |_| false));
         assert!(top.len() == 1 && top[0].path == root.join(apart), "{top:?}");
         // a folder above with broken UTF-16: counted as failed, and the folder its lossy name points at stays as it was
         let bad = root.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xD800]));

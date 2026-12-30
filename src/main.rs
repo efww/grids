@@ -729,6 +729,7 @@ fn main() -> Result<()> {
         RECODE_STOP.store(true, Ordering::Relaxed); // UTF-8 copies of text files: the same
         PACK_STOP.store(true, Ordering::Relaxed); // a ZIP being written: stopped and removed
         SPLIT_STOP.store(true, Ordering::Relaxed); // a file being split or joined: stopped, its new files removed
+        TIDY_STOP.store(true, Ordering::SeqCst); // a look for empty folders, junk files or split-up names: ended, nothing asked
         for job in JOBS.take() {
             if !job.is_finished() {
                 let h = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&job));
@@ -4678,7 +4679,7 @@ mod tests {
         let shell = [
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
-            (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_JUNK, M_JUNK), (ID_COMPOSE, M_COMPOSE), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
+            (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE), (ID_COMPOSE, M_COMPOSE_STOP), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_PAIRS, M_PAIRS), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
             (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE), (ID_UNSYNCED, M_UNSYNCED),
             (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP), (ID_RECODE, M_RECODE),
@@ -4892,7 +4893,7 @@ mod tests {
 
     // Every ⇄ menu item, and every item of a tab's and a session card's right-click menu, is named in README.md /
     // README.ko.md word for word as the menu shows it, so a reader can find it there (and a renamed item can't
-    // leave the docs behind). A ⇄ slot's "{n} selected" variant and the checksum's Stop item stand for the plain
+    // leave the docs behind). A ⇄ slot's "{n} selected" variant and the Stop items stand for the plain
     // one; the tab and card items are looked for in the Tabs / Sessions line only ("Delete" is found anywhere).
     #[test]
     fn menu_names_in_readmes() {
@@ -4916,7 +4917,8 @@ mod tests {
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
         let mut open_in = vec![M_CHOOSE];
         for slot in menu_slots() {
-            let plain: Vec<_> = slot.iter().filter(|t| **t != M_HASH_STOP && **t != M_DUPES_STOP && **t != M_HAVE_STOP && **t != M_SPLIT_STOP && !t.0.contains("{n}")).copied().collect();
+            let stops = [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP];
+            let plain: Vec<_> = slot.iter().filter(|t| !stops.contains(t) && !t.0.contains("{n}")).copied().collect();
             open_in.extend(if plain.is_empty() { slot.to_vec() } else { plain });
         }
         let groups = [
@@ -6095,7 +6097,7 @@ mod tests { tr("in", "안") }
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
     fn menu_slots() -> [&'static [(&'static str, &'static str)]; 41] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER],&[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_JUNK], &[M_COMPOSE], &[M_UNDELETE], &[M_UNSYNCED], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER],&[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it
