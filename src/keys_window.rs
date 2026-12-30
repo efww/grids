@@ -46,7 +46,14 @@ pub(crate) fn keys_text(base: &str, users: &[UserKey], ko: bool) -> String {
     let (keys, mouse) = base.split_once("\n\n").unwrap_or((base, ""));
     let mut t = format!("{keys}\n# {}\n", if ko { USER_KEYS_GROUP.1 } else { USER_KEYS_GROUP.0 });
     for u in users {
-        t += &format!("{}\t{}\n", u.cap, u.what);
+        let what = match (send_action(&u.what), ko) {
+            (Some((false, dst)), false) => format!("Copy the selection → {dst}"),
+            (Some((true, dst)), false) => format!("Move the selection → {dst}"),
+            (Some((false, dst)), true) => format!("고른 항목 복사 → {dst}"),
+            (Some((true, dst)), true) => format!("고른 항목 이동 → {dst}"),
+            (None, _) => u.what.clone(),
+        };
+        t += &format!("{}\t{what}\n", u.cap);
     }
     t += if ko {
         "Ctrl+E\t이 목록에서: 내 단축키 파일(grids.exe 옆 grids-keys.txt)을 편집기로 열기. 한 줄에 하나씩 'Ctrl+Shift+F12 = D:\\Projects', 'Alt+F12 = wt'처럼 적고 저장하면 Grids로 돌아올 때 적용 (파일 목록·폴더 트리에서 동작; 더블클릭이나 Enter도)"

@@ -601,7 +601,10 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once.
         // It comes before Ctrl+Shift+1 … 8's view change (user_key_skip lets those be a user's).
         KeyRoute::Shell | KeyRoute::View(_) => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
-            (Some(u), _) if !repeat => go_text(a, &u.what, false, &u.cap),
+            (Some(u), _) if !repeat => match send_action(&u.what) {
+                Some((mv, dst)) => send_key(a, &u.cap, dst, mv, list()),
+                None => go_text(a, &u.what, false, &u.cap),
+            },
             (Some(_), _) => {}
             (None, KeyRoute::View(n)) => {
                 if !repeat {
@@ -625,7 +628,7 @@ pub(crate) struct UserKey {
     pub(crate) shift: bool,
     pub(crate) alt: bool,
     pub(crate) cap: String,  // as the shortcut list writes it: "Ctrl+Shift+F12"
-    pub(crate) what: String, // as typed in the address bar: a folder, `..`, a file, a command
+    pub(crate) what: String, // as typed in the address bar: a folder, `..`, a file, a command; or send_action's
 }
 
 // Why a line of grids-keys.txt is left out.
@@ -636,6 +639,56 @@ pub(crate) enum KeySkip {
     AltGr, // Ctrl+Alt with a letter or digit: a character on many layouts (key_route's Typing)
     Taken, // one of Grids' own keys
     Twice, // the same key on a line above
+    Dest,  // "copy > …" / "move > …" to something send_dst_ok turns down
+}
+
+// "copy > D:\Backup" / "move > D:\Sorted", the actions only grids-keys.txt has: (move, folder), quotes around the
+// folder off. '>' can't be in a Windows file name, so no folder or file line reads as one.
+pub(crate) fn send_action(what: &str) -> Option<(bool, &str)> {
+    let (verb, dst) = what.split_once('>')?;
+    let mv = match verb.trim() {
+        v if v.eq_ignore_ascii_case("copy") => false,
+        v if v.eq_ignore_ascii_case("move") => true,
+        _ => return None,
+    };
+    let dst = dst.trim();
+    Some((mv, dst.strip_prefix('"').and_then(|d| d.strip_suffix('"')).map_or(dst, str::trim)))
+}
+
+// A folder a key may send to: a whole path (X:\… or \\server\share…) spelled the one plain way. send_check compares
+// strings, so "D:\a\..\b", "D:\a/b", "D:\a.\b" or "\\?\D:\a" would slip past it. The disk isn't asked.
+fn send_dst_ok(dst: &str) -> bool {
+    let rest = match drive_letter(dst) {
+        Some((_, r)) => r.strip_prefix('\\'),
+        None => dst.strip_prefix(r"\\").filter(|r| r.trim_end_matches('\\').contains('\\')),
+    };
+    let plain = |s: &str| !s.is_empty() && !s.ends_with(['.', ' ']) && !s.contains(['/', ':', '*', '?', '"', '<', '>', '|']);
+    rest.is_some_and(|r| r.is_empty() || r.strip_suffix('\\').unwrap_or(r).split('\\').all(plain))
+}
+
+// A key's selection can go to `dst`: as the ⇄ menu's, but not a copy into the folder it already sits in either
+// (one key press would leave "- Copy" files there).
+fn send_key_ok(srcs: &[String], dst: &str, mv: bool) -> bool {
+    send_check(srcs, &src_keys(srcs), dst, mv) == Some(false)
+}
+
+// The user's key `key` sends pane i's whole selection to `dst`, or says why not. Only from the file list: in the
+// tree the selection isn't what the eye is on.
+unsafe fn send_key(i: usize, key: &str, dst: &str, mv: bool, in_list: bool) {
+    let why = if !in_list {
+        tr("copies / moves only from the file list", "파일 목록에서 쓰는 키(복사·이동)").to_string()
+    } else {
+        match pane_picked(i) {
+            Err(why) => pick_text(&why).to_string(),
+            Ok(srcs) => {
+                if send_key_ok(&srcs, dst, mv) && send_elsewhere(srcs, dst, mv) {
+                    return;
+                }
+                fail_text(Fail::SendCant, "", KO.load(Ordering::Relaxed))
+            }
+        }
+    };
+    warn(format!("{key}: {why}"));
 }
 
 // Ctrl / Shift / Alt (any order and case) + a letter, a digit or F1–F24, as (vk, ctrl, shift, alt).
@@ -699,7 +752,8 @@ pub(crate) fn parse_user_keys(text: &str) -> (Vec<UserKey>, Vec<(usize, String, 
         let name = if (VK_F1.0..=VK_F24.0).contains(&vk) { format!("F{}", vk - VK_F1.0 + 1) } else { (vk as u8 as char).to_string() };
         let cap = [(ctrl, "Ctrl+"), (alt, "Alt+"), (shift, "Shift+")].iter().filter(|m| m.0).map(|m| m.1).collect::<String>() + &name;
         let twice = keys.iter().any(|u| (u.vk, u.ctrl, u.shift, u.alt) == (vk, ctrl, shift, alt));
-        match user_key_skip(vk, ctrl, shift, alt).or(twice.then_some(KeySkip::Twice)) {
+        let bad_dst = send_action(what).is_some_and(|(_, dst)| !send_dst_ok(dst));
+        match user_key_skip(vk, ctrl, shift, alt).or(twice.then_some(KeySkip::Twice)).or(bad_dst.then_some(KeySkip::Dest)) {
             Some(why) => skipped.push((n + 1, cap, why)),
             None => keys.push(UserKey { vk, ctrl, shift, alt, cap, what: what.to_string() }),
         }
@@ -717,11 +771,13 @@ pub(crate) fn user_keys_note(n: usize, skipped: &[(usize, String, KeySkip)], ko:
             (KeySkip::AltGr, false) => "Ctrl+Alt with a letter or digit types a character (AltGr), so it can't be used",
             (KeySkip::Taken, false) => "a key Grids already uses, skipped",
             (KeySkip::Twice, false) => "already on a line above, skipped",
+            (KeySkip::Dest, false) => "the folder to send to must be a full path such as D:\\Sorted (no / or ..), skipped",
             (KeySkip::Bad, true) => "'키 = 할 일' 줄이 아니라 건너뜀",
             (KeySkip::Plain, true) => "Ctrl·Alt가 없고 F 키도 아니라 건너뜀",
             (KeySkip::AltGr, true) => "Ctrl+Alt+글자·숫자는 AltGr 글자 입력이라 쓸 수 없음",
             (KeySkip::Taken, true) => "Grids가 이미 쓰는 키라 건너뜀",
             (KeySkip::Twice, true) => "위 줄에 이미 있는 키라 건너뜀",
+            (KeySkip::Dest, true) => "보낼 폴더는 D:\\정리함처럼 전체 경로로(/나 .. 없이) 적어야 해서 건너뜀",
         };
         t += &if ko { format!(" · {key}: {why}({line}번째 줄)") } else { format!(" · {key}: {why} (line {line})") };
         if skipped.len() > 1 {
@@ -739,6 +795,8 @@ const USER_KEYS_TEMPLATE: &str = "\u{feff}# Grids: your own shortcuts / 내 단�
 #   a folder / 폴더: D:\\Projects   a relative one / 상대 경로: ..\\..\r\n\
 #   a file to open / 열 파일: D:\\Notes\\todo.txt   a command run in the pane's folder / 패널 폴더에서 실행할 명령: wt, cmd, code .\r\n\
 #   a word without \\ or : goes to the recent or favourite folder with it in its name / \\나 : 없는 낱말은 그 이름이 든 최근·즐겨찾기 폴더로 갑니다\r\n\
+# Only in this file: copy > folder, move > folder send the items selected in the file list there (a full path, no menu).\r\n\
+# 이 파일에서만 쓰는 형식: copy > 폴더, move > 폴더는 파일 목록에서 고른 항목을 그 폴더로 바로 복사·이동합니다(전체 경로로).\r\n\
 # Keys: Ctrl / Alt / Shift + a letter, a digit or F1-F24, with Ctrl or Alt (an F key alone too).\r\n\
 # 키: Ctrl / Alt / Shift + 글자, 숫자, F1~F24. Ctrl이나 Alt가 있어야 합니다(F 키는 혼자도 됨).\r\n\
 # Grids' own keys are skipped and the status line says why; Ctrl+Alt+letter types a character (AltGr), so it can't be used.\r\n\
@@ -750,7 +808,9 @@ const USER_KEYS_TEMPLATE: &str = "\u{feff}# Grids: your own shortcuts / 내 단�
 #\r\n\
 # Ctrl+Shift+F12 = D:\\Projects\r\n\
 # Alt+F12 = wt\r\n\
-# Ctrl+F9 = ..\\..\r\n";
+# Ctrl+F9 = ..\\..\r\n\
+# Ctrl+F11 = copy > D:\\Backup\r\n\
+# Ctrl+F12 = move > D:\\Sorted\r\n";
 
 thread_local! {
     static USER_KEYS: RefCell<Vec<UserKey>> = const { RefCell::new(Vec::new()) };
@@ -1795,7 +1855,7 @@ mod tests {
         // the file made for the user reads as nothing at all, its examples included
         assert_eq!(parse_user_keys(USER_KEYS_TEMPLATE), (vec![], vec![]));
         // and each example in it (and in the shortcut list's row) is a key that works
-        for ex in ["Ctrl+Shift+F12 = D:\\Projects", "Alt+F12 = wt", "Ctrl+F9 = ..\\.."] {
+        for ex in ["Ctrl+Shift+F12 = D:\\Projects", "Alt+F12 = wt", "Ctrl+F9 = ..\\..", "Ctrl+F11 = copy > D:\\Backup", "Ctrl+F12 = move > D:\\Sorted"] {
             assert!(USER_KEYS_TEMPLATE.contains(&format!("# {ex}")), "{ex}");
             assert_eq!(parse_user_keys(ex).0.len(), 1, "{ex}");
         }
@@ -1805,8 +1865,44 @@ mod tests {
         assert_eq!((keys.len(), skipped), (3, vec![]));
     }
 
+    // "copy > folder" / "move > folder": what reads as one, which folders are taken, and when the key sends.
+    #[test]
+    fn user_keys_send() {
+        for (what, want) in [
+            (r"copy > D:\Backup", Some((false, r"D:\Backup"))),
+            (r"MOVE>D:\Sorted", Some((true, r"D:\Sorted"))),
+            (r#"Move  >  "D:\My Photos" "#, Some((true, r"D:\My Photos"))),
+            (r"copy > \\nas\share", Some((false, r"\\nas\share"))),
+            ("copy >", Some((false, ""))),
+            ("copy file", None),
+            (r"copy file > D:\x", None),
+            ("wt", None),
+            (r"D:\Projects", None),
+        ] {
+            assert_eq!(send_action(what), want, "{what}");
+        }
+        for dst in [r"D:\", r"D:\Sorted", r"D:\Sorted\", r"D:\a.b\정리함", r"\\nas\share", r"\\nas\share\in"] {
+            assert_eq!(parse_user_keys(&format!("Ctrl+F12 = move > {dst}")).0.len(), 1, "{dst}");
+        }
+        for dst in [
+            "", "Sorted", r"..\Sorted", "D:", "D:Sorted", r"\Sorted", r"\\nas", r"\\nas\", r"D:\a\..\b", r"D:\a\.", r"D:\a/b", "D:/a", r"D:\a.\b", r"D:\\a",
+            r"\\?\D:\a", r"\\.\D:\a", r"> D:\a", "::{645FF040-5081-101B-9F08-00AA002F954E}",
+        ] {
+            assert_eq!(parse_user_keys(&format!("Ctrl+F12 = move > {dst}")), (vec![], vec![(1, "Ctrl+F12".to_string(), KeySkip::Dest)]), "{dst}");
+        }
+        let srcs = [r"D:\in\a.jpg".to_string(), r"D:\in\Trip".to_string()];
+        for (dst, ok) in [(r"D:\Sorted", true), (r"d:\IN\", false), (r"D:\in\trip", false), (r"D:\in\Trip\sub", false), (r"D:\in\Trip2", true)] {
+            for mv in [false, true] {
+                assert_eq!(send_key_ok(&srcs, dst, mv), ok, "{dst} {mv}");
+            }
+        }
+    }
+
     #[test]
     fn user_keys_notes() {
+        let dest = [(2, "Ctrl+F12".to_string(), KeySkip::Dest)];
+        assert!(user_keys_note(0, &dest, false).contains(r"Ctrl+F12: the folder to send to must be a full path such as D:\Sorted"));
+        assert!(user_keys_note(0, &dest, true).contains(r"Ctrl+F12: 보낼 폴더는 D:\정리함처럼 전체 경로로"));
         let one = [(3, "Ctrl+F".to_string(), KeySkip::Taken)];
         assert_eq!(user_keys_note(2, &one, true), "사용자 단축키 2개 적용 · Ctrl+F: Grids가 이미 쓰는 키라 건너뜀(3번째 줄)");
         assert_eq!(user_keys_note(1, &one, false), "1 user shortcut applied · Ctrl+F: a key Grids already uses, skipped (line 3)");
@@ -1828,6 +1924,12 @@ mod tests {
         let tail: Vec<(&str, &str)> = en[0][base_en[0].len()..].iter().map(|r| (r.keys[0].as_str(), r.group.as_str())).collect();
         assert_eq!(tail, [("Alt+F12", "Your shortcuts"), ("Ctrl+Shift+F12", "Your shortcuts"), ("Ctrl+E", "Your shortcuts")]);
         assert_eq!((ko[0][base_ko[0].len()].desc.as_str(), ko[0].last().unwrap().group.as_str()), ("wt", "내 단축키"));
+        // a key that sends the selection reads as what it does, in either language
+        let (users, _) = parse_user_keys("Ctrl+F11 = copy > \"D:\\Backup\"\nCtrl+F12 = move > D:\\Sorted");
+        let (en, ko) = (key_rows(&keys_text(KEYS_EN, &users, false)), key_rows(&keys_text(KEYS_KO, &users, true)));
+        let desc = |rows: &[KeyRow], at: usize| rows[at..at + 2].iter().map(|r| r.desc.clone()).collect::<Vec<_>>();
+        assert_eq!(desc(&en[0], base_en[0].len()), ["Copy the selection → D:\\Backup", "Move the selection → D:\\Sorted"]);
+        assert_eq!(desc(&ko[0], base_ko[0].len()), ["고른 항목 복사 → D:\\Backup", "고른 항목 이동 → D:\\Sorted"]);
         // no file: the edit row alone
         assert_eq!(key_rows(&keys_text(KEYS_EN, &[], false))[0].len(), base_en[0].len() + 1);
     }

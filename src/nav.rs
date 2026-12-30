@@ -2183,12 +2183,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     }
     match &picked {
         Err(why) if !bare => {
-            let text = match why {
-                Pick::TooMany => tr("Copy / move: more than 10,000 selected items — use Ctrl+C / Ctrl+V", "복사·이동: 선택이 10,000개를 넘습니다 — Ctrl+C / Ctrl+V를 쓰세요"),
-                Pick::Unreadable => tr("Copy / move: some selected items aren't regular files", "복사·이동: 일반 파일이 아닌 항목이 섞여 있습니다"),
-                Pick::Empty => tr("Copy / move: select files first", "복사·이동: 먼저 파일을 고르세요"),
-            };
-            _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(text));
+            _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(pick_text(why)));
         }
         _ => {
             let keys = picked.as_deref().map_or(Vec::new(), src_keys);
