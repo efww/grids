@@ -9892,6 +9892,39 @@ mod tests { tr("in", "안") }
         }
     }
 
+    // Ctrl+Shift+V's candidates as full paths, without the disk (none of these is there).
+    #[test]
+    fn clip_full_paths() {
+        let f = |t: &str, cur: Option<&str>| full_paths(&clip_paths(t, |_| None), cur);
+        let at = Some(r"C:\Work\app");
+        assert_eq!(f("src/main.rs:120:5", at), [r"C:\Work\app\src\main.rs"]);
+        assert_eq!(f(r"..\b.txt", at), [r"C:\Work\b.txt"]);
+        assert_eq!(f("b.txt", Some(r"\\nas\team")), [r"\\nas\team\b.txt"]);
+        assert_eq!(f(r"D:\x\.\a.cs:7", at), [r"D:\x\a.cs"]);
+        assert_eq!(f(r"\\nas\team\old\..\견적.xlsx:12", at), [r"\\nas\team\견적.xlsx"]);
+        // a shell place has no folder for a relative one
+        assert!(f("b.txt", None).is_empty());
+        assert_eq!(f(r"\\nas\team", None), [r"\\nas\team"]);
+    }
+
+    // A file's place that may be on a NAS that is off is looked at by a worker first (looked), never gone to at once.
+    #[test]
+    fn file_places_look_first() {
+        let body = |file: &str, name: &str| {
+            let src = SOURCES.iter().find(|(f, _)| *f == file).expect(file).1;
+            let at = src.find(&format!("unsafe fn {name}(")).unwrap_or_else(|| panic!("no {name} in {file}"));
+            src[at..].split("\n}").next().unwrap()
+        };
+        // link_target's own show_in_pane is for an original gone from a local drive
+        for (file, name, look, direct) in [("nav.rs", "files_menu", "show_looked(", 0), ("everything.rs", "ev_open", "show_looked(", 0), ("shellx.rs", "link_target", "show_looked(", 1), ("paste.rs", "paste_go", "looked(", 0)] {
+            let b = body(file, name);
+            assert!(b.contains(look), "{name} doesn't look first");
+            assert_eq!(b.matches("show_in_pane(").count(), direct, "{name}");
+        }
+        assert!(!body("paste.rs", "paste_go").contains("metadata("));
+        assert!(body("everything.rs", "show_looked").contains("!looked("));
+    }
+
     // Ctrl+E never runs a file: its edit verb, else text by its first bytes (by its type when online-only, never read).
     #[test]
     fn edit_picks() {

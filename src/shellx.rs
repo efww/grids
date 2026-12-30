@@ -2265,7 +2265,7 @@ unsafe fn link_menu(menu: HMENU, src: usize) {
 
 // Ctrl+Shift+J: pane i goes to the folder of the shortcut's (or link's) original and selects it there, as
 // Explorer's "Open file location" without the Explorer window. An original gone from a local drive opens the
-// nearest folder above that is; one on a share is left to show_in_pane, never looked for here.
+// nearest folder above that is; one on a share is left to show_looked, never looked for here.
 pub(crate) unsafe fn link_target(i: usize) {
     let Some(path) = link_item(i) else { return fail(Fail::NotLink, "") };
     let name = base_of(&path).to_string();
@@ -2296,9 +2296,8 @@ pub(crate) unsafe fn link_target(i: usize) {
         return;
     }
     let spot = target_spot(&plain);
-    // the note goes first: a folder that won't open puts show_in_pane's "Can't open" over it
-    set_note(format!("{}: {}", tr("Shortcut's original", "바로 가기 원본"), spot.name.as_deref().unwrap_or(&spot.dir)));
-    show_in_pane(i, spot.dir, spot.name);
+    let note = format!("{}: {}", tr("Shortcut's original", "바로 가기 원본"), spot.name.as_deref().unwrap_or(&spot.dir));
+    show_looked(i, spot.dir, spot.name, Some(note));
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {

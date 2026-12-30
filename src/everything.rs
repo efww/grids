@@ -797,7 +797,7 @@ unsafe fn ev_open(k: Option<usize>, into: bool) {
     let i = app(|a| a.s.active);
     ev_close(false);
     let (to, name) = ev_target(&hit, into);
-    show_in_pane(i, to, name);
+    show_looked(i, to, name, None);
 }
 
 // Pane i shows folder `to`, then (TIMER_EV_SELECT) selects `name` there once its list has it. Also folder usage's Enter.
@@ -815,6 +815,25 @@ pub(crate) unsafe fn show_in_pane(i: usize, to: String, name: Option<String>) ->
         pick_later(main, i, to, name, Duration::from_secs(5));
     }
     true
+}
+
+// show_in_pane for a place that may be on a NAS that is off or asleep: its folder is looked at first (looked), unless
+// the pane shows it already. `note` is said as the pane goes there: a folder that won't open puts "Can't open" over it.
+pub(crate) unsafe fn show_looked(i: usize, to: String, name: Option<String>, note: Option<String>) {
+    let here = app(|a| same_dir(&a.s.paths[i], &to));
+    let dir = to.clone();
+    let go = move || {
+        if let Some(n) = note {
+            set_note(n);
+        }
+        show_in_pane(i, to, name);
+    };
+    if here {
+        wake_drop(); // the latest pick, as in looked: an earlier folder's late answer won't take the pane away
+    } else if !looked(i, &dir, Fail::FolderCantOpen, &dir, go.clone()) {
+        return focus_view(i); // the popup or menu it was picked in is gone
+    }
+    go();
 }
 
 // Selects `name` in pane i (TIMER_EV_SELECT) once the pane shows `dir` and its list has it, trying for `wait`.

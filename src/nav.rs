@@ -2978,7 +2978,7 @@ unsafe fn files_menu(i: usize, h: HWND, x: i32, y: i32, rows: &[(String, String,
     SUB_OPEN.store(0, Ordering::Relaxed);
     _ = DestroyMenu(menu);
     match pick.checked_sub(RECENT_ID).and_then(|k| rows.get(k)).and_then(|r| split_file(&r.1)) {
-        Some((dir, name)) => _ = show_in_pane(i, dir, Some(name)),
+        Some((dir, name)) => show_looked(i, dir, Some(name), None),
         None => focus_view(i),
     }
 }
@@ -3175,8 +3175,9 @@ pub(crate) fn wsl_share(path: &str) -> bool {
 
 // ---------- a network folder looked at before it opens ----------
 // Browsing to a NAS that is off or asleep holds the window's thread for as long as Windows waits for the server. So a
-// tab, a favourite, a recent folder or a drive button (window_ui.rs looked) has a worker ask first, as a browser's
-// other tabs go on while one site doesn't answer.
+// tab, a favourite, a recent folder, a drive button, the clipboard's path (window_ui.rs looked), a recent file, an
+// Everything result or a shortcut's original (everything.rs show_looked) has a worker ask first, as a browser's other
+// tabs go on while one site doesn't answer.
 pub(crate) const LOOK_WAIT: Duration = Duration::from_millis(150); // a share that is up answers well within it
 const LOOK_MAX: usize = 8; // workers still waiting for a server at once
 

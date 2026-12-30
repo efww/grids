@@ -681,9 +681,21 @@ unsafe fn clip_first() -> std::result::Result<Option<std::result::Result<String,
     Ok(got)
 }
 
+// clip_paths' candidates as full paths, a relative one under `cur` (the pane's folder; None: a shell place, left
+// out). No disk access: std::path::absolute is GetFullPathNameW, which folds `..`, `.` and doubled \ so the path
+// matches the pane's own.
+pub(crate) fn full_paths(cands: &[String], cur: Option<&str>) -> Vec<String> {
+    let full = |c: &String| {
+        let p = if is_rel(c) { Path::new(cur?).join(c) } else { c.into() };
+        std::path::absolute(p).ok().map(|p| p.to_string_lossy().into_owned())
+    };
+    cands.iter().filter_map(full).collect()
+}
+
 // Ctrl+Shift+V in a file list: the pane goes to the clipboard's path, a file shown selected in its folder and never
 // opened (a browser's "Paste and go", Explorer's "Open file location"). A path that isn't there on a local drive
-// opens its nearest folder that is; on a share, "can't open".
+// opens its nearest folder that is; on a share, "can't open". A share is looked at first (looked), so the window
+// doesn't wait for a NAS that is off.
 pub(crate) unsafe fn paste_go(a: usize) {
     // a copied file's path is real already: no %NAME%, quotes or ":line" to undo in it
     let cands = match clip_first() {
@@ -693,15 +705,20 @@ pub(crate) unsafe fn paste_go(a: usize) {
         Err(ClipBusy(who)) => return warn(clip_busy_note(KO.load(Ordering::Relaxed), &who)),
     };
     let cur = Some(app(|x| x.s.paths[a].clone())).filter(|c| is_fs(c));
-    // std::path::absolute is GetFullPathNameW: folds `..`, `.` and doubled \ so the path matches the pane's own
-    let full = |c: &String| -> Option<String> {
-        let p = match is_rel(c) {
-            true => Path::new(cur.as_ref()?).join(c),
-            false => Path::new(c).to_path_buf(),
-        };
-        std::path::absolute(p).ok().map(|p| p.to_string_lossy().into_owned())
-    };
-    let found = cands.iter().filter_map(full).find_map(|p| std::fs::metadata(&p).ok().map(|m| (p, m.is_dir())));
+    let paths = full_paths(&cands, cur.as_deref());
+    // one look does, both are on the same server; at the last, whose cleaned-up end it won't answer with an odd error
+    let Some(last) = paths.last().cloned() else { return fail(Fail::ClipNoPath, "") };
+    let miss = cands.last().filter(|c| !is_rel(c)).cloned();
+    let go = move || paste_go_now(a, paths, miss);
+    if looked(a, &last, Fail::FolderCantOpen, &last, go.clone()) {
+        go();
+    }
+}
+
+// paste_go once the server has answered: pane `a` goes to the first of `paths` that is there. `miss`: the path named
+// when none is (None: a relative one, so the text was no path).
+unsafe fn paste_go_now(a: usize, paths: Vec<String>, miss: Option<String>) {
+    let found = paths.into_iter().find_map(|p| std::fs::metadata(&p).ok().map(|m| (p, m.is_dir())));
     let went = |name: &str| set_note(format!("{}: {name}", tr("Went to the clipboard's path", "클립보드 경로로 이동")));
     match found {
         // the note goes first: a folder that won't open puts show_in_pane's "Can't open" over it
@@ -717,10 +734,10 @@ pub(crate) unsafe fn paste_go(a: usize) {
             show_in_pane(a, dir.display().to_string(), Some(name));
         }
         None => {
-            let Some(miss) = cands.last().filter(|c| !is_rel(c)) else { return fail(Fail::ClipNoPath, "") };
+            let Some(miss) = miss else { return fail(Fail::ClipNoPath, "") };
             // local drives only, so the parent probe never blocks (as go_near)
             let local = miss.get(1..3) == Some(":\\") && matches!(GetDriveTypeW(&HSTRING::from(&miss[..3])), 2 | 3); // DRIVE_REMOVABLE, DRIVE_FIXED
-            match local.then(|| near_dir(miss, |p| std::fs::metadata(p).map(|m| m.is_dir()))).flatten() {
+            match local.then(|| near_dir(&miss, |p| std::fs::metadata(p).map(|m| m.is_dir()))).flatten() {
                 Some(up) => {
                     warn(match KO.load(Ordering::Relaxed) {
                         true => format!("없는 경로: {miss} · {up} 엶"),
@@ -728,7 +745,7 @@ pub(crate) unsafe fn paste_go(a: usize) {
                     });
                     show_in_pane(a, up, None);
                 }
-                None => fail(Fail::FolderCantOpen, miss),
+                None => fail(Fail::FolderCantOpen, &miss),
             }
         }
     }

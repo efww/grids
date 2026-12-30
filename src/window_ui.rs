@@ -3450,7 +3450,7 @@ pub(crate) unsafe fn refresh_wsl() -> bool {
 }
 
 // A click (or right-click) waiting for its distribution (or network share) to answer: where the user was, what to
-// do then. Also a tab, favourite, recent folder or drive waiting for its server (looked: `then`).
+// do then. Also a tab, drive, file's place or other pick waiting for its server (looked: `then`).
 struct WslWake {
     gen: usize,
     pane: usize,
@@ -3536,6 +3536,13 @@ pub(crate) unsafe fn looked(i: usize, path: &str, miss: Fail, name: &str, then: 
     WSL_WAKE.with(|w| *w.borrow_mut() = Some(wake));
     SetTimer(Some(main), TIMER_WSL, 150, None); // with LOOK_WAIT, 300 ms after the click, as wake_place
     false
+}
+
+// The folder still waiting for its answer, if any, is given up: the user picked something else.
+pub(crate) unsafe fn wake_drop() {
+    if let Some(w) = WSL_WAKE.with(|w| w.borrow_mut().take()) {
+        wake_quiet(&w);
+    }
 }
 
 // `w` no longer waits: its "Connecting…" note goes, or never comes.
