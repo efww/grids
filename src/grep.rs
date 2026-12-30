@@ -6,7 +6,8 @@ use windows::Win32::UI::Controls::{EM_SETCUEBANNER, MEASUREITEMSTRUCT};
 
 // ---------- Alt+F7: find text inside the files of this folder and its subfolders ----------
 // Total Commander's Find text (Alt+F7), VS Code's Ctrl+Shift+F: every other finder in Grids looks at names only.
-// One worker walks the pane's folder; each search has a generation, so a newer one, or closing, stops the last.
+// One worker walks the pane's folder and, with up to three helpers, reads its files a batch at a time (ripgrep, VS Code);
+// each search has a generation, so a newer one, or closing, stops the last.
 // Rows come through GR_JOB (a lock, never a pointer in a message), read by the popup on a timer: a late worker's go
 // nowhere. The popup is the Ctrl+P one's frame with a progress line under it.
 
@@ -20,6 +21,10 @@ pub(crate) const GR_FILE_MAX: u64 = 16 << 20;
 pub(crate) const GR_FILES_MAX: usize = 50_000;
 pub(crate) const GR_HITS_MAX: usize = 500;
 const GR_STUCK_MAX: usize = 2; // workers left hanging on a dead share before a new search waits for them
+const GR_BATCH: usize = 64; // files read together
+const GR_BATCH_ALL: usize = 1000; // with the ones only counted
+const GR_BATCH_WAIT: Duration = Duration::from_millis(150); // a file found on a slow share isn't held longer
+const GR_LIGHT_MAX: u64 = 1 << 20; // larger texts, and Office files, are read one at a time (memory)
 const OFFICE: [&str; 4] = ["docx", "docm", "pptx", "pptm"];
 const BINARY: [&str; 28] = ["exe", "dll", "sys", "msi", "obj", "lib", "pdb", "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "ico", "mp3", "mp4", "mkv", "avi", "mov", "wav", "flac", "zip", "7z", "rar", "iso", "pdf", "xlsx"]; // never opened
 
@@ -123,8 +128,11 @@ pub(crate) fn gr_excerpt(line: &str, at: usize, len: usize, max: usize) -> [Stri
     [before, hit, after]
 }
 
+/// A file's match: the line's number, the words round it, how many more lines match.
+type Found = Option<(Option<usize>, [String; 3], usize)>;
+
 /// The first matching line of `text`, numbered or not, and how many more lines match.
-fn gr_lines(text: &str, q: &str, numbered: bool) -> Option<(Option<usize>, [String; 3], usize)> {
+fn gr_lines(text: &str, q: &str, numbered: bool) -> Found {
     let mut hits = text.lines().enumerate().filter_map(|(k, line)| gr_find(line, q).map(|m| (k, line, m)));
     let (k, line, (at, len)) = hits.next()?;
     Some((numbered.then_some(k + 1), gr_excerpt(line, at, len, 120), hits.count()))
@@ -141,12 +149,73 @@ fn gr_text(path: &Path) -> Option<String> {
     Some(decode_text(&b))
 }
 
-fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64) {
+// A file the walk met; `dir`: its folder whole and under the searched one, shared by the folder's files.
+struct Item { path: PathBuf, name: String, dir: Arc<(String, String)>, kind: GrKind, size: u64 }
+
+// What `read` finds in each of `items`, in their order; the ones only counted are None. Up to `workers` threads, this
+// one among them: it alone reads the heavy files, so they never pile up in memory. A file that trips the reader is
+// left out like a locked one. A newer search stops it early: the caller drops the lot then.
+fn gr_read(items: &[Item], workers: usize, gen: u64, read: &(impl Fn(&Item) -> Found + Sync)) -> Vec<Found> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let out: Vec<OnceLock<Found>> = items.iter().map(|_| OnceLock::new()).collect();
+    let (heavy, light): (Vec<usize>, Vec<usize>) = (0..items.len())
+        .filter(|&k| matches!(items[k].kind, GrKind::Text | GrKind::Office))
+        .partition(|&k| items[k].kind == GrKind::Office || items[k].size > GR_LIGHT_MAX);
+    let next = AtomicUsize::new(0);
+    let one = |k: usize| {
+        let go = GR_GEN.load(Ordering::Relaxed) == gen;
+        if go { _ = out[k].set(catch_unwind(AssertUnwindSafe(|| read(&items[k]))).unwrap_or_default()); }
+        go
+    };
+    let lights = || while light.get(next.fetch_add(1, Ordering::Relaxed)).is_some_and(|&k| one(k)) {};
+    // a few files aren't worth a thread; one that can't start leaves its share to the others
+    let helpers = if light.len() < 8 { 0 } else { workers - 1 };
+    std::thread::scope(|s| {
+        for _ in 0..helpers {
+            _ = std::thread::Builder::new().name("grids-grep".into()).spawn_scoped(s, || {
+                // caught here: scope would pass a helper's panic on and end the search
+                _ = catch_unwind(AssertUnwindSafe(|| { crate::status::low_mem_priority(); lights() }));
+            });
+        }
+        if heavy.iter().all(|&k| one(k)) { lights(); }
+    });
+    out.into_iter().map(|o| o.into_inner().flatten()).collect()
+}
+
+// Reads a batch and adds its rows and counts in the walk's order. False: the search is over (a limit, or a newer one).
+fn gr_flush(items: Vec<Item>, workers: usize, gen: u64, read: &(impl Fn(&Item) -> Found + Sync)) -> bool {
+    let found = gr_read(&items, workers, gen, read);
+    job(|j| {
+        if j.gen != gen || GR_GEN.load(Ordering::Relaxed) != gen { return false; } // its rows go nowhere
+        for (Item { name, dir, kind, .. }, found) in items.into_iter().zip(found) {
+            j.n[0] += 1;
+            j.n[1] += (kind == GrKind::Big) as usize;
+            j.n[2] += (kind == GrKind::Online) as usize;
+            j.hits.extend(found.map(|(line, cut, more)| GrHit { name, dir: dir.0.clone(), rel: dir.1.clone(), line, cut, more }));
+            if j.hits.len() >= GR_HITS_MAX || j.n[0] >= GR_FILES_MAX {
+                j.end = Some(GrState::Capped);
+                return false;
+            }
+        }
+        true
+    })
+}
+
+fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
+    let read = |it: &Item| match it.kind {
+        GrKind::Office => office_words(&it.path.to_string_lossy()).and_then(|t| gr_lines(&t, &q, false)),
+        _ => gr_text(&it.path).and_then(|t| gr_lines(&t, &q, true)),
+    };
+    let flush = |batch: &mut Vec<Item>| gr_flush(std::mem::take(batch), workers, gen, &read);
     let mut stack = vec![root.clone()];
-    let mut seen = 0;
+    let mut batch: Vec<Item> = Vec::new();
+    let (mut seen, mut reads, mut since) = (0, 0, Instant::now()); // reads, since: this batch's
     while let Some(dir) = stack.pop() {
+        // before a folder that may be slow to open; not at every folder, or small ones would never fill a batch
+        if !batch.is_empty() && since.elapsed() >= GR_BATCH_WAIT && !flush(&mut batch) { return; }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let rel = dir.strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+        let shared = Arc::new((dir.to_string_lossy().into_owned(), rel));
         let mut subs = Vec::new();
         for e in rd.flatten() {
             if GR_GEN.load(Ordering::Relaxed) != gen { return; } // a newer search, or the popup closed
@@ -157,28 +226,17 @@ fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64) {
                 subs.push(e.path());
             }
             if !t.is_file() { continue; }
-            seen += 1;
+            if batch.is_empty() { (reads, since) = (0, Instant::now()); }
             let kind = gr_kind(&name, m.len(), m.file_attributes(), hidden);
-            let found = match kind {
-                GrKind::Text => gr_text(&e.path()).and_then(|t| gr_lines(&t, &q, true)),
-                GrKind::Office => office_words(&e.path().to_string_lossy()).and_then(|t| gr_lines(&t, &q, false)),
-                _ => None,
-            };
-            let go_on = job(|j| {
-                let mine = j.gen == gen; // else its rows go nowhere
-                if mine {
-                    j.n = [seen, j.n[1] + (kind == GrKind::Big) as usize, j.n[2] + (kind == GrKind::Online) as usize];
-                    j.hits.extend(found.map(|(line, cut, more)| GrHit { name, dir: dir.to_string_lossy().into_owned(), rel: rel.clone(), line, cut, more }));
-                    if j.hits.len() >= GR_HITS_MAX || seen >= GR_FILES_MAX {
-                        j.end = Some(GrState::Capped);
-                    }
-                }
-                mine && j.end.is_none()
-            });
-            if !go_on { return; }
+            seen += 1;
+            reads += matches!(kind, GrKind::Text | GrKind::Office) as usize;
+            batch.push(Item { path: e.path(), name, dir: shared.clone(), kind, size: m.len() });
+            let full = reads >= GR_BATCH || batch.len() >= GR_BATCH_ALL || seen >= GR_FILES_MAX || since.elapsed() >= GR_BATCH_WAIT;
+            if full && !flush(&mut batch) { return; }
         }
         stack.extend(subs.into_iter().rev()); // the folder's own files first, then its subfolders in listing order
     }
+    if !flush(&mut batch) { return; }
     job(|j| j.end = j.end.or((j.gen == gen).then_some(GrState::Done)));
 }
 
@@ -301,8 +359,10 @@ unsafe fn gr_start() {
     GR_LIVE.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("grids-grep".into()).spawn(move || {
         crate::status::low_mem_priority(); // files read once: other apps' cached data stays
-        // a document that trips the reader ends this search, never the window, and the popup still hears the end
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gr_walk(PathBuf::from(root), q, hidden, g))).is_err() {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        // a document that trips the reader is left out (gr_read); any other panic ends this search, never the window,
+        // and the popup still hears the end
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gr_walk(PathBuf::from(root), q, hidden, g, workers))).is_err() {
             job(|j| j.end = j.end.or((j.gen == g).then_some(GrState::Done)));
         }
         GR_LIVE.fetch_sub(1, Ordering::Relaxed);
@@ -578,20 +638,21 @@ mod tests {
     // (two tests walking at once would cancel each other). Each walk gets a new generation and a fresh job, as gr_start does.
     #[test]
     fn grep_walks_a_real_folder() {
-        let run = |root: &Path, hidden: bool| {
+        let run_on = |root: &Path, hidden: bool, workers: usize| {
             let g = GR_GEN.fetch_add(1, Ordering::Relaxed) + 1;
             job(|j| *j = Job { gen: g, ..Job::default() });
-            gr_walk(root.to_path_buf(), "needle".into(), hidden, g);
+            gr_walk(root.to_path_buf(), "needle".into(), hidden, g, workers);
             job(|j| (j.hits.clone(), j.n, j.end))
         };
+        let run = |root: &Path, hidden: bool| run_on(root, hidden, 4);
         let attrib_h = |p: &Path| {
             let o = std::process::Command::new("cmd").args(["/c", "attrib", "+h"]).arg(p).output();
             assert!(o.is_ok_and(|o| o.status.success()) && std::fs::metadata(p).unwrap().file_attributes() & 0x2 != 0);
         };
         let root = std::env::temp_dir().join(format!("grids-test-{}-grep", std::process::id()));
         let flat = std::env::temp_dir().join(format!("grids-test-{}-grep-cap", std::process::id()));
-        _ = std::fs::remove_dir_all(&root);
-        _ = std::fs::remove_dir_all(&flat);
+        let many = std::env::temp_dir().join(format!("grids-test-{}-grep-many", std::process::id()));
+        for d in [&root, &flat, &many] { _ = std::fs::remove_dir_all(d); }
         let put = |rel: &str, b: &[u8]| {
             let p = root.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -644,11 +705,11 @@ mod tests {
         let g = GR_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         job(|j| *j = Job { gen: g, ..Job::default() });
         GR_GEN.fetch_add(1, Ordering::Relaxed);
-        gr_walk(root.clone(), "needle".into(), false, g);
+        gr_walk(root.clone(), "needle".into(), false, g, 4);
         assert_eq!(job(|j| (j.hits.len(), j.end)), (0, None));
         let g = GR_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         job(|j| *j = Job { gen: g + 1, ..Job::default() });
-        gr_walk(root.clone(), "needle".into(), false, g);
+        gr_walk(root.clone(), "needle".into(), false, g, 4);
         assert_eq!(job(|j| (j.hits.len(), j.end)), (0, None));
 
         // 501 matching files: stops at 500, marked as cut short
@@ -656,12 +717,42 @@ mod tests {
         for k in 0..=GR_HITS_MAX {
             std::fs::write(flat.join(format!("f{k}.txt")), b"needle").unwrap();
         }
-        let (hits, _, end) = run(&flat, false);
-        assert_eq!((hits.len(), end), (GR_HITS_MAX, Some(GrState::Capped)));
+        let (hits, n, end) = run(&flat, false);
+        assert_eq!((hits.len(), n[0], end), (GR_HITS_MAX, GR_HITS_MAX, Some(GrState::Capped)));
+
+        // batches across subfolders, large, binary and heavy files among them: one reader or four, the same rows in
+        // the same order, the same counts and end
+        for d in 0..10 {
+            let dir = many.join(format!("d{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for k in 0..20 {
+                std::fs::write(dir.join(format!("f{k}.txt")), if k % 2 == 0 { "x\nneedle" } else { "nothing" }).unwrap();
+            }
+            std::fs::write(dir.join("g.exe"), b"needle").unwrap();
+            std::fs::write(dir.join("g.docx"), b"needle").unwrap(); // not a document: left out
+            std::fs::write(dir.join("a-heavy.txt"), format!("{}needle", "line\n".repeat(250_000))).unwrap();
+            std::fs::File::create(dir.join("g.log")).unwrap().set_len(GR_FILE_MAX + 1).unwrap();
+        }
+        let (one, four) = (run_on(&many, false, 1), run_on(&many, false, 4));
+        assert_eq!((one.0.len(), one.1, one.2), (110, [240, 10, 0], Some(GrState::Done)));
+        assert_eq!(one, four);
+
+        // files that trip the reader, a light and a heavy one: only they are left out
+        let gen = GR_GEN.load(Ordering::Relaxed);
+        let item = |k: usize| Item { path: PathBuf::new(), name: k.to_string(), dir: Arc::default(), kind: if k % 10 == 3 { GrKind::Office } else { GrKind::Text }, size: 1 };
+        let items: Vec<Item> = (0..40).map(item).collect();
+        for workers in [1, 4] {
+            let found = gr_read(&items, workers, gen, &|it: &Item| {
+                assert!(it.name != "7" && it.name != "13", "a test panic");
+                Some((None, [it.name.clone(), String::new(), String::new()], 0))
+            });
+            let got: Vec<Option<String>> = found.into_iter().map(|f| f.map(|(_, [name, ..], _)| name)).collect();
+            let want: Vec<Option<String>> = (0..40).map(|k| (k != 7 && k != 13).then(|| k.to_string())).collect();
+            assert_eq!(got, want);
+        }
 
         job(|j| *j = Job::default());
         _ = std::fs::remove_dir(root.join(r"sub\loop"));
-        _ = std::fs::remove_dir_all(&root);
-        _ = std::fs::remove_dir_all(&flat);
+        for d in [&root, &flat, &many] { _ = std::fs::remove_dir_all(d); }
     }
 }
