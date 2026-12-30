@@ -537,7 +537,7 @@ pub(crate) fn date_min(d: [u16; 6]) -> String {
 }
 
 fn folder_names(dir: &str) -> HashSet<String> {
-    std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect()).unwrap_or_default()
+    std::fs::read_dir(dir).map(|rd| until_err(rd, &mut false).map(|e| e.file_name().to_string_lossy().to_lowercase()).collect()).unwrap_or_default()
 }
 
 fn file_date(path: &str) -> [u16; 6] {
@@ -551,7 +551,7 @@ fn file_date(path: &str) -> [u16; 6] {
 // column does); read each such file with file_date if that ever matters.
 fn read_folder(dir: &str) -> (HashSet<String>, HashMap<String, u64>) {
     let (mut names, mut dates) = (HashSet::new(), HashMap::new());
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    for e in until_err(std::fs::read_dir(dir).into_iter().flatten(), &mut false) {
         let name = e.file_name().to_string_lossy().into_owned();
         if let Some(m) = e.metadata().ok().filter(|m| m.file_attributes() & 0x400 == 0) {
             dates.insert(name.clone(), m.last_write_time());
@@ -1993,7 +1993,7 @@ unsafe fn mend_journals() -> Option<(String, Vec<String>)> {
     use std::os::windows::fs::OpenOptionsExt;
     let ko = ko_now();
     let (mut notes, mut left) = (Vec::new(), Vec::new());
-    for e in std::fs::read_dir(ini_path().parent()?).ok()?.flatten() {
+    for e in until_err(std::fs::read_dir(ini_path().parent()?).ok()?, &mut false) {
         let name = e.file_name().to_string_lossy().into_owned();
         if !name.starts_with(JOURNAL_PREFIX) || !name.ends_with(".txt") {
             continue;

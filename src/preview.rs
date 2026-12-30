@@ -851,7 +851,7 @@ fn folder_list(path: &str) -> Body {
     };
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for e in rd.flatten() {
+    for e in until_err(rd, &mut false) {
         let name = e.file_name().to_string_lossy().into_owned();
         match e.metadata() {
             Ok(m) if m.is_dir() => dirs.push(name),

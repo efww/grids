@@ -36,7 +36,7 @@ fn dir() -> PathBuf {
 // Laid out documents are cheap to remake: anything older than a day goes when a new one is written.
 fn sweep(d: &Path) {
     let old = std::time::Duration::from_secs(24 * 3600);
-    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+    for e in crate::status::until_err(std::fs::read_dir(d).into_iter().flatten(), &mut false) {
         if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > old) {
             _ = std::fs::remove_file(e.path());
         }

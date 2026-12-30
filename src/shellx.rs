@@ -235,7 +235,7 @@ unsafe fn group_work(srcs: &[String], dir: &str, base: &str) -> Option<String> {
     let op = run_op(srcs, &new, true, true);
     let aborted = op.as_ref().map_or(true, |op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
     // what actually sits in the new folder now (made empty just above), not just what left the old one
-    let moved = std::fs::read_dir(&new).map_or(0, |d| d.count()).min(srcs.len());
+    let moved = std::fs::read_dir(&new).map_or(0, |d| until_err(d, &mut false).count()).min(srcs.len());
     let left = srcs.iter().any(|s| std::fs::symlink_metadata(s).is_ok());
     if !aborted && !left && moved == srcs.len() {
         return Some(new);
@@ -361,7 +361,8 @@ pub(crate) unsafe fn ungroup_folders(i: usize, picked: std::result::Result<Vec<S
 // with the reason when nothing was moved.
 unsafe fn ungroup_work(src: &str, dir: &str) -> std::result::Result<(usize, bool, bool), String> {
     let name = base_of(src).to_string();
-    let read = |p: &str| std::fs::read_dir(p).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>());
+    // whole or an error: a listing cut off midway must not pass for an empty folder
+    let read = |p: &str| -> std::io::Result<Vec<String>> { std::fs::read_dir(p)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect() };
     let inside = read(src).map_err(|e| format!("{name}: {e}"))?;
     if inside.is_empty() {
         let gone = std::fs::remove_dir(src).is_ok();

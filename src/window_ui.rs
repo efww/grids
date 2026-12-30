@@ -3650,7 +3650,7 @@ unsafe fn net_regs() -> Vec<NetReg> {
     });
     let Some(rd) = dir.and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
     let mut links: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
-    for e in rd.flatten().take(NET_LOOK) {
+    for e in until_err(rd, &mut false).take(NET_LOOK) {
         let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
         let (link, name) = if e.file_type().is_ok_and(|t| t.is_dir()) {
             (path.join("target.lnk"), name)

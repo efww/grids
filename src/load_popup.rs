@@ -275,8 +275,7 @@ unsafe fn load_at(main: HWND, w: i32, h: i32, dpi: i32, up: Option<bool>) -> REC
 
 // Saved sessions, most recently changed first: (file, its layout, "5 min ago").
 pub(crate) fn session_cards() -> Vec<(PathBuf, Session, String)> {
-    let entries = std::fs::read_dir(sessions_dir()).into_iter().flatten().flatten();
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = until_err(std::fs::read_dir(sessions_dir()).into_iter().flatten(), &mut false)
         .map(|e| e.path())
         .filter(|p| is_session_file(p))
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))

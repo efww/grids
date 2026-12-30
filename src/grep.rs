@@ -39,13 +39,13 @@ pub(crate) struct GrHit { pub(crate) name: String, pub(crate) dir: String, pub(c
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum GrState { #[default] Idle, Run, Done, Capped, Wait }
 
-/// The counts the progress line shows: files looked at, too large, online-only.
-type Counts = [usize; 3];
+/// The counts the progress line shows: files looked at, too large, online-only; folders not read (to their end).
+type Counts = [usize; 4];
 
 #[derive(Default)]
 struct Job { gen: u64, hits: Vec<GrHit>, n: Counts, end: Option<GrState> }
 
-static GR_JOB: Mutex<Job> = Mutex::new(Job { gen: 0, hits: Vec::new(), n: [0; 3], end: None });
+static GR_JOB: Mutex<Job> = Mutex::new(Job { gen: 0, hits: Vec::new(), n: [0; 4], end: None });
 static GR_GEN: AtomicU64 = AtomicU64::new(0);
 static GR_LIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -207,17 +207,21 @@ fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
         _ => gr_text(&it.path).and_then(|t| gr_lines(&t, &q, true)),
     };
     let flush = |batch: &mut Vec<Item>| gr_flush(std::mem::take(batch), workers, gen, &read);
+    let unread = || job(|j| j.n[3] += (j.gen == gen) as usize);
     let mut stack = vec![root.clone()];
     let mut batch: Vec<Item> = Vec::new();
     let (mut seen, mut reads, mut since) = (0, 0, Instant::now()); // reads, since: this batch's
     while let Some(dir) = stack.pop() {
         // before a folder that may be slow to open; not at every folder, or small ones would never fill a batch
         if !batch.is_empty() && since.elapsed() >= GR_BATCH_WAIT && !flush(&mut batch) { return; }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            unread();
+            continue;
+        };
         let rel = dir.strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
         let shared = Arc::new((dir.to_string_lossy().into_owned(), rel));
-        let mut subs = Vec::new();
-        for e in rd.flatten() {
+        let (mut subs, mut cut) = (Vec::new(), false);
+        for e in until_err(rd, &mut cut) {
             if GR_GEN.load(Ordering::Relaxed) != gen { return; } // a newer search, or the popup closed
             let (Ok(t), Ok(m)) = (e.file_type(), e.metadata()) else { continue };
             let name = e.file_name().to_string_lossy().into_owned();
@@ -234,6 +238,7 @@ fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
             let full = reads >= GR_BATCH || batch.len() >= GR_BATCH_ALL || seen >= GR_FILES_MAX || since.elapsed() >= GR_BATCH_WAIT;
             if full && !flush(&mut batch) { return; }
         }
+        if cut { unread(); }
         stack.extend(subs.into_iter().rev()); // the folder's own files first, then its subfolders in listing order
     }
     if !flush(&mut batch) { return; }
@@ -241,11 +246,12 @@ fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
 }
 
 /// The progress line under the rows.
-pub(crate) fn gr_status(st: GrState, [seen, big, online]: Counts, hits: usize, ko: bool) -> String {
+pub(crate) fn gr_status(st: GrState, [seen, big, online, unread]: Counts, hits: usize, ko: bool) -> String {
     let n = |v: usize| group_digits(v as u64);
     let mut skip: Vec<String> = Vec::new();
     skip.extend((big > 0).then(|| if ko { format!("큰 파일 {}", n(big)) } else { format!("{} large", n(big)) }));
     skip.extend((online > 0).then(|| if ko { format!("온라인 전용 {}", n(online)) } else { format!("{} online-only", n(online)) }));
+    skip.extend((unread > 0).then(|| if ko { format!("못 읽은 폴더 {}", n(unread)) } else { format!("{} unreadable folder{}", n(unread), if unread == 1 { "" } else { "s" }) }));
     let skip = if skip.is_empty() { String::new() } else { format!(" · {} {}", if ko { "건너뜀:" } else { "skipped:" }, skip.join(", ")) };
     let files = if ko { format!("{}개 파일", n(hits)) } else { format!("{} file{}", n(hits), if hits == 1 { "" } else { "s" }) };
     match (st, ko) {
@@ -355,7 +361,7 @@ unsafe fn gr_start() {
         return;
     }
     job(|j| *j = Job { gen: g, ..Job::default() });
-    gr(|s| (s.last, s.st, s.n) = (Some(q.clone()), GrState::Run, [0; 3]));
+    gr(|s| (s.last, s.st, s.n) = (Some(q.clone()), GrState::Run, [0; 4]));
     let hidden = hidden();
     GR_LIVE.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("grids-grep".into()).spawn(move || {
@@ -683,11 +689,14 @@ mod tests {
         assert_eq!((n, cut[1].as_str(), more), (Some(2), "todo", 2));
         assert_eq!((gr_lines(text, "todo", false).unwrap().0, gr_lines(text, "zzz", true)), (None, None));
         use GrState::*;
-        assert_eq!((gr_status(Run, [1234, 0, 0], 17, false), gr_status(Run, [1234, 0, 0], 17, true)), ("Checked 1,234 · 17 found".into(), "확인 1,234개 · 17개 찾음".into()));
-        assert_eq!(gr_status(Done, [9, 3, 2], 17, true), "끝 · 17개 파일 · 건너뜀: 큰 파일 3, 온라인 전용 2");
-        assert_eq!((gr_status(Done, [9, 0, 2], 1, false), gr_status(Done, [9, 0, 0], 0, false)), ("Done · 1 file · skipped: 2 online-only".into(), "Done · 0 files".into()));
+        assert_eq!((gr_status(Run, [1234, 0, 0, 0], 17, false), gr_status(Run, [1234, 0, 0, 0], 17, true)), ("Checked 1,234 · 17 found".into(), "확인 1,234개 · 17개 찾음".into()));
+        assert_eq!(gr_status(Done, [9, 3, 2, 0], 17, true), "끝 · 17개 파일 · 건너뜀: 큰 파일 3, 온라인 전용 2");
+        assert_eq!((gr_status(Done, [9, 0, 2, 0], 1, false), gr_status(Done, [9, 0, 0, 0], 0, false)), ("Done · 1 file · skipped: 2 online-only".into(), "Done · 0 files".into()));
+        // folders that couldn't be read are told, not taken for empty
+        assert_eq!((gr_status(Done, [0, 0, 0, 1], 0, false), gr_status(Done, [9, 3, 0, 2], 17, false)), ("Done · 0 files · skipped: 1 unreadable folder".into(), "Done · 17 files · skipped: 3 large, 2 unreadable folders".into()));
+        assert_eq!(gr_status(Done, [0, 0, 0, 1], 0, true), "끝 · 0개 파일 · 건너뜀: 못 읽은 폴더 1");
         // a search cut short never reads as finished
-        assert!(gr_status(Capped, [50_000, 0, 0], 3, false).starts_with("Stopped at the limit") && gr_status(Capped, [50_000, 0, 0], 3, true).starts_with("상한에서 멈춤"));
+        assert!(gr_status(Capped, [50_000, 0, 0, 0], 3, false).starts_with("Stopped at the limit") && gr_status(Capped, [50_000, 0, 0, 0], 3, true).starts_with("상한에서 멈춤"));
         let hit = GrHit { name: "a.rs".into(), dir: r"C:\p\src".into(), rel: "src".into(), line: Some(12), cut: ["x ".into(), "TODO".into(), " y".into()], more: 2 };
         assert_eq!(gr_line(&hit, false), "a.rs · line 12 · x TODO y · 2 more · src");
         assert_eq!(gr_line(&GrHit { line: None, more: 0, rel: String::new(), ..hit }, true), "a.rs · x TODO y");
@@ -746,7 +755,7 @@ mod tests {
         let pair = |rel: &str, name: &str| (rel.to_string(), name.to_string());
         let (hits, n, end) = run(&root, false);
         assert_eq!(names(&hits), [pair("", "a.txt"), pair("sub", "b.md"), pair("sub", "c.txt")]);
-        assert_eq!((n, end), ([8, 1, 0], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, tool.exe, x.pdf, b.md, c.txt
+        assert_eq!((n, end), ([8, 1, 0, 0], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, tool.exe, x.pdf, b.md, c.txt
         let a = hits.iter().find(|h| h.name == "a.txt").unwrap();
         assert_eq!((a.line, a.cut[1].as_str(), a.more, a.dir.as_str()), (Some(2), "needle", 1, root.to_str().unwrap()));
         let b = hits.iter().find(|h| h.name == "b.md").unwrap();
@@ -758,7 +767,10 @@ mod tests {
         // hidden items shown: the hidden file and folder join in
         let (hits, n, end) = run(&root, true);
         assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt")]);
-        assert_eq!((n, end), ([9, 1, 0], Some(GrState::Done)));
+        assert_eq!((n, end), ([9, 1, 0, 0], Some(GrState::Done)));
+
+        // a folder that can't be read is counted, and the search still ends; never in a newer search's job (below)
+        assert_eq!(run(&root.join("gone"), false), (Vec::new(), [0, 0, 0, 1], Some(GrState::Done)));
 
         // a newer search (or the popup closing) stops a walk at once, and an old walk's rows go nowhere
         let g = GR_GEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -769,7 +781,8 @@ mod tests {
         let g = GR_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         job(|j| *j = Job { gen: g + 1, ..Job::default() });
         gr_walk(root.clone(), "needle".into(), false, g, 4);
-        assert_eq!(job(|j| (j.hits.len(), j.end)), (0, None));
+        gr_walk(root.join("gone"), "needle".into(), false, g, 4);
+        assert_eq!(job(|j| (j.hits.len(), j.n, j.end)), (0, [0; 4], None));
 
         // 501 matching files: stops at 500, marked as cut short
         std::fs::create_dir_all(&flat).unwrap();
@@ -793,7 +806,7 @@ mod tests {
             std::fs::File::create(dir.join("g.log")).unwrap().set_len(GR_FILE_MAX + 1).unwrap();
         }
         let (one, four) = (run_on(&many, false, 1), run_on(&many, false, 4));
-        assert_eq!((one.0.len(), one.1, one.2), (110, [240, 10, 0], Some(GrState::Done)));
+        assert_eq!((one.0.len(), one.1, one.2), (110, [240, 10, 0, 0], Some(GrState::Done)));
         assert_eq!(one, four);
 
         // files that trip the reader, a light and a heavy one: only they are left out

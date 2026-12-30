@@ -1025,7 +1025,8 @@ fn tab_list(ts: &[TabTarget], hidden: bool) -> Option<(usize, Vec<(String, bool)
     use std::os::windows::fs::MetadataExt;
     ts.iter().enumerate().find_map(|(k, t)| {
         let rd = std::fs::read_dir(&t.dir).ok()?;
-        let named = rd.flatten().take(TAB_SCAN).filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.metadata().ok()?.file_attributes())));
+        let mut cut = false;
+        let named = until_err(rd, &mut cut).take(TAB_SCAN).filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.metadata().ok()?.file_attributes())));
         let v = complete_pick(named, &t.partial, hidden);
         (!v.is_empty()).then_some((k, v))
     })
@@ -2744,8 +2745,7 @@ unsafe fn recent_files() -> Vec<String> {
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, WIN32_FIND_DATAW};
     let Some(dir) = go_path(GoTarget::Known(&FOLDERID_Recent)) else { return Vec::new() };
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let links: Vec<(PathBuf, u64)> = rd
-        .flatten()
+    let links: Vec<(PathBuf, u64)> = until_err(rd, &mut false)
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
         .filter_map(|e| {
             let t = e.metadata().ok()?.modified().ok()?;
@@ -2807,7 +2807,7 @@ fn new_files(dirs: &[String]) -> Vec<(String, std::time::SystemTime)> {
     let found = dirs
         .iter()
         .filter_map(|d| std::fs::read_dir(d).ok())
-        .flat_map(|rd| rd.flatten())
+        .flat_map(|rd| until_err(rd, &mut false).collect::<Vec<_>>())
         .filter_map(|e| {
             let m = e.metadata().ok()?;
             if !new_file_ok(&e.file_name().to_string_lossy(), m.file_attributes()) {

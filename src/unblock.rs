@@ -225,18 +225,19 @@ pub(crate) fn walk(tops: Vec<Entry>, cap: usize, mut list: impl FnMut(&str) -> O
 }
 
 // A folder's items as its listing has them (the files aren't opened: an online-only one stays online).
+// None: it can't be read, or not to its end.
 fn list_dir(dir: &str) -> Option<Vec<Entry>> {
     let rd = std::fs::read_dir(dir).ok()?;
     let base = dir.trim_end_matches('\\');
-    Some(
-        rd.flatten()
-            .take(UNBLOCK_MAX + 1)
-            .filter_map(|d| {
-                let m = d.metadata().ok()?;
-                Some(Entry { path: format!("{base}\\{}", d.file_name().to_string_lossy()), attr: m.file_attributes(), link: d.file_type().ok()?.is_symlink() })
-            })
-            .collect(),
-    )
+    let mut cut = false;
+    let kids = until_err(rd, &mut cut)
+        .take(UNBLOCK_MAX + 1)
+        .filter_map(|d| {
+            let m = d.metadata().ok()?;
+            Some(Entry { path: format!("{base}\\{}", d.file_name().to_string_lossy()), attr: m.file_attributes(), link: d.file_type().ok()?.is_symlink() })
+        })
+        .collect();
+    (!cut).then_some(kids)
 }
 
 // Where the files came from: up to three web sites by how many files each, "and N more", then the unknown ones.

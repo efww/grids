@@ -140,7 +140,7 @@ pub(crate) fn usage_entries(dir: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<U
     let mut rows = Vec::new();
     for e in std::fs::read_dir(dir).ok()? {
         if stop() { return None }
-        let Ok(e) = e else { continue };
+        let e = e.ok()?; // cut off midway (until_err): never shown as the whole folder
         let (folder, bytes, done, partial) = match e.file_type() {
             Ok(t) if t.is_dir() => (true, 0, false, false),
             Ok(t) if t.is_file() => e.metadata().map_or((false, 0, true, true), |m| (false, m.len(), true, false)),
@@ -201,7 +201,7 @@ fn usage_walk(root: PathBuf, stop: &dyn Fn() -> bool, paused: &dyn Fn() -> bool,
                         if !go() { return None }
                         let Ok(e) = e else {
                             bad += 1;
-                            continue;
+                            break; // as until_err
                         };
                         match e.file_type() {
                             Ok(t) if t.is_dir() => {

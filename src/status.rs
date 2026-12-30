@@ -880,6 +880,12 @@ pub(crate) unsafe fn disk_done() {
     }
 }
 
+/// A folder listing's entries up to its first error, `cut` set then: a drive or share that dropped off midway
+/// gives the same error for ever, so skipping errors (`flatten`) would never end.
+pub(crate) fn until_err<'a, T: 'a>(list: impl Iterator<Item = std::io::Result<T>> + 'a, cut: &'a mut bool) -> impl Iterator<Item = T> + 'a {
+    list.map_while(move |e| e.map_err(|_| *cut = true).ok())
+}
+
 // Bytes under `root`, not following links or junctions. Unreadable parts set the flag and are skipped.
 // None = `stop` turned true. Checked before each directory read and each entry, also while `paused`;
 // a single read_dir/metadata call that hangs (a dead share) still has to return first.
@@ -922,7 +928,7 @@ pub(crate) fn dir_bytes_cloud(root: &Path, stop: &dyn Fn() -> bool, paused: &dyn
             }
             let Ok(e) = e else {
                 partial = true;
-                continue;
+                break; // as until_err
             };
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push(e.path()),
@@ -2277,6 +2283,18 @@ pub(crate) unsafe fn taskbar_progress() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A drive that dropped off: the listing gives the same error for ever.
+    #[test]
+    fn a_cut_listing_ends() {
+        let gone = [1, 2].into_iter().map(Ok).chain(std::iter::repeat_with(|| Err(std::io::Error::from_raw_os_error(64))));
+        let mut cut = false;
+        assert_eq!(until_err(gone, &mut cut).collect::<Vec<i32>>(), [1, 2]);
+        assert!(cut);
+        let mut cut = false;
+        assert_eq!(until_err([1, 2, 3].into_iter().map(Ok), &mut cut).collect::<Vec<i32>>(), [1, 2, 3]);
+        assert!(!cut);
+    }
 
     #[test]
     fn taskbar_combine() {

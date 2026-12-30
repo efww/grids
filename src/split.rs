@@ -155,8 +155,9 @@ fn local_size(path: &Path) -> std::result::Result<u64, SplitFail> {
     Ok(m.len())
 }
 
+// Whole or an error: a piece missed in a listing cut off midway would make a short file.
 fn listed(dir: &Path) -> std::io::Result<Vec<String>> {
-    Ok(std::fs::read_dir(dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+    std::fs::read_dir(dir)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
 }
 
 fn room(dir: &Path, need: u64) -> std::result::Result<(), SplitFail> {

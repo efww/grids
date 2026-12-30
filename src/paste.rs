@@ -1435,7 +1435,7 @@ fn fat_scan(srcs: &[&String], cap: u64) -> (Vec<TooBig>, bool) {
     }
     while let Some(d) = dirs.pop() {
         let Ok(list) = std::fs::read_dir(&d) else { continue };
-        for e in list.flatten() {
+        for e in until_err(list, &mut false) {
             seen += 1;
             if over(seen) {
                 return (big, true);

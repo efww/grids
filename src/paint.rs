@@ -778,7 +778,8 @@ pub(crate) fn kids_worker(me: usize) {
         KIDS_RELAY.busy(me, vol.clone());
         let all = std::fs::read_dir(&dir).map_err(|_| ());
         let r = all.map(|rd| {
-            let named = rd.flatten().filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.metadata().ok()?.file_attributes())));
+            let mut cut = false;
+            let named = until_err(rd, &mut cut).filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.metadata().ok()?.file_attributes())));
             kid_names(named, hidden, cap)
         });
         if !KIDS_RELAY.done(me, &vol) {

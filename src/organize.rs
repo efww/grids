@@ -465,8 +465,8 @@ pub(crate) fn org_done_text(ko: bool, moved: usize, planned: usize, folders: usi
 pub(crate) const ID_EMPTY: usize = 1137;
 pub(crate) const EMPTY_CAP: usize = 200_000; // items looked at, at most
 const EMPTY_DEPTH: usize = 256; // deeper than this: left alone
-// both questions' word for a walk stopped at EMPTY_CAP
-const CAP_NOTE: (&str, &str) = ("Stopped after 200,000 items: only part of this folder was checked.", "항목이 20만 개를 넘어 이 폴더의 일부만 확인했습니다.");
+// both questions' word for a walk stopped at EMPTY_CAP or by a listing cut off midway
+const CAP_NOTE: (&str, &str) = ("Over 200,000 items, or the drive dropped off: only part of this folder was checked.", "항목이 20만 개를 넘거나 드라이브 연결이 끊겨 이 폴더의 일부만 확인했습니다.");
 
 // A folder entry's attributes say: leave it alone and count it as content.
 // hidden 0x2, system 0x4, reparse point 0x400, offline 0x1000, recall on open 0x4_0000, recall on data access 0x40_0000
@@ -477,7 +477,7 @@ pub(crate) fn keep_dir(attr: u32) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct EmptyPlan {
     pub(crate) tops: Vec<(PathBuf, usize)>, // the outermost empty folders, each with how many empty folders it is (itself included)
-    pub(crate) partial: bool,               // stopped at the cap: whatever wasn't seen to the end counts as not empty
+    pub(crate) partial: bool,               // stopped at the cap or by a listing cut off: whatever wasn't seen to the end counts as not empty
 }
 
 impl EmptyPlan {
@@ -507,8 +507,12 @@ fn walk_empty(dir: &Path, depth: usize, cap: usize, seen: &mut usize, partial: &
             empty = false;
             break;
         }
+        let Ok(e) = e else {
+            (empty, *partial) = (false, true); // as until_err; a folder not seen to its end is never empty
+            break;
+        };
         // the listing's own attributes: a link is never followed to read them
-        let Some(attr) = e.as_ref().ok().and_then(|e| e.metadata().ok()).map(|m| m.file_attributes()) else {
+        let Ok(attr) = e.metadata().map(|m| m.file_attributes()) else {
             empty = false;
             continue;
         };
@@ -516,7 +520,7 @@ fn walk_empty(dir: &Path, depth: usize, cap: usize, seen: &mut usize, partial: &
             empty = false;
             continue;
         }
-        let path = e.map(|e| e.path()).unwrap_or_default();
+        let path = e.path();
         // a .git that lost its hidden bit (unzipped, copied out of WSL): its empty refs folders still hold the repository together
         if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git")) {
             empty = false;
@@ -693,7 +697,7 @@ pub(crate) struct JunkFile {
 #[derive(Debug, Default)]
 pub(crate) struct JunkPlan {
     pub(crate) files: Vec<JunkFile>,
-    pub(crate) partial: bool, // stopped at the cap
+    pub(crate) partial: bool, // stopped at the cap, or a listing was cut off midway
 }
 
 // The JUNK_KINDS entry a file is, None for the user's own. `apple`: starts with AppleDouble's mark (asked only for a
@@ -720,10 +724,10 @@ fn apple_double(f: &mut std::fs::File) -> bool {
 
 pub(crate) fn junk_plan(root: &Path, cap: usize) -> JunkPlan {
     let mut plan = JunkPlan::default();
-    let (mut seen, mut todo) = (0, vec![(root.to_path_buf(), 0)]);
+    let (mut seen, mut cut, mut todo) = (0, false, vec![(root.to_path_buf(), 0)]);
     'walk: while let Some((dir, depth)) = todo.pop() {
         let Ok(list) = std::fs::read_dir(&dir) else { continue };
-        for e in list.flatten() {
+        for e in until_err(list, &mut cut) {
             seen += 1;
             if seen > cap {
                 plan.partial = true;
@@ -748,6 +752,7 @@ pub(crate) fn junk_plan(root: &Path, cap: usize) -> JunkPlan {
             }
         }
     }
+    plan.partial |= cut;
     plan.files.sort_by_key(|f| f.path.to_string_lossy().to_lowercase());
     plan
 }
@@ -928,7 +933,7 @@ pub(crate) struct LooseName {
 pub(crate) fn loose_names(dir: &Path, depth: usize, cap: usize, seen: &mut usize, out: &mut Vec<LooseName>) -> bool {
     let Ok(list) = std::fs::read_dir(dir) else { return false };
     let (mut files, mut partial) = (Vec::new(), false);
-    for e in list.flatten() {
+    for e in until_err(list, &mut false) {
         *seen += 1;
         if *seen > cap {
             partial = true;
@@ -1100,7 +1105,7 @@ pub(crate) fn tree_plan(tops: &[PathBuf], cap: usize) -> SkelPlan {
 
 fn walk_tree(dir: &Path, rel: &Path, depth: usize, cap: usize, plan: &mut SkelPlan) {
     let Ok(list) = std::fs::read_dir(dir) else { return };
-    for e in list.flatten() {
+    for e in until_err(list, &mut false) {
         if plan.partial {
             return;
         }
