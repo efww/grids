@@ -920,6 +920,8 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
         let skip = ["w:tabs", "a:tabLst", "mc:Fallback", "text:tracked-changes", "office:annotation"];
         xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &skip)
     };
+    // a tab in front stays: a table's first row whose first cell is empty starts with one
+    let trim = |s: &str| s.trim_end().trim_start_matches(|c: char| c != '\t' && c.is_whitespace()).to_string();
     let body = match ext {
         "docx" | "docm" | "dotx" => text(part("word/document.xml")?, &["w:t"], &["w:p"]),
         "xlsx" | "xlsm" | "xltx" => {
@@ -963,14 +965,14 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
                 if heads {
                     out += &format!("── {label} {n} ──\n");
                 }
-                out += &format!("{}\n\n", t.trim());
+                out += &format!("{}\n\n", trim(&t));
             }
             *lost |= slides.len() > 300;
             out
         }
         _ => text(part("content.xml")?, &["text:p", "text:h"], &["text:p", "text:h"]),
     };
-    Some(Body::Text { text: body.trim().to_string(), kind: TextKind::Plain, cut: false })
+    Some(Body::Text { text: trim(&body), kind: TextKind::Plain, cut: false })
 }
 
 // zip_read gave less than the archive says the entry holds: over the limit, or damaged.
@@ -1724,6 +1726,26 @@ mod tests {
         let odt = r#"<office:text><text:tracked-changes><text:changed-region><text:deletion><text:p>gone</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>one<office:annotation office:name="1"><dc:creator>me</dc:creator><text:p>note</text:p></office:annotation> two<office:annotation-end office:name="1"/> three</text:p></office:text>"#;
         let z = zip_bytes(&[(b"content.xml", odt.as_bytes(), true, 0x800)]);
         assert_eq!(text_of("odtnotes", "odt", &z), "one two three");
+    }
+
+    // A table's row is one line, also a first one whose first cell is empty.
+    #[test]
+    fn office_tables() {
+        let table = |ns: &str, open: &str, close: &str| {
+            let cell = |t: &str| format!("<{ns}:tc>{open}<{ns}:p><{ns}:r><{ns}:t>{t}</{ns}:t></{ns}:r></{ns}:p>{close}</{ns}:tc>");
+            let row = |a: &str, b: &str| format!("<{ns}:tr>{}{}</{ns}:tr>", cell(a), cell(b));
+            format!("<{ns}:tbl>{}{}</{ns}:tbl>", row("", "단가"), row("볼펜", "500"))
+        };
+        let doc = format!("<w:document><w:body>{}<w:p><w:r><w:t>끝</w:t></w:r></w:p></w:body></w:document>", table("w", "", ""));
+        let z = zip_bytes(&[(b"word/document.xml", doc.as_bytes(), true, 0x800)]);
+        assert_eq!(text_of("wordtable", "docx", &z), "\t단가\n볼펜\t500\n끝");
+        let slide = table("a", "<a:txBody>", "</a:txBody>");
+        let z = zip_bytes(&[(b"ppt/slides/slide1.xml", slide.as_bytes(), true, 0x800)]);
+        let label = tr("Slide", "슬라이드");
+        assert_eq!(text_of("slidetable", "pptx", &z), format!("── {label} 1 ──\n\t단가\n볼펜\t500"));
+        let odt = "<office:text><table:table><table:table-column/><table:table-row><table:table-cell><text:p/></table:table-cell><table:table-cell><text:p>단가</text:p></table:table-cell></table:table-row></table:table><text:p>끝</text:p></office:text>";
+        let z = zip_bytes(&[(b"content.xml", odt.as_bytes(), true, 0x800)]);
+        assert_eq!(text_of("odttable", "odt", &z), "\t단가\n끝");
     }
 
     #[test]

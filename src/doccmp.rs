@@ -330,6 +330,20 @@ mod tests {
         assert_eq!((l.as_str(), r.as_str()), ("계약금은 <del>천만</del> 원으로 한다.", "계약금은 <ins>이천만</ins> 원으로 한다."));
     }
 
+    // One cell of a Word table changed: its row is the one line that differs, only that word marked.
+    #[test]
+    fn table_row_marked() {
+        let text = |price: &str| {
+            let row = |c: [&str; 3]| format!("<w:tr>{}</w:tr>", c.map(|t| format!("<w:tc><w:p><w:r><w:t>{t}</w:t></w:r></w:p></w:tc>")).concat());
+            let x = [row(["품목", "수량", "단가"]), row(["볼펜", "10", price]), row(["공책", "5", "900"])].concat();
+            xml_text(&x, &["w:t"], &["w:p"], &[], &[], &[])
+        };
+        let (old, new) = (text("500"), text("700"));
+        let (a, b) = (lines_of(&old), lines_of(&new));
+        assert_eq!(shape(&a, &b, LINE_EDITS), "=1 -1+1 =1");
+        assert_eq!(word_marks(a[1], b[1]), ("볼펜\t10\t<del>500</del>".into(), "볼펜\t10\t<ins>700</ins>".into()));
+    }
+
     #[test]
     fn page() {
         let doc = |name: &str, x: &str, cut| {

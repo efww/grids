@@ -401,14 +401,21 @@ pub(crate) fn unescape(s: &str) -> String {
     out
 }
 
+// Table rows and cells of Word, PowerPoint and OpenDocument.
+const ROW: [&str; 3] = ["w:tr", "a:tr", "table:table-row"];
+const CELL: [&str; 4] = ["w:tc", "a:tc", "table:table-cell", "table:covered-table-cell"];
+
 /// The words of an Office / HWPX / ODF XML part: character data inside any `text` element, a line break
 /// after each `para` element, a tab for `tab` and a break for `br` elements. Tag names are compared whole
 /// ("w:t", "a:p", "hp:t", "text:p"). Everything inside a `skip` element is left out: tab-stop definitions
 /// ("w:tabs", "a:tabLst") and the Fallback copy of a text box Word writes twice ("mc:Fallback"); nesting counts.
+/// A table row whose cells hold a line at most is one line, a tab between cells (join_row).
 pub(crate) fn xml_text(xml: &str, text: &[&str], para: &[&str], tab: &[&str], br: &[&str], skip: &[&str]) -> String {
     let mut out = String::new();
     let mut depth = 0usize;
     let mut skipped = 0usize;
+    // where each cell of the open row starts in `out`; a table inside a cell takes the place of the row around it
+    let mut row: Option<Vec<usize>> = None;
     let mut rest = xml;
     while let Some(i) = rest.find('<') {
         if depth > 0 && skipped == 0 {
@@ -443,8 +450,31 @@ pub(crate) fn xml_text(xml: &str, text: &[&str], para: &[&str], tab: &[&str], br
         if !close && br.contains(&name) {
             out.push('\n');
         }
+        if ROW.contains(&name) && !empty {
+            if let Some(cells) = row.take().filter(|_| close) {
+                join_row(&mut out, &cells);
+            }
+            row = (!close).then(Vec::new);
+        }
+        if let Some(cells) = row.as_mut().filter(|_| !close && CELL.contains(&name)) {
+            cells.push(out.len());
+        }
     }
     out
+}
+
+// The row at the end of `out`, its cells starting at `cells`, as one line. One with a cell of several lines stays as
+// it is: a table used for page layout would become one endless line.
+fn join_row(out: &mut String, cells: &[usize]) {
+    let Some(&start) = cells.first() else { return };
+    let ends = cells[1..].iter().copied().chain([out.len()]);
+    let texts: Vec<&str> = cells.iter().zip(ends).map(|(&a, b)| out[a..b].trim()).collect();
+    if texts.iter().any(|t| t.contains('\n')) {
+        return;
+    }
+    let line = texts.join("\t") + "\n";
+    out.truncate(start);
+    out.push_str(&line);
 }
 
 // HWPX body in document order. Cells remain separate, including empty cells.
@@ -705,6 +735,59 @@ mod hwp_tests {
         assert_eq!(table_cells("|  | b |"), cells_text(&["", "b"]));
         assert_eq!(table_cells("| a |  |"), cells_text(&["a", ""]));
         assert_eq!(table_cells("| a\\|b | c |"), cells_text(&["a|b", "c"]));
+    }
+}
+
+#[cfg(test)]
+mod xml_table_tests {
+    fn words(x: &str) -> String {
+        super::xml_text(x, &["w:t", "a:t", "text:p"], &["w:p", "a:p", "text:p"], &["w:tab"], &["w:br"], &["mc:Fallback"])
+    }
+    fn p(t: &str) -> String { format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>") }
+    fn row(cells: &[&str]) -> String {
+        let cells: String = cells.iter().map(|c| format!(r#"<w:tc><w:tcPr><w:tcW w:w="9"/></w:tcPr>{c}</w:tc>"#)).collect();
+        format!("<w:tr><w:trPr><w:trHeight/></w:trPr>{cells}</w:tr>")
+    }
+    fn tbl(rows: &[String]) -> String { format!("<w:tbl>{}</w:tbl>", rows.concat()) }
+
+    #[test]
+    fn rows_are_lines() {
+        let none = "<w:p/>";
+        let empty = "<w:p><w:pPr/></w:p>"; // what a vertically merged cell holds
+        let x = [p("앞"), tbl(&[row(&[&p("이름"), &p(" 직책 "), &p("전화")]), row(&[empty, &p("부장"), none]), row(&[none, empty])]), p("뒤")].concat();
+        assert_eq!(words(&x), "앞\n이름\t직책\t전화\n\t부장\t\n\t\n뒤\n");
+        // blank paragraphs round a cell's one line don't count
+        assert_eq!(words(&tbl(&[row(&[&(p("가") + empty), &(empty.to_string() + &p("나"))])])), "가\t나\n");
+        let a = r#"<a:tbl><a:tr h="1"><a:tc><a:txBody><a:p><a:r><a:t>A</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc><a:tc hMerge="1"><a:txBody><a:p><a:endParaRPr/></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>B</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl>"#;
+        assert_eq!(words(a), "A\t\tB\n");
+        let o = r#"<table:table-row><table:table-cell table:number-columns-spanned="2"><text:p>합</text:p></table:table-cell><table:covered-table-cell/><table:table-cell><text:p>3</text:p></table:table-cell></table:table-row>"#;
+        assert_eq!(words(o), "합\t\t3\n");
+    }
+
+    #[test]
+    fn other_rows_stay() {
+        // several paragraphs or a line break in a cell: a line for each, as before; the next row joins again
+        let two = p("가") + &p("나");
+        let x = tbl(&[row(&[&two, &p("다")]), row(&[&p("라"), "<w:p><w:t>마</w:t><w:br/><w:t>바</w:t></w:p>"]), row(&[&p("사"), &p("아")])]);
+        assert_eq!(words(&x), "가\n나\n다\n라\n마\n바\n사\t아\n");
+        // a table in a cell: its own rows only, whatever cells follow it
+        let inner = tbl(&[row(&[&p("1"), &p("2")]), row(&[&p("3"), &p("4")])]) + "<w:p></w:p>";
+        let x = tbl(&[row(&[&p("밖"), &inner, &p("끝")]), row(&[&p("다"), &p("음")])]);
+        assert_eq!(words(&x), "밖\n1\t2\n3\t4\n\n끝\n다\t음\n");
+        // the copy in mc:Fallback leaves the row around it alone
+        let copy = format!("<mc:Fallback>{}</mc:Fallback>", tbl(&[row(&[&p("x")])]));
+        assert_eq!(words(&tbl(&[row(&[&(copy + &p("가")), &p("나")])])), "가\t나\n");
+    }
+
+    #[test]
+    fn broken_tables_end() {
+        assert_eq!(words(&format!("</w:tc></w:tr><w:tc>{}</w:tc><w:tr/></w:tr>", p("가"))), "가\n");
+        assert_eq!(words(&format!("{}<w:tr></w:tr>", p("가"))), "가\n");
+        let x = [p("앞"), tbl(&[row(&[&p("가"), &tbl(&[row(&[&p("나"), "<w:p/>"])])]), row(&[&p("다"), &p("라")])]), p("뒤")].concat();
+        for n in (0..=x.len()).filter(|&n| x.is_char_boundary(n)) {
+            words(&x[..n]);
+            words(&x[n..]);
+        }
     }
 }
 
