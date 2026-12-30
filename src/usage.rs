@@ -1,11 +1,13 @@
 use crate::*;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 // ---------- folder usage: Ctrl+Shift+U, or the ⇄ menu ----------
 // What takes up the space in a folder (ncdu, WinDirStat, TreeSize): its items biggest first, with a bar and a share
-// of the whole, filled in while one worker sums the subfolders (usage_walk, by the status line's rules). → goes
-// into a folder, ← back up, Enter selects the item in the pane. Nothing is changed on disk from here.
+// of the whole, filled in while a worker and its helpers, up to 4 threads, sum the subfolders (usage_walk, by the
+// status line's rules). → goes into a folder, ← back up, Enter selects the item in the pane. Nothing is changed on
+// disk from here.
 
 pub(crate) const ID_USAGE: usize = 1139; // ⇄ menu
 pub(crate) const WM_USAGE: u32 = WM_APP + 57; // to main from the worker: wParam = gen; the rows stay in JOB
@@ -169,86 +171,178 @@ fn usage_keep(known: &mut Known, key: String, bytes: u64, near: bool, max: usize
     if near || known.len() < max { known.insert(key, (bytes, false)); }
 }
 
-/// Bytes under `root` and whether some part couldn't be read, by dir_bytes_cloud's rules (links and junctions not
-/// followed, `stop` and `paused` looked at before each folder and entry, None = stopped). Each folder below `root`
-/// read whole goes to `note(key, bytes, right in root)` as it ends; one that `known` has is added without reading it.
-fn usage_walk(root: PathBuf, stop: &dyn Fn() -> bool, paused: &dyn Fn() -> bool, known: &dyn Fn(&str) -> Option<(u64, bool)>, note: &mut dyn FnMut(String, u64, bool), progress: &mut dyn FnMut(u64, bool)) -> Option<(u64, bool)> {
-    let go = || {
-        while paused() && !stop() {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        !stop()
-    };
-    let key = |p: &Path| p.to_string_lossy().to_lowercase();
-    match std::fs::symlink_metadata(&root) {
-        Ok(m) if m.is_dir() => {}
-        Ok(m) => return Some((if m.is_file() { m.len() } else { 0 }, false)),
-        Err(_) => return Some((0, true)),
+// A folder being summed, somewhere in the row `row` (up: None = the row itself). The numbers change only under the
+// queue's lock. left: its subfolders not summed yet, and itself until it is read.
+struct Dir { up: Option<Arc<Dir>>, path: PathBuf, row: usize, bytes: AtomicU64, bad: AtomicUsize, left: AtomicUsize }
+
+impl Dir {
+    fn new(up: Option<Arc<Dir>>, path: PathBuf, row: usize) -> Arc<Dir> {
+        Arc::new(Dir { up, path, row, bytes: AtomicU64::new(0), bad: AtomicUsize::new(0), left: AtomicUsize::new(1) })
     }
-    let (mut sum, mut bad, mut n, mut last) = (0u64, 0usize, 0usize, Instant::now()); // bad: parts not read
-    // the folders gone into: path, subfolders still to do, then sum and bad as they were on the way in
-    let mut stack: Vec<(PathBuf, Vec<PathBuf>, u64, usize)> = Vec::new();
-    let mut next = Some(root);
-    loop {
-        if let Some(dir) = next.take() {
-            if !go() { return None }
-            let (from, was, mut subs) = (sum, bad, Vec::new());
-            // read to its end before going deeper: no handle stays open per level
-            match std::fs::read_dir(&dir) {
-                Err(_) => bad += 1,
-                Ok(rd) => {
-                    for e in rd {
-                        if !go() { return None }
-                        let Ok(e) = e else {
-                            bad += 1;
-                            break; // as until_err
-                        };
-                        match e.file_type() {
-                            Ok(t) if t.is_dir() => {
-                                let p = e.path();
-                                if let Some((b, partial)) = known(&key(&p)) {
-                                    sum += b;
-                                    bad += partial as usize;
-                                } else {
-                                    subs.push(p);
-                                }
-                            }
-                            Ok(t) if t.is_file() => match e.metadata() {
-                                Ok(m) => sum += m.len(),
-                                Err(_) => bad += 1,
-                            },
-                            Ok(_) => {} // a link or junction
-                            Err(_) => bad += 1,
-                        }
-                        n += 1;
-                        if n % 2000 == 0 || last.elapsed().as_millis() >= 200 {
-                            progress(sum, bad > 0);
-                            last = Instant::now();
-                        }
-                    }
-                }
+}
+
+// What the threads share. busy: threads reading a folder, which may still add to `todo`.
+struct Queue<'a> { todo: Vec<Arc<Dir>>, busy: usize, stopped: bool, rows: &'a mut [URow], note: &'a mut (dyn FnMut(String, u64, bool) + Send), update: &'a mut (dyn FnMut(usize, u64, bool, bool) + Send) }
+
+impl Queue<'_> {
+    // Bytes and unread parts found right in `d`, shown in its row: not done yet, as `d` isn't.
+    fn add(&mut self, d: &Dir, bytes: u64, bad: usize) {
+        d.bytes.fetch_add(bytes, Ordering::Relaxed);
+        d.bad.fetch_add(bad, Ordering::Relaxed);
+        let r = &mut self.rows[d.row];
+        r.bytes += bytes;
+        r.partial |= bad > 0;
+        (self.update)(d.row, r.bytes, false, r.partial);
+    }
+
+    // `d` is read: its subfolders come next (the last one first). A folder with nothing left goes into the one above.
+    fn read(&mut self, d: Arc<Dir>, subs: Vec<PathBuf>) {
+        d.left.fetch_add(subs.len(), Ordering::Relaxed);
+        self.todo.extend(subs.into_iter().map(|p| Dir::new(Some(d.clone()), p, d.row)));
+        let mut at = Some(d);
+        while let Some(d) = at.filter(|d| d.left.fetch_sub(1, Ordering::Relaxed) == 1) {
+            let (bytes, bad) = (d.bytes.load(Ordering::Relaxed), d.bad.load(Ordering::Relaxed));
+            if let Some(up) = &d.up {
+                if bad == 0 { (self.note)(known_key(&d.path), bytes, up.up.is_none()) }
+                up.bytes.fetch_add(bytes, Ordering::Relaxed);
+                up.bad.fetch_add(bad, Ordering::Relaxed);
+            } else {
+                self.end(d.row);
             }
-            stack.push((dir, subs, from, was));
+            at = d.up.clone();
         }
-        let Some((dir, mut subs, from, was)) = stack.pop() else { return Some((sum, bad > 0)) };
-        next = subs.pop();
-        if next.is_some() {
-            stack.push((dir, subs, from, was));
-        } else if bad == was && !stack.is_empty() {
-            note(key(&dir), sum - from, stack.len() == 1);
+    }
+
+    fn end(&mut self, row: usize) {
+        let r = &mut self.rows[row];
+        r.done = true;
+        (self.update)(row, r.bytes, true, r.partial);
+    }
+}
+
+struct Fill<'a> { q: Mutex<Queue<'a>>, wake: Condvar, stop: &'a (dyn Fn() -> bool + Sync), paused: &'a (dyn Fn() -> bool + Sync), known: &'a (dyn Fn(&str) -> Option<(u64, bool)> + Sync) }
+
+impl<'a> Fill<'a> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue<'a>> {
+        self.q.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+// A thread is through with its folder, by a panic too: the waiting ones look again.
+struct Leave<'a, 'b>(&'a Fill<'b>);
+
+impl Drop for Leave<'_, '_> {
+    fn drop(&mut self) {
+        self.0.lock().busy -= 1;
+        self.0.wake.notify_all();
+    }
+}
+
+fn known_key(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+/// One thread of usage_fill: reads folders until none is left, by dir_bytes_cloud's rules (links and junctions not
+/// followed, `stop` and `paused` looked at before each folder and entry). No lock is held across a file system call,
+/// and a thread waiting for work never calls `stop`: that look is the sign of life of the ones reading.
+fn usage_walk(f: &Fill) {
+    let mut q = f.lock();
+    while !q.stopped {
+        if let Some(d) = q.todo.pop() {
+            q.busy += 1;
+            drop(q);
+            let leave = Leave(f);
+            if !usage_read(f, d) { f.lock().stopped = true }
+            drop(leave);
+            q = f.lock();
+        } else if q.busy > 0 {
+            q = f.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+        } else {
+            return;
         }
     }
 }
 
-/// Sums the folder rows not done yet, one after another; `update(k, bytes, done, partial)` as each goes, `known` and
-/// `note` as in usage_walk. False: `stop` turned true.
-fn usage_fill(dir: &str, rows: &mut [URow], stop: &dyn Fn() -> bool, paused: &dyn Fn() -> bool, known: &dyn Fn(&str) -> Option<(u64, bool)>, note: &mut dyn FnMut(String, u64, bool), update: &mut dyn FnMut(usize, u64, bool, bool)) -> bool {
-    for k in 0..rows.len() {
-        if !rows[k].folder || rows[k].done { continue }
-        let mut progress = |b, p| update(k, b, false, p);
-        let Some((b, p)) = usage_walk(usage_child(dir, &rows[k].name).into(), stop, paused, known, note, &mut progress) else { return false };
-        (rows[k].bytes, rows[k].done, rows[k].partial) = (b, true, p);
-        update(k, b, true, p);
+// Reads one folder to its end before its subfolders are taken: no handle stays open per level. False: stopped.
+fn usage_read(f: &Fill, d: Arc<Dir>) -> bool {
+    let go = || {
+        while (f.paused)() && !(f.stop)() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        !(f.stop)()
+    };
+    if !go() { return false }
+    let (mut sum, mut bad, mut n, mut last, mut subs) = (0u64, 0usize, 0usize, Instant::now(), Vec::new()); // bad: parts not read
+    // a row may be gone, or a file by now
+    let row = d.up.is_none().then(|| std::fs::symlink_metadata(&d.path));
+    match row {
+        Some(Err(_)) => bad += 1,
+        Some(Ok(m)) if !m.is_dir() => sum += if m.is_file() { m.len() } else { 0 },
+        _ => match std::fs::read_dir(&d.path) {
+            Err(_) => bad += 1,
+            Ok(rd) => {
+                for e in rd {
+                    if !go() { return false }
+                    let Ok(e) = e else {
+                        bad += 1;
+                        break; // as until_err
+                    };
+                    match e.file_type() {
+                        Ok(t) if t.is_dir() => subs.push(e.path()),
+                        Ok(t) if t.is_file() => match e.metadata() {
+                            Ok(m) => sum += m.len(),
+                            Err(_) => bad += 1,
+                        },
+                        Ok(_) => {} // a link or junction
+                        Err(_) => bad += 1,
+                    }
+                    n += 1;
+                    if n % 2000 == 0 || last.elapsed().as_millis() >= 200 {
+                        f.lock().add(&d, std::mem::take(&mut sum), std::mem::take(&mut bad));
+                        last = Instant::now();
+                    }
+                }
+            }
+        },
+    }
+    let mut q = f.lock();
+    subs.retain(|p| {
+        let Some((b, partial)) = (f.known)(&known_key(p)) else { return true };
+        sum += b;
+        bad += partial as usize;
+        false
+    });
+    q.add(&d, sum, bad);
+    q.read(d, subs);
+    true
+}
+
+/// Sums the folder rows not done yet on up to `workers` threads, this one among them, which share out the folders
+/// under all rows; `update(k, bytes, done, partial)` as each row goes. Each folder below a row read whole goes to
+/// `note(key, bytes, right in the row)` as it ends; one that `known` has is added without reading it. The three are
+/// called one at a time. False: `stop` turned true.
+fn usage_fill(dir: &str, rows: &mut [URow], workers: usize, stop: &(dyn Fn() -> bool + Sync), paused: &(dyn Fn() -> bool + Sync), known: &(dyn Fn(&str) -> Option<(u64, bool)> + Sync), note: &mut (dyn FnMut(String, u64, bool) + Send), update: &mut (dyn FnMut(usize, u64, bool, bool) + Send)) -> bool {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    // the last is taken first: the rows go from the top
+    let todo: Vec<Arc<Dir>> = (0..rows.len()).rev().filter(|&k| rows[k].folder && !rows[k].done).map(|k| Dir::new(None, usage_child(dir, &rows[k].name).into(), k)).collect();
+    if todo.is_empty() { return true }
+    let f = Fill { q: Mutex::new(Queue { todo, busy: 0, stopped: false, rows, note, update }), wake: Condvar::new(), stop, paused, known };
+    // a folder that trips its reader is given up (its row ends below), the thread goes on with the next
+    let work = || while catch_unwind(AssertUnwindSafe(|| usage_walk(&f))).is_err() {};
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            // one that can't start leaves its share to the others
+            _ = std::thread::Builder::new().name("grids-usage".into()).spawn_scoped(s, work);
+        }
+        work();
+    });
+    let mut q = f.lock();
+    if q.stopped { return false }
+    for k in 0..q.rows.len() {
+        if !q.rows[k].done {
+            q.rows[k].partial = true;
+            q.end(k);
+        }
     }
     true
 }
@@ -322,8 +416,8 @@ fn publish(me: usize, gen: usize, now: bool, f: impl FnOnce(&mut UsageJob)) {
 }
 
 // Lives until the process ends, or until USAGE_RELAY leaves it behind on a dead share (then it posts nothing and
-// ends once its call returns). The lock is never held across file system calls. Stuck = no stop() look (one per
-// entry, also while a copy pauses the walk) for STUCK_MS.
+// ends once its call and its helpers' return). The lock is never held across file system calls. Stuck = no stop()
+// look by any of its threads (one per entry, also while a copy pauses the walk) for STUCK_MS.
 pub(crate) fn usage_worker(me: usize) {
     let mut seen = 0;
     loop {
@@ -367,7 +461,8 @@ pub(crate) fn usage_worker(me: usize) {
             let mut j = job();
             if j.gen == gen && USAGE_RELAY.alive(me) { usage_keep(&mut j.known, k, b, near, USAGE_KNOWN) }
         };
-        let filled = usage_fill(&dir, &mut rows, &stop, &paused, &known, &mut note, &mut update);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let filled = usage_fill(&dir, &mut rows, workers, &stop, &paused, &known, &mut note, &mut update);
         if !USAGE_RELAY.done(me, &vol) {
             wake_owner(&JOB, &WAKE);
             return;
@@ -835,34 +930,81 @@ mod tests {
             std::fs::write(f, vec![0u8; n]).unwrap();
         }
         std::fs::create_dir_all(root.join("empty")).unwrap();
-        let mut rows = usage_entries(&root, &|| false).unwrap();
-        let mut finished = Vec::new();
         let dir = root.to_str().unwrap();
-        assert!(usage_fill(dir, &mut rows, &|| false, &|| false, &|_| None, &mut |_, _, _| {}, &mut |k, b, done, _| finished.extend(done.then_some((k, b)))));
-        let l = usage_list(rows.clone(), USAGE_MAX);
-        let got: Vec<(&str, u64, bool, bool)> = l.iter().map(|r| (r.name.as_str(), r.bytes, r.folder, r.done)).collect();
-        assert_eq!(got, [("sub", 12, true, true), ("a.bin", 10, false, true), ("empty", 0, true, true)]);
-        assert_eq!(finished.len(), 2);
-        assert!(usage_fill(dir, &mut rows, &|| true, &|| false, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| panic!("done already")));
-        let mut fresh = usage_entries(&root, &|| false).unwrap();
-        assert!(!usage_fill(dir, &mut fresh, &|| true, &|| false, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| {})); // stopped
+        for w in [1, 4] {
+            let mut rows = usage_entries(&root, &|| false).unwrap();
+            let mut told = Vec::new();
+            assert!(usage_fill(dir, &mut rows, w, &|| false, &|| false, &|_| None, &mut |_, _, _| {}, &mut |k, b, done, _| told.push((k, b, done))));
+            let l = usage_list(rows.clone(), USAGE_MAX);
+            let got: Vec<(&str, u64, bool, bool)> = l.iter().map(|r| (r.name.as_str(), r.bytes, r.folder, r.done)).collect();
+            assert_eq!(got, [("sub", 12, true, true), ("a.bin", 10, false, true), ("empty", 0, true, true)]);
+            // each folder row ends once, and nothing comes after its end
+            for (k, r) in rows.iter().enumerate().filter(|(_, r)| r.folder) {
+                let ends: Vec<_> = told.iter().filter(|t| t.0 == k).skip_while(|t| !t.2).collect();
+                assert_eq!(ends, [&(k, r.bytes, true)], "{w} threads");
+            }
+            assert!(usage_fill(dir, &mut rows, w, &|| true, &|| false, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| panic!("done already")));
+            let mut fresh = usage_entries(&root, &|| false).unwrap();
+            assert!(!usage_fill(dir, &mut fresh, w, &|| true, &|| false, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| {})); // stopped
+            // a folder that trips its reader: its row ends as partial, the other is summed
+            let trip = |k: &str| if k.ends_with("deep") { panic!("this test's own") } else { None };
+            let mut rows = usage_entries(&root, &|| false).unwrap();
+            assert!(usage_fill(dir, &mut rows, w, &|| false, &|| false, &trip, &mut |_, _, _| {}, &mut |_, _, _, _| {}));
+            assert!(rows.iter().all(|r| r.done && r.partial == (r.name == "sub")), "{rows:?}");
+        }
         assert!(usage_entries(&root.join("gone"), &|| false).is_none());
         _ = std::fs::remove_dir_all(root);
     }
 
-    // The rows of `dir` as the worker fills them, with `known` in place of the job's and room for `max` sizes.
-    fn count(dir: &Path, known: &RefCell<Known>, max: usize, stop: &dyn Fn() -> bool) -> Option<Vec<URow>> {
+    // One row with two folders in it: two threads read them at the same time, and while the first thread is held up
+    // the other waits without a `stop` look (it would pass for a sign of life on a share that hangs).
+    #[test]
+    fn usage_threads() {
+        let root = std::env::temp_dir().join(format!("grids_usage_threads_{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        for d in ["One", "Two"] { std::fs::create_dir_all(root.join("Top").join(d)).unwrap() }
+        let [listed, inside, looks, held] = [0; 4].map(AtomicUsize::new);
+        let known = |_: &str| { listed.fetch_add(1, Ordering::SeqCst); None };
+        let stop = || {
+            if looks.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(300));
+                held.store(looks.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            // Top is read: each of its two folders is looked at once, before it is read
+            if listed.load(Ordering::SeqCst) == 2 {
+                inside.fetch_add(1, Ordering::SeqCst);
+                let t = Instant::now();
+                while inside.load(Ordering::SeqCst) < 2 {
+                    if t.elapsed() > Duration::from_secs(10) { return true }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            false
+        };
+        let mut rows = usage_entries(&root, &|| false).unwrap();
+        assert!(usage_fill(root.to_str().unwrap(), &mut rows, 2, &stop, &|| false, &known, &mut |_, _, _| {}, &mut |_, _, _, _| {}), "never two at once");
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        _ = std::fs::remove_dir_all(root);
+    }
+
+    // The rows of `dir` as `w` threads fill them, with `known` in place of the job's and room for `max` sizes.
+    fn count(dir: &Path, w: usize, known: &Mutex<Known>, max: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<URow>> {
         let (mut rows, dir) = (usage_entries(dir, &|| false).unwrap(), dir.to_str().unwrap());
-        usage_recall(dir, &mut rows, &known.borrow());
-        let look = |k: &str| known.borrow().get(k).copied();
-        let mut note = |k, b, near| usage_keep(&mut known.borrow_mut(), k, b, near, max);
-        usage_fill(dir, &mut rows, stop, &|| false, &look, &mut note, &mut |_, _, _, _| {}).then_some(rows)
+        usage_recall(dir, &mut rows, &known.lock().unwrap());
+        let look = |k: &str| known.lock().unwrap().get(k).copied();
+        let mut note = |k, b, near| usage_keep(&mut known.lock().unwrap(), k, b, near, max);
+        usage_fill(dir, &mut rows, w, stop, &|| false, &look, &mut note, &mut |_, _, _, _| {}).then_some(rows)
     }
 
     // Folders counted once aren't read again: going into one, after a stop midway, and past the cap.
     #[test]
     fn usage_known_folders() {
-        let root = std::env::temp_dir().join(format!("grids_usage_Known_{}", std::process::id()));
+        known_folders(1);
+        known_folders(4);
+    }
+
+    fn known_folders(w: usize) {
+        let root = std::env::temp_dir().join(format!("grids_usage_Known{w}_{}", std::process::id()));
         _ = std::fs::remove_dir_all(&root);
         for (p, n) in [(r"Top\a.bin", 1), (r"Top\One\b.bin", 20), (r"Top\One\Deep\c.bin", 300), (r"Top\Two\d.bin", 4000), (r"Top\Two\In\More\e.bin", 50000)] {
             let f = root.join(p);
@@ -878,50 +1020,55 @@ mod tests {
         assert_eq!(whole, (54321, false));
 
         // the whole tree once: the same sum, and every folder below the row is kept
-        let known = RefCell::new(Known::new());
-        let rows = count(&root, &known, 100, &never).unwrap();
+        let known = Mutex::new(Known::new());
+        let rows = count(&root, w, &known, 100, &never).unwrap();
         assert_eq!((rows.len(), rows[0].bytes, rows[0].done, rows[0].partial), (1, whole.0, true, false));
         let all: Known = [(r"Top\One", 320), (r"Top\One\Deep", 300), (r"Top\Two", 54000), (r"Top\Two\In", 50000), (r"Top\Two\In\More", 50000)]
             .into_iter()
             .map(|(p, b)| (key(p), (b, false)))
             .collect();
-        assert_eq!(*known.borrow(), all);
+        assert_eq!(*known.lock().unwrap(), all);
         // into it: every folder is done before anything is walked
         for d in ["Top", r"Top\One", r"Top\Two", r"Top\Two\In"] {
             let mut rows = usage_entries(&root.join(d), &never).unwrap();
-            usage_recall(root.join(d).to_str().unwrap(), &mut rows, &known.borrow());
+            usage_recall(root.join(d).to_str().unwrap(), &mut rows, &known.lock().unwrap());
             assert!(rows.iter().all(|r| r.done), "{d}");
         }
 
         // past the cap: only the folders right in the row are kept, the sum stays right
-        let few = RefCell::new(Known::new());
-        assert_eq!(count(&root, &few, 0, &never).unwrap()[0].bytes, whole.0);
-        assert_eq!(few.borrow().keys().cloned().collect::<Vec<_>>(), [key(r"Top\One"), key(r"Top\Two")]);
+        let few = Mutex::new(Known::new());
+        assert_eq!(count(&root, w, &few, 0, &never).unwrap()[0].bytes, whole.0);
+        assert_eq!(few.lock().unwrap().keys().cloned().collect::<Vec<_>>(), [key(r"Top\One"), key(r"Top\Two")]);
 
         // stopped once some folder has ended: it stays known and isn't read again (a file added to it goes unseen)
-        let part = RefCell::new(Known::new());
-        assert!(count(&root, &part, 100, &|| !part.borrow().is_empty()).is_none());
-        let ended: Vec<String> = part.borrow().keys().cloned().collect();
-        assert!(!ended.is_empty() && ended.len() < all.len(), "{ended:?}");
+        let part = Mutex::new(Known::new());
+        let cut = count(&root, w, &part, 100, &|| !part.lock().unwrap().is_empty());
+        let ended: Vec<String> = part.lock().unwrap().keys().cloned().collect();
+        assert!(!ended.is_empty(), "{w} threads");
+        // with more threads the rest may have ended by then
+        if w == 1 { assert!(cut.is_none() && ended.len() < all.len(), "{ended:?}") }
         std::fs::write(Path::new(&ended[0]).join("new.bin"), [0u8; 7]).unwrap();
-        assert_eq!(count(&root, &part, 100, &never).unwrap()[0].bytes, whole.0);
-        assert_eq!(count(&root, &RefCell::new(Known::new()), 100, &never).unwrap()[0].bytes, whole.0 + 7);
+        assert_eq!(count(&root, w, &part, 100, &never).unwrap()[0].bytes, whole.0);
+        assert_eq!(count(&root, w, &Mutex::new(Known::new()), 100, &never).unwrap()[0].bytes, whole.0 + 7);
 
         // a known size that was partial makes the sum partial too
-        let half = |k: &str| (k == key(r"Top\One")).then_some((5, true));
-        assert_eq!(usage_walk(top.clone(), &never, &never, &half, &mut |_, _, _| {}, &mut |_, _| {}).map(|r| r.1), Some(true));
+        let half = Mutex::new(Known::from([(key(r"Top\One"), (5, true))]));
+        assert!(count(&root, w, &half, 100, &never).unwrap()[0].partial);
         // a folder gone once it was listed can't be read: it and those above it are partial and not kept, the rest is
         let mut kept = Vec::new();
         let gone = |k: &str| {
             if k == key(r"Top\Two\In") { std::fs::remove_dir_all(root.join(r"Top\Two\In")).unwrap() }
             None
         };
-        assert_eq!(usage_walk(top.clone(), &never, &never, &gone, &mut |k, _, _| kept.push(k), &mut |_, _| {}).map(|r| r.1), Some(true));
+        let mut rows = usage_entries(&root, &never).unwrap();
+        assert!(usage_fill(root.to_str().unwrap(), &mut rows, w, &never, &never, &gone, &mut |k, _, _| kept.push(k), &mut |_, _, _, _| {}));
+        assert!(rows[0].done && rows[0].partial);
         kept.sort();
         assert_eq!(kept, [key(r"Top\One"), key(r"Top\One\Deep")]);
         // the row itself gone, or a file by now
-        let at = |p: PathBuf| usage_walk(p, &never, &never, &|_| None, &mut |_, _, _| {}, &mut |_, _| {});
-        assert_eq!((at(root.join("gone")), at(top.join("a.bin"))), (Some((0, true)), Some((1, false))));
+        let mut rows = ["gone", "a.bin"].map(|n| URow { name: n.into(), folder: true, ..Default::default() });
+        assert!(usage_fill(top.to_str().unwrap(), &mut rows, w, &never, &never, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| {}));
+        assert_eq!(rows.map(|r| (r.bytes, r.done, r.partial)), [(0, true, true), (1, true, false)]);
         _ = std::fs::remove_dir_all(root);
     }
 }
