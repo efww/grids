@@ -51,6 +51,16 @@ pub(crate) struct SpotWait {
     pub(crate) until: Instant,
 }
 
+// ↓ in a pane's name filter: the wait to select the first item it matches (nav.rs first_tick). Runtime only.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FirstWait {
+    pub(crate) h: HWND,                    // the pane's window
+    pub(crate) dir: String,                // its folder: another one shown ends the wait
+    pub(crate) until: Instant,
+    pub(crate) key: Option<(i32, bool)>,   // at the last look through the names: the item count, the re-read taken as over
+    pub(crate) hit: Option<(i32, String)>, // what that look found: its index and own name
+}
+
 // A pane's watch on a network folder that may send no change notices (nav.rs net_stamped). Runtime only.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct NetWatch {
@@ -192,7 +202,7 @@ pub(crate) struct TabFill {
     pub(crate) n: usize,
 }
 
-// ↑ / ↓ in an address bar (`edit`): the commands it steps through, newest first, `n` the one shown, and the text
+// ↑ / ↓ in an address bar, ↑ in a name filter (`edit`): the commands (filters) it steps through, newest first, `n` the one shown, and the text
 // that was there before. Anything typed meanwhile makes the next ↑ start afresh, as with TabFill.
 pub(crate) struct CmdRecall {
     pub(crate) edit: HWND,
@@ -307,7 +317,8 @@ pub(crate) struct App {
     pub(crate) menu_help: Option<&'static str>, // the lit view / ⇄ menu item's help, in the note's place while it's up
     pub(crate) field_help: Option<(HWND, i32)>, // the address / filter edit (and its ID) being typed in: its hint after the note
     pub(crate) tab_fill: Option<TabFill>,        // the address bar's last Tab completion: Tab again on its text steps on
-    pub(crate) recall: Option<CmdRecall>,       // the command ↑ brought back to the address bar: ↑ / ↓ on it step on
+    pub(crate) recall: Option<CmdRecall>,       // the command (or filter) ↑ brought back to its box: the arrows on it step on
+    pub(crate) first: Option<FirstWait>,        // ↓ in a filter: its first match not settled yet (runtime only)
     pub(crate) ini_nag: IniNag,                 // "settings won't be kept" warnings waiting / shown (runtime only)
     pub(crate) status_hwnd: HWND,               // the status line control (screen readers); null = the main window paints it
     pub(crate) note_hwnd: HWND,                 // the note's live region (zero size, nothing drawn); null = no announcements
@@ -469,6 +480,7 @@ thread_local! {
         field_help: None,
         tab_fill: None,
         recall: None,
+        first: None,
         ini_nag: IniNag::default(),
         status_hwnd: HWND::default(),
         note_hwnd: HWND::default(),

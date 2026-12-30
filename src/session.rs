@@ -32,6 +32,7 @@ pub(crate) struct Session {
     pub(crate) favs: Vec<String>,      // favourite folders (parsing names), app-wide
     pub(crate) recent: Vec<String>,    // recently visited folders from every pane, newest first, app-wide
     pub(crate) cmd_hist: Vec<String>,  // commands run from the address bars (remember_cmd), newest first, app-wide
+    pub(crate) filter_hist: Vec<String>, // name filters used (remember_filter), newest first, app-wide
     pub(crate) ko: bool,               // Korean UI
     pub(crate) cols: Vec<String>,      // per pane: columns and sort of its view (cols_text)
     pub(crate) tints: Vec<u8>,         // per pane: colour label, 0 = none, 1..=6 = selection colour preset (this theme's)
@@ -92,6 +93,7 @@ impl Default for Session {
             favs: Vec::new(),
             recent: Vec::new(),
             cmd_hist: Vec::new(),
+            filter_hist: Vec::new(),
             ko: false,
             cols: vec![String::new(); MAXP],
             tints: vec![0; MAXP],
@@ -437,6 +439,7 @@ impl Session {
                 }
                 "recent" if !v.trim().is_empty() && s.recent.len() < RECENT => s.recent.push(v.trim().to_string()),
                 "addr_cmd" if !v.trim().is_empty() && s.cmd_hist.len() < CMD_HIST => s.cmd_hist.push(v.trim().to_string()),
+                "filter_hist" if !v.trim().is_empty() && s.filter_hist.len() < FILTER_HIST => s.filter_hist.push(v.trim().to_string()),
                 _ => {
                     if let Some(i) = slot('p') {
                         s.paths[i] = v.to_string();
@@ -551,6 +554,9 @@ impl Session {
         for c in self.cmd_hist.iter().filter(|c| one(c)) {
             o += &format!("addr_cmd={c}\n"); // older Grids skip the key
         }
+        for f in self.filter_hist.iter().filter(|f| one(f)) {
+            o += &format!("filter_hist={f}\n"); // older Grids skip the key
+        }
         for p in self.rn_presets.iter().filter(|p| one(p)) {
             o += &format!("rename_preset={p}\n");
         }
@@ -579,13 +585,13 @@ impl Session {
         !path.is_empty() && self.favs.iter().any(|f| same_dir(f, path))
     }
 
-    /// What goes into a named session file: no window position, no pointer to itself, no favourites (nor their Quick access pins), recent folders or commands.
+    /// What goes into a named session file: no window position, no pointer to itself, no favourites (nor their Quick access pins), recent folders, commands or filters.
     pub(crate) fn snapshot(&self) -> String {
         // shortcut tips and Ctrl hints are app-wide: a session file carries the default switches and no counts
         let (key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints) = (true, [0; TIP_N], [0; START_N], [0; HABIT_N], true);
         // the tree width is not part of a session's layout (take_layout), so no DPI for it either
         // nor the skipped update: this PC's, not the layout's
-        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), qa_pins: Vec::new(), recent: Vec::new(), cmd_hist: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
+        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), qa_pins: Vec::new(), recent: Vec::new(), cmd_hist: Vec::new(), filter_hist: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
     }
 
     /// Takes grid + folders from a named session; window position and sidebar width stay as they are.
@@ -938,17 +944,23 @@ pub(crate) fn visit(list: &mut Vec<String>, old: &str, new: &str) {
 }
 
 pub(crate) const CMD_HIST: usize = 30;
+pub(crate) const FILTER_HIST: usize = 20;
 
 // A command run from an address bar goes to the front of the command history, once. One typed after a space is
 // left out (bash's ignorespace): the way to keep a password on the command line out of grids.ini.
 pub(crate) fn remember_cmd(list: &mut Vec<String>, raw: &str) {
-    let cmd = raw.trim();
-    if cmd.is_empty() || raw.starts_with(char::is_whitespace) {
+    remember_typed(list, raw, CMD_HIST);
+}
+
+// remember_cmd's rule for a list of `max`: the name filters used too (FILTER_HIST).
+pub(crate) fn remember_typed(list: &mut Vec<String>, raw: &str, max: usize) {
+    let text = raw.trim();
+    if text.is_empty() || raw.starts_with(char::is_whitespace) {
         return;
     }
-    list.retain(|x| x != cmd);
-    list.insert(0, cmd.to_string());
-    list.truncate(CMD_HIST);
+    list.retain(|x| x != text);
+    list.insert(0, text.to_string());
+    list.truncate(max);
 }
 
 // The recent menu of a pane: everything but the folder it shows.
@@ -1593,6 +1605,7 @@ mod tests {
             favs: strs(&[r"C:\Users\홍길동", r"\\nas\share"]),
             recent: strs(&[r"D:\a=b", r"C:\Temp"]),
             cmd_hist: strs(&["code .", "7z a -mx=9 묶음.7z"]),
+            filter_hist: strs(&["*.psd;*.ai", "보고서"]),
             ko: true,
             cols: slots(String::new(), &[(0, COLS0.into())]),
             tints: slots(0, &[(1, 3), (5, 6)]),
@@ -1690,6 +1703,8 @@ mod tests {
             r"recent=C:\Temp",
             "addr_cmd=code .",
             "addr_cmd=7z a -mx=9 묶음.7z",
+            "filter_hist=*.psd;*.ai",
+            "filter_hist=보고서",
             &preset,
             r"p0=C:\Users\홍길동\문서",
             "v0=4,48",
@@ -2216,6 +2231,7 @@ mod tests {
             favs: strs(&[r"F:\fav"]),
             recent: strs(&[r"F:\r"]),
             cmd_hist: strs(&["wt"]),
+            filter_hist: strs(&["*.pdf"]),
             ko: false,
             cols: slots(String::new(), &[(3, "x".into())]),
             tints: slots(0, &[(0, 2)]),
@@ -2245,7 +2261,7 @@ mod tests {
             ext_tab: true,
         };
         let snap = b.snapshot();
-        for key in ["win=", "win_at=", "session=", "fav=", "qa_pin=", "recent=", "addr_cmd=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
+        for key in ["win=", "win_at=", "session=", "fav=", "qa_pin=", "recent=", "addr_cmd=", "filter_hist=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
             assert!(!snap.lines().any(|l| l.starts_with(key)), "{key} in a session file");
         }
         let mut got = a.clone();

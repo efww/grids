@@ -1026,6 +1026,7 @@ pub(crate) extern "system" fn pane_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         match msg {
             WM_TIMER if wp.0 == TIMER_SETTLE => settle_cols(h),
             WM_TIMER if wp.0 == TIMER_SPOT => spot_tick(h),
+            WM_TIMER if wp.0 == TIMER_FIRST => first_tick(h),
             WM_TIMER if wp.0 == TIMER_SPIN => spin_tick(h),
             WM_TIMER if wp.0 == TIMER_LOAD => load_tick(h),
             WM_SIZE => layout_pane(h),

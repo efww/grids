@@ -343,9 +343,18 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         KeyRoute::AddrComplete(back) => return addr_complete(a, m.hwnd, back),
         KeyRoute::AddrHist(older) => return addr_hist(a, m.hwnd, older),
         KeyRoute::FilterApply => {
+            remember_filter(a);
             apply_filter(a);
             focus_view(a);
         }
+        // held, it goes once: the ↓ still down never moves on from the item it lands on
+        KeyRoute::FilterDown => {
+            if !repeat {
+                app(|x| x.held = Some(VK_DOWN.0));
+                filter_down(a, m.hwnd);
+            }
+        }
+        KeyRoute::FilterHist => filter_hist(m.hwnd),
         // held, it searches once, and the Enter still down never reaches the list (its Shift+Enter is Explorer's
         // "open in a new window"); when no search starts, the focus stays in the filter to fix what is typed
         KeyRoute::FilterSearch => {
@@ -847,6 +856,8 @@ pub(crate) enum KeyRoute {
     AddrComplete(bool),
     AddrHist(bool),
     FilterApply,
+    FilterDown,
+    FilterHist,
     FilterSearch,
     AddrCancel,
     FilterClear,
@@ -1027,6 +1038,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // ↑ / ↓ in the address bar: the commands run before (a shell's); addr_hist leaves the keys to an open
         // autocomplete list
         k @ (VK_UP | VK_DOWN) if addr && !ctrl && !shift && !alt => AddrHist(k == VK_UP),
+        // ↓ in the filter: to the first item it matches (Everything's, VS Code's find box); ↑: the filters used before
+        VK_DOWN if filt && !ctrl && !shift && !alt => FilterDown,
+        VK_UP if filt && !ctrl && !shift && !alt => FilterHist,
         _ if addr || filt => BoxKey,
         // Ctrl+Q: quick view, the focused folder shown in another pane (Total Commander's); the list's only. AltGr+Q
         // (Ctrl+Alt) stays a character

@@ -1176,6 +1176,59 @@ pub(crate) unsafe fn addr_hist(i: usize, e: HWND, older: bool) -> bool {
     true
 }
 
+// The filters ↑ steps through from `typed`: those starting with it; with one of the list still in the box, all the others.
+pub(crate) fn filter_match(hist: &[String], typed: &str) -> Vec<String> {
+    let used = hist.iter().any(|f| f == typed);
+    cmd_match(hist, if used { "" } else { typed }).into_iter().filter(|f| f != typed).collect()
+}
+
+// The status line after ↑ in the filter: which of how many (1 the newest).
+pub(crate) fn filter_note(n: usize, len: usize, ko: bool) -> String {
+    let n = n + 1;
+    if ko { format!("필터 기록 {n}/{len} · ↑ 이전, ↓ 목록으로") } else { format!("Filter history {n}/{len} · ↑ older, ↓ to the list") }
+}
+
+// ↑ in a pane's filter `e`: the filters used before, newest first; past the oldest, the text typed comes back. What it
+// fills in applies as typing does (EN_CHANGE).
+pub(crate) unsafe fn filter_hist(e: HWND) {
+    if ime_finish(e) {
+        return; // a Korean syllable still being composed: this key only finishes it
+    }
+    let text = text_of(e);
+    let (r, n) = match app(|a| a.recall.take()).filter(|r| r.edit == e && r.list[r.n] == text) {
+        Some(r) => {
+            let n = r.n + 1;
+            (r, n)
+        }
+        None => {
+            let list = app(|a| filter_match(&a.s.filter_hist, text.trim()));
+            if list.is_empty() {
+                return set_note(tr("No earlier filter", "이전 필터 없음").into());
+            }
+            (CmdRecall { edit: e, typed: text, list, n: 0 }, 0)
+        }
+    };
+    if n < r.list.len() {
+        addr_fill(e, &r.list[n]);
+        set_note(filter_note(n, r.list.len(), KO.load(Ordering::Relaxed)));
+        app(|a| a.recall = Some(CmdRecall { n, ..r }));
+    } else {
+        addr_fill(e, &r.typed);
+        app(|a| a.note = None); // "7/7" no longer holds
+        update_status();
+    }
+}
+
+// Pane i's filter was settled on (Enter, ↓, "same type"), not just typed on the way: into the filter history.
+pub(crate) unsafe fn remember_filter(i: usize) {
+    let Some(f) = pane_ctl(i, ID_FILTER) else { return };
+    let text = text_of(f);
+    app(|a| {
+        a.recall = None; // the next ↑ starts from the new order
+        remember_typed(&mut a.s.filter_hist, &text, FILTER_HIST);
+    });
+}
+
 // The file names a bare command may be, as cmd.exe tries them: as typed when it has an extension, then with each of
 // PATHEXT's.
 fn prog_names(prog: &str, exts: &[String]) -> Vec<String> {
@@ -3314,6 +3367,9 @@ pub(crate) unsafe fn kind_menu(i: usize) {
     };
     if let Some(s) = spec {
         _ = SetWindowTextW(f, &HSTRING::from(s));
+        if pick == 100 {
+            remember_filter(i);
+        }
         apply_filter(i);
     }
     focus_view(i);
@@ -3911,6 +3967,125 @@ pub(crate) unsafe fn spot_input(m: &MSG) {
     }
     if let Some(i) = pane_of(m.hwnd) {
         app(|a| a.panes[i].as_mut().map(|p| p.spot = None));
+    }
+}
+
+// ---------- ↓ in the name filter: to the first item it matches ----------
+// Everything's and VS Code's find box: ↓ goes on into the results. Folders stay in a filtered list whatever their
+// name, so the first match can be far down it: the first item whose own name the filter takes is selected. The list
+// is read again without a word on when that is done, so a short wait looks again until the pick holds.
+
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+const FIRST_REREAD: Duration = Duration::from_millis(300); // a re-read is given this long, or as long as opening took
+
+// Whether the name filter `spec` takes an item by its own name (child_name).
+fn spec_takes(spec: &str, name: &str) -> bool {
+    unsafe { PathMatchSpecW(&HSTRING::from(name), &HSTRING::from(spec)).as_bool() || spec_initials(spec, name) }
+}
+
+// The first of `items` (index, own name; None: not read), in the list's order, that `spec` takes; SEND_MAX looked at.
+pub(crate) fn first_match(items: impl Iterator<Item = (i32, Option<String>)>, spec: &str) -> Option<(i32, String)> {
+    items.take(SEND_MAX as usize).find_map(|(k, name)| Some((k, name.filter(|n| spec_takes(spec, n))?)))
+}
+
+// ↓ in pane i's filter `e`: what is typed applies now, the list takes the focus and its first match is selected.
+pub(crate) unsafe fn filter_down(i: usize, e: HWND) {
+    ime_finish(e); // a Korean syllable being composed goes into the text read next
+    remember_filter(i);
+    apply_filter(i);
+    focus_view(i);
+    let Some((h, dir)) = app(|a| Some((a.panes[i].as_ref()?.hwnd, a.s.paths[i].clone()))) else { return };
+    if filter_of(i).is_empty() {
+        return;
+    }
+    app(|a| a.first = Some(FirstWait { h, dir, until: Instant::now() + FIRST_WAIT, key: None, hit: None }));
+    SetTimer(Some(h), TIMER_FIRST, 50, None);
+    first_tick(h); // a list filtered already: selected before the next key (Enter, Space) comes
+}
+
+// TIMER_FIRST on pane window h: looks until first_look is done. Another folder (not pane_gen: the re-read itself may
+// raise a navigation's events), another pane active or the user's next input (first_input) ends it too.
+pub(crate) unsafe fn first_tick(h: HWND) {
+    let want = pane_of(h).and_then(|i| Some((i, app(|a| a.first.clone().filter(|w| w.h == h && a.s.active == i && same_dir(&w.dir, &a.s.paths[i])))?)));
+    let done = match want {
+        None => true,
+        Some((i, mut w)) => {
+            let done = first_look(i, &mut w);
+            // the shell calls may have let input in: a wait ended meanwhile stays ended
+            app(|a| a.first.as_mut().filter(|x| x.h == h && x.until == w.until).map(|x| *x = w));
+            done
+        }
+    };
+    if done {
+        app(|a| a.first = a.first.take().filter(|w| w.h != h));
+        _ = KillTimer(Some(h), TIMER_FIRST);
+    }
+}
+
+// One look for the wait `w` in pane i. true: over (the pick held through the re-read, or time is up).
+unsafe fn first_look(i: usize, w: &mut FirstWait) -> bool {
+    let last = Instant::now() >= w.until;
+    let spec = filter_of(i);
+    if spec.is_empty() {
+        return true;
+    }
+    let Some(fv) = view_of::<IFolderView2>(i) else { return last };
+    let Ok(sf) = fv.GetFolder::<IShellFolder>() else { return last };
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+    let reread = app(|a| {
+        a.panes[i].as_ref().is_some_and(|p| {
+            let ms = Duration::from_millis(p.pace.list_ms.unwrap_or(0) as u64);
+            p.loading.is_none() && p.pace.at.is_none_or(|t| t.elapsed() >= FIRST_REREAD.max(ms))
+        })
+    });
+    let name_at = |k: i32| {
+        let pidl = fv.Item(k).ok()?;
+        let name = child_name(&sf, pidl).ok();
+        CoTaskMemFree(Some(pidl as _));
+        name
+    };
+    let holds = |(k, name): &(i32, String)| {
+        fv.GetFocusedItem().is_ok_and(|f| f == *k)
+            && fv.ItemCount(SVGIO_SELECTION).is_ok_and(|s| s == 1)
+            && is_selected(&fv, *k) == Some(true)
+            && name_at(*k).as_ref() == Some(name)
+    };
+    let held = w.hit.as_ref().is_some_and(holds);
+    // the names are read again only when the list may be another one: a slow share isn't asked every 50 ms
+    if !last && w.key == Some((n, reread)) && (held || w.hit.is_none()) {
+        return held && reread;
+    }
+    let after = |k: i32| {
+        let mut next = -1;
+        let hr = (Interface::vtable(&fv).GetVisibleItem)(Interface::as_raw(&fv), k, false.into(), &mut next);
+        (hr == S_OK && (0..n).contains(&next)).then_some(next)
+    };
+    // the list's own order (groups, sort), never more than n steps
+    let order = std::iter::successors(after(-1).or((n > 0).then_some(0)), |&k| after(k)).take(n as usize);
+    (w.key, w.hit) = (Some((n, reread)), first_match(order.map(|k| (k, name_at(k))), &spec));
+    // input let in by the calls above ended the wait: the selection is the user's now
+    if app(|a| a.first.as_ref().is_none_or(|x| x.until != w.until)) {
+        return false;
+    }
+    match &w.hit {
+        Some(hit) if !holds(hit) => _ = fv.SelectItem(hit.0, (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32),
+        None if last && n as u32 > SEND_MAX => set_note(tr("No match in the first 10,000 items", "앞 1만 개 안에 맞는 항목 없음").into()),
+        None if last => set_note(tr("No item matches the filter", "필터에 맞는 항목 없음").into()),
+        _ => {}
+    }
+    last
+}
+
+// Input that ends the wait: what ends a pick_later (a fresh key, not the held ↓'s repeats; a click), the wheel, or a
+// press on a scroll bar.
+pub(crate) fn first_cancels(msg: u32, vk: u16, lparam: isize) -> bool {
+    matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_NCLBUTTONDOWN) || pick_cancels(msg, vk, lparam, u128::MAX, 0)
+}
+
+// The message loop, before the key is handled: a ↓ in the filter ends the wait before it, then starts its own.
+pub(crate) unsafe fn first_input(m: &MSG) {
+    if first_cancels(m.message, m.wParam.0 as u16, m.lParam.0) {
+        app(|a| a.first = None);
     }
 }
 
@@ -4615,7 +4790,7 @@ impl ICommDlgBrowser_Impl for Host_Impl {
                 return Ok(()); // folders stay, so a filtered pane can still be navigated
             }
             let name = child_name(&sf, pidl)?;
-            if PathMatchSpecW(&HSTRING::from(name.as_str()), &HSTRING::from(spec.as_str())).as_bool() || spec_initials(&spec, &name) {
+            if spec_takes(&spec, &name) {
                 Ok(())
             } else {
                 Err(S_FALSE.into())

@@ -704,6 +704,7 @@ fn main() -> Result<()> {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             spot_input(&msg); // a key or click in a pane ends its wait to select the folder's last item
+            first_input(&msg); // and any ends the wait of ↓ in the filter to select its first match
             if !pre_translate(&msg) {
                 _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -845,7 +846,7 @@ mod tests {
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
         distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL]);
-        distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT]);
+        distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT, TIMER_FIRST]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
             WM_NARROW_AGAIN, WM_DROP_OPEN, WM_PEEK_DONE, WM_PANE_ICON, WM_DRIVES, WM_KIDS, WM_THEME_SYNC, WM_PEEK_LOST, WM_PEEK_HOSTED,
@@ -4744,11 +4745,12 @@ mod tests {
         let (md, md_ko) = (include_str!("../README.md"), include_str!("../README.ko.md"));
         let row = |text: &str, start: &str| text.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} row")).to_string();
         let (go, addr) = (("| Enter / Esc |", "| Enter / Esc |"), ("| Ctrl+L, Alt+D, F4 |", "| Ctrl+L, Alt+D, F4 |"));
+        let arrows = ("| ↓ / ↑ (in the filter) |", "| ↓ / ↑ (필터 칸에서) |");
         let kinds = ("| Alt+↓ (in the filter) |", "| Alt+↓ (필터 칸에서) |");
         let search = ("| Shift+Enter (in the filter) |", "| Shift+Enter (필터 칸에서) |");
         let fields = [
             (ID_EDIT, vec![("Enter", go), ("Esc", go), ("Ctrl+Shift+Enter", addr), ("Ctrl+Enter", addr), ("↑", addr), ("cmd", addr), ("wt", addr), ("powershell", addr)]),
-            (ID_FILTER, vec![("Enter", go), ("Esc", go), ("Alt+↓", kinds), ("Shift+Enter", search)]),
+            (ID_FILTER, vec![("Enter", go), ("Esc", go), ("↑", arrows), ("Alt+↓", kinds), ("Shift+Enter", search)]),
         ];
         for (id, keys) in fields {
             for ko in [false, true] {
@@ -5040,6 +5042,7 @@ mod tests {
             (format!("HEAVY_MAX={HEAVY_MAX}"), peek_en, format!("Documents over {heavy_mb} MB are skipped"), peek_ko, format!("{heavy_mb} MB가 넘는 문서")),
             (format!("HEAVY_MAX={HEAVY_MAX}"), "| F3 / Space |", format!("(files up to {heavy_mb} MB)"), "| F3 / Space |", format!("메일({heavy_mb} MB까지)")),
             (format!("CMD_HIST={CMD_HIST}"), "| Ctrl+L, Alt+D, F4 |", format!("the last {CMD_HIST} commands"), "| Ctrl+L, Alt+D, F4 |", format!("최근 명령 {CMD_HIST}개를")),
+            (format!("FILTER_HIST={FILTER_HIST}"), "| ↓ / ↑ (in the filter) |", format!("the last {FILTER_HIST} filters"), "| ↓ / ↑ (필터 칸에서) |", format!("최근 필터 {FILTER_HIST}개를")),
             (format!("CLOSED_TABS_MAX={CLOSED_TABS_MAX}"), "- **Tabs**", format!("(up to {CLOSED_TABS_MAX} closed in this run"), "- **탭**", format!("(이번 실행에서 닫은 {CLOSED_TABS_MAX}개까지")),
             (format!("CLOSED_TABS_MAX={CLOSED_TABS_MAX}"), "| Ctrl+Shift+T |", format!("(up to {CLOSED_TABS_MAX} this run"), "| Ctrl+Shift+T |", format!("(이번 실행에서 {CLOSED_TABS_MAX}개까지")),
             (format!("OPEN_TABS_MAX={OPEN_TABS_MAX}"), "| Ctrl+Enter / Ctrl+Shift+Enter |", format!("up to {OPEN_TABS_MAX} at a time"), "| Ctrl+Enter / Ctrl+Shift+Enter |", format!("(한 번에 {OPEN_TABS_MAX}개까지)")),
@@ -8944,8 +8947,11 @@ mod tests { tr("in", "안") }
         assert_eq!((route("addr", "Tab"), route("addr", "Shift+Tab"), route("filter", "Tab"), l("Tab")), (AddrComplete(false), AddrComplete(true), BoxKey, Shell));
         assert_eq!((route("addr", "Ctrl+Tab"), route("addr", "Alt+Tab"), route("rename", "Tab")), (CyclePane(1), BoxKey, Shell));
         // ↑ / ↓ in the address bar: its command history; with Alt the folders' as before, with Ctrl or Shift the box's;
-        // the filter's and a rename box's stay their own
-        assert_eq!((route("addr", "↑"), route("addr", "↓"), route("filter", "↑"), route("rename", "↑"), l("↑")), (AddrHist(true), AddrHist(false), BoxKey, Shell, Shell));
+        // a rename box's stay its own
+        assert_eq!((route("addr", "↑"), route("addr", "↓"), route("rename", "↑"), l("↑")), (AddrHist(true), AddrHist(false), Shell, Shell));
+        // in the filter: ↓ its first match, ↑ its history; Alt+↓ the file types, Alt+↑ the folder above, the rest the box's
+        assert_eq!((route("filter", "↓"), route("filter", "↑"), route("filter", "Alt+↓"), route("filter", "Alt+↑")), (FilterDown, FilterHist, KindMenu, Up));
+        assert_eq!((route("filter", "Shift+↓"), route("filter", "Ctrl+↑"), l("↓")), (BoxKey, BoxKey, Shell));
         assert_eq!((route("addr", "Alt+↑"), route("addr", "Shift+↑"), route("addr", "Ctrl+↓")), (Up, BoxKey, BoxKey));
         let (no, yes) = (|| false, || true);
         let away = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &no, in_main: &no, renaming: &no };
@@ -9056,6 +9062,43 @@ mod tests { tr("in", "안") }
         assert_eq!((cmd_step(0, 3, true), cmd_step(2, 3, true), cmd_step(0, 1, true)), (Some(1), Some(2), Some(0)));
         assert_eq!((cmd_step(2, 3, false), cmd_step(0, 3, false)), (Some(1), None));
         assert!(cmd_note(2, 12, false).starts_with("Command history 3/12 ") && cmd_note(2, 12, true).starts_with("명령 기록 3/12 "));
+    }
+
+    // ↑ in the filter: FILTER_HIST filters kept as the commands are, in grids.ini but never in a session file; from a
+    // text typed those starting with it, with a used filter still in the box all the others.
+    #[test]
+    fn filter_history() {
+        let mut h = Vec::new();
+        for f in ["*.psd;*.ai", "report", "", " secret", "*.pdf", "*.psd;*.ai "] {
+            remember_typed(&mut h, f, FILTER_HIST);
+        }
+        assert_eq!(h, ["*.psd;*.ai", "*.pdf", "report"]);
+        let mut many = h.clone();
+        (0..40).for_each(|k| remember_typed(&mut many, &format!("f{k}"), FILTER_HIST));
+        assert_eq!((many.len(), many[0].as_str()), (FILTER_HIST, "f39"));
+        let s = Session { filter_hist: vec!["*.psd;*.ai".into(), "x\np0=C:\\evil".into()], ..Default::default() };
+        let back = Session::parse(&s.to_ini());
+        assert_eq!((back.filter_hist, back.paths[0].as_str()), (vec!["*.psd;*.ai".to_string()], ""));
+        assert!(!s.snapshot().contains("*.psd"));
+        assert_eq!(Session::parse(&"filter_hist=a\n".repeat(40)).filter_hist.len(), FILTER_HIST);
+        assert_eq!(filter_match(&h, ""), h);
+        assert_eq!(filter_match(&h, "*.P"), ["*.psd;*.ai", "*.pdf"]);
+        assert_eq!(filter_match(&h, "*.pdf"), ["*.psd;*.ai", "report"]);
+        assert_eq!(filter_match(&h, "zip"), Vec::<String>::new());
+        assert!(filter_note(1, 7, false).starts_with("Filter history 2/7 ") && filter_note(1, 7, true).starts_with("필터 기록 2/7 "));
+    }
+
+    // ↓ in the filter: the first item in the list's order whose own name matches, a folder kept only to browse passed
+    // over; the held ↓'s repeats don't end its wait, any other input does.
+    #[test]
+    fn filter_first_match() {
+        let list = [(4, Some("Archive")), (0, None), (2, Some("보고서 모음")), (1, Some("Logo.PSD")), (3, Some("보고서.hwp"))];
+        let first = |typed: &str| first_match(list.iter().map(|&(k, n)| (k, n.map(String::from))), &filter_spec(typed)).map(|h| h.0);
+        assert_eq!((first("*.ai;*.psd"), first("arch"), first("ㅂㄱㅅ"), first("*.hwp"), first("zip")), (Some(1), Some(4), Some(2), Some(3), None));
+        let (fresh, repeat) = (0x0150_0001isize, 0x4150_0001isize);
+        assert!(!first_cancels(WM_KEYDOWN, VK_DOWN.0, repeat) && first_cancels(WM_KEYDOWN, VK_DOWN.0, fresh));
+        assert!(!first_cancels(WM_KEYDOWN, VK_SHIFT.0, fresh) && !first_cancels(WM_KEYUP, VK_DOWN.0, fresh) && !first_cancels(WM_MOUSEMOVE, 0, 0));
+        assert!([WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN].iter().all(|&m| first_cancels(m, 0, 0)));
     }
 
     // F11's full screen saves the window from before it (win_to_save): its restore rect and maximized flag, or the
