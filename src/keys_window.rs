@@ -226,7 +226,7 @@ pub(crate) fn keys_print(width: i32, dpi: i32) -> RECT {
 // The printable shortcut sheet, written over in %TEMP% each time (README's "Removing Grids" names it).
 pub(crate) const SHEET_FILE: &str = "grids-shortcuts.html";
 
-fn html_esc(t: &str) -> String {
+pub(crate) fn html_esc(t: &str) -> String {
     t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -276,20 +276,22 @@ h2{{font-size:1.1em;margin:1.4em 0 .3em;break-after:avoid}}tr{{break-inside:avoi
 unsafe fn open_keys_sheet() {
     let ko = KO.load(Ordering::Relaxed);
     let html = keys_html(&key_rows(&keys_text(tr(KEYS_EN, KEYS_KO), &user_keys(), ko)), ko, env!("CARGO_PKG_VERSION"));
-    let path = std::env::temp_dir().join(SHEET_FILE);
-    let why = match std::fs::write(&path, html) {
-        Err(e) => e.to_string(),
-        Ok(()) => {
-            // the path itself, not a file:// address, so a Korean user name stays as it is
-            let r = ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize;
-            if r > 32 {
-                return;
-            }
-            // 32 or less covers no associated program, access denied, policy blocks…: say only that it failed, with the code
-            if ko { format!("Windows가 열지 못함 (코드 {r})") } else { format!("Windows didn't open it (code {r})") }
-        }
-    };
-    warn(if ko { format!("인쇄용 단축키 표를 열 수 없음: {why}") } else { format!("Can't open the printable shortcut sheet: {why}") });
+    if let Err(why) = open_page(SHEET_FILE, &html, ko) {
+        warn(if ko { format!("인쇄용 단축키 표를 열 수 없음: {why}") } else { format!("Can't open the printable shortcut sheet: {why}") });
+    }
+}
+
+// Writes `file` over in %TEMP% and opens it in the default browser; else why not.
+pub(crate) unsafe fn open_page(file: &str, html: &str, ko: bool) -> std::result::Result<(), String> {
+    let path = std::env::temp_dir().join(file);
+    std::fs::write(&path, html).map_err(|e| e.to_string())?;
+    // the path itself, not a file:// address, so a Korean user name stays as it is
+    let r = ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize;
+    if r > 32 {
+        return Ok(());
+    }
+    // 32 or less covers no associated program, access denied, policy blocks…: say only that it failed, with the code
+    Err(if ko { format!("Windows가 열지 못함 (코드 {r})") } else { format!("Windows didn't open it (code {r})") })
 }
 
 // One list item per row, as a screen reader reads it: "keys: description". The first item of a section

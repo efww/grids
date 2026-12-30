@@ -99,6 +99,7 @@ mod quickfind;
 mod undelete;
 mod split;
 mod fastdel;
+mod doccmp;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -152,6 +153,7 @@ use quickfind::*;
 use undelete::*;
 use split::*;
 use fastdel::*;
+use doccmp::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -672,6 +674,7 @@ fn main() -> Result<()> {
         }
         SetTimer(Some(main), TIMER_STATUS, TICK_FAST, None); // a minimized start slows it on its first tick
         watch_folders(main); // folders renamed / removed elsewhere (shell_change)
+        _ = std::fs::remove_file(std::env::temp_dir().join(COMPARE_FILE)); // the last comparison's page: documents' text
         recover_at_start(main); // a batch rename cut off last time (power gone, drive pulled): finished on a worker
         watch_bin(main); // the Recycle Bin button's icon follows the bin (bin_change)
         // taken by another app: the menu shows it off, s.hotkey stays on so the next start tries again
@@ -792,7 +795,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_HAVE_TO + k), OpenPick::Shell);
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_HAVE_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_DUPES, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_UNBLOCK, ID_UNDELETE, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -4554,7 +4557,7 @@ mod tests {
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_JUNK, M_JUNK), (ID_COMPOSE, M_COMPOSE), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
             (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE),
-            (ID_SPLIT_STOP, M_SPLIT_STOP),
+            (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP),
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
         open.extend((0..3).flat_map(|k| [(ID_ORG + k, M_ORG, true), (ID_PHOTO + k, M_PHOTO, true), (ID_TOUCH + k, M_TOUCH, true)]));
@@ -5254,7 +5257,7 @@ mod tests {
         both.push(classes(shellx::WINE_KEY));
         both.extend(update::OLD_EXES.iter().chain(&[update::NEW_EXE]).map(|n| format!("`{n}`")));
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
-        both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{}`", keys_window::SHEET_FILE)]);
+        both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{}`", keys_window::SHEET_FILE), format!("`%TEMP%\\{COMPARE_FILE}`")]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
         both.push(format!("`{USER_KEYS_FILE}`"));
         both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));
@@ -5282,7 +5285,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 54] = [
+    const SOURCES: [(&str, &str); 55] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5330,6 +5333,7 @@ mod tests {
         ("undelete.rs", include_str!("undelete.rs")),
         ("split.rs", include_str!("split.rs")),
         ("fastdel.rs", include_str!("fastdel.rs")),
+        ("doccmp.rs", include_str!("doccmp.rs")),
         ("tour.rs", include_str!("tour.rs")),
         ("tray.rs", include_str!("tray.rs")),
         ("tree.rs", include_str!("tree.rs")),
@@ -5924,8 +5928,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 37] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER],&[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_JUNK], &[M_COMPOSE], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 38] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER],&[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_TOUCH], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY], &[M_JUNK], &[M_COMPOSE], &[M_UNDELETE], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it

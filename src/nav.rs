@@ -1723,6 +1723,8 @@ pub(crate) const M_HAVE: (&str, &str) = ("Select files already in another pane (
 pub(crate) const M_HAVE_STOP: (&str, &str) = ("Stop looking &for files already in the other pane ({p}%)", "다른 패널에 이미 있는 파일 찾기 중지(&F) ({p}%)");
 pub(crate) const M_GREP: (&str, &str) = ("Find files b&y the text inside  (Alt+F7)", "파일 내용에서 찾기(&Y)  (Alt+F7)");
 pub(crate) const M_USAGE: (&str, &str) = ("Folder &usage: what takes up space here  (Ctrl+Shift+U)", "이 폴더 용량 분석(&U)  (Ctrl+Shift+U)");
+// '*' in a tail (the numeric keypad's too): every letter and the signs typed without Shift are taken
+pub(crate) const M_DOCCMP: (&str, &str) = ("Compare the text of the 2 selected documents  (&*)", "선택한 두 문서의 글 비교(&*)");
 pub(crate) const M_WM_PAIR: (&str, &str) = ("Compa&re the 2 selected items with WinMerge", "선택한 2개를 WinMerge로 비교(&R)");
 pub(crate) const M_WM_PANE: (&str, &str) = ("Compa&re this folder with WinMerge", "이 폴더를 WinMerge로 비교(&R)");
 
@@ -1823,6 +1825,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_EXPLORER => MI_EXPLORER,
             ID_WT_TABS => MI_WT,
             ID_LINK => MI_SHORTCUT,
+            ID_DOCCMP => MI_DIFF,
             p if is_unpack_pick(p) || is_pack_pick(p) => MI_UNPACK,
             p if is_skel_pick(p) => MI_SKEL,
             p if is_newer_pick(p) => MI_NEWER,

@@ -140,7 +140,7 @@ impl Drop for GroupingDone {
     }
 }
 
-fn base_of(p: &str) -> &str {
+pub(crate) fn base_of(p: &str) -> &str {
     p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p)
 }
 
@@ -2035,6 +2035,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     let any = app(|a| !dialog_jump::jump_list(&a.s.paths[..a.s.panes()], src).is_empty());
     _ = AppendMenuW(menu, if any { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_WT_TABS, &HSTRING::from(tr2(M_WT_TABS)));
     link_menu(menu, src); // before the WinMerge lookup too
+    compare_menu(menu, picked, no_dirs); // the same, next to WinMerge's row when there is one
     let exe = winmerge_exe()?;
     match picked {
         Ok(two) if two.len() == 2 => {
@@ -2279,7 +2280,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_DOCCMP || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -2316,6 +2317,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_EXPLORER, _, _) => reveal_in_explorer(src), // the pane's folder and selection, read again now
         (ID_WT_TABS, _, _) => open_wt_tabs(src), // the panes' folders, read again now
         (ID_LINK, _, _) => link_target(src), // the item read again now
+        (ID_DOCCMP, picked, _) => compare_pick(picked), // the two files the menu counted
         (ID_WM_PAIR, Ok(two), Some(exe)) if two.len() == 2 => run_winmerge(&exe, &two[0], &two[1]),
         (p, _, Some(exe)) if p >= ID_WM_PANE => {
             // only the folder the menu showed for that pane

@@ -742,18 +742,24 @@ fn zip_list(path: &str) -> Option<Body> {
 /// A Word or PowerPoint file's words, for find in files (grep.rs); None when it can't be read.
 pub(crate) fn office_words(path: &str) -> Option<String> {
     // no slide heads: searching "slide" would otherwise match every deck
-    match office_body(path, &path.rsplit_once('.')?.1.to_ascii_lowercase(), false)? { Body::Text { text, .. } => Some(text), _ => None }
+    match office_body(path, &path.rsplit_once('.')?.1.to_ascii_lowercase(), false, &mut false)? { Body::Text { text, .. } => Some(text), _ => None }
 }
 
 /// Word, Excel, PowerPoint and OpenDocument files as their words (the second best, when no preview handler).
 fn office_text(path: &str, ext: &str) -> Option<Body> {
-    office_body(path, ext, true)
+    office_body(path, ext, true, &mut false)
 }
 
-fn office_body(path: &str, ext: &str, heads: bool) -> Option<Body> {
+// lost: some of it couldn't be read (over a limit, damaged), for doc_text; the preview shows what there is.
+fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Body> {
     let mut f = std::fs::File::open(path).ok()?;
     let es = zip_entries(&mut f)?;
-    let mut part = |name: &str| zip_find(&es, name).and_then(|e| zip_read(&mut f, e, 32 << 20)).map(|b| decode_text(&b));
+    let mut part = |name: &str| {
+        let e = zip_find(&es, name)?;
+        let b = zip_read(&mut f, e, 32 << 20);
+        *lost |= short_of(&b, e);
+        b.map(|b| decode_text(&b))
+    };
     // tab-stop lists are settings, not tabs; a text box's Fallback repeats its Choice
     let text = |xml: String, t: &[&str], p: &[&str]| {
         xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &["w:tabs", "a:tabLst", "mc:Fallback"])
@@ -788,6 +794,7 @@ fn office_body(path: &str, ext: &str, heads: bool) -> Option<Body> {
                 }
                 out += &format!("{}\n\n", t.trim());
             }
+            *lost |= slides.len() > 300;
             out
         }
         _ => text(part("content.xml")?, &["text:p", "text:h"], &["text:p", "text:h"]),
@@ -795,13 +802,13 @@ fn office_body(path: &str, ext: &str, heads: bool) -> Option<Body> {
     Some(Body::Text { text: body.trim().to_string(), kind: TextKind::Plain, cut: false })
 }
 
-// HWPX: retain the preview image, followed by the body of every section.
-unsafe fn hwpx_preview(path: &str, req: &PeekReq) -> Option<Body> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let es = zip_entries(&mut f)?;
-    let pic = zip_find(&es, "Preview/PrvImage.png")
-        .and_then(|e| zip_read(&mut f, e, 16 << 20))
-        .and_then(|b| decode_pic(&b, req.w, req.h));
+// zip_read gave less than the archive says the entry holds: over the limit, or damaged.
+fn short_of(b: &Option<Vec<u8>>, e: &ZipEntry) -> bool {
+    b.as_ref().is_none_or(|b| b.len() as u64 != e.size)
+}
+
+// The sections' text, none begun past `max` bytes of it, and whether that left any out. lost: as office_body's.
+fn hwpx_text(f: &mut std::fs::File, es: &[ZipEntry], max: usize, lost: &mut bool) -> (String, bool) {
     let mut sections: Vec<&ZipEntry> = es
         .iter()
         .filter(|e| e.name.starts_with("Contents/section") && e.name.ends_with(".xml"))
@@ -816,17 +823,30 @@ unsafe fn hwpx_preview(path: &str, req: &PeekReq) -> Option<Body> {
     let mut out = String::new();
     let mut cut = false;
     for e in sections {
-        if out.len() >= TEXT_MAX {
+        if out.len() >= max {
             cut = true;
             break;
         }
         if e.size > 32 << 20 {
             cut = true;
         }
-        if let Some(b) = zip_read(&mut f, e, 32 << 20) {
+        let b = zip_read(f, e, 32 << 20);
+        *lost |= short_of(&b, e);
+        if let Some(b) = b {
             out.push_str(&hwpx_body(&decode_text(&b)));
         }
     }
+    (out, cut)
+}
+
+// HWPX: retain the preview image, followed by the body of every section.
+unsafe fn hwpx_preview(path: &str, req: &PeekReq) -> Option<Body> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let es = zip_entries(&mut f)?;
+    let pic = zip_find(&es, "Preview/PrvImage.png")
+        .and_then(|e| zip_read(&mut f, e, 16 << 20))
+        .and_then(|b| decode_pic(&b, req.w, req.h));
+    let (mut out, mut cut) = hwpx_text(&mut f, &es, TEXT_MAX, &mut false);
     if out.trim().is_empty() {
         out = zip_find(&es, "Preview/PrvText.txt")
             .and_then(|e| zip_read(&mut f, e, TEXT_MAX))
@@ -856,8 +876,17 @@ fn limit_document(out: &mut String, cut: &mut bool) {
     }
 }
 
+struct Hwp {
+    flags: Option<u32>, // 1 compressed; 2 password, 4 distribution-only: no body read. None: no header
+    pic: Option<Vec<u8>>,
+    short: Option<String>, // PrvText: only the document's first lines
+    text: String,          // the body, no section begun past `max` bytes of it
+    cut: bool,
+    lost: bool, // as office_body's
+}
+
 // HWP5: OLE streams are read through the existing Windows structured storage API.
-unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
+unsafe fn hwp_read(path: &str, max: usize) -> Option<Hwp> {
     let name = HSTRING::from(path);
     let mut stg: Option<IStorage> = None;
     for mode in [
@@ -883,43 +912,34 @@ unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
         }
     }
     let stg = stg?;
+    let lost = Cell::new(false);
     let read = |storage: &IStorage, s: &str| -> Option<Vec<u8>> {
         let st = storage
             .OpenStream(&HSTRING::from(s), None, STGM_READ | STGM_SHARE_EXCLUSIVE, 0)
+            .inspect_err(|e| lost.set(lost.get() || e.code() != STG_E_FILENOTFOUND))
             .ok()?;
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let mut n = 0u32;
-            if st
-                .Read(buf.as_mut_ptr() as _, buf.len() as u32, Some(&mut n))
-                .is_err()
-                || n == 0
-                || out.len() >= 16 << 20
-            {
+            let r = st.Read(buf.as_mut_ptr() as _, buf.len() as u32, Some(&mut n));
+            if r.is_err() || n == 0 || out.len() >= 16 << 20 {
+                lost.set(lost.get() || r.is_err() || n != 0 || out.is_empty());
                 break;
             }
             out.extend_from_slice(&buf[..n as usize]);
         }
         (!out.is_empty()).then_some(out)
     };
-    let pic = read(&stg, "PrvImage").and_then(|b| decode_pic(&b, req.w, req.h));
+    let pic = read(&stg, "PrvImage");
+    let short = read(&stg, "PrvText").map(|b| utf16(&b, false).trim_end_matches('\0').to_string());
     let flags = read(&stg, "FileHeader")
         .filter(|b| b.len() >= 40)
         .map(|b| u32::from_le_bytes(b[36..40].try_into().unwrap()));
-    if flags.is_none_or(|f| f & 6 != 0) {
-        if let Some(p) = pic {
-            return Some(Body::Pic(p));
-        }
-        return read(&stg, "PrvText").map(|b| Body::Text {
-            text: utf16(&b, false).trim_end_matches('\0').to_string(),
-            kind: TextKind::Plain,
-            cut: false,
-        });
-    }
+    lost.set(false); // from here on, the body's own
     let mut out = String::new();
     let mut cut = false;
-    if let Some(flags) = flags {
+    if let Some(flags) = flags.filter(|f| f & 6 == 0) {
         if let Ok(body) = stg.OpenStorage(
             &HSTRING::from("BodyText"),
             None,
@@ -928,7 +948,7 @@ unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
             0,
         ) {
             for n in 0..1000 {
-                if out.len() >= TEXT_MAX {
+                if out.len() >= max {
                     cut = true;
                     break;
                 }
@@ -942,7 +962,10 @@ unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
                             cut = true;
                             e.output
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            lost.set(true);
+                            break;
+                        }
                     }
                 } else {
                     data
@@ -951,10 +974,20 @@ unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
             }
         }
     }
+    Some(Hwp { flags, pic, short, text: out, cut, lost: lost.get() })
+}
+
+unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
+    let Hwp { flags, pic, short, text: mut out, mut cut, .. } = hwp_read(path, TEXT_MAX)?;
+    let pic = pic.and_then(|b| decode_pic(&b, req.w, req.h));
+    if flags.is_none_or(|f| f & 6 != 0) {
+        if let Some(p) = pic {
+            return Some(Body::Pic(p));
+        }
+        return short.map(|text| Body::Text { text, kind: TextKind::Plain, cut: false });
+    }
     if out.trim().is_empty() {
-        out = read(&stg, "PrvText")
-            .map(|b| utf16(&b, false).trim_end_matches('\0').to_string())
-            .unwrap_or_default();
+        out = short.unwrap_or_default();
     }
     limit_document(&mut out, &mut cut);
     if pic.is_none() && out.is_empty() {
@@ -968,9 +1001,63 @@ unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
     }
 }
 
+// ---------- a file's whole text, to compare two versions (doccmp.rs) ----------
+
+/// How much text of one file is compared.
+const COMPARE_MAX: usize = 4 << 20;
+
+/// Files doc_text reads, by the name alone (Excel is left out: only its first sheet is read here).
+pub(crate) fn has_doc_text(path: &str) -> bool {
+    let e = ext_of(path);
+    let e = e.as_str();
+    matches!(e, "hwp" | "hwpx" | "docx" | "docm" | "pptx" | "pptm" | "md" | "csv" | "tsv") || PLAIN.contains(&e) || CODE.contains(&e)
+}
+
+/// The text and whether only part of it was read, else why not. Never the short preview text (PrvText) in the
+/// body's place: two documents alike there may differ further on.
+pub(crate) unsafe fn doc_text(path: &str) -> std::result::Result<(String, bool), &'static str> {
+    use std::os::windows::fs::MetadataExt;
+    let unread = tr("it can't be read", "읽을 수 없음");
+    let m = std::fs::metadata(path).ok().filter(|m| m.is_file()).ok_or(unread)?;
+    if held_cloud_only(m.file_attributes()) {
+        return Err(tr("online-only, not downloaded", "온라인 전용이라 내려받지 않음"));
+    }
+    let e = ext_of(path);
+    if !matches!(e.as_str(), "hwp" | "hwpx" | "docx" | "docm" | "pptx" | "pptm") {
+        let (b, cut) = read_head(path, COMPARE_MAX).ok_or(unread)?;
+        return if looks_text(&b) { Ok((decode_text(&b), cut)) } else { Err(tr("not a text file", "텍스트 파일이 아님")) };
+    }
+    if m.len() > HEAVY_MAX {
+        return Err(tr("larger than 10 MB", "10MB보다 큼"));
+    }
+    let mut lost = false;
+    let (text, cut) = match e.as_str() {
+        "hwp" => {
+            let h = hwp_read(path, COMPARE_MAX).ok_or(unread)?;
+            if h.flags.ok_or(unread)? & 6 != 0 {
+                return Err(tr("password-protected or distribution-only", "암호가 걸렸거나 배포용 문서"));
+            }
+            (h.text, h.cut || h.lost)
+        }
+        "hwpx" => {
+            let mut f = std::fs::File::open(path).map_err(|_| unread)?;
+            let es = zip_entries(&mut f).ok_or(unread)?;
+            hwpx_text(&mut f, &es, COMPARE_MAX, &mut lost)
+        }
+        _ => match office_body(path, &e, false, &mut lost) {
+            Some(Body::Text { text, .. }) => (text, false),
+            _ => return Err(unread),
+        },
+    };
+    if text.trim().is_empty() {
+        return Err(tr("no text found in its body", "본문에서 글을 찾지 못함"));
+    }
+    Ok((text, cut || lost))
+}
+
 // ---------- cards: the facts, with the big icon ----------
 
-fn when(t: std::io::Result<std::time::SystemTime>) -> Option<String> {
+pub(crate) fn when(t: std::io::Result<std::time::SystemTime>) -> Option<String> {
     let t = t.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
     when_ft((t.as_secs() + 11_644_473_600) * 10_000_000 + t.subsec_nanos() as u64 / 100)
 }
@@ -1388,5 +1475,40 @@ mod tests {
         limit_document(&mut over, &mut cut);
         assert_eq!((over.len(), cut), (TEXT_MAX - 1, true));
         assert!(over.ends_with('a'));
+    }
+
+    // Compared text: a part that can't be read, or is read short, is never passed off as the whole.
+    #[test]
+    fn doc_text_is_honest() {
+        let read = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("grids_doctext_{}_{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let got = unsafe { doc_text(path.to_str().unwrap()) };
+            let _ = std::fs::remove_file(&path);
+            got
+        };
+        let slide = |t: &str| format!("<p:sld><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:sld>");
+        let (one, two) = (slide("One"), slide("Two"));
+        let mut deck = zip_bytes(&[(b"ppt/slides/slide1.xml", one.as_bytes(), false, 0x800), (b"ppt/slides/slide2.xml", two.as_bytes(), false, 0x800)]);
+        assert_eq!(read("a.pptx", &deck), Ok(("One\n\nTwo".to_string(), false)));
+        // the second slide's local header damaged: that slide is lost, and it says so
+        let at = (4..deck.len()).find(|&i| deck[i..].starts_with(b"PK\x03\x04")).unwrap();
+        deck[at] = 0;
+        assert_eq!(read("b.pptx", &deck), Ok(("One".to_string(), true)));
+        let sec = "<hs:sec><hp:p><hp:t>가나</hp:t></hp:p></hs:sec>";
+        assert_eq!(read("a.hwpx", &zip_bytes(&[(b"Contents/section0.xml", sec.as_bytes(), true, 0x800)])), Ok(("가나\n".to_string(), false)));
+        // only the short preview text there: not compared
+        assert!(read("b.hwpx", &zip_bytes(&[(b"Preview/PrvText.txt", b"short", false, 0x800)])).is_err());
+        for name in ["c.hwp", "c.hwpx", "c.docx"] {
+            assert!(read(name, b"not a document").is_err(), "{name}");
+        }
+        assert_eq!(read("a.txt", b"a\r\nb"), Ok(("a\r\nb".to_string(), false)));
+        assert_eq!(read("b.txt", &vec![b'a'; COMPARE_MAX + 1]).map(|(t, cut)| (t.len(), cut)), Ok((COMPARE_MAX, true)));
+        assert!(read("c.txt", b"a\0b").is_err());
+        for (names, ok) in [("a.HWP a.hwpx a.docm a.pptx a.txt a.rs a.csv a.md", true), ("a.xlsx a.doc a.pdf a.png a.zip", false)] {
+            for name in names.split(' ') {
+                assert_eq!(has_doc_text(name), ok, "{name}");
+            }
+        }
     }
 }
