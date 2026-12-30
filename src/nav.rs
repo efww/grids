@@ -3319,6 +3319,32 @@ pub(crate) unsafe fn apply_filter(i: usize) {
     }
 }
 
+// Ctrl+Enter in pane i's filter `e`: what is typed goes into every pane's filter; nothing typed clears them all. This
+// pane applies now, the others as if typed there (EN_CHANGE), so one key doesn't read up to 16 folders in a row.
+pub(crate) unsafe fn filter_all(i: usize, e: HWND) {
+    ime_finish(e); // a Korean syllable being composed goes into the text read next
+    let typed = text_of(e);
+    let clear = filter_spec(&typed).is_empty();
+    let text = HSTRING::from(if clear { "" } else { typed.as_str() });
+    let mut n = 0;
+    for j in 0..app(|a| a.s.panes()) {
+        let Some(f) = pane_ctl(j, ID_FILTER) else { continue };
+        // another pane's Windows Search results stay whole (filter_search empties the filter for them), but do clear
+        let found = app(|a| a.s.paths[j].get(..10).is_some_and(|p| p.eq_ignore_ascii_case("search-ms:")));
+        if j != i && found && !clear {
+            continue;
+        }
+        n += 1;
+        if j != i && text != text_of(f).as_str() {
+            _ = SetWindowTextW(f, &text);
+        }
+    }
+    remember_filter(i);
+    apply_filter(i);
+    focus_view(i);
+    set_note(filter_all_note(&typed, n, KO.load(Ordering::Relaxed))); // last: the filter losing the focus redraws the line
+}
+
 // Pane i's name filter or Ctrl+Shift+X's hidden names changed: its list is read again through them.
 pub(crate) unsafe fn sieve_again(i: usize) {
     if let Some(fv) = view_of::<IFolderView2>(i) {

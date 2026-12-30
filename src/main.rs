@@ -4819,9 +4819,10 @@ mod tests {
         let arrows = ("| ↓ / ↑ (in the filter) |", "| ↓ / ↑ (필터 칸에서) |");
         let kinds = ("| Alt+↓ (in the filter) |", "| Alt+↓ (필터 칸에서) |");
         let search = ("| Shift+Enter (in the filter) |", "| Shift+Enter (필터 칸에서) |");
+        let all = ("| Ctrl+Enter (in the filter) |", "| Ctrl+Enter (필터 칸에서) |");
         let fields = [
             (ID_EDIT, vec![("Enter", go), ("Esc", go), ("Ctrl+Shift+Enter", addr), ("Ctrl+Enter", addr), ("↑", addr), ("cmd", addr), ("wt", addr), ("powershell", addr)]),
-            (ID_FILTER, vec![("Enter", go), ("Esc", go), ("↑", arrows), ("Alt+↓", kinds), ("Shift+Enter", search)]),
+            (ID_FILTER, vec![("Enter", go), ("Esc", go), ("↑", arrows), ("Alt+↓", kinds), ("Shift+Enter", search), ("Ctrl+Enter", all)]),
         ];
         for (id, keys) in fields {
             for ko in [false, true] {
@@ -9029,10 +9030,10 @@ mod tests { tr("in", "안") }
         assert_eq!(route_with("", "Ctrl+Enter", false, 9, None), Shell);
         assert_eq!((l("Ctrl+Enter"), l("Ctrl+Shift+Enter")), (OpenTabs(false), OpenTabs(true)));
         // the address bar's Ctrl+Shift+Enter: as administrator; Ctrl+Enter: the command on the selected files; its
-        // other Enters as typed; the filter's stays its own
+        // other Enters as typed; the filter's Ctrl+Enter: every pane's filter
         assert_eq!((route("addr", "Ctrl+Shift+Enter"), route("addr", "Ctrl+Enter")), (AddrGo(true), AddrRunSel));
         assert_eq!((route("addr", "Enter"), route("addr", "Shift+Enter")), (AddrGo(false), AddrGo(false)));
-        assert_eq!((route("filter", "Ctrl+Enter"), route_with("addr", "Ctrl+Enter", false, 9, None)), (FilterApply, AddrRunSel));
+        assert_eq!((route("filter", "Ctrl+Enter"), route_with("addr", "Ctrl+Enter", false, 9, None)), (FilterAll, AddrRunSel));
         assert_eq!(route("addr", "Ctrl+Alt+Shift+Enter"), AddrGo(false));
         // the address bar's Alt+Enter: a new tab (tabs on); AltGr (Ctrl+Alt), Alt+Shift and tabs off: as typed;
         // the list's Alt+Enter stays Explorer's Properties, the filter's Enter its own
@@ -9040,7 +9041,7 @@ mod tests { tr("in", "안") }
         assert_eq!((route("addr", "Ctrl+Alt+Enter"), route("addr", "Alt+Shift+Enter")), (AddrGo(false), AddrGo(false)));
         assert_eq!((l("Alt+Enter"), route("filter", "Alt+Enter")), (Shell, FilterApply));
         assert_eq!(route("filter", "Ctrl+Shift+Enter"), FilterApply);
-        // the filter's Shift+Enter: a Windows search of the folder and its subfolders; every other Enter applies
+        // the filter's Shift+Enter: a Windows search of the folder and its subfolders; every other Enter but Ctrl+Enter applies
         assert_eq!((route("filter", "Shift+Enter"), route("filter", "Enter")), (FilterSearch, FilterApply));
         assert_eq!((route("filter", "Alt+Shift+Enter"), route("filter", "Ctrl+Alt+Shift+Enter")), (FilterApply, FilterApply));
         assert_eq!((route("addr", "Shift+Enter"), route_with("filter", "Shift+Enter", false, 1, None)), (AddrGo(false), FilterSearch));

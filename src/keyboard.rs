@@ -365,6 +365,13 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
                 }
             }
         }
+        // held, it runs once, and the Enter still down never reaches the list (its Ctrl+Enter opens folders as tabs)
+        KeyRoute::FilterAll => {
+            if !repeat {
+                app(|x| x.held = Some(VK_RETURN.0));
+                filter_all(a, m.hwnd);
+            }
+        }
         KeyRoute::AddrCancel => addr_reset(a, m.hwnd),
         KeyRoute::FilterClear => {
             _ = SetWindowTextW(m.hwnd, w!(""));
@@ -871,6 +878,7 @@ pub(crate) enum KeyRoute {
     FilterDown,
     FilterHist,
     FilterSearch,
+    FilterAll,
     AddrCancel,
     FilterClear,
     FocusRing,
@@ -1029,6 +1037,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_RETURN if addr => AddrGo(ctrl && shift && !alt),
         // Shift+Enter: what is typed, searched by Windows in this folder and its subfolders (Explorer's search box)
         VK_RETURN if filt && shift && !ctrl && !alt => FilterSearch,
+        // Ctrl+Enter: what is typed, in every pane's filter (Excel's Ctrl+Enter fills every selected cell)
+        VK_RETURN if filt && ctrl && !shift && !alt => FilterAll,
         VK_RETURN if filt => FilterApply,
         VK_ESCAPE if addr => AddrCancel,
         VK_ESCAPE if filt => FilterClear,

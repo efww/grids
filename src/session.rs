@@ -1361,12 +1361,27 @@ pub(crate) const EMPTY_SPEC_MAX: usize = 40;
 /// The words a filtered list shows when nothing is left in it (no match and no subfolder), instead of
 /// Windows' "This folder is empty.": the filter as the status line shows it, kept as typed (& and all).
 pub(crate) fn empty_text(spec: &str, ko: bool) -> String {
-    let shown = match spec.char_indices().nth(EMPTY_SPEC_MAX) {
+    let (en, kr) = ("Nothing here matches the name filter “{spec}” · Press Ctrl+F, then Esc to clear it", "이름 필터 “{spec}”에 맞는 항목이 없습니다 · Ctrl+F 뒤 Esc로 필터를 지우면 모두 보입니다");
+    if ko { kr } else { en }.replace("{spec}", &spec_shown(spec))
+}
+
+fn spec_shown(spec: &str) -> String {
+    match spec.char_indices().nth(EMPTY_SPEC_MAX) {
         Some((cut, _)) => format!("{}…", &spec[..cut]),
         None => spec.to_string(),
-    };
-    let (en, kr) = ("Nothing here matches the name filter “{spec}” · Press Ctrl+F, then Esc to clear it", "이름 필터 “{spec}”에 맞는 항목이 없습니다 · Ctrl+F 뒤 Esc로 필터를 지우면 모두 보입니다");
-    if ko { kr } else { en }.replace("{spec}", &shown)
+    }
+}
+
+/// The status line after Ctrl+Enter in the filter: `typed` now filters `n` panes; nothing typed: all cleared,
+/// uncounted (Del's own typing wait may have cleared this pane already, so a count would vary with typing speed).
+pub(crate) fn filter_all_note(typed: &str, n: usize, ko: bool) -> String {
+    let panes = if n == 1 { "pane" } else { "panes" };
+    match (filter_spec(typed).is_empty(), ko) {
+        (true, false) => "Name filter cleared in every pane".into(),
+        (true, true) => "모든 패널의 이름 필터를 지움".into(),
+        (false, false) => format!("Name filter “{}” on in {n} {panes} · clear all: Ctrl+F, Del, Ctrl+Enter", spec_shown(typed.trim())),
+        (false, true) => format!("패널 {n}개에 이름 필터 “{}” 적용 · 모두 지우기: Ctrl+F, Del, Ctrl+Enter", spec_shown(typed.trim())),
+    }
 }
 
 /// Most tabs one Ctrl+Enter opens: tabs have no least width, so many more at once would leave them threads.
@@ -1603,6 +1618,22 @@ mod tests {
         }
         let long = "한".repeat(EMPTY_SPEC_MAX + 5);
         assert!(empty_text(&long, false).contains(&format!("“{}…”", "한".repeat(EMPTY_SPEC_MAX))));
+    }
+
+    #[test]
+    fn filter_all_note_says_how_many() {
+        assert_eq!(filter_all_note(" *.pdf", 6, false), "Name filter “*.pdf” on in 6 panes · clear all: Ctrl+F, Del, Ctrl+Enter");
+        assert_eq!(filter_all_note(" *.pdf", 6, true), "패널 6개에 이름 필터 “*.pdf” 적용 · 모두 지우기: Ctrl+F, Del, Ctrl+Enter");
+        assert!(filter_all_note("견적", 1, false).starts_with("Name filter “견적” on in 1 pane ·"));
+        // nothing to filter by (spaces and ';' alone too): all cleared, no count
+        for blank in ["", "  ", " ; "] {
+            assert_eq!(filter_all_note(blank, 6, false), "Name filter cleared in every pane");
+            assert_eq!(filter_all_note(blank, 6, true), "모든 패널의 이름 필터를 지움");
+        }
+        let long = "한".repeat(EMPTY_SPEC_MAX + 5);
+        for ko in [false, true] {
+            assert!(filter_all_note(&long, 2, ko).contains(&format!("“{}…”", "한".repeat(EMPTY_SPEC_MAX))));
+        }
     }
 
     const COLS0: &str = "{B725F130-47EF-101A-A5F1-02608C9EEBAC}/10=300,{B725F130-47EF-101A-A5F1-02608C9EEBAC}/14=120;{B725F130-47EF-101A-A5F1-02608C9EEBAC}/10=1";

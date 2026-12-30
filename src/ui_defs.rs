@@ -616,6 +616,7 @@ Ctrl+F\tFilter (*.pdf;*.txt or part of a name; Korean initial consonants also ma
 /\tQuick find in the file list: type any part of a name (several words: all of them; Korean initial consonants also match) and the focus goes to that item, the list as it is; ↓ or F3 / ↑ or Shift+F3 next / previous match (the count shows 3/12), Enter stays there, Esc goes back to where you were\n\
 ↓ / ↑ in the filter\t↓: to the list, the first item whose name matches selected (folders that only stay for browsing are passed over); ↑: the filters used before, newest first (kept across restarts)\n\
 Alt+↓ in the filter\tFile types: pictures, videos, documents ... (or click the filter's icon)\n\
+Ctrl+Enter in the filter\tPut what is typed in the name filter of every open pane at once; with the filter empty, clear them all (Ctrl+F, Del, Ctrl+Enter)\n\
 Shift+Enter in the filter\tSearch what is typed in this folder and all its subfolders with Windows Search, the results in the pane (Back returns; also in the file types menu)\n\
 Ctrl+Shift+F\tSearch the whole PC with Everything, while it runs (or the orange magnifier): ↑/↓ choose, Enter shows the item in the active pane, Ctrl+Enter opens a folder, Alt+O only under this folder\n\
 Alt+F7\tFind text inside the files of this folder and its subfolders: each file with its line number and the matching line, ↑/↓ choose, Enter shows the file selected in this pane, Esc closes (also Y in the ⇄ menu)\n\
@@ -728,6 +729,7 @@ Ctrl+F\t필터 (*.pdf;*.txt 또는 이름 일부, 초성도 됨: ㅂㄱㅅ → �
 /\t파일 목록에서 빠른 찾기: 이름의 아무 부분이나 치면(낱말 여러 개는 모두 든 것, 초성도 됨: ㅂㄱㅅ → 보고서) 목록은 그대로 둔 채 그 항목으로 포커스가 감, ↓ 또는 F3 / ↑ 또는 Shift+F3 다음 / 이전 일치 항목(개수 3/12 표시), Enter는 그 자리에 머물기, Esc는 원래 자리로\n\
 필터 칸에서 ↓ / ↑\t↓는 이름이 맞는 첫 항목을 선택하며 목록으로 (둘러보라고 남겨 둔 폴더는 건너뜀), ↑는 전에 쓴 필터를 최근 것부터 다시 채움 (다시 켜도 남음)\n\
 필터 칸에서 Alt+↓\t파일 종류: 사진·동영상·문서 … (필터 칸 아이콘 클릭도 가능)\n\
+필터 칸에서 Ctrl+Enter\t친 이름 필터를 열린 모든 패널에 한 번에 걸기, 칸이 비어 있으면 모두 지우기 (Ctrl+F, Del, Ctrl+Enter)\n\
 필터 칸에서 Shift+Enter\t친 것을 이 폴더와 모든 하위 폴더에서 Windows 검색으로 찾아 패널에 보여 줌 (뒤로 가면 원래 폴더, 파일 종류 메뉴에도 있음)\n\
 Ctrl+Shift+F\tEverything으로 PC 전체 검색, Everything이 실행 중일 때 (주황 돋보기도 가능): ↑/↓ 고르기, Enter는 지금 패널에서 그 항목 보기, Ctrl+Enter는 폴더 열기, Alt+O는 이 폴더 아래에서만\n\
 Alt+F7\t이 폴더와 하위 폴더의 파일 내용에서 글자 찾기: 파일마다 줄 번호와 맞은 줄을 보여 줌, ↑/↓ 고르기, Enter는 이 패널에서 그 파일을 선택해 보여 줌, Esc는 닫기 (⇄ 메뉴의 Y도 같음)\n\
