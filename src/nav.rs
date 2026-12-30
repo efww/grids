@@ -1350,7 +1350,8 @@ pub(crate) unsafe fn go_text(i: usize, raw: &str, tab: bool, key: &str) {
         Some(true) => match to_tab {
             // the typed address gives way to the folder on display once the new tab opened; it stays when it couldn't
             Some(p) => {
-                if open_folder_as(i, &p, Open::Front, false) {
+                // the shell has just been there: not looked at again
+                if open_folder_now(i, &p, Open::Front, false) {
                     addr_reset(i, e);
                 }
             }
@@ -2742,6 +2743,74 @@ pub(crate) fn wsl_share(path: &str) -> bool {
     let rest = path.get(..8).filter(|h| h.eq_ignore_ascii_case(r"\\?\UNC\")).map_or_else(|| path.strip_prefix(r"\\"), |_| path.get(8..));
     let host = rest.map(|r| r.split('\\').next().unwrap_or(""));
     host.is_some_and(|h| h.eq_ignore_ascii_case("wsl$") || h.eq_ignore_ascii_case("wsl.localhost"))
+}
+
+// ---------- a network folder looked at before it opens ----------
+// Browsing to a NAS that is off or asleep holds the window's thread for as long as Windows waits for the server. So a
+// tab, a favourite, a recent folder or a drive button (window_ui.rs looked) has a worker ask first, as a browser's
+// other tabs go on while one site doesn't answer.
+pub(crate) const LOOK_WAIT: Duration = Duration::from_millis(150); // a share that is up answers well within it
+const LOOK_MAX: usize = 8; // workers still waiting for a server at once
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    Now,   // open it, as a local folder
+    Down,  // the server can't be reached
+    Later, // no answer yet: `late` gets it
+}
+
+/// Folders looked at first: a share's or a mapped drive's. Not WSL's, nor a bare \\server (no folder of its own to ask).
+pub(crate) fn net_look(path: &str) -> bool {
+    let unc = path.strip_prefix(r"\\?\UNC\").or_else(|| path.strip_prefix(r"\\"));
+    remote_path(path) && !wsl_share(path) && unc.is_none_or(|r| r.trim_end_matches('\\').contains('\\'))
+}
+
+/// Whether Windows error `err` (0: none) means the server can't be reached. Denied, a failed sign-in or a missing
+/// folder is the server's own answer: the shell opens it (its sign-in window, a path inside a ZIP). A `late` answer
+/// that is none of those is taken as down too: the shell would wait as long again, on the window's thread.
+pub(crate) fn net_down(err: i32, late: bool) -> bool {
+    match err {
+        51 | 53 | 59 | 64 | 121 | 1222 | 1231 | 1232 => true,
+        0 | 2 | 3 | 5 | 65 | 86 | 1219 | 1240 | 1272 | 1326..=1331 | 1385 | 1907 | 1909 => false,
+        _ => late,
+    }
+}
+
+// A worker's place among LOOK_MAX, given back however it ends.
+struct LookSlot(&'static AtomicUsize);
+impl Drop for LookSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Asks `probe` (a Windows error, 0 for none) about `path` on a worker, waiting at most `wait`; an answer after that
+/// goes to `late`, on the worker. A folder net_look leaves out isn't asked about. `busy`: the workers now running.
+pub(crate) fn look(path: &str, wait: Duration, busy: &'static AtomicUsize, probe: impl FnOnce(&str) -> i32 + Send + 'static, late: impl FnOnce(i32) + Send + 'static) -> Look {
+    if !net_look(path) {
+        return Look::Now;
+    }
+    if busy.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < LOOK_MAX).then_some(n + 1)).is_err() {
+        return Look::Down;
+    }
+    let (slot, path) = (LookSlot(busy), path.to_string());
+    // no buffer: a send either reaches the wait below or fails, so an answer right at its end isn't lost
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let run = std::thread::Builder::new().spawn(move || {
+        let err = probe(&path);
+        drop(slot);
+        if tx.send(err).is_err() {
+            late(err);
+        }
+    });
+    if run.is_err() {
+        return Look::Down;
+    }
+    match rx.recv_timeout(wait) {
+        Ok(err) if !net_down(err, false) => Look::Now,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Look::Later,
+        _ => Look::Down,
+    }
 }
 
 /// Not refreshed again within NET_GAP of the pane's last own refresh.
@@ -4893,5 +4962,78 @@ mod tests {
         for p in [r"\\nas\share", r"\\nas\wsl$", r"\\?\UNC\nas\share", r"\\wslbox\share", r"C:\wsl$", r"\\?\C:\Temp", ""] {
             assert!(!wsl_share(p), "{p}");
         }
+    }
+
+    #[test]
+    fn net_down_codes() {
+        // the server can't be reached
+        for err in [51, 53, 59, 64, 121, 1222, 1231, 1232] {
+            assert!(net_down(err, false) && net_down(err, true), "{err}");
+        }
+        // there, or its own answer: no such folder, denied, sign-in
+        for err in [0, 2, 3, 5, 86, 1326, 1331, 1909] {
+            assert!(!net_down(err, false) && !net_down(err, true), "{err}");
+        }
+        // anything else goes to the shell only when it came at once
+        for err in [67, 85, 1201, 1203, 2250] {
+            assert!(!net_down(err, false) && net_down(err, true), "{err}");
+        }
+    }
+
+    #[test]
+    fn look_answers_now_down_or_later() {
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
+        let long = Duration::from_secs(30);
+        for (err, want) in [(0, Look::Now), (5, Look::Now), (3, Look::Now), (53, Look::Down)] {
+            assert_eq!(look(r"\\nas\share", long, &BUSY, move |_| err, |_| ()), want, "{err}");
+        }
+        // no answer yet: the window goes on, and the answer comes to `late`
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = move |_: &str| {
+            _ = wait.recv();
+            64
+        };
+        assert_eq!(look(r"\\nas\share\x", Duration::from_millis(20), &BUSY, probe, move |err| _ = tx.send(err)), Look::Later);
+        assert!(rx.try_recv().is_err());
+        go.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(long), Ok(64));
+        assert_eq!(BUSY.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn look_asks_only_shares() {
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
+        for p in [r"C:\Users", r"\\wsl$\Ubuntu", r"\\wsl.localhost\Ubuntu\home", r"\\nas", r"\\nas\", r"\\?\UNC\nas", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", ""] {
+            // asked, it would be Down
+            assert_eq!(look(p, Duration::from_secs(30), &BUSY, |_| 53, |_| ()), Look::Now, "{p}");
+        }
+        assert!(net_look(r"\\nas\share") && net_look(r"\\?\UNC\nas\share"));
+    }
+
+    #[test]
+    fn look_keeps_few_workers() {
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
+        let long = Duration::from_secs(30);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut stuck = Vec::new();
+        for k in 0..LOOK_MAX {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let tx = tx.clone();
+            let probe = move |_: &str| {
+                _ = wait.recv();
+                0
+            };
+            assert_eq!(look(r"\\off\share", Duration::ZERO, &BUSY, probe, move |err| _ = tx.send(err)), Look::Later, "{k}");
+            stuck.push(go);
+        }
+        // full: down at once, nothing asked (it would answer Now)
+        assert_eq!(look(r"\\nas\share", long, &BUSY, |_| 0, |_| ()), Look::Down);
+        drop(stuck); // they all end, and give their places back
+        for _ in 0..LOOK_MAX {
+            assert_eq!(rx.recv_timeout(long), Ok(0));
+        }
+        assert_eq!(BUSY.load(Ordering::Acquire), 0);
+        assert_eq!(look(r"\\nas\share", long, &BUSY, |_| 0, |_| ()), Look::Now);
     }
 }

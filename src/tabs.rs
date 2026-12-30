@@ -185,7 +185,22 @@ pub(crate) fn pick_intent(ctrl: bool, shift: bool, ctrl_since_open: bool) -> (Op
 // go_near deals with a gone one when the tab is gone to). Front: gone to at once, undone when it can't be.
 // `off`: a tab was asked for with tabs off (pick_intent), the status line says why it opened here.
 // True when the folder opened or was put behind.
+// The user's pick: gone to, a network folder is looked at first (looked); false while it hasn't answered.
 pub(crate) unsafe fn open_folder_as(i: usize, path: &str, how: Open, off: bool) -> bool {
+    let to = path.to_string();
+    let then = move || {
+        // an address typed for it (Alt+Enter) gives way, as in go_text
+        if open_folder_now(i, &to, how, off) && how == Open::Front {
+            if let Some(e) = pane_ctl(i, ID_EDIT) {
+                addr_reset(i, e);
+            }
+        }
+    };
+    (how == Open::Behind || looked(i, path, Fail::FolderCantOpen, path, then)) && open_folder_now(i, path, how, off)
+}
+
+// open_folder_as without the look.
+pub(crate) unsafe fn open_folder_now(i: usize, path: &str, how: Open, off: bool) -> bool {
     let how = if tab_path_ok(path) { how } else { Open::Here };
     let ok = match how {
         Open::Here => {
@@ -259,8 +274,25 @@ unsafe fn rehover_pane(i: usize) {
     }
 }
 
-pub(crate) unsafe fn pick_tab(i: usize, k: usize) -> bool {
+pub(crate) unsafe fn pick_tab_now(i: usize, k: usize) -> bool {
     tab_go(i, |s| s.pick_tab(i, k))
+}
+
+// The user's pick: a network folder is looked at first (looked). Until it answers the current tab stays marked, and
+// then tab k is gone to only if it still holds that folder.
+pub(crate) unsafe fn pick_tab(i: usize, k: usize) -> bool {
+    if let Some(to) = app(|a| a.s.tab_list(i).get(k).filter(|_| k != a.s.tab[i]).cloned()) {
+        let same = to.clone();
+        let then = move || {
+            if app(|a| a.s.tab_list(i).get(k) == Some(&same)) {
+                tab_said(i, false, || pick_tab_now(i, k));
+            }
+        };
+        if !looked(i, &to, Fail::FolderCantOpen, &to, then) {
+            return false;
+        }
+    }
+    pick_tab_now(i, k)
 }
 
 pub(crate) unsafe fn dup_tab(i: usize, k: usize) -> bool {

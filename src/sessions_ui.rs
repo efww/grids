@@ -730,13 +730,14 @@ unsafe fn ext_open(args: &[String], a: usize, n: usize) {
         match *step {
             ExtStep::Switch(i, k) => {
                 let cur = app(|x| x.s.tab[i].min(x.s.tab_list(i).len() - 1));
-                if k == cur || pick_tab(i, k) {
+                // the _now ones: a burst's folders open in turn, none may be left waiting for its server
+                if k == cur || pick_tab_now(i, k) {
                     note = Some(ext_open_note(Some(i), 1, ko));
                 }
             }
             ExtStep::Front(i) => {
-                // a path no tab can keep opens here (open_folder_as); one that can't open says so itself
-                if open_folder_as(i, p, Open::Front, false) && tab_path_ok(p) {
+                // a path no tab can keep opens here (open_folder_now); one that can't open says so itself
+                if open_folder_now(i, p, Open::Front, false) && tab_path_ok(p) {
                     note = Some(ext_open_note(None, 1, ko));
                 } else {
                     app(|x| if x.menu_burst == next { x.menu_burst = None }); // no first tab: the next starts over

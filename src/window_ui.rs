@@ -505,7 +505,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_LOCK_GO => lock_follow(wp.0),
             WM_PANE_REDO => redo_stale(HWND(lp.0 as _)),
             WM_MENDED => mended(),
-            WM_WSL_UP => wsl_up(wp.0, lp.0 != 0),
+            WM_WSL_UP => wsl_up(wp.0, lp.0 as i32),
             WM_TIMER if wp.0 == TIMER_WSL => {
                 _ = KillTimer(Some(h), TIMER_WSL);
                 wsl_slow();
@@ -2350,6 +2350,12 @@ pub(crate) unsafe fn set_space(c: u8, v: Option<(u64, u64)>) {
 // Left click, and Open / Explore in the drive menu: the drive in the active pane.
 pub(crate) unsafe fn open_drive(c: u8) {
     let i = app(|a| a.s.active);
+    if looked(i, &format!("{}:\\", c as char), Fail::DriveCantOpen, &format!("{}:", c as char), move || open_drive_now(i, c)) {
+        open_drive_now(i, c);
+    }
+}
+
+unsafe fn open_drive_now(i: usize, c: u8) {
     if navigate(i, &format!("{}:\\", c as char)) {
         focus_view(i);
     } else {
@@ -3155,7 +3161,7 @@ const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
 // Explorer's "Linux" navigation pane item: its icon, the penguin
 const LINUX_ICON: &str = r"CLSID\{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}\DefaultIcon";
 
-pub(crate) const WM_WSL_UP: u32 = WM_APP + 72; // from the waker: wParam = gen, lParam = 1 the distribution answered / 0 not
+pub(crate) const WM_WSL_UP: u32 = WM_APP + 72; // from the waker: wParam = gen, lParam = 0 the place answered / else the Windows error (wake_place: 1)
 pub(crate) const TIMER_WSL: usize = 1560; // on main: a distribution still starting after a moment says so
 
 // The buttons to show from the registrations: installed ones with a name a path can hold, not Docker Desktop's own
@@ -3282,7 +3288,7 @@ pub(crate) unsafe fn refresh_wsl() -> bool {
 }
 
 // A click (or right-click) waiting for its distribution (or network share) to answer: where the user was, what to
-// do then.
+// do then. Also a tab, favourite, recent folder or drive waiting for its server (looked: `then`).
 struct WslWake {
     gen: usize,
     pane: usize,
@@ -3291,6 +3297,8 @@ struct WslWake {
     path: String, // the folder opened (or whose menu comes) once it answers
     note: String,
     menu: Option<POINT>, // the folder menu there instead of opening it
+    miss: Fail, // said with `name` when it can't be reached
+    then: Option<Box<dyn FnOnce()>>, // looked's: what opens it, instead of open_cloud_at
 }
 
 static WSL_GEN: AtomicUsize = AtomicUsize::new(0);
@@ -3321,15 +3329,59 @@ pub(crate) unsafe fn wake_net(k: usize, menu: Option<POINT>) {
 unsafe fn wake_place(name: String, path: String, note: String, menu: Option<POINT>) {
     let (main, pane, from) = app(|a| (a.main, a.s.active, a.s.paths[a.s.active].clone()));
     let gen = WSL_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    WSL_WAKE.with(|w| *w.borrow_mut() = Some(WslWake { gen, pane, from, name, path: path.clone(), note, menu }));
+    WSL_WAKE.with(|w| *w.borrow_mut() = Some(WslWake { gen, pane, from, name, path: path.clone(), note, menu, miss: Fail::FolderCantOpen, then: None }));
     SetTimer(Some(main), TIMER_WSL, 300, None);
     let to = main.0 as usize;
     let looked = std::thread::Builder::new().spawn(move || {
         let ok = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
-        _ = PostMessageW(Some(HWND(to as _)), WM_WSL_UP, WPARAM(gen), LPARAM(ok as isize));
+        _ = PostMessageW(Some(HWND(to as _)), WM_WSL_UP, WPARAM(gen), LPARAM(!ok as isize));
     });
     if looked.is_err() {
-        wsl_up(gen, false);
+        wsl_up(gen, 1);
+    }
+}
+
+// Whether folder `path` may open in pane i now, on the window's thread: a local one always, a network one once a worker
+// has had its answer within LOOK_WAIT. False: its server can't be reached (said: `miss` with `name`), or it hasn't
+// answered yet: "Connecting to photos…" shows, and wsl_up runs `then` when it does, by the same rules as a click on a
+// network location. Either way an earlier folder still waiting is given up: this is the user's latest pick.
+pub(crate) unsafe fn looked(i: usize, path: &str, miss: Fail, name: &str, then: impl FnOnce() + 'static) -> bool {
+    static BUSY: AtomicUsize = AtomicUsize::new(0);
+    let main = app(|a| a.main);
+    let gen = match WSL_WAKE.with(|w| w.borrow_mut().take()) {
+        // picked again while it waits (Ctrl+PgDn held): the worker already out there will do
+        Some(w) if w.then.is_some() && w.pane == i && same_dir(&w.path, path) => w.gen,
+        old => {
+            if let Some(w) = old {
+                wake_quiet(&w);
+            }
+            let to = main.0 as usize;
+            let gen = WSL_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let probe = |p: &str| std::fs::metadata(p).map_or_else(|e| e.raw_os_error().unwrap_or(ERROR_GEN_FAILURE.0 as i32), |_| 0);
+            let late = move |err: i32| _ = PostMessageW(Some(HWND(to as _)), WM_WSL_UP, WPARAM(gen), LPARAM(err as isize));
+            match look(path, LOOK_WAIT, &BUSY, probe, late) {
+                Look::Now => return true,
+                Look::Down => {
+                    fail(miss, name);
+                    return false;
+                }
+                Look::Later => gen,
+            }
+        }
+    };
+    let from = app(|a| a.s.paths[i].clone());
+    let note = net_connecting(KO.load(Ordering::Relaxed), &short_name(path));
+    let wake = WslWake { gen, pane: i, from, name: name.into(), path: path.into(), note, menu: None, miss, then: Some(Box::new(then)) };
+    WSL_WAKE.with(|w| *w.borrow_mut() = Some(wake));
+    SetTimer(Some(main), TIMER_WSL, 150, None); // with LOOK_WAIT, 300 ms after the click, as wake_place
+    false
+}
+
+// `w` no longer waits: its "Connecting…" note goes, or never comes.
+unsafe fn wake_quiet(w: &WslWake) {
+    _ = KillTimer(Some(app(|a| a.main)), TIMER_WSL);
+    if app(|a| a.note.as_ref().is_some_and(|n| n.0 == w.note) && a.note.take().is_some()) {
+        update_status();
     }
 }
 
@@ -3342,7 +3394,8 @@ pub(crate) unsafe fn wsl_slow() {
 }
 
 // WM_WSL_UP: the answer to the latest click only, and only while the user is still where they clicked.
-pub(crate) unsafe fn wsl_up(gen: usize, ok: bool) {
+// `err`: 0, or the Windows error it answered with (wake_place: 1).
+pub(crate) unsafe fn wsl_up(gen: usize, err: i32) {
     let Some(w) = WSL_WAKE.with(|s| {
         let mut s = s.borrow_mut();
         if s.as_ref().is_some_and(|w| w.gen == gen) {
@@ -3353,23 +3406,24 @@ pub(crate) unsafe fn wsl_up(gen: usize, ok: bool) {
     }) else {
         return;
     };
-    let main = app(|a| a.main);
-    _ = KillTimer(Some(main), TIMER_WSL);
-    if app(|a| a.note.as_ref().is_some_and(|n| n.0 == w.note) && a.note.take().is_some()) {
-        update_status(); // the "starting" note goes with the answer
-    }
+    wake_quiet(&w); // the "starting" note goes with the answer
     if !app(|a| a.s.active == w.pane && a.s.paths.get(w.pane) == Some(&w.from)) {
         return; // another pane or folder since: that is where the user is now
     }
-    if !ok {
-        fail(Fail::FolderCantOpen, &w.name); // removed since, or WSL refused to start it
+    let down = if w.then.is_some() { net_down(err, true) } else { err != 0 };
+    if down {
+        fail(w.miss, &w.name); // removed since, off, or WSL refused to start it
         return;
     }
     // A dialog, another menu or a drag came up while it started (or, for the folder menu, Grids is no longer in
     // front): the click is stale, dropped quietly rather than popping a menu over it or navigating under it.
+    let main = app(|a| a.main);
     let (enabled, menu, busy) = hold_state(main);
     if !enabled || menu || busy || (w.menu.is_some() && GetForegroundWindow() != main) {
         return;
+    }
+    if let Some(then) = w.then {
+        return then();
     }
     let path = &w.path;
     match w.menu {
