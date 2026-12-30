@@ -8878,7 +8878,7 @@ mod tests { tr("in", "안") }
         let table = Body::Table { rows: vec![vec![s("이름"), s("a\tb")], vec![s("x\r\ny"), s("1\n2")]], cut: false, note: String::new() };
         assert_eq!(read_text(&table, true), Some(s("이름\ta b\r\nx y\t1 2")));
         let rows = vec![(s("a.txt"), s("3 KB")), (s("sub"), s(""))];
-        for b in [Body::List { head: s("2 items"), rows: rows.clone() }, Body::Card { icon: None, rows }] {
+        for b in [Body::List { head: s("2 items"), rows: rows.clone(), icons: vec![-1; 2] }, Body::Card { icon: None, rows }] {
             assert!(has_text(&b));
             assert_eq!(read_text(&b, false), Some(s("a.txt\t3 KB\r\nsub\t")));
         }
@@ -8893,6 +8893,21 @@ mod tests { tr("in", "안") }
             assert!(!has_text(&b));
             assert_eq!(read_text(&b, false), None);
         }
+    }
+
+    #[test]
+    fn peek_list_names() {
+        assert_eq!(split_dir("a.txt"), (None, "a.txt"));
+        assert_eq!(split_dir("/a.txt"), (None, "/a.txt"));
+        assert_eq!(split_dir("v1.2/README"), (Some("v1.2"), "README"));
+        assert_eq!(split_dir("문서/2026/12/보고서.hwp"), (Some("문서/2026/12"), "보고서.hwp"));
+        // room 200, '/' 5, '…' 10: whole folders, then cut ones, a lone '…', none; the name is never cut for them
+        assert_eq!(dir_room(200, 95, 5, 10, 100), Some(95));
+        assert_eq!(dir_room(200, 500, 5, 10, 100), Some(95));
+        assert_eq!(dir_room(200, 500, 5, 10, 185), Some(10));
+        assert_eq!(dir_room(200, 500, 5, 10, 186), None);
+        assert_eq!(dir_room(200, 8, 5, 10, 187), Some(8)); // folders shorter than '…'
+        assert_eq!(dir_room(200, 500, 5, 10, 300), None); // the name alone is too wide
     }
 
     #[test]
@@ -8920,7 +8935,7 @@ mod tests { tr("in", "안") }
             Body::Text { text: String::new(), kind: TextKind::Code, cut: false },
             Body::Document { pic: Some(pix()), text: String::new(), cut: false },
             Body::Table { rows: Vec::new(), cut: false, note: String::new() },
-            Body::List { head: String::new(), rows: Vec::new() },
+            Body::List { head: String::new(), rows: Vec::new(), icons: Vec::new() },
             Body::Card { icon: None, rows: Vec::new() },
         ] {
             assert_eq!(zoom_of(Some(&b)), ZoomOf::Text);

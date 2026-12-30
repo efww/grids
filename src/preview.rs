@@ -26,7 +26,8 @@ pub(crate) enum Body {
     Pages { pages: Vec<Pix>, total: u32, all: u32 },
     Text { text: String, kind: TextKind, cut: bool },
     Table { rows: Vec<Vec<String>>, cut: bool, note: String }, // note: which sheet of a workbook, or empty
-    List { head: String, rows: Vec<(String, String)> }, // folder or archive contents: name, size
+    // folder or archive contents: name (an archive's with its path), size; icons: each row's system icon, -1 none
+    List { head: String, rows: Vec<(String, String)>, icons: Vec<i32> },
     Handler(GUID),                                       // a Windows preview handler shows it (on the UI thread)
     Card { icon: Option<Pix>, rows: Vec<(String, String)> },
 }
@@ -844,10 +845,26 @@ pub(crate) fn sheet_note(name: &str, n: usize, ko: bool) -> String {
 
 // ---------- lists ----------
 
+/// The system icon of each (name, folder?), by its type only. Asked once per extension, and under a made-up name: one
+/// odd name in an archive can't lose its whole type the icon. For the worker: painting holds peek_job, where the
+/// shell must not be asked.
+fn list_icons<'a>(items: impl Iterator<Item = (&'a str, bool)>) -> Vec<i32> {
+    let mut seen = std::collections::HashMap::new(); // by lower-case extension ("" none); None: a folder
+    items
+        .map(|(name, folder)| {
+            let ext = (!folder).then(|| split_dir(name).1.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase()));
+            *seen.entry(ext).or_insert_with_key(|ext| {
+                let name = ext.as_ref().filter(|e| !e.is_empty()).map_or("x".into(), |e| format!("x.{e}"));
+                unsafe { crate::everything::type_icon(&name, folder) }
+            })
+        })
+        .collect()
+}
+
 fn folder_list(path: &str) -> Body {
     let ko = KO.load(Ordering::Relaxed);
     let Ok(rd) = std::fs::read_dir(path) else {
-        return Body::List { head: tr("can't open", "열 수 없음").into(), rows: Vec::new() };
+        return Body::List { head: tr("can't open", "열 수 없음").into(), rows: Vec::new(), icons: Vec::new() };
     };
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -868,8 +885,10 @@ fn folder_list(path: &str) -> Body {
         format!("{} folders, {} files, {}", dirs.len(), files.len(), human(total))
     };
     let folder = tr("folder", "폴더");
-    let rows = dirs.into_iter().map(|d| (d, folder.to_string())).chain(files.into_iter().map(|(n, s)| (n, human(s)))).take(2000).collect();
-    Body::List { head, rows }
+    let folders = dirs.len();
+    let rows: Vec<_> = dirs.into_iter().map(|d| (d, folder.to_string())).chain(files.into_iter().map(|(n, s)| (n, human(s)))).take(2000).collect();
+    let icons = list_icons(rows.iter().enumerate().map(|(k, (n, _))| (n.as_str(), k < folders)));
+    Body::List { head, rows, icons }
 }
 
 /// The "unpacked" total: sizes come from the archive itself (a ZIP64 field can claim up to u64::MAX), so a damaged
@@ -888,7 +907,9 @@ fn zip_list(path: &str) -> Option<Body> {
     } else {
         format!("{} files, {} unpacked", files.len(), human(total))
     };
-    Some(Body::List { head, rows: files.iter().take(5000).map(|e| (e.name.clone(), human(e.size))).collect() })
+    let rows: Vec<_> = files.iter().take(5000).map(|e| (e.name.clone(), human(e.size))).collect();
+    let icons = list_icons(rows.iter().map(|(n, _)| (n.as_str(), false)));
+    Some(Body::List { head, rows, icons })
 }
 
 // ---------- documents read without their programs ----------
@@ -1593,9 +1614,26 @@ mod tests {
         std::fs::write(&path, z).unwrap();
         let body = zip_list(path.to_str().unwrap());
         let _ = std::fs::remove_file(&path);
-        let Some(Body::List { head, rows }) = body else { panic!("not listed") };
+        let Some(Body::List { head, rows, icons }) = body else { panic!("not listed") };
+        assert_eq!(icons.len(), rows.len());
         assert!(head.contains(&human(u64::MAX)), "{head}");
         assert_eq!(rows[1], ("b.bin".to_string(), human((1 << 63) + 100)));
+    }
+
+    // One icon per row, whatever this PC's icons are.
+    #[test]
+    fn folder_list_icons() {
+        let dir = std::env::temp_dir().join(format!("grids_list_icons_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for f in ["a.txt", "b.TXT", "README"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let body = folder_list(dir.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let Body::List { rows, icons, .. } = body else { panic!("not listed") };
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["sub", "a.txt", "b.TXT", "README"]);
+        assert_eq!(icons.len(), rows.len());
+        assert_eq!(icons[1], icons[2]);
     }
 
     #[test]

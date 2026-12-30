@@ -2136,7 +2136,20 @@ unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font
     });
 }
 
-unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], font: HFONT, dpi: i32) {
+/// An archive entry's name split at its last '/': its folders (None: at the top), the file's own name.
+/// "/a.txt" stays whole: empty folders would be an empty text to GDI.
+pub(crate) fn split_dir(name: &str) -> (Option<&str>, &str) {
+    name.rsplit_once('/').filter(|(d, _)| !d.is_empty()).map_or((None, name), |(d, n)| (Some(d), n))
+}
+
+/// How wide the folders before a name may be in a row `room` wide, `slash` between them: they give way before the
+/// name does, down to a lone '…' (`dots` wide). None: no room for them at all, the name has the whole row.
+pub(crate) fn dir_room(room: i32, dir: i32, slash: i32, dots: i32, name: i32) -> Option<i32> {
+    let left = room - slash - name;
+    if left >= dir { Some(dir) } else { (left >= dots).then_some(left) }
+}
+
+unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], icons: &[i32], ilist: Option<&IImageList>, font: HFONT, dpi: i32) {
     let s = |v: i32| v * dpi / 96;
     let BodyFont { base: font, fh, pct, .. } = body_fonts(dc, dpi, font);
     let rh = fh + s(8);
@@ -2149,6 +2162,8 @@ unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], font: HFONT
     clamp_scroll(0, 0, rh * rows.len() as i32, area);
     let sy = view(|v| v.y);
     let sw = s(90) * pct / 100;
+    let side = s(16).max(s(16) * pct / 100).min(rh); // not under 16 dip with small text: the icons would blur
+    let (slash, dots) = (text_w(dc, "/", font), text_w(dc, "…", font));
     clip(dc, RECT { top: top0, ..area }, || {
         for (k, (name, size)) in rows.iter().enumerate().skip((sy / rh) as usize).take((page / rh + 2) as usize) {
             let top = top0 + k as i32 * rh - sy;
@@ -2156,7 +2171,22 @@ unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], font: HFONT
             if k % 2 == 1 {
                 fill(dc, RECT { left: r.left - s(8), right: r.right + s(8), ..r }, blend(pal().card, pal().bg, 0.45));
             }
-            text(dc, RECT { right: r.right - sw - s(8), ..r }, name, font, pal().text, DT_LEFT);
+            if let (Some(il), Some(&ix)) = (ilist, icons.get(k).filter(|&&ix| ix >= 0)) {
+                let y = top + (rh - side) / 2;
+                shell_icon(dc, il, ix, RECT { left: r.left, top: y, right: r.left + side, bottom: y + side });
+            }
+            let mut at = RECT { left: r.left + side + s(8), right: r.right - sw - s(8), ..r };
+            let (dir, file) = split_dir(name);
+            if let Some(dir) = dir {
+                if let Some(w) = dir_room(at.right - at.left, text_w(dc, dir, font), slash, dots, text_w(dc, file, font)) {
+                    // the name follows what is left of the folders, without a gap
+                    let shown = text_shown(dc, RECT { right: at.left + w, ..at }, dir, font, pal().sub, DT_LEFT);
+                    at.left += text_w(dc, &shown, font).min(w);
+                    text(dc, RECT { right: at.left + slash, ..at }, "/", font, pal().sub, DT_LEFT);
+                    at.left += slash;
+                }
+            }
+            text(dc, at, file, font, pal().text, DT_LEFT);
             text(dc, RECT { left: r.right - sw, ..r }, size, font, pal().sub, DT_RIGHT);
         }
     });
@@ -2317,7 +2347,8 @@ unsafe fn paint_pages(dc: HDC, area: RECT, pages: &[Pix], sharp: &[(u32, Pix)], 
 }
 
 pub(crate) unsafe fn paint_peek(h: HWND) {
-    let (dpi, font, icon_font, name, ilist, fh, accent) = app(|a| (a.dpi, a.font, a.icon_font, a.peek_name.clone(), a.ilist.clone(), a.fh, a.s.accent_now()));
+    let ilist = small_ilist(); // before peek_job is held and outside app(..): the shell may send messages back
+    let (dpi, font, icon_font, name, fh, accent) = app(|a| (a.dpi, a.font, a.icon_font, a.peek_name.clone(), a.fh, a.s.accent_now()));
     let (hosted, hover, hot, steps, pct, renaming, reading) = view(|v| (v.hosted, v.hover, v.hot, v.zoom, text_pct(v.text), v.rename.map(|r| r.1), v.reader.is_some()));
     let k = zoom_k(steps);
     let mut want = None;
@@ -2415,9 +2446,9 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
                 plate();
                 paint_table(dc, g.inner, rows, *cut, font, dpi);
             }
-            Some(Body::List { rows, .. }) => {
+            Some(Body::List { rows, icons, .. }) => {
                 plate();
-                paint_list(dc, g.inner, rows, font, dpi);
+                paint_list(dc, g.inner, rows, icons, ilist.as_ref(), font, dpi);
             }
             Some(Body::Card { icon, rows }) => {
                 plate();
