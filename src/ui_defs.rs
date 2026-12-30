@@ -370,6 +370,15 @@ pub(crate) fn sel_tint(accent: u32, card: u32, text: u32, dark: bool) -> u32 {
     blend(card, accent, sel_mix(accent, card, text, dark))
 }
 
+// The chip under the letters a finder's row matched (Ctrl+P, Everything, Alt+F7): sel_tint on the plate; on the
+// picked row the selection colour moved away from its text, so the letters read better there, never worse.
+pub(crate) fn match_chip(accent: u32, card: u32, text: u32, dark: bool, sel: bool) -> u32 {
+    if !sel {
+        return sel_tint(accent, card, text, dark);
+    }
+    blend(accent, if on_color(accent) == INK { 0xFFFFFF } else { 0 }, 0.4)
+}
+
 fn sel_mix(accent: u32, card: u32, text: u32, dark: bool) -> f32 {
     let mut t: f32 = if dark { 0.55 } else { 0.4 };
     while t > 0.0 && contrast(text, blend(card, accent, t)) < 4.5 {

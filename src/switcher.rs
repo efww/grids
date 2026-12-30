@@ -51,9 +51,14 @@ pub(crate) fn sw_items(panes: &[(Vec<String>, usize)], active: usize, tabs_on: b
     out
 }
 
+/// The words typed in the find box, lower case.
+fn sw_words(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
 /// The rows the find box keeps: every word typed (any case) is in the name or the path, as the shortcut list's find.
 pub(crate) fn sw_filter(items: &[SwItem], query: &str) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words = sw_words(query);
     (0..items.len()).filter(|&k| words.iter().all(|w| items[k].hay.contains(w.as_str()))).collect()
 }
 
@@ -145,6 +150,7 @@ struct Sw {
     rows: usize,
     items: Vec<SwItem>,
     shown: Vec<usize>,
+    words: Vec<String>, // what `shown` was found by, marked in the rows
 }
 
 thread_local! {
@@ -237,6 +243,7 @@ unsafe fn sw_fill() {
     let ko = ko_now();
     let (lines, first) = sw(|s| {
         s.shown = sw_filter(&s.items, &q);
+        s.words = sw_words(&q);
         let first = sw_first(&s.items, &s.shown, !q.trim().is_empty());
         (s.shown.iter().map(|&k| sw_line(&s.items[k], ko)).collect::<Vec<_>>(), first)
     });
@@ -356,7 +363,7 @@ unsafe fn sw_go(k: usize) {
 
 unsafe fn sw_draw(d: &DRAWITEMSTRUCT) {
     let (dc, rc) = (d.hDC, d.rcItem);
-    let Some(it) = sw(|s| s.shown.get(d.itemID as usize).and_then(|&k| s.items.get(k)).cloned()) else {
+    let Some((it, words)) = sw(|s| s.shown.get(d.itemID as usize).and_then(|&k| s.items.get(k)).map(|it| (it.clone(), s.words.clone()))) else {
         return fill(dc, rc, pal().card);
     };
     let (dpi, fh, font, small, accent, tint) =
@@ -386,22 +393,15 @@ unsafe fn sw_draw(d: &DRAWITEMSTRUCT) {
     }
     let badge = sw_badge(&it, ko_now());
     // as wide as its words ("tab 12 of 14 · you are here"), but never more than half the row
-    let measure = |f: HFONT, t: &str| {
-        let old = SelectObject(dc, f.into());
-        let mut sz = SIZE::default();
-        _ = GetTextExtentPoint32W(dc, &t.encode_utf16().collect::<Vec<_>>(), &mut sz);
-        SelectObject(dc, old);
-        sz.cx
-    };
-    let bw = if badge.is_empty() { 0 } else { (measure(small, &badge) + s(2)).min((rc.right - rc.left) / 2) };
+    let bw = if badge.is_empty() { 0 } else { (text_w(dc, &badge, small) + s(2)).min((rc.right - rc.left) / 2) };
     let right = RECT { left: rc.right - s(10) - bw, right: rc.right - s(10), ..rc };
     text(dc, right, &badge, small, if it.here && !sel { accent } else { sub }, DT_RIGHT);
     let body = RECT { right: right.left - s(8), ..body };
-    let sz = SIZE { cx: measure(font, &it.name), cy: 0 };
-    let name_r = RECT { right: (body.left + sz.cx).min(body.left + (body.right - body.left) * 3 / 5), ..body };
-    text(dc, name_r, &it.name, font, ink, DT_LEFT);
+    let name_r = RECT { right: (body.left + text_w(dc, &it.name, font)).min(body.left + (body.right - body.left) * 3 / 5), ..body };
+    let hits = Hits { words: &words, accent, sel, pad: s(4) };
+    text_hits(dc, name_r, &it.name, font, ink, DT_LEFT, &hits);
     if !it.show.is_empty() && name_r.right + s(12) < body.right {
-        text(dc, RECT { left: name_r.right + s(12), ..body }, &it.show, small, sub, DT_LEFT | DT_PATH_ELLIPSIS);
+        text_hits(dc, RECT { left: name_r.right + s(12), ..body }, &it.show, small, sub, DT_LEFT | DT_PATH_ELLIPSIS, &hits);
     }
 }
 

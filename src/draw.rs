@@ -173,6 +173,61 @@ pub(crate) unsafe fn text(dc: HDC, mut r: RECT, s: &str, font: HFONT, rgb: u32, 
     SelectObject(dc, old);
 }
 
+/// text(), and the letters it put on screen: `s` itself, or as DrawTextW shortened it.
+unsafe fn text_shown(dc: HDC, mut r: RECT, s: &str, font: HFONT, rgb: u32, align: DRAW_TEXT_FORMAT) -> String {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let n = w.len();
+    if n == 0 {
+        return String::new(); // see text()
+    }
+    w.resize(n + 8, 0); // DT_MODIFYSTRING may write 4 past the text; the zeros are not part of it
+    let old = SelectObject(dc, font.into());
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, cref(rgb));
+    DrawTextW(dc, &mut w[..n], &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_MODIFYSTRING);
+    SelectObject(dc, old);
+    String::from_utf16_lossy(w.split(|&c| c == 0).next().unwrap_or_default())
+}
+
+/// What a finder's row marks: the words searched, the selection colour, whether the row is the picked one, and how
+/// far the chips stay off the row's top and bottom.
+pub(crate) struct Hits<'a> {
+    pub(crate) words: &'a [String],
+    pub(crate) accent: u32,
+    pub(crate) sel: bool,
+    pub(crate) pad: i32,
+}
+
+/// The ground under matched letters: match_chip's colour, or in high contrast the row's own with an underline.
+pub(crate) unsafe fn hit_mark(dc: HDC, r: RECT, accent: u32, sel: bool) {
+    if hc_colors().is_none() {
+        return fill(dc, r, match_chip(accent, pal().card, pal().text, DARK_ON.load(Ordering::Relaxed), sel));
+    }
+    let (bg, ink) = if sel { (accent, on_color(accent)) } else { (pal().card, pal().text) };
+    fill(dc, r, bg);
+    fill(dc, RECT { top: r.bottom - ((r.bottom - r.top) / 12).max(1), ..r }, ink);
+}
+
+/// text(), left-aligned, with every place one of the words is in what shows (cut short or not) on a chip. The text
+/// is drawn again as it was, clipped to the chip and in the row's main ink, so no letter moves.
+pub(crate) unsafe fn text_hits(dc: HDC, r: RECT, s: &str, font: HFONT, rgb: u32, align: DRAW_TEXT_FORMAT, h: &Hits) {
+    let shown = text_shown(dc, r, s, font, rgb, align);
+    let ink = if h.sel { on_color(h.accent) } else { pal().text };
+    for (a, b) in hit_spans(&shown, h.words) {
+        let left = r.left + if a == 0 { 0 } else { text_w(dc, &shown[..a], font) }; // never an empty text to GDI
+        let right = (r.left + text_w(dc, &shown[..b], font)).min(r.right);
+        if left >= right {
+            continue;
+        }
+        let chip = RECT { left, top: r.top + h.pad, right, bottom: r.bottom - h.pad };
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, chip.left, chip.top, chip.right, chip.bottom);
+        hit_mark(dc, chip, h.accent, h.sel);
+        text(dc, r, s, font, ink, align);
+        _ = RestoreDC(dc, saved);
+    }
+}
+
 // Multi-line text wrapped at r's width (text() is single-line). calc only measures, with the same font and flags.
 pub(crate) unsafe fn wrap_text(dc: HDC, mut r: RECT, s: &str, font: HFONT, rgb: u32, calc: bool) -> (i32, i32) {
     let mut w: Vec<u16> = s.encode_utf16().collect();
@@ -960,6 +1015,29 @@ mod tests {
         assert_eq!(round_corners(5, 30, 8).0, 2);
         for (w, h) in [(0, 20), (20, 0), (-4, 20), (1, 1)] {
             assert_eq!(round_corners(w, h, 6), (0, Vec::new()), "{w}×{h}");
+        }
+    }
+
+    // What text_hits looks for the words in is what is on screen: a path cut in the middle comes back cut, its last
+    // folder whole; one that fits comes back as it is; a text shorter than the dots stays within the buffer.
+    #[test]
+    fn shown_text_is_the_cut_one() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let font = CreateFontIndirectW(&logfont("Segoe UI", 16));
+            let path = r"C:\Users\Me\Documents\Projects\2024\Reports\Downloads";
+            let full = text_w(dc, path, font);
+            let shown = |s: &str, w: i32, f| text_shown(dc, RECT { left: 0, top: 0, right: w, bottom: 30 }, s, font, 0, DT_LEFT | f);
+            assert_eq!(shown(path, full + 10, DT_PATH_ELLIPSIS), path);
+            let cut = shown(path, full * 2 / 3, DT_PATH_ELLIPSIS);
+            assert!(cut != path && cut.contains("...") && cut.ends_with(r"\Downloads"), "{cut:?}");
+            assert_eq!(hit_spans(&cut, &["downloads".into()]), [(cut.len() - 9, cut.len())]);
+            let end = shown(path, full / 2, DT_LEFT);
+            assert!(end.starts_with(r"C:\Users") && end.ends_with("..."), "{end:?}");
+            assert!(shown("ab", 1, DT_PATH_ELLIPSIS).len() <= 6);
+            assert_eq!(shown("", 50, DT_LEFT), "");
+            _ = DeleteObject(font.into());
+            _ = DeleteDC(dc);
         }
     }
 

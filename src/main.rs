@@ -3759,6 +3759,22 @@ mod tests {
         }
     }
 
+    // The finders' chip under matched letters: the text reads at 4.5:1 on it, and on the picked row no worse than on
+    // the row itself; it stands off the row with the six colours.
+    #[test]
+    fn match_chip_reads() {
+        for (theme, p, dark) in [("light", &LIGHT, false), ("dark", &DARK, true)] {
+            for (name, c) in p.accents {
+                let (chip, on) = (match_chip(c, p.card, p.text, dark, false), match_chip(c, p.card, p.text, dark, true));
+                assert!(contrast(p.text, chip) >= 4.5, "{theme} {name}: {:.2}", contrast(p.text, chip));
+                assert!(contrast(chip, p.card) >= 1.15, "{theme} {name}: plate {:.2}", contrast(chip, p.card));
+                let ink = on_color(c);
+                assert!(contrast(ink, on) >= contrast(ink, c), "{theme} {name}: picked {:.2} < {:.2}", contrast(ink, on), contrast(ink, c));
+                assert!(contrast(on, c) >= 1.15, "{theme} {name}: picked row {:.2}", contrast(on, c));
+            }
+        }
+    }
+
     // The row under the mouse: its text and kind colours read at 4.5:1, paler than a selection yet off the
     // plate; a selected row under the mouse reads too and differs from a plain selected one (the six colours).
     #[test]

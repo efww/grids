@@ -214,6 +214,14 @@ pub(crate) fn ev_text(raw: &str, under: Option<&str>) -> Option<String> {
     })
 }
 
+/// The words of a query to mark in the names: Everything's own syntax (ext:pdf, "a phrase", !not, a|b, paths) left
+/// out, a wildcard's fixed parts kept (*.pdf marks .pdf).
+pub(crate) fn ev_words(raw: &str) -> Vec<String> {
+    let plain = raw.split('"').step_by(2).flat_map(str::split_whitespace); // every other piece is inside quotes
+    let plain = plain.filter(|t| !t.starts_with('!') && !t.contains([':', '<', '>', '|', '\\']));
+    plain.flat_map(|t| t.split(['*', '?'])).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
 // "C:" -> "C:\": Everything names a drive's root without the backslash, the shell wants it.
 fn root(d: &str) -> String {
     if d.len() == 2 && d.ends_with(':') { format!("{d}\\") } else { d.to_string() }
@@ -938,6 +946,7 @@ unsafe fn paint_ev(h: HWND) {
             });
         }
     }
+    let words = ev(|e| ev_words(&e.last)); // ev_send empties the rows as it sets `last`: they are always its own
     let (rows, sel, hot, waiting, failed, total, typed) =
         ev(|e| (e.hits[e.top.min(n)..(e.top + shown).min(n)].to_vec(), e.sel, e.hot, e.waiting, e.failed, e.total, !e.last.trim().is_empty()));
     let ilist = small_ilist();
@@ -1007,7 +1016,8 @@ unsafe fn paint_ev(h: HWND) {
                 shell_icon(dc, il, ix, RECT { right: icon.left + s(16), bottom: icon.top + s(16), ..icon });
             }
             let cell = |c: usize| RECT { left: g.head[c].left + s(8), right: g.head[c].right - s(8), top: row.top, bottom: row.bottom };
-            text(dc, RECT { left: icon.right + s(8), ..cell(0) }, &hit.name, font, ink, DT_LEFT);
+            let hits = Hits { words: &words, accent, sel: on, pad: s(4) };
+            text_hits(dc, RECT { left: icon.right + s(8), ..cell(0) }, &hit.name, font, ink, DT_LEFT, &hits);
             text(dc, cell(1), &root(&hit.dir), small, sub, DT_LEFT | DT_PATH_ELLIPSIS);
             if let Some(b) = hit.size {
                 text(dc, cell(2), &human(b), small, sub, DT_RIGHT);
@@ -1304,6 +1314,12 @@ mod tests {
         assert_eq!(ev_target(&hit("D:", "", true), false), ("D:\\".to_string(), None));
         assert_eq!(ev_full(&hit("x", "D:\\", false)), r"D:\x");
         assert!(same_dir(r"c:\work\", r"C:\Work") && !same_dir(r"C:\Work2", r"C:\Work"));
+
+        // the words marked in the names: plain ones and a wildcard's fixed parts, none of the syntax
+        assert_eq!(ev_words(" Report  보고서 "), ["Report", "보고서"]);
+        assert_eq!(ev_words("*.pdf a?b"), [".pdf", "a", "b"]);
+        assert_eq!(ev_words(r#"ext:pdf size:>1mb !old a|b <c d> C:\Work\ "my big plan" !"x y" note"#), ["note"]);
+        assert!(ev_words("").is_empty() && ev_words("*").is_empty());
 
         // keys stay inside the list; the view follows
         assert_eq!((ev_step(None, 0, 1), ev_step(None, 5, 1), ev_step(None, 5, -1)), (None, Some(0), Some(4)));

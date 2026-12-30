@@ -88,6 +88,27 @@ pub(crate) fn gr_find(line: &str, q: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// Every place one of `words` is in `text` (gr_find), as byte ranges in order; ones that overlap or touch are one.
+pub(crate) fn hit_spans(text: &str, words: &[String]) -> Vec<(usize, usize)> {
+    let mut all = Vec::new();
+    for w in words {
+        let mut from = 0;
+        while let Some((at, len)) = gr_find(&text[from..], w) {
+            all.push((from + at, from + at + len));
+            from += at + len;
+        }
+    }
+    all.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in all {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 /// The line round a match, about `max` characters: (before, match, after), tabs as spaces, a cut end as "…".
 /// The text before keeps at most a third, so the match stays in sight at the start of the row.
 pub(crate) fn gr_excerpt(line: &str, at: usize, len: usize, max: usize) -> [String; 3] {
@@ -412,11 +433,10 @@ unsafe fn gr_draw(d: &DRAWITEMSTRUCT) {
     text(dc, RECT { left: x, right: x + nw, ..rc }, &num, small, sub, DT_LEFT);
     x += nw + s(10);
     let end = right.left - s(10);
-    let chip = if sel { blend(accent, on_color(accent), 0.25) } else { blend(pal().card, accent, 0.28) };
     for (k, seg) in hit.cut.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
         if x >= end { break; }
         let w = measure(font, seg);
-        if k == 1 { fill(dc, RECT { left: x - s(1), top: rc.top + s(4), right: (x + w + s(1)).min(end), bottom: rc.bottom - s(4) }, chip); }
+        if k == 1 { hit_mark(dc, RECT { left: x - s(1), top: rc.top + s(4), right: (x + w + s(1)).min(end), bottom: rc.bottom - s(4) }, accent, sel); }
         text(dc, RECT { left: x, right: end, ..rc }, seg, font, if k == 1 { ink } else { sub }, DT_LEFT);
         x += w;
     }
@@ -514,6 +534,20 @@ mod tests {
         let ko = format!("{}오류{}", "가".repeat(40), "나".repeat(80));
         let [b, _, a] = gr_excerpt(&ko, "가".len() * 40, "오류".len(), 60);
         assert_eq!((b.chars().count(), a.chars().count()), (21, 38));
+    }
+
+    #[test]
+    fn hit_spans_every_place() {
+        let at = |text: &'static str, words: &[&str]| -> Vec<&str> {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            hit_spans(text, &words).into_iter().map(|(a, b)| &text[a..b]).collect()
+        };
+        assert_eq!(at("Report old REPORT.pdf", &["report"]), ["Report", "REPORT"]);
+        assert_eq!(at("한국어 보고서 2024 보고서", &["보고서", "2024"]), ["보고서", "2024", "보고서"]);
+        // overlapping or touching: one chip; in text order whatever the words' order
+        assert_eq!(at("Downloads", &["loads", "down", "wnlo"]), ["Downloads"]);
+        assert_eq!(at("a-b-c", &["c", "a"]), ["a", "c"]);
+        assert_eq!((at("Downloads", &[]), at("Downloads", &[""]), at("", &["a"]), at("Music", &["down"])), (vec![], vec![], vec![], vec![]));
     }
 
     #[test]
