@@ -6125,6 +6125,11 @@ mod tests { tr("in", "안") }
         for ko in [false, true] {
             let mut seen: Vec<char> = "123456789".chars().collect();
             seen.extend(["Open the selected folder", "Pane"].iter().map(|s| s.chars().next().unwrap()));
+            for t in [G_SELECTED, G_FOLDER, G_LISTS, G_OPEN] {
+                let s = if ko { t.1 } else { t.0 };
+                assert!(!s.contains('&'), "{s}");
+                seen.push(s.chars().next().expect("a group title in both languages"));
+            }
             for slot in menu_slots() {
                 let letters: Vec<_> = slot.iter().map(|t| mnemonic(if ko { t.1 } else { t.0 })).collect();
                 let c = letters[0].unwrap_or_else(|| panic!("no letter: {:?}", slot[0]));

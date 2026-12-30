@@ -1966,8 +1966,9 @@ pub(crate) unsafe fn toggle_assoc() {
 // Adds "Which program is using this?" and, with WinMerge found, "Compare with WinMerge" to the ⇄ menu.
 // others: (pane, menu label, folder it showed). Returns the WinMerge exe for shell_pick.
 // no_dirs: none of the selected items is a folder (checksum, up to HASH_MAX, and date folders).
-pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, no_dirs: bool, others: &[(usize, HSTRING, String)]) -> Option<String> {
-    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+// starts: gets the places of the group titles, for menu_columns.
+pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, no_dirs: bool, others: &[(usize, HSTRING, String)], starts: &mut Vec<usize>) -> Option<String> {
+    menu_group(menu, G_SELECTED, starts);
     let flags = if picked.is_ok() { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(menu, flags, ID_INUSE, &HSTRING::from(tr2(M_INUSE)));
     unblock_menu(menu, picked, &app(|a| a.s.paths[src].clone())); // files or folders, all in one folder
@@ -2014,6 +2015,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
         _ => (MF_STRING | MF_GRAYED, tr2(M_STAMP).to_string()),
     };
     _ = AppendMenuW(menu, label.0, ID_STAMP, &HSTRING::from(label.1));
+    menu_group(menu, G_FOLDER, starts);
     empty_menu(menu, is_fs(&here)); // whatever is selected
     undelete_menu(menu, &here); // whatever is selected too
     unsynced_menu(menu, &here); // the same, in a cloud folder
@@ -2029,6 +2031,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     _ = AppendMenuW(menu, flags, ID_GREP, &HSTRING::from(tr2(M_GREP)));
     let flags = if is_fs(&here) { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(menu, flags, ID_USAGE, &HSTRING::from(tr2(M_USAGE)));
+    menu_group(menu, G_LISTS, starts);
     list_menu(menu, src); // the selection, or with none the whole view
     clip_menu(menu, picked); // before the WinMerge lookup too
     restore_menu(menu, src, picked); // only while this folder keeps another selection
@@ -2037,6 +2040,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     diff_submenu(menu, src, ID_DIFF_TO, M_DIFF, others, true); // Shift+F2's, without WinMerge too
     // grey while a checksum, or the job it shares with the duplicate finder, runs
     diff_submenu(menu, src, ID_HAVE_TO, M_HAVE, others, dupes_busy().is_none() && hash_busy().is_none());
+    menu_group(menu, G_OPEN, starts); // before the WinMerge lookup too
     explorer_menu(menu, src);
     let any = app(|a| !dialog_jump::jump_list(&a.s.paths[..a.s.panes()], src).is_empty());
     _ = AppendMenuW(menu, if any { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_WT_TABS, &HSTRING::from(tr2(M_WT_TABS)));

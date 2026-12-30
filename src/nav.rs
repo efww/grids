@@ -1,6 +1,7 @@
 use crate::*;
 use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 
 // ---------- navigation ----------
 
@@ -1815,6 +1816,12 @@ pub(crate) const M_COPY: (&str, &str) = ("&Copy {n} selected items to", "선택�
 pub(crate) const M_MOVE: (&str, &str) = ("&Move {n} selected items to", "선택한 {n}개 이동(&M)");
 // last in the copy / move submenus, under the pane digits and folder names
 pub(crate) const M_CHOOSE: (&str, &str) = ("Choose an&other folder…", "다른 폴더 고르기…(&O)");
+// The grey titles of the groups below. They start with a dash, not a letter: menus match a row without '&' by its
+// first character, and every letter is taken.
+pub(crate) const G_SELECTED: (&str, &str) = ("— Selected items —", "— 선택한 항목 —");
+pub(crate) const G_FOLDER: (&str, &str) = ("— This whole folder —", "— 이 폴더 전체 —");
+pub(crate) const G_LISTS: (&str, &str) = ("— Lists and selecting —", "— 목록·골라 선택 —");
+pub(crate) const G_OPEN: (&str, &str) = ("— Open and compare —", "— 열기·비교 —");
 pub(crate) const M_INUSE: (&str, &str) = ("&Which program is using this?", "어떤 프로그램이 쓰고 있나요?(&W)");
 pub(crate) const M_HASH: (&str, &str) = ("Chec&ksum (SHA-256) of the selected files", "선택한 파일의 체크섬(SHA-256)(&K)");
 pub(crate) const M_HASH_STOP: (&str, &str) = ("Stop the chec&ksum ({p}%)", "체크섬 계산 중지(&K) ({p}%)");
@@ -2029,6 +2036,78 @@ unsafe fn menu_glyphs(menu: HMENU, icons: &mut MenuGlyphs) {
     }
 }
 
+// A line and a grey title above the ⇄ menu's next rows; the title's place goes into `starts`.
+pub(crate) unsafe fn menu_group(menu: HMENU, title: (&'static str, &'static str), starts: &mut Vec<usize>) {
+    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    starts.push(GetMenuItemCount(Some(menu)).max(0) as usize);
+    _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr2(title)));
+}
+
+// Where a menu of `rows` rows starts new columns so that each has at most `fit` rows: only at group titles
+// (`starts`, each with a separator above it that goes away at a break). The fewest columns, then the shortest
+// longest one. None: it fits as it is, or no split makes it fit.
+fn menu_breaks(rows: usize, starts: &[usize], fit: usize) -> Option<Vec<usize>> {
+    if rows <= fit {
+        return None;
+    }
+    let splits = (1u32..1 << starts.len()).filter_map(|mask| {
+        let at: Vec<usize> = starts.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, &s)| s).collect();
+        let from = std::iter::once(0).chain(at.iter().copied());
+        let to = at.iter().map(|s| s - 1).chain([rows]);
+        let longest = from.zip(to).map(|(a, b)| b - a).max()?;
+        (longest <= fit).then_some((at.len(), longest, at))
+    });
+    splits.min().map(|(_, _, at)| at)
+}
+
+// Splits the finished ⇄ menu into columns when it is taller than the screen it opens on (at `at`). It takes
+// separators out, so nothing may go by a row's place afterwards.
+unsafe fn menu_columns(menu: HMENU, starts: &[usize], at: POINT) {
+    let mon = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let Some(dpi) = mon_dpi(mon) else { return };
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return;
+    }
+    let s = |v: i32| (v * dpi as i32 + 95) / 96;
+    let mut ncm = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+    if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as _), 0, dpi).is_err() {
+        return;
+    }
+    // an estimate: Windows measures the rows only once the menu is up. Separators count as whole rows, to be safe.
+    let line = (ncm.lfMenuFont.lfHeight.abs() * 4 + 2) / 3; // a line of text is about a third taller than lfHeight
+    let row = (GetSystemMetricsForDpi(SM_CYMENU, dpi) + s(2)).max(line + s(6)).max(s(16 + 6)); // or an icon's
+    let rows = GetMenuItemCount(Some(menu)).max(0) as usize;
+    // less the border and a row to spare: a menu in columns gets no scroll arrows, so rows past the screen are lost
+    let fit = ((mi.rcWork.bottom - mi.rcWork.top - s(8)) / row - 1).max(0) as usize;
+    let Some(breaks) = menu_breaks(rows, starts, fit) else { return };
+    // columns wider than the screen (long folder paths) would put rows out of reach; a single one only scrolls
+    let font = CreateFontIndirectW(&ncm.lfMenuFont);
+    let dc = GetDC(None);
+    let (mut total, mut widest) = (0, 0);
+    for pos in 0..rows {
+        if breaks.contains(&pos) {
+            total += widest;
+            widest = 0;
+        }
+        let mut buf = [0u16; 512];
+        let n = GetMenuStringW(menu, pos as u32, Some(&mut buf), MF_BYPOSITION).max(0) as usize;
+        widest = widest.max(text_w(dc, &String::from_utf16_lossy(&buf[..n]), font) + s(72)); // + icon, margins, submenu arrow
+    }
+    ReleaseDC(None, dc);
+    _ = DeleteObject(font.into());
+    if total + widest > mi.rcWork.right - mi.rcWork.left {
+        return;
+    }
+    // from the last one: taking a separator out moves the rows below it
+    for &pos in breaks.iter().rev() {
+        let item = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, fType: MFT_MENUBARBREAK, ..Default::default() };
+        if SetMenuItemInfoW(menu, pos as u32, true, &item).is_ok() {
+            _ = RemoveMenu(menu, pos as u32 - 1, MF_BYPOSITION);
+        }
+    }
+}
+
 // `keys`: opened with Ctrl+M, so a live "Again" row comes up lit and Enter sends there (a click lights nothing).
 pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     // (pane, shown name, folder it held when the menu opened, colour label)
@@ -2148,7 +2227,8 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
         }
     }
     let others: Vec<(usize, HSTRING, String)> = items.iter().map(|(k, disp, path, t)| (*k, label(*k, *t, disp), path.clone())).collect();
-    let wm = shell_menu(menu, src, &picked, no_dirs, &others);
+    let mut starts = Vec::new();
+    let wm = shell_menu(menu, src, &picked, no_dirs, &others, &mut starts);
     let mut icons = MenuGlyphs::new(app(|a| a.dpi)); // dropped after DestroyMenu
     menu_glyphs(menu, &mut icons);
     // a labelled pane's rows (open, swap, copy, move, compare) start with its colour; found in the submenus by
@@ -2165,6 +2245,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
     if let Some(b) = pane_ctl(src, ID_OPEN_IN) {
         _ = GetWindowRect(b, &mut rc);
     }
+    menu_columns(menu, &starts, POINT { x: rc.left, y: rc.bottom }); // after the icons, which go by place
     // Ctrl+M with a live "Again" row: it comes up lit, so Enter sends there (as open_note_log, only with the main
     // window shown and in front: a menu that fails to open must not leave the ↓ to move the list's selection)
     let main = app(|a| a.main);
@@ -5334,6 +5415,35 @@ pub(crate) unsafe fn name(pidl: *const ITEMIDLIST, kind: SIGDN) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_breaks_at_groups() {
+        // the ⇄ menu with `others` other panes, all rows showing: (rows, places of the four titles)
+        let menu = |others: usize| {
+            let first = 10 + others;
+            (first + 45, [first, first + 18, first + 29, first + 39])
+        };
+        for panes in [1, 4, 16] {
+            let (rows, starts) = menu(panes - 1);
+            assert_eq!(menu_breaks(rows, &starts, rows), None); // fits
+            for fit in 0..rows {
+                let Some(at) = menu_breaks(rows, &starts, fit) else { continue };
+                assert!(!at.is_empty() && at.iter().all(|p| starts.contains(p)), "{panes} panes, {fit}");
+                let ends: Vec<usize> = at.iter().map(|p| p - 1).chain([rows]).collect();
+                assert!([0].iter().chain(&at).zip(ends).all(|(a, b)| b - a <= fit), "{panes} panes, {fit}");
+            }
+        }
+        // a screen of 30 rows: two columns, and three with 16 panes
+        let at = |panes: usize, fit: usize| menu_breaks(menu(panes - 1).0, &menu(panes - 1).1, fit);
+        assert_eq!(at(1, 30), Some(vec![28]));
+        assert_eq!(at(4, 30), Some(vec![31]));
+        assert_eq!(at(16, 30), Some(vec![25, 43]));
+        assert_eq!(at(16, 45), Some(vec![43])); // the shorter of the two splits that fit
+        assert_eq!(at(4, 16), None); // the first group alone is taller: one column that scrolls
+        assert_eq!(menu_breaks(40, &[], 30), None);
+        assert_eq!(menu_breaks(10, &[9], 8), Some(vec![9])); // a group of one row
+        assert_eq!(menu_breaks(1, &[], 0), None);
+    }
 
     #[test]
     fn spot_memory() {
