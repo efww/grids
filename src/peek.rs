@@ -359,6 +359,7 @@ pub(crate) struct PeekView {
     pub(crate) busy: bool, // the shell's own dialogs are up: going inactive doesn't close the preview
     pub(crate) settle: i32, // timer ticks waited for the shell's progress window to go
     pub(crate) said: Option<String>, // what a screen reader was last told for the item shown (None: a new item)
+    pub(crate) picking: bool, // Insert / Ctrl+Space was used: moving on keeps the pane's selection, which is the picks
 }
 
 /// What a screen reader says for the file on screen: its name first (so held arrows say what differs first),
@@ -374,6 +375,30 @@ pub(crate) fn peek_speech(name: &str, meta: &[String], cloud: bool, ko: bool) ->
         parts.push(if ko { "Enter로 내려받기" } else { "Enter: download" });
     }
     parts.join(", ")
+}
+
+/// Whether Insert / Ctrl+Space selects the file shown (false: deselects it). The first press always selects when at
+/// most one is selected: that one got selected by moving to it, not by hand.
+pub(crate) fn pick_to(picking: bool, selected: bool, count: i32) -> bool {
+    (!picking && count <= 1) || !selected
+}
+
+/// What a screen reader says for a pick that stays on its file: which way it went and how many are selected now.
+pub(crate) fn pick_speech(on: bool, n: u32, ko: bool) -> String {
+    match (ko, on) {
+        (true, true) => format!("선택함, {n}개"),
+        (true, false) => format!("선택 해제, {n}개"),
+        (false, true) => format!("Selected, {n} in all"),
+        (false, false) => format!("Deselected, {n} in all"),
+    }
+}
+
+/// SelectItem's flags for the file the preview moves to: it alone selected, or while picking its own state kept.
+pub(crate) fn move_flags(keep: Option<bool>) -> u32 {
+    match keep {
+        Some(sel) => ins_flags(false, sel).1,
+        None => (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -424,7 +449,7 @@ pub(crate) unsafe fn open_peek(i: usize) {
     load_peek(false);
     // the keys, read on opening only: show_item takes them off for the next file
     a11y_role(h, ROLE_SYSTEM_DIALOG);
-    a11y_desc(h, Some(tr("←/→: previous/next file · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
+    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
     _ = ShowWindow(h, SW_SHOW);
 }
 
@@ -436,8 +461,7 @@ pub(crate) unsafe fn load_peek(plain: bool) {
 
 // A new item never carries the download asked for the last one: an online-only file shows its card again.
 unsafe fn show_item(it: Option<IShellItem>, plain: bool) {
-    let shown = |kind| it.as_ref().and_then(|it| it.GetDisplayName(kind).ok()).map(|p| pwstr(p));
-    let name = shown(SIGDN_NORMALDISPLAY).unwrap_or_default();
+    let name = it.as_ref().and_then(|it| it.GetDisplayName(SIGDN_NORMALDISPLAY).ok()).map(|p| pwstr(p)).unwrap_or_default();
     let h = app(|a| {
         a.peek_name = name.clone();
         a.peek
@@ -449,8 +473,11 @@ unsafe fn show_item(it: Option<IShellItem>, plain: bool) {
         a11y_desc(h, None);
     }
     view(|v| v.said = None);
-    let path = shown(SIGDN_FILESYSPATH).or_else(|| shown(SIGDN_DESKTOPABSOLUTEPARSING));
-    ask(path.map(|path| PeekReq { path, w: 0, h: 0, hwnd: 0, plain, fetch: false }));
+    ask(it.and_then(|it| item_path(&it)).map(|path| PeekReq { path, w: 0, h: 0, hwnd: 0, plain, fetch: false }));
+}
+
+unsafe fn item_path(it: &IShellItem) -> Option<String> {
+    it.GetDisplayName(SIGDN_FILESYSPATH).or_else(|_| it.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)).ok().map(|p| pwstr(p))
 }
 
 // The item on screen asked for again, not the pane's focused one: plain when its preview handler failed,
@@ -489,33 +516,83 @@ unsafe fn ask(req: Option<PeekReq>) {
     _ = InvalidateRect(Some(h), None, false);
 }
 
-// Next / previous in the view's own order. Only a real neighbour (S_OK, in range) that got selected moves it.
-pub(crate) unsafe fn step_peek(prev: bool) {
+// Next / previous in the view's own order. Only a real neighbour (S_OK, in range) that got selected moves it
+// (while picking: that got the focus, its selection as it was). Whether it moved.
+pub(crate) unsafe fn step_peek(prev: bool) -> bool {
     close_rename();
-    let Some(fv) = view_of::<IFolderView2>(app(|a| a.peek_pane)) else { return };
+    let Some(fv) = view_of::<IFolderView2>(app(|a| a.peek_pane)) else { return false };
     let cur = fv.GetFocusedItem().unwrap_or(-1);
     let mut next = -1;
     let hr = (Interface::vtable(&fv).GetVisibleItem)(Interface::as_raw(&fv), cur, prev.into(), &mut next);
     let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
-    let flags = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0;
-    if hr == S_OK && (0..n).contains(&next) && fv.SelectItem(next, flags as u32).is_ok() {
+    let flags = || if view(|v| v.picking) { is_selected(&fv, next).map(|s| move_flags(Some(s))) } else { Some(move_flags(None)) };
+    let moved = hr == S_OK && (0..n).contains(&next) && flags().is_some_and(|f| fv.SelectItem(next, f).is_ok());
+    if moved {
         load_peek(false);
     }
     refocus();
+    moved
+}
+
+// Insert (go_on: then the next file) and Ctrl+Space: the file shown in or out of the pane's selection. Never one that
+// isn't on screen: after a rename or a change from outside the pane's focus may be on another file for a moment.
+unsafe fn pick_peek(h: HWND, go_on: bool) {
+    let Some(fv) = view_of::<IFolderView2>(app(|a| a.peek_pane)) else { return };
+    let cur = fv.GetFocusedItem().unwrap_or(-1);
+    let path = fv.GetItem::<IShellItem>(cur).ok().and_then(|it| item_path(&it));
+    let to = is_selected(&fv, cur)
+        .filter(|_| path.is_some() && path == shown_path())
+        .map(|sel| pick_to(view(|v| v.picking), sel, fv.ItemCount(SVGIO_SELECTION).unwrap_or(0)));
+    if !to.is_some_and(|on| fv.SelectItem(cur, ins_flags(!on, false).0).is_ok()) {
+        _ = MessageBeep(MB_ICONWARNING);
+        return refocus();
+    }
+    view(|v| v.picking = true);
+    if go_on && step_peek(false) {
+        return;
+    }
+    refocus();
+    _ = InvalidateRect(Some(h), None, false);
+    // the file's own words now end the other way: kept in step, or its next WM_PEEK_DONE would read them all again
+    let gen = peek_job().gen;
+    if view(|v| v.said.is_some()) {
+        let speech = shown_speech(gen);
+        view(|v| v.said = speech);
+    }
+    if let Some((on, n)) = picked_now() {
+        a11y_say(h, &pick_speech(on, n, KO.load(Ordering::Relaxed)), true);
+    }
+}
+
+// While picking: whether the file shown is selected, and how many are. Asks the view: not under app() or the job's lock.
+unsafe fn picked_now() -> Option<(bool, u32)> {
+    if !view(|v| v.picking) {
+        return None;
+    }
+    let fv = view_of::<IFolderView2>(app(|a| a.peek_pane))?;
+    let on = is_selected(&fv, fv.GetFocusedItem().unwrap_or(-1)).unwrap_or(false);
+    Some((on, fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0) as u32))
+}
+
+// The words for the file shown, "Selected" after them while it is picked; None until it has come.
+unsafe fn shown_speech(gen: usize) -> Option<String> {
+    let (meta, cloud) = {
+        let j = peek_job();
+        let d = j.done.as_ref().filter(|_| j.gen == gen)?;
+        (d.meta.clone(), d.cloud)
+    };
+    let (name, ko) = (app(|a| a.peek_name.clone()), KO.load(Ordering::Relaxed));
+    let mut speech = peek_speech(&name, &meta, cloud, ko);
+    if picked_now().is_some_and(|p| p.0) {
+        speech += if ko { ", 선택됨" } else { ", Selected" };
+    }
+    Some(speech)
 }
 
 // The item's name and facts said out loud, once each time they change: a new file, or the card after Enter's
 // download. More PDF pages, sharper pictures and the plain retry come back with the same words and stay quiet.
 unsafe fn say_peek(h: HWND, gen: usize) {
-    let (meta, cloud) = {
-        let j = peek_job();
-        match &j.done {
-            Some(d) if j.gen == gen => (d.meta.clone(), d.cloud),
-            _ => return,
-        }
-    };
-    let name = app(|a| a.peek_name.clone());
-    let speech = peek_speech(&name, &meta, cloud, KO.load(Ordering::Relaxed));
+    let Some(speech) = shown_speech(gen) else { return };
     let new = view(|v| {
         let new = v.said.as_ref() != Some(&speech);
         if new {
@@ -609,6 +686,8 @@ unsafe fn delete_peek(h: HWND, permanent: bool) {
         (hr == S_OK && (0..n).contains(&k)).then(|| fv.Item(k).ok()).flatten()
     };
     let next = near(false).or_else(|| near(true));
+    // while picking the neighbour stays picked or not, and so do the others
+    let keep = next.filter(|_| view(|v| v.picking)).map(|p| fv.GetSelectionState(p).is_ok_and(|s| s & SVSI_SELECT.0 as u32 != 0));
     // a hosted handler may hold the file open
     let hosted = view(|v| v.host_win.is_some());
     unload_handler();
@@ -617,8 +696,7 @@ unsafe fn delete_peek(h: HWND, permanent: bool) {
     match next {
         _ if !IsWindow(Some(h)).as_bool() => {}
         Some(pidl) if gone => {
-            let flags = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0;
-            _ = sv.SelectItem(pidl, flags as u32);
+            _ = sv.SelectItem(pidl, move_flags(keep));
             load_peek(false);
         }
         None if gone => return close_peek(h),
@@ -1327,7 +1405,7 @@ unsafe fn step_by_wheel(raw: i32) {
         go
     });
     if go {
-        step_peek(raw > 0);
+        _ = step_peek(raw > 0);
     }
 }
 
@@ -1670,12 +1748,31 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
     let k = zoom_k(steps);
     let mut want = None;
     view(|v| v.canvas = Canvas::None);
+    let picked = picked_now().filter(|_| renaming.is_none());
     buffered(h, |dc, rc| {
         let s = |v: i32| v * dpi / 96;
-        let g = peek_geo(rc, dpi);
+        let mut g = peek_geo(rc, dpi);
         let f = fonts(dpi, font);
         fill(dc, rc, pal().bg);
         frame(dc, rc, 1, pal().line);
+        // picking: how many are selected, left of the ×; ✓ on the selection colour when the file shown is one of them
+        if let Some((on, n)) = picked {
+            let label = match (on, KO.load(Ordering::Relaxed)) {
+                (true, _) => sel_count(n),
+                (_, true) => format!("{}개 선택", sel_count(n)),
+                (_, false) => format!("{} selected", sel_count(n)),
+            };
+            let tick = if on { s(18) } else { 0 };
+            let mid = (g.title.top + g.title.bottom) / 2;
+            let c = RECT { left: g.title.right - text_w(dc, &label, font) - tick - s(16), top: mid - fh / 2 - s(4), right: g.title.right, bottom: mid + fh / 2 + s(4) };
+            let (bg, ink) = if on { (accent, on_color(accent)) } else { (blend(pal().bg, accent, 0.18), pal().text) };
+            round_fill(dc, c, s(3), bg, pal().bg);
+            if on {
+                text(dc, RECT { left: c.left + s(8), right: c.left + s(8) + s(14), ..c }, ICON_CHECK, icon_font, ink, DT_CENTER);
+            }
+            text(dc, RECT { left: c.left + s(8) + tick, ..c }, &label, font, ink, DT_LEFT);
+            g.title.right = c.left - s(12);
+        }
         let j = peek_job();
         let gen = j.gen;
         // header: icon, name in bold, the facts after it in the secondary colour
@@ -1915,8 +2012,8 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_LBUTTONUP if view(|v| v.drag.is_some()) => _ = ReleaseCapture(),
             WM_LBUTTONUP => match view(|v| v.hot) {
                 Hot::Close => close_peek(h),
-                Hot::Prev => step_peek(true),
-                Hot::Next => step_peek(false),
+                Hot::Prev => _ = step_peek(true),
+                Hot::Next => _ = step_peek(false),
                 Hot::None => {}
             },
             WM_MOUSEWHEEL if (wp.0 & 0xffff) as u32 & MK_CONTROL.0 != 0 => {
@@ -1938,6 +2035,9 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // tilting the wheel: previous / next file, like the arrows
             WM_MOUSEHWHEEL => step_by_wheel(-((wp.0 >> 16) as i16 as i32)),
             WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+                // held down they act once: the repeats would pick files nobody has looked at
+                VK_INSERT if lp.0 & (1 << 30) == 0 && GetKeyState(VK_CONTROL.0 as i32) >= 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 => pick_peek(h, true),
+                VK_SPACE if lp.0 & (1 << 30) == 0 && GetKeyState(VK_CONTROL.0 as i32) < 0 => pick_peek(h, false),
                 // a held F3 only opens it; its repeats must not close it again
                 VK_ESCAPE | VK_SPACE | VK_F3 if lp.0 & (1 << 30) == 0 => close_peek(h),
                 VK_DELETE if lp.0 & (1 << 30) == 0 => delete_peek(h, GetKeyState(VK_SHIFT.0 as i32) < 0),
@@ -1950,7 +2050,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     VK_0 | VK_NUMPAD0 => zoom_peek(h, None, None),
                     _ => {}
                 },
-                k @ (VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN) => step_peek(k == VK_LEFT || k == VK_UP),
+                k @ (VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN) => _ = step_peek(k == VK_LEFT || k == VK_UP),
                 VK_NEXT => scroll_peek(h, page(), 0),
                 VK_PRIOR => scroll_peek(h, -page(), 0),
                 VK_HOME => scroll_peek(h, i32::MIN, i32::MIN),
@@ -1963,7 +2063,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_DESTROY => {
                 _ = KillTimer(Some(h), ZOOM_TIMER);
                 _ = KillTimer(Some(h), SETTLE_TIMER);
-                view(|v| (v.rename, v.drag, v.zoom, v.zwant, v.zsent, v.busy, v.settle) = (None, None, 0, None, None, false, 0));
+                view(|v| (v.rename, v.drag, v.zoom, v.zwant, v.zsent, v.busy, v.settle, v.picking) = (None, None, 0, None, None, false, 0, false));
                 unload_handler();
                 want_peek(None);
                 view(|v| (v.layout, v.y, v.x, v.said) = (None, 0, 0, None));

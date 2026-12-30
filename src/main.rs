@@ -8437,6 +8437,33 @@ mod tests { tr("in", "안") }
         assert_eq!(wheel_notches(&mut acc, i16::MAX as i32), i32::MAX / 120); // no overflow
     }
 
+    // Insert / Ctrl+Space in the preview: (picking already, the file shown is selected, how many are) → selected?
+    #[test]
+    fn peek_picks() {
+        for (picking, selected, count, want) in [
+            (false, true, 1, true),  // first press: selected only by moving to it
+            (false, false, 0, true), // nothing selected
+            (true, true, 1, false),  // again: off
+            (true, false, 0, true),  // and on
+            (true, false, 5, true),
+            (true, true, 5, false),
+            (false, true, 3, false), // opened with several selected by hand: a plain flip
+            (false, false, 3, true),
+        ] {
+            assert_eq!(pick_to(picking, selected, count), want, "{picking} {selected} {count}");
+        }
+        // moving on: only the plain move deselects the others; while picking the next file keeps its own state
+        let has = |f: u32, bit: i32| f & bit as u32 != 0;
+        assert!(has(move_flags(None), SVSI_DESELECTOTHERS.0) && has(move_flags(None), SVSI_SELECT.0));
+        for sel in [true, false] {
+            let f = move_flags(Some(sel));
+            assert!(!has(f, SVSI_DESELECTOTHERS.0) && has(f, SVSI_FOCUSED.0) && has(f, SVSI_ENSUREVISIBLE.0));
+            assert_eq!(has(f, SVSI_SELECT.0), sel);
+        }
+        assert_eq!([pick_speech(true, 12, true), pick_speech(false, 11, true)], ["선택함, 12개", "선택 해제, 11개"]);
+        assert_eq!([pick_speech(true, 12, false), pick_speech(false, 11, false)], ["Selected, 12 in all", "Deselected, 11 in all"]);
+    }
+
     #[test]
     fn peek_wheel() {
         use Wheel::*;

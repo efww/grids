@@ -944,6 +944,10 @@ pub(crate) unsafe fn update_status() {
         if moved {
             _ = InvalidateRect(Some(h), Some(&addr_rect(h, dpi)), false);
             name_fields(h, k);
+            // the preview's own count: a deleted pick leaves the list only a moment after the preview moved on
+            if let Some(p) = app(|a| (a.peek_pane == k && !a.peek.0.is_null()).then_some(a.peek)) {
+                _ = InvalidateRect(Some(p), None, false);
+            }
         }
     }
     let (job, one, cloud) = {
