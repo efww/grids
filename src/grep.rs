@@ -272,9 +272,10 @@ pub(crate) fn gr_line(h: &GrHit, ko: bool) -> String {
     v.join(" · ")
 }
 
-// the popup; `last`: the text the running (or last) search was started with, `gen` its generation
+// the popup; `last`: the text the running (or last) search was started with, `gen` its generation; `icons`: each
+// extension's icon (lower case; -1: none to be had), asked of the shell once
 #[derive(Default)]
-struct Gr { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, w: i32, last: Option<String>, gen: u64, hits: Vec<GrHit>, st: GrState, n: Counts }
+struct Gr { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, w: i32, last: Option<String>, gen: u64, hits: Vec<GrHit>, st: GrState, n: Counts, icons: std::collections::HashMap<String, i32> }
 
 thread_local! { static GR: RefCell<Gr> = RefCell::new(Gr::default()); }
 fn gr<R>(f: impl FnOnce(&mut Gr) -> R) -> R { GR.with(|s| f(&mut s.borrow_mut())) }
@@ -466,9 +467,41 @@ unsafe fn gr_go(k: usize) {
     show_in_pane(i, hit.dir, Some(hit.name));
 }
 
+/// A row's cells, left to right: (s(16) icon, file name, line number, the line, folder). The left ones come from the
+/// popup's width `w`, not the row's, so they stay put when the scroll bar appears. `nw`: the number's width (a longer
+/// one than usual pushes that row's line on), `rw`: the folder's (a quarter of the row at most). In a narrow popup
+/// the number's cell is empty: the line needs the room.
+fn gr_cells(rc: RECT, w: i32, dpi: i32, nw: i32, rw: i32) -> (RECT, RECT, RECT, RECT, RECT) {
+    let s = |v: i32| v * dpi / 96;
+    let it = (rc.top + rc.bottom - s(16)) / 2;
+    let icon = RECT { left: rc.left + s(10), top: it, right: rc.left + s(10) + s(16), bottom: it + s(16) };
+    let left = icon.right + s(6);
+    let name = RECT { left, right: left + (w * 22 / 100).min(s(180)), ..rc };
+    let (gap, nw) = if w < s(420) { (0, 0) } else { (s(6), nw) };
+    let num = RECT { left: name.right + gap, right: name.right + gap + nw, ..rc };
+    let right = rc.right - s(10);
+    let dir = RECT { left: right - rw.min((rc.right - rc.left) / 4), right, ..rc };
+    let line = RECT { left: num.right + s(10), right: dir.left - s(10), ..rc };
+    (icon, name, num, line, dir)
+}
+
+/// The text before a match, its start cut ("…") until it is at most `room` wide: the match after it stays in sight.
+fn gr_lead(before: &str, room: i32, width: impl Fn(&str) -> i32) -> String {
+    if before.is_empty() || width(before) <= room { return before.into(); }
+    let b = before.trim_start_matches('…');
+    b.char_indices().skip(1).map(|(k, _)| format!("…{}", &b[k..])).find(|t| width(t) <= room).unwrap_or("…".into())
+}
+
 unsafe fn gr_draw(d: &DRAWITEMSTRUCT) {
     let (dc, rc) = (d.hDC, d.rcItem);
-    let Some(hit) = gr(|s| s.hits.get(d.itemID as usize).cloned()) else { return fill(dc, rc, pal().card) };
+    let Some((mut hit, w)) = gr(|s| s.hits.get(d.itemID as usize).map(|h| (h.clone(), s.w))) else { return fill(dc, rc, pal().card) };
+    let ext = hit.name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    let known = gr(|s| s.icons.get(&ext).copied());
+    let icon = known.unwrap_or_else(|| {
+        let k = type_icon(&hit.name, false); // by its type: no disk access; outside gr(), the shell may pump messages
+        gr(|s| s.icons.insert(ext, k));
+        k
+    });
     let (dpi, font, small, accent) = app(|a| (a.dpi, a.font, a.small_font, a.s.accent_now()));
     let s = |v: i32| v * dpi / 96;
     let sel = d.itemState.0 & ODS_SELECTED.0 != 0;
@@ -477,22 +510,23 @@ unsafe fn gr_draw(d: &DRAWITEMSTRUCT) {
         false => (pal().card, pal().text, pal().sub),
     };
     fill(dc, rc, bg);
-    let measure = |f: HFONT, t: &str| text_w(dc, t, f);
-    let width = rc.right - rc.left;
-    // the folder under the searched one at the right (a quarter at most), the file name (a third at most) and its
-    // line number at the left, the line itself between, its match on a tinted chip
+    let measure = |f: HFONT, t: &str| if t.is_empty() { 0 } else { text_w(dc, t, f) }; // never an empty text to GDI
     let rel = if hit.more > 0 { format!("+{}  {}", hit.more, hit.rel) } else { hit.rel.clone() };
-    let rw = if rel.is_empty() { 0 } else { (measure(small, &rel) + s(2)).min(width / 4) };
-    let right = RECT { left: rc.right - s(10) - rw, right: rc.right - s(10), ..rc };
-    text(dc, right, &rel, small, sub, DT_RIGHT | DT_PATH_ELLIPSIS);
-    let name_r = RECT { left: rc.left + s(10), right: (rc.left + s(10) + measure(font, &hit.name)).min(rc.left + width / 3), ..rc };
+    let rw = if rel.is_empty() { 0 } else { measure(small, &rel) + s(2) };
+    let num = hit.line.map(|n| n.to_string()).unwrap_or_default();
+    let nw = measure(small, "00000").max(measure(small, &num)) + s(2); // five digits; a longer number is never cut
+    let (icon_r, name_r, num_r, line_r, dir_r) = gr_cells(rc, w, dpi, nw, rw);
+    if icon >= 0 {
+        if let Some(l) = small_ilist() {
+            shell_icon(dc, &l, icon, icon_r); // none to be had: the slot stays empty
+        }
+    }
     text(dc, name_r, &hit.name, font, ink, DT_LEFT);
-    let mut x = name_r.right + s(6);
-    let num = hit.line.map(|n| format!(":{n}")).unwrap_or_default();
-    let nw = if num.is_empty() { 0 } else { measure(small, &num) + s(2) }; // never an empty text to GDI
-    text(dc, RECT { left: x, right: x + nw, ..rc }, &num, small, sub, DT_LEFT);
-    x += nw + s(10);
-    let end = right.left - s(10);
+    if num_r.right > num_r.left { text(dc, num_r, &num, small, sub, DT_RIGHT); }
+    text(dc, dir_r, &rel, small, sub, DT_RIGHT | DT_PATH_ELLIPSIS);
+    // the line itself, its match on a tinted chip
+    let (mut x, end) = (line_r.left, line_r.right);
+    hit.cut[0] = gr_lead(&hit.cut[0], end - x - measure(font, &hit.cut[1]), |t| measure(font, t));
     for (k, seg) in hit.cut.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
         if x >= end { break; }
         let w = measure(font, seg);
@@ -594,6 +628,31 @@ mod tests {
         let ko = format!("{}오류{}", "가".repeat(40), "나".repeat(80));
         let [b, _, a] = gr_excerpt(&ko, "가".len() * 40, "오류".len(), 60);
         assert_eq!((b.chars().count(), a.chars().count()), (21, 38));
+    }
+
+    #[test]
+    fn grep_row_cells_line_up() {
+        for dpi in [96, 120, 144, 192] {
+            let s = |v: i32| v * dpi / 96;
+            for w in [s(320), s(420), s(760)] {
+                let row = |bar: i32, nw: i32, rw: i32| {
+                    let rc = RECT { left: 0, top: 60, right: w - 2 - bar, bottom: 60 + s(30) };
+                    let (icon, name, num, line, dir) = gr_cells(rc, w, dpi, nw, rw);
+                    assert!(icon.right - icon.left == s(16) && icon.bottom - icon.top == s(16) && icon.top >= rc.top && icon.bottom <= rc.bottom);
+                    assert!(rc.left < icon.left && icon.right < name.left && name.left < name.right && name.right <= num.left);
+                    assert!(num.right < line.left && line.left < line.right && line.right < dir.left && dir.left <= dir.right && dir.right < rc.right);
+                    assert_eq!(num.right - num.left, if w < s(420) { 0 } else { nw });
+                    (icon, name, num, line.left)
+                };
+                // the scroll bar or a long folder moves nothing at the left; an eight-digit number has its room
+                assert_eq!(row(0, s(34), 0), row(s(17), s(34), s(900)));
+                row(s(17), s(54), s(900));
+            }
+        }
+        // ten a character: the text before gives way, so the match stays in sight
+        let lead = |b: &str, room: i32| gr_lead(b, room, |t| t.chars().count() as i32 * 10);
+        assert_eq!((lead("abcdef", 60), lead("abcdef", 50), lead("…가나다라", 30)), ("abcdef".into(), "…cdef".into(), "…다라".into()));
+        assert_eq!((lead("abc", 5), lead("…", 5), lead("", -5)), ("…".into(), "…".into(), String::new()));
     }
 
     #[test]
