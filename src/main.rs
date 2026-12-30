@@ -8198,6 +8198,26 @@ mod tests { tr("in", "안") }
     }
 
     #[test]
+    fn peek_gif_frame_only_for_the_item_shown() {
+        let pic = |v| Pix { w: 1, h: 1, bgra: vec![v; 4] };
+        let made = |body| Peeked { body, icon: -1, meta: Vec::new(), cloud: false };
+        let first = |j: &PeekJob| match &j.done {
+            Some(Peeked { body: Body::Pic(p), .. }) => Some(p.bgra[0]),
+            _ => None,
+        };
+        let mut j = PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() };
+        j.want(None);
+        let old = j.gen;
+        assert!(!j.swap_pic(old, pic(1)) && j.done.is_none()); // nothing up yet
+        assert!(j.publish(old, made(Body::Pic(pic(1)))) && j.swap_pic(old, pic(2)));
+        assert_eq!(first(&j), Some(2));
+        j.want(None);
+        assert!(j.publish(j.gen, made(Body::Pic(pic(3)))));
+        assert!(!j.swap_pic(old, pic(4))); // left already
+        assert_eq!(first(&j), Some(3));
+    }
+
+    #[test]
     fn cloud_only_attributes() {
         assert!(!cloud_only(0x20)); // archive: on this PC
         assert!(cloud_only(0x20 | 0x40_0000)); // RECALL_ON_DATA_ACCESS: OneDrive "online-only"

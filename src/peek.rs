@@ -87,6 +87,17 @@ impl PeekJob {
             _ => false,
         }
     }
+
+    // An animated GIF's next frame in place of the picture on screen.
+    pub(crate) fn swap_pic(&mut self, gen: usize, p: Pix) -> bool {
+        match &mut self.done {
+            Some(Peeked { body: Body::Pic(old), .. }) if self.gen == gen => {
+                *old = p;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(crate) static PEEK: Mutex<PeekJob> = Mutex::new(PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new() });
@@ -218,6 +229,10 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
         Body::Pages { pages, total, .. } if (pages.len() as u32) < *total => Some(*total),
         _ => None,
     };
+    let gif = match &body {
+        Body::Pic(p) if online.is_none() && ext_of(&req.path) == "gif" && load_animate() => Some((p.w, p.h)),
+        _ => None,
+    };
     let tell = || _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(0));
     // a worker left behind posts nothing: the fresh one makes this item again
     let up = {
@@ -245,6 +260,44 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
                 tell();
             }
         }
+        if let Some(size) = gif {
+            play_gif(gen, req, size, mine);
+        }
+    }
+}
+
+// Frame after frame in place of the still picture, until the item is left.
+unsafe fn play_gif(gen: usize, req: &PeekReq, size: (i32, i32), mine: &dyn Fn() -> bool) {
+    let Some(mut g) = gif_open(&req.path, size, &|| peek_job().gen == gen && mine()) else { return };
+    let mut due = Instant::now();
+    let mut played = false;
+    while let Some((p, stay)) = g.step() {
+        let mut j = peek_job();
+        loop {
+            if j.gen != gen || !mine() {
+                return;
+            }
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            // a zoom wakes it too: it waits on for what is left. At most a second at a time: closing the popup
+            // wakes nobody, and mine() is the sign of life
+            j = PEEK_WAKE.wait_timeout(j, left.min(Duration::from_secs(1))).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if !j.swap_pic(gen, p) {
+            return;
+        }
+        drop(j);
+        played = true;
+        _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(1));
+        // from the time it was due, so making a frame doesn't slow it down; one too slow to make is not caught up
+        due = (due + stay).max(Instant::now());
+    }
+    // a frame that can't be read: the last one stays, and a waiting zoom doesn't put the first one over it
+    let mut j = peek_job();
+    if played && j.gen == gen {
+        j.zoom = None;
     }
 }
 
@@ -2130,6 +2183,8 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         match msg {
             WM_PAINT => paint_peek(h),
             WM_ERASEBKGND => return LRESULT(1),
+            // only a GIF's next frame: nothing new to host or to say
+            WM_PEEK_DONE if lp.0 == 1 => _ = InvalidateRect(Some(h), Some(&geo_of(h).stage), false),
             WM_PEEK_DONE => {
                 start_handler(h, wp.0);
                 _ = InvalidateRect(Some(h), None, false);

@@ -1,7 +1,7 @@
 use crate::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, WIN32_FIND_DATAW};
-use windows::Win32::System::Com::StructuredStorage::{IStorage, StgOpenStorageEx, STGFMT_STORAGE};
+use windows::Win32::System::Com::StructuredStorage::{IStorage, StgOpenStorageEx, PROPVARIANT, STGFMT_STORAGE};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSFormatForDisplayAlloc, SHGetPropertyStoreFromParsingName, GPS_DEFAULT, PDFF_DEFAULT};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -498,6 +498,145 @@ pub(crate) unsafe fn decode_pic(bytes: &[u8], w: i32, h: i32) -> Option<Pix> {
     let mut bgra = vec![0u8; (dw * dh * 4) as usize];
     conv.CopyPixels(std::ptr::null(), dw * 4, &mut bgra).ok()?;
     Some(Pix { w: dw as i32, h: dh as i32, bgra })
+}
+
+// ---------- animated GIF: one frame at a time, laid over the ones before ----------
+
+const GIF_BYTES: u64 = 64 << 20; // bigger files, and canvases over GIF_PIXELS, stay a still picture
+const GIF_PIXELS: u64 = 8_000_000;
+
+/// How long a frame stays, from its delay in 1/100 s: 10 ms and less mean 100 ms, as in browsers.
+fn gif_delay(v: u16) -> Duration {
+    Duration::from_millis(if v <= 1 { 100 } else { v as u64 * 10 })
+}
+
+/// The GIF's canvas (premultiplied BGRA) and what becomes of the last frame before the next one.
+struct GifCanvas {
+    w: i32,
+    h: i32,
+    px: Vec<u8>,
+    before: Option<Vec<u8>>, // disposal 3: the canvas to go back to
+    clear: Option<RECT>,     // disposal 2: the part to empty
+}
+
+impl GifCanvas {
+    fn new(w: i32, h: i32) -> Self {
+        GifCanvas { w, h, px: vec![0; w as usize * h as usize * 4], before: None, clear: None }
+    }
+
+    /// Frame `f` at (x, y), cut at the canvas' edges; its see-through pixels leave what is there.
+    fn add(&mut self, f: &Pix, x: i32, y: i32, disposal: u16) {
+        let at = |x: i32, y: i32, w: i32| (y as usize * w as usize + x as usize) * 4;
+        if let Some(b) = self.before.take() {
+            self.px = b;
+        }
+        if let Some(r) = self.clear.take() {
+            for cy in r.top..r.bottom {
+                self.px[at(r.left, cy, self.w)..at(r.right, cy, self.w)].fill(0); // to see-through, not the background colour
+            }
+        }
+        if disposal == 3 {
+            self.before = Some(self.px.clone());
+        }
+        let r = RECT { left: x.clamp(0, self.w), top: y.clamp(0, self.h), right: (x + f.w).clamp(0, self.w), bottom: (y + f.h).clamp(0, self.h) };
+        for cy in r.top..r.bottom {
+            for cx in r.left..r.right {
+                let (from, to) = (at(cx - x, cy - y, f.w), at(cx, cy, self.w));
+                if f.bgra[from + 3] != 0 {
+                    self.px[to..to + 4].copy_from_slice(&f.bgra[from..from + 4]);
+                }
+            }
+        }
+        self.clear = (disposal == 2).then_some(r);
+    }
+}
+
+/// An animated GIF read into memory (the file is not held open), played frame by frame without end.
+pub(crate) struct Gif {
+    wic: IWICImagingFactory,
+    dec: IWICBitmapDecoder,
+    frames: u32,
+    next: u32,
+    canvas: GifCanvas,
+    to: (i32, i32), // the size the frames come out at
+}
+
+/// None: not animated, too big, unreadable, shaped unlike the picture shown (`to`), or left meanwhile (`current`).
+pub(crate) unsafe fn gif_open(path: &str, to: (i32, i32), current: &dyn Fn() -> bool) -> Option<Gif> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len > GIF_BYTES {
+        return None;
+    }
+    let mut b = Vec::with_capacity(len as usize);
+    // in pieces: a big one on a slow share never keeps the next file waiting
+    while (&mut f).take(1 << 20).read_to_end(&mut b).ok()? > 0 {
+        if !current() || b.len() as u64 > GIF_BYTES {
+            return None;
+        }
+    }
+    Gif::new(b, to)
+}
+
+unsafe fn gif_tag(r: &IWICMetadataQueryReader, name: PCWSTR) -> Option<u16> {
+    let mut v = PROPVARIANT::default();
+    r.GetMetadataByName(name, &mut v).ok()?;
+    u16::try_from(&v).ok()
+}
+
+impl Gif {
+    unsafe fn new(bytes: Vec<u8>, to: (i32, i32)) -> Option<Gif> {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(&bytes))?;
+        drop(bytes); // the stream has its own copy
+        let dec = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frames = dec.GetFrameCount().ok()?;
+        let r = dec.GetMetadataQueryReader().ok()?;
+        let (w, h) = (gif_tag(&r, w!("/logscrdesc/Width"))? as i64, gif_tag(&r, w!("/logscrdesc/Height"))? as i64);
+        // a pixel of rounding either way is the same shape
+        let same = (to.0 as i64 * h - to.1 as i64 * w).abs() <= w.max(h);
+        if frames < 2 || w == 0 || h == 0 || (w * h) as u64 > GIF_PIXELS || !same {
+            return None;
+        }
+        Some(Gif { wic, dec, frames, next: 0, canvas: GifCanvas::new(w as i32, h as i32), to })
+    }
+
+    /// The next picture and how long it stays; after the last frame the first again.
+    pub(crate) unsafe fn step(&mut self) -> Option<(Pix, Duration)> {
+        if self.next == 0 {
+            self.canvas = GifCanvas::new(self.canvas.w, self.canvas.h);
+        }
+        let frame = self.dec.GetFrame(self.next).ok()?;
+        self.next = (self.next + 1) % self.frames;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w as u64 * h as u64 > GIF_PIXELS {
+            return None;
+        }
+        let conv = self.wic.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
+        let r = frame.GetMetadataQueryReader().ok();
+        let tag = |name| r.as_ref().and_then(|r| gif_tag(r, name)).unwrap_or(0);
+        let (x, y) = (tag(w!("/imgdesc/Left")) as i32, tag(w!("/imgdesc/Top")) as i32);
+        self.canvas.add(&Pix { w: w as i32, h: h as i32, bgra }, x, y, tag(w!("/grctlext/Disposal")));
+        Some((self.fitted()?, gif_delay(tag(w!("/grctlext/Delay")))))
+    }
+
+    unsafe fn fitted(&self) -> Option<Pix> {
+        let (c, (w, h)) = (&self.canvas, self.to);
+        if (w, h) == (c.w, c.h) {
+            return Some(Pix { w, h, bgra: c.px.clone() });
+        }
+        let bmp = self.wic.CreateBitmapFromMemory(c.w as u32, c.h as u32, &GUID_WICPixelFormat32bppPBGRA, c.w as u32 * 4, &c.px).ok()?;
+        let sc = self.wic.CreateBitmapScaler().ok()?;
+        sc.Initialize(&bmp, w as u32, h as u32, WICBitmapInterpolationModeFant).ok()?;
+        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        sc.CopyPixels(std::ptr::null(), w as u32 * 4, &mut bgra).ok()?;
+        Some(Pix { w, h, bgra })
+    }
 }
 
 // Photoshop keeps a small JPEG (image resource 1036) for file browsers.
@@ -1240,6 +1379,57 @@ pub(crate) unsafe fn version_rows(path: &str) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use crate::tests::zip_bytes;
+
+    // Rows of pixels, one letter each ('.' = see-through), laid on a 3 x 1 canvas.
+    #[test]
+    fn gif_frames_lay_over_each_other() {
+        let pix = |s: &str| Pix { w: s.len() as i32, h: 1, bgra: s.bytes().flat_map(|c| if c == b'.' { [0; 4] } else { [c, c, c, 255] }).collect() };
+        let mut c = GifCanvas::new(3, 1);
+        let mut add = |s: &str, x: i32, disposal: u16| {
+            c.add(&pix(s), x, 0, disposal);
+            c.px.chunks_exact(4).map(|p| if p[3] == 0 { '.' } else { p[0] as char }).collect::<String>()
+        };
+        assert_eq!(add("ab", 0, 3), "ab."); // the first frame's "restore": back to nothing
+        assert_eq!(add("..c", 0, 1), "..c");
+        assert_eq!(add("ab", 0, 0), "abc"); // disposal 0 / 1: what is there stays
+        assert_eq!(add("x.z", 0, 1), "xbz"); // under see-through pixels too
+        assert_eq!(add("q", 1, 2), "xqz");
+        assert_eq!(add("..", 0, 0), "x.z"); // only the last frame's part was emptied
+        assert_eq!(add("rrrr", 1, 3), "xrr"); // cut at the edge
+        assert_eq!(add("s", 0, 2), "s.z"); // the canvas before r is back
+        assert_eq!(add("t", 9, 2), "..z"); // wholly outside
+        assert_eq!(add(".", 0, 1), "..z");
+    }
+
+    #[test]
+    fn gif_delays_as_browsers_do() {
+        for (v, ms) in [(0, 100), (1, 100), (2, 20), (10, 100), (u16::MAX, 655_350)] {
+            assert_eq!(gif_delay(v), Duration::from_millis(ms), "{v}");
+        }
+    }
+
+    // 2 x 1: a red pixel on the left, then a blue one on the right.
+    #[test]
+    fn gif_plays_through_wic() {
+        let mut b = b"GIF89a\x02\0\x01\0\x80\0\0\xff\0\0\0\0\xff".to_vec();
+        for (x, delay, code) in [(0u8, 0u8, 0x44u8), (1, 5, 0x4c)] {
+            b.extend([0x21, 0xf9, 4, 1 << 2, delay, 0, 0, 0]); // disposal 1
+            b.extend([0x2c, x, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, code, 1, 0]);
+        }
+        b.push(0x3b);
+        unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            assert!(Gif::new(b.clone(), (1, 9)).is_none(), "another shape than the picture shown");
+            let mut g = Gif::new(b, (2, 1)).expect("two frames");
+            let (red, blue) = ([0u8, 0, 255, 255], [255u8, 0, 0, 255]);
+            for _ in 0..2 {
+                let (p, t) = g.step().unwrap();
+                assert_eq!((p.bgra, t.as_millis()), ([red, [0; 4]].concat(), 100));
+                let (p, t) = g.step().unwrap();
+                assert_eq!((p.bgra, t.as_millis()), ([red, blue].concat(), 50));
+            }
+        }
+    }
 
     // F3's dates come from the same conversion as Explorer's list and the table copy (compared function to
     // function, so it holds in any time zone the tests run in).
