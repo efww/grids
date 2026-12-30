@@ -334,6 +334,12 @@ impl Session {
         }
     }
 
+    /// The settings a new install starts with (its language aside, which is Windows'). Unlike Session::default(), what
+    /// a grids.ini without the line means, it follows Windows' light/dark.
+    pub(crate) fn new_install() -> Session {
+        Session { follow: true, ..Session::default() }
+    }
+
     pub(crate) fn panes(&self) -> usize {
         self.heights.iter().sum()
     }

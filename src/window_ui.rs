@@ -678,33 +678,17 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 id if (ID_WSL as usize..ID_WSL as usize + MAX_WSL).contains(&id) => wake_wsl(id - ID_WSL as usize, None),
                 id if (ID_NET as usize..ID_NET as usize + MAX_NET).contains(&id) => wake_net(id - ID_NET as usize, None),
                 // on / off switches: each says on the status line what it is now and how to undo it (toggle_said)
-                ID_TREE => toggle_said(ID_TREE, false, || toggle_tree()),
+                id @ (ID_TREE | ID_TREE_QUICK | ID_TABS | ID_COMPACT | ID_DBLUP | ID_SPOT | ID_NET_REFRESH | ID_QUEUE | ID_KEY_TIPS | ID_CTRL_HINTS) => {
+                    toggle_said(id, false, || flip_view(h, id))
+                }
                 ID_FULL => toggle_said(ID_FULL, false, || toggle_full(h)),
-                ID_TREE_QUICK => toggle_said(ID_TREE_QUICK, false, || toggle_tree_quick()),
                 ID_HIDDEN => toggle_said(ID_HIDDEN, false, || toggle_hidden()),
                 ID_EXT => toggle_said(ID_EXT, false, || toggle_extensions()),
-                ID_DBLUP => toggle_said(ID_DBLUP, false, || app(|a| a.s.dblup ^= true)),
-                ID_SPOT => toggle_said(ID_SPOT, false, || app(|a| a.s.spot ^= true)),
                 ID_EXT_TAB => toggle_said(ID_EXT_TAB, false, || app(|a| a.s.ext_tab ^= true)),
-                ID_NET_REFRESH => toggle_said(ID_NET_REFRESH, false, || {
-                    app(|a| {
-                        a.s.net_refresh ^= true;
-                        (a.net, a.net_at) = (Vec::new(), None); // turned on again: every watch starts over
-                    })
-                }),
-                // turned off, copies waiting their turn start now (set_queue wakes them)
-                ID_QUEUE => toggle_said(ID_QUEUE, false, || set_queue(app(|a| {
-                    a.s.queue_copies ^= true;
-                    a.s.queue_copies
-                }))),
                 // the pins follow at the next autosave (sync_quick_pins)
                 ID_FAV_QUICK => toggle_said(ID_FAV_QUICK, false, || app(|a| a.s.fav_quick ^= true)),
-                ID_KEY_TIPS => toggle_said(ID_KEY_TIPS, false, || app(|a| a.s.key_tips ^= true)),
-                ID_CTRL_HINTS => toggle_said(ID_CTRL_HINTS, false, || app(|a| a.s.ctrl_hints ^= true)),
-                ID_TABS => toggle_said(ID_TABS, false, || toggle_tabs()),
-                ID_COMPACT => toggle_said(ID_COMPACT, false, || toggle_compact()),
                 ID_KIND_INK => {
-                    toggle_said(ID_KIND_INK, false, || toggle_kind_ink());
+                    toggle_said(ID_KIND_INK, false, || flip_view(h, ID_KIND_INK));
                     // Windows 11's newer list (dui_list) can't be recoloured: say so rather than seem to do nothing
                     let ko = KO.load(Ordering::Relaxed);
                     if app(|a| a.s.kind_ink) && HC_ON.load(Ordering::Relaxed) {
@@ -720,7 +704,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                 }
                 ID_DIM_IDLE => {
-                    toggle_said(ID_DIM_IDLE, false, || toggle_dim_idle());
+                    toggle_said(ID_DIM_IDLE, false, || flip_view(h, ID_DIM_IDLE));
                     // nothing to see there either (as the type colours above): say so
                     let ko = KO.load(Ordering::Relaxed);
                     if app(|a| a.s.dim_idle) && HC_ON.load(Ordering::Relaxed) {
@@ -736,14 +720,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                 }
                 // the note says the setting, not the theme: WM_THEME_SYNC comes after (and high contrast keeps it)
-                ID_FOLLOW => toggle_said(ID_FOLLOW, false, || {
-                    if app(|a| {
-                        a.s.follow ^= true;
-                        a.s.follow
-                    }) {
-                        _ = PostMessageW(Some(h), WM_THEME_SYNC, WPARAM(0), LPARAM(0));
-                    }
-                }),
+                ID_FOLLOW => toggle_said(ID_FOLLOW, false, || flip_view(h, ID_FOLLOW)),
                 // flips what is really registered, so after a failed start one click retries; that failure's note
                 // stays (nothing changed, so toggle_said adds none)
                 ID_HOTKEY => toggle_said(ID_HOTKEY, false, || {
@@ -808,6 +785,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_KEYS => open_keys(),
                 ID_NOTES => open_note_log(true), // posted: the view menu is closed by now
                 ID_TOUR => open_tour(),
+                ID_VIEW_RESET => reset_view(h),
                 ID_GATHER => gather_explorer(),
                 _ => {}
             },
@@ -3912,8 +3890,9 @@ pub(crate) const VIEW_BUTTONS: [(usize, &str, &str); 2] = [
     (ID_TB_LAYOUT as usize, "Change &layout…", "레이아웃 바꾸기(&L)…"),
     (ID_TB_THEME as usize, "Light / &dark theme", "라이트/다크 테마(&D)"),
 ];
-pub(crate) const VIEW_END: [(usize, &str, &str); 10] = [
+pub(crate) const VIEW_END: [(usize, &str, &str); 11] = [
     (ID_TOUR, "&Getting started tour", "처음 사용 안내(&G)"),
+    (ID_VIEW_RESET, "Re&set view settings…", "보기 설정 처음으로(&S)…"),
     (ID_NOTES, "R&ecent notifications…\tCtrl+Shift+I", "최근 알림(&E)…\tCtrl+Shift+I"),
     (ID_KEY_TIPS, "Show shortcut &tips on the status line", "상태줄에 단축키 팁 표시(&T)"),
     (ID_CTRL_HINTS, "Hold &Ctrl to show shortcut hints", "Ctrl을 길게 눌러 단축키 보기(&C)"),
@@ -3933,6 +3912,142 @@ pub(crate) const ACCENT_SYS_ITEM: (&str, &str) = ("&Windows accent colour", "Win
 pub(crate) const ACCENT_PICK_ITEM: (&str, &str) = ("&Custom...", "직접 선택(&C)...");
 pub(crate) const ACCENT_ITEMS: [(&str, &str); 6] =
     [("&Sky", "하늘(&S)"), ("&Gray", "그레이(&G)"), ("&Lavender", "라벤더(&L)"), ("S&age", "세이지(&A)"), ("&Peach", "피치(&P)"), ("&Rose", "로즈(&R)")];
+
+// View > Reset view settings…: the switches it puts back, each with its setting. What it leaves alone (Windows' own
+// settings, Windows integration, the language, update checks) is listed in the view_reset_changes test.
+pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 13] = [
+    (ID_TREE, |s| s.tree),
+    (ID_TREE_QUICK, |s| s.tree_quick),
+    (ID_TABS, |s| s.tabs_on),
+    (ID_COMPACT, |s| s.compact),
+    (ID_KIND_INK, |s| s.kind_ink),
+    (ID_DIM_IDLE, |s| s.dim_idle),
+    (ID_DBLUP, |s| s.dblup),
+    (ID_SPOT, |s| s.spot),
+    (ID_NET_REFRESH, |s| s.net_refresh),
+    (ID_QUEUE, |s| s.queue_copies),
+    (ID_FOLLOW, |s| s.follow),
+    (ID_KEY_TIPS, |s| s.key_tips),
+    (ID_CTRL_HINTS, |s| s.ctrl_hints),
+];
+
+/// The view settings that differ from a new install's, by command; ID_ACCENT_SYS stands for the selection colour as a
+/// whole (both themes' colours and following Windows' accent).
+pub(crate) fn view_changes(s: &Session, new: &Session) -> Vec<usize> {
+    let colour = |s: &Session| (s.accent, s.accent_dark, s.accent_sys);
+    let mut ids: Vec<usize> = VIEW_RESET.iter().filter(|(_, on)| on(s) != on(new)).map(|r| r.0).collect();
+    if colour(s) != colour(new) {
+        ids.push(ID_ACCENT_SYS);
+    }
+    ids
+}
+
+/// The question's text: a line per setting that changes, by its name on the menu, then what stays.
+pub(crate) fn reset_text(s: &Session, new: &Session, ko: bool) -> String {
+    let t = |en: &'static str, k: &'static str| if ko { k } else { en };
+    let shown = |en: &'static str, k: &'static str| t(en, k).split(['\t', '(']).next().unwrap_or_default().replace('&', "");
+    let onoff = |on: bool| if on { t("on", "켬") } else { t("off", "끔") };
+    let ids = view_changes(s, new);
+    let mut out = String::new();
+    for (id, on) in VIEW_RESET.iter().filter(|r| ids.contains(&r.0)) {
+        let Some(&(_, en, k)) = VIEW_TOP.iter().chain(&VIEW_END).find(|v| v.0 == *id) else { continue };
+        out += &format!("{}: {} → {}", shown(en, k), onoff(on(s)), onoff(on(new)));
+        if *id == ID_FOLLOW {
+            out += t(" (light or dark may change to match Windows)", " (화면 밝기가 Windows에 맞춰 바뀔 수 있음)");
+        }
+        out.push('\n');
+    }
+    if ids.contains(&ID_ACCENT_SYS) {
+        // names what is lost, a colour picked by hand above all: there is no undo
+        let name = |accents: &[(&str, u32)], c: u32| match accents.iter().position(|a| a.1 == c) {
+            Some(k) => t(ACCENT_EN[k], LIGHT.accents[k].0),
+            None => t("your own colour", "직접 고른 색"),
+        };
+        let mut lost = Vec::new();
+        if s.accent_sys {
+            lost.push(shown(ACCENT_SYS_ITEM.0, ACCENT_SYS_ITEM.1));
+        }
+        if s.accent != new.accent {
+            lost.push(format!("{} ({})", name(&LIGHT.accents, s.accent), t("light", "라이트")));
+        }
+        if s.accent_dark != new.accent_dark {
+            lost.push(format!("{} ({})", name(&DARK.accents, s.accent_dark), t("dark", "다크")));
+        }
+        out += &format!("{}: {} → {}\n", shown(VIEW_COLOUR.0, VIEW_COLOUR.1), lost.join(", "), name(&LIGHT.accents, new.accent));
+    }
+    out.push('\n');
+    out + t(
+        "Pane folders, layout, sessions, favourites, hidden files and extensions, the language, update checks and Windows integration stay as they are.",
+        "패널 폴더·배치·세션·즐겨찾기, 숨김 파일·확장명 표시, 언어, 업데이트 확인, Windows 연동 설정은 그대로 둡니다.",
+    )
+}
+
+// View > Reset view settings…: asks with the list, then flips what still differs the way the menu does, without each
+// switch's own note: one note at the end, counting what really changed (a flip can be refused mid splitter drag).
+unsafe fn reset_view(h: HWND) {
+    let new = Session::new_install();
+    let ko = KO.load(Ordering::Relaxed);
+    if app(|a| view_changes(&a.s, &new)).is_empty() {
+        return set_note(tr("View settings are already as on a new install", "보기 설정이 이미 처음 상태입니다").into());
+    }
+    let title = HSTRING::from(tr("Put these view settings back as on a new install?", "아래 보기 설정을 처음 상태로 되돌릴까요?"));
+    let body = HSTRING::from(app(|a| reset_text(&a.s, &new, ko)));
+    if !ask(h, &title, &body, tr("Put back", "되돌리기"), tr("Cancel", "취소")) {
+        return;
+    }
+    let ids = app(|a| view_changes(&a.s, &new)); // read again: the question may have been up for a while
+    // the colours first: following Windows' light/dark repaints with them
+    if ids.contains(&ID_ACCENT_SYS) {
+        app(|a| (a.s.accent, a.s.accent_dark, a.s.accent_sys) = (new.accent, new.accent_dark, new.accent_sys));
+        if !HC_ON.load(Ordering::Relaxed) {
+            repaint_accent();
+        }
+    }
+    for &id in ids.iter().filter(|&&id| id != ID_ACCENT_SYS) {
+        flip_view(h, id);
+    }
+    let left = app(|a| view_changes(&a.s, &new));
+    let n = ids.iter().filter(|id| !left.contains(id)).count();
+    set_note(match (ko, n) {
+        (true, _) => format!("{n}개 보기 설정을 처음 상태로 되돌림"),
+        (false, 1) => "1 view setting put back as on a new install".into(),
+        (false, _) => format!("{n} view settings put back as on a new install"),
+    });
+}
+
+// Flips one of VIEW_RESET's switches with all that hangs on it, saying nothing: the menu adds the note (toggle_said).
+unsafe fn flip_view(h: HWND, id: usize) {
+    match id {
+        ID_TREE => toggle_tree(),
+        ID_TREE_QUICK => toggle_tree_quick(),
+        ID_TABS => toggle_tabs(),
+        ID_COMPACT => toggle_compact(),
+        ID_KIND_INK => toggle_kind_ink(),
+        ID_DIM_IDLE => toggle_dim_idle(),
+        ID_DBLUP => app(|a| a.s.dblup ^= true),
+        ID_SPOT => app(|a| a.s.spot ^= true),
+        ID_NET_REFRESH => app(|a| {
+            a.s.net_refresh ^= true;
+            (a.net, a.net_at) = (Vec::new(), None); // turned on again: every watch starts over
+        }),
+        // turned off, copies waiting their turn start now (set_queue wakes them)
+        ID_QUEUE => set_queue(app(|a| {
+            a.s.queue_copies ^= true;
+            a.s.queue_copies
+        })),
+        ID_FOLLOW => {
+            if app(|a| {
+                a.s.follow ^= true;
+                a.s.follow
+            }) {
+                _ = PostMessageW(Some(h), WM_THEME_SYNC, WPARAM(0), LPARAM(0));
+            }
+        }
+        ID_KEY_TIPS => app(|a| a.s.key_tips ^= true),
+        ID_CTRL_HINTS => app(|a| a.s.ctrl_hints ^= true),
+        _ => {}
+    }
+}
 
 // The selection colour submenu opening: each preset's chip in the theme's shade (the colours its ticks compare),
 // and Windows' accent colour's when known. The view menu is kept, so every item is set again each time (no chip

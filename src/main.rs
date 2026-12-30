@@ -293,9 +293,8 @@ fn main() -> Result<()> {
         // a new install (no settings yet) follows Windows' light/dark and starts in Windows' display language
         // (Korean if Korean, else English); an existing grids.ini keeps its own (no lang= line: English)
         let mut s = ini.map(|t| Session::parse(&t)).unwrap_or_else(|| Session {
-            follow: true,
             ko: ui_lang_is_ko(windows::Win32::Globalization::GetUserDefaultUILanguage()),
-            ..Session::default()
+            ..Session::new_install()
         });
         if let Some(d) = theme_target(s.follow, system_dark(), s.dark) {
             s.dark = d;
@@ -4576,7 +4575,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_TOUR, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC];
+        let quiet = [ID_GATHER, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -4627,6 +4626,59 @@ mod tests {
         assert_eq!(toggle_note(ID_TREE, false, false), Some("Folder tree hidden · Ctrl+Shift+E to show it again"));
         assert!(toggle_note(ID_HIDDEN, true, true).unwrap().contains("탐색기에도 적용"));
         assert_eq!(toggle_note(ID_LANG, true, false), None);
+    }
+
+    // View > Reset view settings…: nothing to do on a new install, each switch changed alone is the only one listed, the
+    // two themes' colours and Windows' accent make one line, and every view menu item is either put back or left out
+    // on purpose (so a new setting can't be missed).
+    #[test]
+    fn view_reset_changes() {
+        let new = Session::new_install();
+        assert!(new.follow && view_changes(&new, &new).is_empty());
+        let flips: [(usize, fn(&mut Session)); 13] = [
+            (ID_TREE, |s| s.tree ^= true),
+            (ID_TREE_QUICK, |s| s.tree_quick ^= true),
+            (ID_TABS, |s| s.tabs_on ^= true),
+            (ID_COMPACT, |s| s.compact ^= true),
+            (ID_KIND_INK, |s| s.kind_ink ^= true),
+            (ID_DIM_IDLE, |s| s.dim_idle ^= true),
+            (ID_DBLUP, |s| s.dblup ^= true),
+            (ID_SPOT, |s| s.spot ^= true),
+            (ID_NET_REFRESH, |s| s.net_refresh ^= true),
+            (ID_QUEUE, |s| s.queue_copies ^= true),
+            (ID_FOLLOW, |s| s.follow ^= true),
+            (ID_KEY_TIPS, |s| s.key_tips ^= true),
+            (ID_CTRL_HINTS, |s| s.ctrl_hints ^= true),
+        ];
+        assert_eq!(flips.map(|f| f.0), VIEW_RESET.map(|r| r.0));
+        for ((id, flip), (_, get)) in flips.into_iter().zip(VIEW_RESET) {
+            let mut s = new.clone();
+            flip(&mut s);
+            assert_eq!(view_changes(&s, &new), [id]);
+            // one line, by the item's name on the menu
+            let &(_, en, ko) = VIEW_TOP.iter().chain(&VIEW_END).find(|v| v.0 == id).unwrap();
+            for (ko, label, off, on) in [(false, en, "off", "on"), (true, ko, "끔", "켬")] {
+                let text = reset_text(&s, &new, ko);
+                let (from, to) = if get(&new) { (off, on) } else { (on, off) };
+                assert!(text.starts_with(&format!("{}: {from} → {to}", menu_shown(label))), "{text}");
+                assert_eq!(text.split("\n\n").next().unwrap().lines().count(), 1, "{text}");
+            }
+        }
+        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_EXT, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_UPDATES, ID_ABOUT, ID_STAR];
+        for (id, en, _) in VIEW_TOP.iter().chain(&VIEW_END) {
+            assert!(left.contains(id) != VIEW_RESET.iter().any(|r| r.0 == *id), "{en}: put back or left out?");
+        }
+        // the selection colour: one line whatever changed, saying what is lost
+        let mut s = Session { accent: LIGHT.accents[2].1, ..new.clone() };
+        assert_eq!(view_changes(&s, &new), [ID_ACCENT_SYS]);
+        assert!(reset_text(&s, &new, true).starts_with("선택 색: 라벤더 (라이트) → 그레이\n\n"));
+        (s.accent_dark, s.accent_sys) = (0x123456, true);
+        assert_eq!(view_changes(&s, &new), [ID_ACCENT_SYS]);
+        assert!(reset_text(&s, &new, true).starts_with("선택 색: Windows 강조 색, 라벤더 (라이트), 직접 고른 색 (다크) → 그레이\n\n"));
+        assert!(reset_text(&s, &new, false).starts_with("Selection colour: Windows accent colour, Lavender (light), your own colour (dark) → Gray\n\n"));
+        // favourites, the language, Windows integration, update checks and what the tips learned aren't view settings
+        let s = Session { favs: vec!["C:".into()], ko: true, ext_tab: false, hotkey: false, updates: false, dark: true, key_tips_seen: [1; TIP_N], ..new.clone() };
+        assert!(view_changes(&s, &new).is_empty());
     }
 
     // The address / filter edit's hint (status line) and description (screen readers): English and Korean name the
