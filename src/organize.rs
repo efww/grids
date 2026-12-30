@@ -2,6 +2,7 @@ use crate::*;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use windows::Win32::Globalization::{NormalizationC, NormalizeString};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Photo_DateTaken;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -489,12 +490,13 @@ pub(crate) fn empty_ask_text(ko: bool, total: usize, names: &[String], partial: 
     text
 }
 
-// "Remove empty folders in this folder…" and "Remove junk files in this folder…": live for a file system folder
-// while no date sort / removal runs.
+// "Remove empty folders in this folder…", "Remove junk files in this folder…" and "Join split-up letters …": live for a
+// file system folder while no date sort / removal / joining runs.
 pub(crate) unsafe fn empty_menu(menu: HMENU, ok: bool) {
     let flags = if ok && !ORGANIZING.load(Ordering::SeqCst) { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(menu, flags, ID_EMPTY, &HSTRING::from(tr2(M_EMPTY)));
     _ = AppendMenuW(menu, flags, ID_JUNK, &HSTRING::from(tr2(M_JUNK)));
+    _ = AppendMenuW(menu, flags, ID_COMPOSE, &HSTRING::from(tr2(M_COMPOSE)));
 }
 
 // Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
@@ -790,6 +792,191 @@ unsafe fn junk_work(root: &Path, ko: bool) {
     if !gone.is_empty() || !failed {
         save_note(junk_done_text(ko, gone.len(), gone.iter().map(|f| f.size).sum(), found - gone.len()), gone.is_empty());
     }
+}
+
+// ---------- ⇄ menu: names from a Mac whose letters are stored apart (NFD), joined (NFC) ----------
+// A Mac's ZIP, USB stick or share brings 한 as ㅎ+ㅏ+ㄴ and é as e+´: Windows takes that for another name than the
+// joined one. As the macOS NFD→NFC tools and Linux' convmv --nfc, in the pane's folder and every subfolder. Walked as
+// remove_empty walks; hidden or system files and links stay too. Never over another file, and no Ctrl+Z.
+
+pub(crate) const ID_COMPOSE: usize = 1190; // ⇄ menu (1189 is ID_JUNK)
+
+// `s` in Unicode's composed form (NFC); None when Windows can't say.
+fn nfc(s: &str) -> Option<String> {
+    let src: Vec<u16> = s.encode_utf16().collect();
+    let mut buf = vec![0u16; src.len() * 3]; // the most NFC can grow
+    let n = unsafe { NormalizeString(NormalizationC, &src, Some(&mut buf)) };
+    String::from_utf16(buf.get(..usize::try_from(n).ok().filter(|&n| n > 0)?)?).ok()
+}
+
+// The name with its split-up letters joined, None when there is nothing to join. Only combining marks and Hangul jamo
+// with the one character before them go through NFC: over the whole name it would swap other characters too (a
+// compatibility hanja, the Kelvin sign), so one of those right before the run is left out of it as well.
+pub(crate) fn composed(name: &str) -> Option<String> {
+    let loose = |c: char| matches!(c, '\u{300}'..='\u{36F}' | '\u{3099}' | '\u{309A}' | '\u{1100}'..='\u{11FF}');
+    if !name.contains(loose) {
+        return None;
+    }
+    let (mut out, mut rest) = (String::new(), name);
+    while let Some(c) = rest.chars().next() {
+        let (head, tail) = rest.split_at(c.len_utf8());
+        let run = tail.len() - tail.trim_start_matches(loose).len();
+        if run == 0 {
+            out.push(c);
+        } else if nfc(head)? == head {
+            out.push_str(&nfc(&rest[..head.len() + run])?);
+        } else {
+            out.push(c);
+            out.push_str(&nfc(&tail[..run])?);
+        }
+        rest = &tail[run..];
+    }
+    (out != name).then_some(out)
+}
+
+// loose_names stopped at EMPTY_CAP or EMPTY_DEPTH
+const LOOSE_NOTE: (&str, &str) = (
+    "Only part of this folder was checked: over 200,000 items, or folders too deep.",
+    "항목이 20만 개를 넘거나 폴더가 너무 깊어 이 폴더의 일부만 확인했습니다.",
+);
+
+#[derive(Debug)]
+pub(crate) struct LooseName {
+    pub(crate) path: PathBuf,
+    pub(crate) to: String, // the joined name
+    pub(crate) dir: bool,
+}
+
+// The names to join under `dir` (never its own) into `out`; true when not all was seen (LOOSE_NOTE). What is inside a folder comes
+// before the folder, so each path still holds when its turn comes; a folder's own files come together, after its subfolders.
+pub(crate) fn loose_names(dir: &Path, depth: usize, cap: usize, seen: &mut usize, out: &mut Vec<LooseName>) -> bool {
+    let Ok(list) = std::fs::read_dir(dir) else { return false };
+    let (mut files, mut partial) = (Vec::new(), false);
+    for e in list.flatten() {
+        *seen += 1;
+        if *seen > cap {
+            partial = true;
+            break;
+        }
+        // the listing's own attributes: a link is never followed to read them
+        let (Ok(m), Ok(kind)) = (e.metadata(), e.file_type()) else { continue };
+        let (attr, path, name) = (m.file_attributes(), e.path(), e.file_name());
+        let to = name.to_str().and_then(composed);
+        if attr & 0x10 != 0 {
+            if keep_dir(attr) || name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            // too deep: not entered, but its own name is still joined
+            partial |= depth >= EMPTY_DEPTH || loose_names(&path, depth + 1, cap, seen, out);
+            out.extend(to.map(|to| LooseName { path, to, dir: true }));
+            if *seen > cap {
+                break;
+            }
+        } else if attr & (0x2 | 0x4) == 0 && kind.is_file() {
+            // is_file: no symbolic link, but a synced cloud file (a reparse point too) counts
+            files.extend(to.map(|to| LooseName { path, to, dir: false }));
+        }
+    }
+    out.append(&mut files);
+    partial
+}
+
+// Renames them in order: (joined, left because that name is there already, failed).
+unsafe fn join_names(names: &[LooseName]) -> (usize, usize, usize) {
+    let (mut done, mut there, mut failed, mut files) = (0, 0, 0, false);
+    for (k, n) in names.iter().enumerate() {
+        let (Some(dir), Some(from)) = (n.path.parent(), n.path.file_name()) else { continue };
+        // broken UTF-16 in a folder above: a lossy path could name another folder
+        let (Some(d), Some(from)) = (dir.to_str(), from.to_str()) else {
+            failed += 1;
+            continue;
+        };
+        // not the shell's rename: it might take the two names for the same one
+        match MoveFileExW(&HSTRING::from(api_path(d, from)), &HSTRING::from(api_path(d, &n.to)), MOVE_FILE_FLAGS(0)) {
+            Ok(()) => {
+                done += 1;
+                files |= !n.dir;
+                if n.dir {
+                    let (a, b) = (HSTRING::from(n.path.as_os_str()), HSTRING::from(dir.join(&n.to).as_os_str()));
+                    SHChangeNotify(SHCNE_RENAMEFOLDER, SHCNF_PATHW, Some(a.as_ptr() as _), Some(b.as_ptr() as _));
+                }
+            }
+            Err(e) if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS].iter().any(|c| c.to_hresult() == e.code()) => there += 1,
+            Err(_) => failed += 1,
+        }
+        // files are told once per folder, after its last one and before the folder's own rename
+        if files && !names.get(k + 1).is_some_and(|m| !m.dir && m.path.parent() == Some(dir)) {
+            files = false;
+            let wide = HSTRING::from(dir.as_os_str());
+            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, Some(wide.as_ptr() as _), None);
+        }
+    }
+    (done, there, failed)
+}
+
+// "Join the split-up letters in 42 names?" with the first 4 as they will be (Windows mostly draws both forms alike).
+pub(crate) fn compose_ask_text(ko: bool, names: &[LooseName], partial: bool) -> String {
+    let n = names.len();
+    let mut text = match (ko, n) {
+        (true, _) => format!("풀어진 이름 {n}개를 고칠까요?\n\n글자 모양은 그대로이고 저장 방식만 바뀝니다:"),
+        (false, 1) => "Join the split-up letters in 1 name?\n\nIt reads the same, only the way it is stored changes:".to_string(),
+        (false, _) => format!("Join the split-up letters in {n} names?\n\nThey read the same, only the way they are stored changes:"),
+    };
+    for l in names.iter().take(4) {
+        text.push_str(&format!("\n{}", l.to));
+    }
+    text.push_str(if n > 4 { "\n…\n\n" } else { "\n\n" });
+    text.push_str(match ko {
+        true => "이 이름을 적어 둔 문서·프로그램의 링크는 끊길 수 있고, Ctrl+Z로 되돌릴 수 없습니다.",
+        false => "Links to these names kept in documents or programs may break, and Ctrl+Z can't undo this.",
+    });
+    if partial {
+        text.push('\n');
+        text.push_str(if ko { LOOSE_NOTE.1 } else { LOOSE_NOTE.0 });
+    }
+    text
+}
+
+// The status bar's word, from join_names' counts.
+pub(crate) fn compose_done_text(ko: bool, (done, there, failed): (usize, usize, usize)) -> String {
+    let mut text = match (done, ko) {
+        (0, true) => "고친 이름 없음".to_string(),
+        (0, false) => "No names fixed".to_string(),
+        (n, true) => format!("이름 {n}개를 고침"),
+        (1, false) => "Fixed 1 name".to_string(),
+        (n, false) => format!("Fixed {n} names"),
+    };
+    if there > 0 {
+        text += &if ko { format!(" · 같은 이름이 있어 {there}개는 그대로 둠") } else { format!(" · {there} left, that name is already there") };
+    }
+    if failed > 0 {
+        text += &if ko { format!(" · {failed}개는 못 바꿈") } else { format!(" · {failed} couldn't be renamed") };
+    }
+    text
+}
+
+// Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
+pub(crate) unsafe fn compose_names(src: usize) {
+    tidy(src, tr("Looking for split-up names…", "풀어진 이름 찾는 중…"), compose_work);
+}
+
+// Worker thread: the plan, one question (No by default), then the renames.
+unsafe fn compose_work(root: &Path, ko: bool) {
+    let mut names = Vec::new();
+    let partial = loose_names(root, 0, EMPTY_CAP, &mut 0, &mut names);
+    if names.is_empty() {
+        let none = if ko { "풀어진 이름 없음" } else { "No split-up names" };
+        let cap = if ko { LOOSE_NOTE.1 } else { LOOSE_NOTE.0 };
+        save_note(if partial { format!("{none} · {cap}") } else { none.to_string() }, false);
+        return;
+    }
+    let ask = HSTRING::from(compose_ask_text(ko, &names, partial));
+    let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
+    if MessageBoxW(None, &ask, w!("Grids"), flags) != IDYES {
+        return;
+    }
+    let counts = join_names(&names);
+    save_note(compose_done_text(ko, counts), counts.2 > 0);
 }
 
 // ---------- ⇄ menu: the selected folders' structure only, no files, made in another folder ----------
@@ -1467,7 +1654,7 @@ mod tests {
         for n in ["~$note.txt", "~$docx", "desktop.ini", "DS_Store", ".DS_Store.txt", "my Thumbs.db", "a.docx", ""] {
             assert_eq!(kind(n, 100, true), None, "{n}");
         }
-        assert!(is_shell_pick(ID_JUNK) && !is_shell_pick(ID_JUNK + 1));
+        assert!(is_shell_pick(ID_JUNK) && is_shell_pick(ID_COMPOSE) && !is_shell_pick(ID_COMPOSE + 1));
     }
 
     #[test]
@@ -1526,6 +1713,95 @@ mod tests {
         assert_eq!(junk_done_text(true, 37, 2048, 0), "찌꺼기 파일 37개(2.0 KB)를 지움 (휴지통으로 갔으면 Ctrl+Z로 되돌리기) · 남은 빈 폴더는 ⇄ 메뉴 E로");
         assert_eq!(junk_done_text(false, 1, 10, 2), "Removed 1 junk file (10 B) (Ctrl+Z brings it back from the Recycle Bin) · 2 left (in use, say) · folders left empty: ⇄ menu, E");
         assert_eq!(junk_done_text(true, 0, 0, 1), "지운 찌꺼기 파일 없음 · 1개는 남음 (사용 중 등)");
+    }
+
+    // 한글.txt as a Mac stores it
+    const LOOSE: &str = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.txt";
+
+    #[test]
+    fn composed_names() {
+        for (from, to) in [
+            (LOOSE, "한글.txt"),
+            ("\u{1100}\u{1161}\u{1102}\u{1161} 1", "가나 1"),
+            ("가\u{11A8}", "각"), // the final consonant alone was apart
+            ("cafe\u{301}.txt", "caf\u{E9}.txt"),
+            ("\u{304B}\u{3099}", "\u{304C}"),
+            // only the split-up part changes: a compatibility hanja and the Kelvin sign stay
+            ("\u{F914}\u{1112}\u{1161}", "\u{F914}하"),
+            ("\u{212A} e\u{301} \u{F914}", "\u{212A} \u{E9} \u{F914}"),
+        ] {
+            assert_eq!(composed(from).as_deref(), Some(to), "{from:?}");
+        }
+        for same in ["한글.txt", "report.txt", "ㅋㅋ", "caf\u{E9}", "\u{F914}", "\u{212A}", "\u{1112}", "x\u{301}", ""] {
+            assert_eq!(composed(same), None, "{same:?}");
+        }
+    }
+
+    #[test]
+    fn compose_on_disk() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL};
+        let root = std::env::temp_dir().join(format!("grids-compose-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let apart = "\u{1100}\u{1161}"; // 가
+        let inner = format!(r"{apart}\{apart}");
+        for d in [inner.as_str(), "hid", r"w\.git", "both"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let file = |dir: &str, name: &str, data: &str| std::fs::write(root.join(dir).join(name), data).unwrap();
+        file(&inner, LOOSE, "deep");
+        file(apart, LOOSE, "mid");
+        file("hid", LOOSE, "x");
+        file(r"w\.git", LOOSE, "x");
+        file("w", LOOSE, "a hidden file");
+        file("both", LOOSE, "apart");
+        file("both", "한글.txt", "joined");
+        let attr = |p: PathBuf, a| unsafe { SetFileAttributesW(&HSTRING::from(p.as_os_str()), a).unwrap() };
+        attr(root.join("hid"), FILE_ATTRIBUTE_HIDDEN);
+        attr(root.join("w").join(LOOSE), FILE_ATTRIBUTE_HIDDEN);
+        let mut names = Vec::new();
+        assert!(!loose_names(&root, 0, EMPTY_CAP, &mut 0, &mut names));
+        assert_eq!(names.len(), 5, "{names:?}");
+        assert!(loose_names(&root, 0, 2, &mut 0, &mut Vec::new()));
+        // at the depth limit: the folder isn't entered, its own name is still listed, and it counts as partly checked
+        let mut top = Vec::new();
+        assert!(loose_names(&root, EMPTY_DEPTH, EMPTY_CAP, &mut 0, &mut top));
+        assert!(top.len() == 1 && top[0].path == root.join(apart), "{top:?}");
+        // a folder above with broken UTF-16: counted as failed, and the folder its lossy name points at stays as it was
+        let bad = root.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xD800]));
+        let lossy = root.join("\u{FFFD}");
+        for d in [&bad, &lossy] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join(LOOSE), "x").unwrap();
+        }
+        let one = LooseName { path: bad.join(LOOSE), to: "한글.txt".into(), dir: false };
+        assert_eq!(unsafe { join_names(&[one]) }, (0, 0, 1));
+        assert!(bad.join(LOOSE).exists() && lossy.join(LOOSE).exists());
+        assert_eq!(unsafe { join_names(&names) }, (4, 1, 0));
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!((read(r"가\가\한글.txt"), read(r"가\한글.txt")), ("deep".into(), "mid".into()));
+        // that name was there already: both files as they were
+        assert_eq!((read(r"both\한글.txt"), read(&format!(r"both\{LOOSE}"))), ("joined".into(), "apart".into()));
+        for dir in ["hid", r"w\.git", "w"] {
+            assert!(root.join(dir).join(LOOSE).exists() && !root.join(dir).join("한글.txt").exists(), "{dir}");
+        }
+        // the same list again: four are gone from there, the fifth's name is still taken
+        assert_eq!(unsafe { join_names(&names) }, (0, 1, 4));
+        attr(root.join("hid"), FILE_ATTRIBUTE_NORMAL);
+        _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compose_words() {
+        let names = |n: usize| (1..=n).map(|k| LooseName { path: PathBuf::new(), to: format!("한글{k}"), dir: false }).collect::<Vec<_>>();
+        let ko = compose_ask_text(true, &names(5), true);
+        assert!(ko.starts_with("풀어진 이름 5개를 고칠까요?\n\n글자 모양은 그대로이고 저장 방식만 바뀝니다:\n한글1\n한글2\n한글3\n한글4\n…\n\n"), "{ko}");
+        assert!(ko.contains("Ctrl+Z로 되돌릴 수 없습니다.") && ko.ends_with(LOOSE_NOTE.1), "{ko}");
+        let en = compose_ask_text(false, &names(1), false);
+        assert!(en.starts_with("Join the split-up letters in 1 name?\n\n") && en.contains(":\n한글1\n\nLinks") && en.ends_with("Ctrl+Z can't undo this."), "{en}");
+        assert_eq!(compose_done_text(true, (42, 2, 1)), "이름 42개를 고침 · 같은 이름이 있어 2개는 그대로 둠 · 1개는 못 바꿈");
+        assert_eq!(compose_done_text(false, (42, 2, 1)), "Fixed 42 names · 2 left, that name is already there · 1 couldn't be renamed");
+        assert_eq!(compose_done_text(true, (0, 1, 0)), "고친 이름 없음 · 같은 이름이 있어 1개는 그대로 둠");
+        assert_eq!(compose_done_text(false, (1, 0, 0)), "Fixed 1 name");
     }
 
     #[test]

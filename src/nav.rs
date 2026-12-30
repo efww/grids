@@ -1674,6 +1674,8 @@ pub(crate) const M_STAMP: (&str, &str) = ("Make a dated &backup copy of the sele
 pub(crate) const M_EMPTY: (&str, &str) = ("Remove &empty folders in this folder…", "이 폴더 안의 빈 폴더 지우기…(&E)");
 // '\' in a tail (the ₩ key on a Korean keyboard): every letter and the other signs are taken
 pub(crate) const M_JUNK: (&str, &str) = ("Remove junk files in this folder…  (&\\)", "이 폴더의 찌꺼기 파일 지우기…(&\\)");
+// '0' in a tail: every letter is taken, and the pane rows number 1–9 only
+pub(crate) const M_COMPOSE: (&str, &str) = ("Join split-up letters in names from a Mac…  (&0)", "맥에서 온 풀어진 이름 고치기…(&0)");
 // '-' in a tail: every letter is taken; "휴지통에서" keeps it apart from T's "이전 선택 되살리기"
 pub(crate) const M_UNDELETE: (&str, &str) = ("Restore items deleted from this folder…  (&-)", "이 폴더에서 지운 항목 휴지통에서 되살리기…(&-)");
 pub(crate) const M_DUPES: (&str, &str) = ("Select duplicate &files in this folder (same content)", "이 폴더의 중복 파일 찾아 선택(&F) (내용 기준)");
@@ -1783,6 +1785,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_STAMP => MI_STAMP,
             ID_EMPTY => MI_EMPTY,
             ID_JUNK => MI_JUNK,
+            ID_COMPOSE => MI_COMPOSE,
             ID_UNDELETE => MI_UNDELETE,
             ID_DUPES => MI_DUPES,
             ID_GREP => ICON_SEARCH,
