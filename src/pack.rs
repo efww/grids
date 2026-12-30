@@ -1,5 +1,6 @@
 use crate::*;
 use miniz_oxide::deflate::core::{compress, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
 
@@ -103,6 +104,7 @@ struct Packed {
     zip: u64,     // the ZIP's
     links: usize, // junctions and symbolic links, skipped
     online: usize,
+    numbered: usize, // same name as another picked item: " (2)" … added in the ZIP
 }
 
 // One picked item and everything under it, folders first; links and online-only cloud files are counted, not read.
@@ -124,12 +126,45 @@ fn walk(path: &str, name: String, out: &mut Vec<Item>, c: &mut Packed) -> std::r
         return Ok(());
     }
     out.push(Item { name: format!("{name}/"), path: path.to_string(), dir: true, size: 0, ft: m.last_write_time() });
-    let mut kids: Vec<String> = std::fs::read_dir(path).map_err(|e| at(e, path))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    // a listing cut short (a share or USB stick gone) is an error, not a ZIP with files missing
+    let kids: std::io::Result<Vec<String>> = std::fs::read_dir(path).and_then(|d| d.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect());
+    let mut kids = kids.map_err(|e| at(e, path))?;
     kids.sort_by_key(|k| k.to_lowercase());
     for k in kids {
         walk(&format!("{}\\{k}", path.trim_end_matches('\\')), format!("{name}/{k}"), out, c)?;
     }
     Ok(())
+}
+
+// Items picked from several folders (search results, a library) can share a name, which would overwrite each other when
+// unpacked: the first keeps it, the next get "cover (2).jpg", a folder "Photos (2)", past every name in use (files and
+// folders together, any case). `tops`: where each picked item starts in `items`. Returns how many got a number.
+fn number_same(items: &mut [Item], tops: &[usize]) -> usize {
+    let top = |t: &Item| t.name.trim_end_matches('/').to_string();
+    let mut used: HashSet<String> = tops.iter().map(|&k| top(&items[k]).to_lowercase()).collect();
+    let mut next: HashMap<String, u32> = HashMap::new(); // a name seen: the number to try next
+    let mut numbered = 0;
+    for (j, &from) in tops.iter().enumerate() {
+        let old = top(&items[from]);
+        let Some(k) = next.get_mut(&old.to_lowercase()) else {
+            next.insert(old.to_lowercase(), 2);
+            continue;
+        };
+        let (stem, ext) = crate::rename_rules::split_ext(&old, items[from].dir);
+        let new = loop {
+            let name = group_name(stem, *k) + ext;
+            *k += 1;
+            if used.insert(name.to_lowercase()) {
+                break name;
+            }
+        };
+        let end = tops.get(j + 1).copied().unwrap_or(items.len());
+        for t in &mut items[from..end] {
+            t.name.replace_range(..old.len(), &new);
+        }
+        numbered += 1;
+    }
+    numbered
 }
 
 // Checked before anything is written.
@@ -246,13 +281,19 @@ fn pack_write<W: Write + Seek>(w: &mut W, items: &[Item]) -> std::result::Result
 // the ZIP under a free name; a ZIP left half-written (a locked file, an error, Grids closing) is removed.
 fn pack_job(all: &[String], dst: &str, fallback: &str) -> std::result::Result<Packed, PackFail> {
     let (mut items, mut c) = (Vec::new(), Packed { items: all.len(), ..Default::default() });
+    let mut tops = Vec::new();
     for p in all {
+        let from = items.len();
         walk(p, item_name(p), &mut items, &mut c)?;
+        if items.len() > from {
+            tops.push(from); // a skipped link or online-only file takes no name
+        }
     }
     if items.is_empty() {
         return Ok(c);
     }
     pack_limit(&items)?;
+    c.numbered = number_same(&mut items, &tops);
     let names: Vec<String> = all.iter().map(|p| item_name(p)).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let base = pack_base(&names, all.len() == 1 && items[0].dir, fallback);
@@ -291,7 +332,11 @@ fn pack_text(ko: bool, c: &Packed) -> (String, bool) {
         (true, false) => format!("{n}개를 ZIP으로 묶었습니다 → {} ({} → {})", mid_cut(&c.name, 40), human(c.bytes), human(c.zip)),
         (false, false) => format!("Packed {n} {} into a ZIP → {} ({} → {})", if n == 1 { "item" } else { "items" }, mid_cut(&c.name, 40), human(c.bytes), human(c.zip)),
     };
-    for (k, en, kr) in [(c.links, "{k} links skipped", "링크 {k}개 건너뜀"), (c.online, "{k} online-only skipped", "온라인 전용 {k}개 건너뜀")] {
+    for (k, en, kr) in [
+        (c.numbered, "{k} with the same name numbered", "이름이 겹친 {k}개는 번호를 붙임"),
+        (c.links, "{k} links skipped", "링크 {k}개 건너뜀"),
+        (c.online, "{k} online-only skipped", "온라인 전용 {k}개 건너뜀"),
+    ] {
         if k > 0 {
             s += " · ";
             s += &if ko { kr } else { en }.replace("{k}", &k.to_string());
@@ -528,6 +573,19 @@ mod tests {
         let d_before = listing(&jd);
         let d = pack_job(&[s(&jd.join("j"))], &s(&jd), "Archive").map(|c| (c.name, c.items, c.links));
         let d_after = listing(&jd);
+
+        // (e) the same names from several folders: each in whole under its own name, a skipped junction takes none
+        let same = root.join("same");
+        for (p, b) in [("a/cover.jpg", "1"), ("b/COVER.JPG", "2"), ("c/cover (2).jpg", "3"), ("a/img/x.txt", "4"), ("b/img/x.txt", "5"), ("c/img", "6")] {
+            std::fs::create_dir_all(same.join(p).parent().unwrap()).unwrap();
+            std::fs::write(same.join(p), b).unwrap();
+        }
+        std::fs::create_dir_all(same.join("j")).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(same.join("j").join("img")).arg(root.join("target")).output();
+        let e_linked = made.is_ok_and(|o| o.status.success());
+        let picked = [("j", "img"), ("a", "cover.jpg"), ("b", "COVER.JPG"), ("c", "cover (2).jpg"), ("a", "img"), ("b", "img"), ("c", "img")];
+        let e = pack_job(&picked.map(|(d, n)| s(&same.join(d).join(n))), &s(&same), "Archive").map(|c| (c.name, c.links, c.numbered));
+        let e_zip = entries(&same.join("Archive.zip"));
         _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(a.ok().as_deref(), Some("v1.2 (2).zip"));
@@ -540,14 +598,45 @@ mod tests {
         assert!(linked);
         assert_eq!(d.ok(), Some((String::new(), 1, 1)));
         assert_eq!(d_after, d_before);
+        assert!(e_linked);
+        assert_eq!(e.ok(), Some(("Archive.zip".into(), 1, 3)));
+        let want = [
+            pair("cover.jpg", b"1"),
+            pair("COVER (3).JPG", b"2"),
+            pair("cover (2).jpg", b"3"),
+            pair("img/", b""),
+            pair("img/x.txt", b"4"),
+            pair("img (2)/", b""),
+            pair("img (2)/x.txt", b"5"),
+            pair("img (3)", b"6"),
+        ];
+        assert_eq!(e_zip, Some(want.to_vec()));
+    }
+
+    #[test]
+    fn same_names() {
+        let it = |name: &str, dir| Item { name: name.into(), path: String::new(), dir, size: 0, ft: 0 };
+        // the most that can be picked, all of one name: each its own, none empty
+        let mut v: Vec<Item> = (0..10_000).map(|_| it("cover.jpg", false)).collect();
+        assert_eq!(number_same(&mut v, &(0..10_000).collect::<Vec<_>>()), 9_999);
+        assert_eq!((v[0].name.as_str(), v[1].name.as_str(), v[9_999].name.as_str()), ("cover.jpg", "cover (2).jpg", "cover (10000).jpg"));
+        assert_eq!(v.iter().map(|t| &t.name).collect::<HashSet<_>>().len(), 10_000);
+        // a folder's number goes at the end
+        let mut v = [it("v1.2/", true), it("V1.2/", true), it("V1.2/v1.2", false)];
+        assert_eq!(number_same(&mut v, &[0, 1]), 1);
+        assert_eq!(v.map(|t| t.name), ["v1.2/", "V1.2 (2)/", "V1.2 (2)/v1.2"]);
     }
 
     #[test]
     fn pack_texts() {
-        let c = Packed { name: "사진.zip".into(), items: 3, bytes: 13_002_342, zip: 10_276_045, links: 0, online: 1 };
+        let c = Packed { name: "사진.zip".into(), items: 3, bytes: 13_002_342, zip: 10_276_045, links: 0, online: 1, numbered: 0 };
         assert_eq!(pack_text(true, &c), ("3개를 ZIP으로 묶었습니다 → 사진.zip (12.4 MB → 9.8 MB) · 온라인 전용 1개 건너뜀".into(), true));
         let c = Packed { name: "a.zip".into(), items: 1, bytes: 10, zip: 120, ..Default::default() };
         assert_eq!(pack_text(false, &c), ("Packed 1 item into a ZIP → a.zip (10 B → 120 B)".into(), false));
         assert!(pack_text(false, &Packed { items: 1, links: 1, ..Default::default() }).1);
+        // numbered: said, not a warning
+        let c = Packed { name: "a.zip".into(), items: 10, bytes: 10, zip: 120, numbered: 9, ..Default::default() };
+        assert_eq!(pack_text(false, &c), ("Packed 10 items into a ZIP → a.zip (10 B → 120 B) · 9 with the same name numbered".into(), false));
+        assert_eq!(pack_text(true, &c), ("10개를 ZIP으로 묶었습니다 → a.zip (10 B → 120 B) · 이름이 겹친 9개는 번호를 붙임".into(), false));
     }
 }
