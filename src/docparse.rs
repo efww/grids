@@ -879,9 +879,8 @@ pub(crate) fn xlsx_strings(xml: &str) -> Vec<String> {
     out
 }
 
-/// The worksheets a workbook shows, in tab order: (path in the ZIP, name), without hidden sheets and chart sheets.
-/// `rels` is workbook.xml.rels. None: no sheets listed, or one of them has no link to its file.
-pub(crate) fn xlsx_sheets(workbook: &str, rels: &str) -> Option<Vec<(String, String)>> {
+/// A .rels file's links: Id -> its Relationship tag.
+fn rel_links(rels: &str) -> std::collections::HashMap<&str, &str> {
     let mut links = std::collections::HashMap::new();
     for (_, tag, _) in tags(rels) {
         if tag_name(tag).0 == "Relationship" {
@@ -890,6 +889,13 @@ pub(crate) fn xlsx_sheets(workbook: &str, rels: &str) -> Option<Vec<(String, Str
             }
         }
     }
+    links
+}
+
+/// The worksheets a workbook shows, in tab order: (path in the ZIP, name), without hidden sheets and chart sheets.
+/// `rels` is workbook.xml.rels. None: no sheets listed, or one of them has no link to its file.
+pub(crate) fn xlsx_sheets(workbook: &str, rels: &str) -> Option<Vec<(String, String)>> {
+    let links = rel_links(rels);
     let mut listed = false;
     let mut out = Vec::new();
     for (_, tag, _) in tags(workbook) {
@@ -911,6 +917,40 @@ pub(crate) fn xlsx_sheets(workbook: &str, rels: &str) -> Option<Vec<(String, Str
         out.push((path, unescape(attr(tag, "name")?)));
     }
     listed.then_some(out)
+}
+
+/// A presentation's slides in the order they are shown (hidden ones too), as paths in the ZIP. `rels` is
+/// presentation.xml.rels. None: no slides listed, or one of them doesn't lead to a slide of its own in the file.
+pub(crate) fn pptx_slides(presentation: &str, rels: &str) -> Option<Vec<String>> {
+    let links = rel_links(rels);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut within = false;
+    for (_, tag, _) in tags(presentation) {
+        match tag_name(tag) {
+            // the first list only: sections repeat it further down (p14:sldIdLst), without links
+            ("sldIdLst", close, empty) => {
+                if close || empty {
+                    return (!out.is_empty()).then_some(out);
+                }
+                within = true;
+            }
+            ("sldId", false, _) if within => {
+                let link = *links.get(attr(tag, "r:id")?)?;
+                if !attr(link, "Type")?.ends_with("/slide") || attr(link, "TargetMode") == Some("External") {
+                    return None;
+                }
+                let target = unescape(attr(link, "Target")?);
+                let path = target.strip_prefix('/').map_or_else(|| format!("ppt/{target}"), String::from);
+                if !seen.insert(path.clone()) {
+                    return None;
+                }
+                out.push(path);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// What a cell's number format shows of the serial number Excel keeps a date or time as; all false: a plain number.
@@ -1400,6 +1440,47 @@ mod xlsx_sheets_tests {
         assert_eq!(sheets(r#"<sheet name="A" sheetId="1"/>"#), None);
         assert_eq!(xlsx_sheets(r#"<sheets><sheet name="A" r:id="rId1"/></sheets>"#, ""), None);
         assert_eq!(xlsx_sheets("", RELS), None);
+    }
+}
+
+#[cfg(test)]
+mod pptx_slides_tests {
+    use super::pptx_slides;
+
+    const RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId3" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/slide" Target="/ppt/slides/slide2.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide3.xml" TargetMode="External"/><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#;
+
+    fn slides(ids: &[&str]) -> Option<Vec<String>> {
+        let list: String = ids.iter().map(|id| format!(r#"<p:sldId id="256" r:id="{id}"/>"#)).collect();
+        pptx_slides(&format!(r#"<p:presentation><p:sldMasterIdLst><p:sldMasterId id="1" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>{list}</p:sldIdLst></p:presentation>"#), RELS)
+    }
+
+    #[test]
+    fn shown_order_and_paths() {
+        let want = Some(vec!["ppt/slides/slide2.xml".to_string(), "ppt/slides/slide1.xml".to_string()]);
+        assert_eq!(slides(&["rId3", "rId2"]), want);
+        // another prefix, or none
+        for p in ["x:", ""] {
+            let deck = format!(r#"<{p}presentation><{p}sldIdLst><{p}sldId id="257" r:id="rId3"></{p}sldId><{p}sldId id="256" r:id="rId2"/></{p}sldIdLst></{p}presentation>"#);
+            assert_eq!(pptx_slides(&deck, &RELS.replace("<Relationship ", "<x:Relationship ")), want, "{p:?}");
+        }
+        // sections: a second list without links
+        let ext = r#"<p:extLst><p:ext><p14:sectionLst><p14:section name="S"><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst></p:presentation>"#;
+        let list = r#"<p:presentation><p:sldIdLst><p:sldId id="257" r:id="rId3"/><p:sldId id="256" r:id="rId2"/></p:sldIdLst>"#;
+        assert_eq!(pptx_slides(&format!("{list}{ext}"), RELS), want);
+        assert_eq!(pptx_slides(&format!("<p:presentation><p:sldIdLst/>{ext}"), RELS), None);
+    }
+
+    #[test]
+    fn unsure_is_none() {
+        assert_eq!(slides(&[]), None);
+        // no such link, not a slide, outside the file, the same slide again
+        for bad in ["gone", "rId1", "rId4", "rId5"] {
+            assert_eq!(slides(&["rId2", bad]), None, "{bad}");
+        }
+        assert_eq!(pptx_slides("", RELS), None);
+        assert_eq!(pptx_slides(r#"<p:sldIdLst><p:sldId id="256"/></p:sldIdLst>"#, RELS), None);
+        // cut off before the list ends
+        assert_eq!(pptx_slides(r#"<p:sldIdLst><p:sldId id="256" r:id="rId2"/>"#, RELS), None);
     }
 }
 

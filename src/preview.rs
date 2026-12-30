@@ -950,14 +950,22 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
             return Some(Body::Table { rows, cut, note: String::new() });
         }
         "pptx" | "pptm" | "ppsx" | "potx" => {
-            let mut slides: Vec<(usize, String)> = es
-                .iter()
-                .filter_map(|e| {
-                    let n = e.name.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml")?.parse().ok()?;
-                    Some((n, e.name.clone()))
-                })
-                .collect();
-            slides.sort();
+            let deck = part("ppt/presentation.xml").unwrap_or_default();
+            let slides: Vec<(usize, String)> = match pptx_slides(&deck, &part("ppt/_rels/presentation.xml.rels").unwrap_or_default()) {
+                Some(v) if v.iter().all(|path| zip_find(&es, path).is_some()) => (1..).zip(v).collect(),
+                // the order isn't known for sure: by the files' own numbers
+                _ => {
+                    let mut v: Vec<(usize, String)> = es
+                        .iter()
+                        .filter_map(|e| {
+                            let n = e.name.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml")?.parse().ok()?;
+                            Some((n, e.name.clone()))
+                        })
+                        .collect();
+                    v.sort();
+                    v
+                }
+            };
             let label = tr("Slide", "슬라이드");
             let mut out = String::new();
             for (n, name) in slides.iter().take(300) {
@@ -1705,6 +1713,45 @@ mod tests {
             assert_eq!(text, want, "{ext}");
             assert!(!text.contains("Layout") && !text.contains("Notes"), "{ext}");
         }
+    }
+
+    // A deck of slideN.xml files holding these words, shown in the order of the numbers in `list`.
+    fn deck(files: &[(usize, &str)], list: &[usize]) -> Vec<u8> {
+        let ids: String = list.iter().map(|n| format!(r#"<p:sldId id="{}" r:id="r{n}"/>"#, 255 + n)).collect();
+        let rels: String = list.iter().map(|n| format!(r#"<Relationship Id="r{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide{n}.xml"/>"#)).collect();
+        let mut parts = vec![
+            ("ppt/presentation.xml".to_string(), format!("<p:presentation><p:sldIdLst>{ids}</p:sldIdLst></p:presentation>")),
+            ("ppt/_rels/presentation.xml.rels".to_string(), format!("<Relationships>{rels}</Relationships>")),
+        ];
+        parts.extend(files.iter().map(|(n, t)| (format!("ppt/slides/slide{n}.xml"), format!("<p:sld><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:sld>"))));
+        let parts: Vec<_> = parts.iter().map(|(name, x)| (name.as_bytes(), x.as_bytes(), true, 0x800)).collect();
+        zip_bytes(&parts)
+    }
+
+    #[test]
+    fn office_slides_in_shown_order() {
+        let label = tr("Slide", "슬라이드");
+        let files = [(1, "One"), (2, "Two"), (10, "Ten")];
+        // numbered as shown; slide2.xml, taken off the list, is left out
+        assert_eq!(text_of("shown", "pptx", &deck(&files, &[10, 1])), format!("── {label} 1 ──\nTen\n\n── {label} 2 ──\nOne"));
+        // a listed file isn't there: by the files' numbers, as before
+        let want = format!("── {label} 1 ──\nOne\n\n── {label} 2 ──\nTwo\n\n── {label} 10 ──\nTen");
+        assert_eq!(text_of("shownless", "pptx", &deck(&files, &[10, 3, 1])), want);
+    }
+
+    // The same slides in the same order under other file numbers are the same text, and all of it.
+    #[test]
+    fn doc_text_ignores_slide_numbers() {
+        let read = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("grids_deck_{}_{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let got = unsafe { doc_text(path.to_str().unwrap()) };
+            let _ = std::fs::remove_file(&path);
+            got
+        };
+        let want = Ok(("One\n\nTwo".to_string(), false));
+        assert_eq!(read("a.pptx", &deck(&[(1, "One"), (2, "Two")], &[1, 2])), want);
+        assert_eq!(read("b.pptx", &deck(&[(1, "Two"), (2, "Off"), (7, "One")], &[7, 1])), want);
     }
 
     #[test]
