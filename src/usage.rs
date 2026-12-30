@@ -51,6 +51,34 @@ pub(crate) fn usage_bar(bytes: u64, max: u64, w: i32) -> i32 {
     ((bytes.min(max) as u128 * w as u128 / max as u128) as i32).max(1)
 }
 
+/// The whole as one strip of `width` px, a cell (left, right) per size in the order given, `gap` px apart. From the
+/// first that would be under `min` px on, all that is left of `total` is one last cell: true when there is one.
+pub(crate) fn usage_strip(sizes: impl IntoIterator<Item = u64>, total: u64, width: i32, min: i32, gap: i32) -> (Vec<(i32, i32)>, bool) {
+    let (mut cells, mut at, mut sum) = (Vec::new(), 0, 0u64);
+    if total == 0 || width <= 0 { return (cells, false) }
+    for b in sizes {
+        let next = sum.saturating_add(b);
+        // room for the last cell is kept until the whole is reached
+        let (right, end) = if next >= total { (width, width) } else {
+            let end = ((next as u128 * width as u128 / total as u128) as i32).min(width - min);
+            (end - gap, end)
+        };
+        if right - at < min { break }
+        cells.push((at, right));
+        (at, sum) = (end, next);
+    }
+    if sum < total { cells.push((at, width)) }
+    (cells, sum < total)
+}
+
+/// The strip's colours: the picked cell, the one under the mouse, the others, the rest. High contrast never mixes:
+/// the highlight, the grey text, and the text colour for both others.
+fn strip_inks(p: &Palette, accent: u32, hc: bool) -> [u32; 4] {
+    if hc { return [accent, p.sub, p.text, p.text] }
+    let base = bar_fill(p, accent, false);
+    [0.0, 0.3, 0.55, 0.8].map(|t| blend(base, p.card, t))
+}
+
 /// The folder above: "C:\a" -> "C:\", "\\srv\share\a" -> "\\srv\share". None at a drive or share's root.
 pub(crate) fn usage_parent(p: &str) -> Option<String> {
     let t = p.trim_end_matches('\\');
@@ -478,9 +506,26 @@ pub(crate) fn usage_worker(me: usize) {
 // prev: focus before it opened (Esc goes back there); want: the row to select once the rows come (the folder ←
 // came up from); list: sorted, as shown; rows: rows on screen; said: the name a screen reader was last given
 // (a new folder starts without one, so it is named again); whole: the name keeps the folder and its total first
-// (set once they were read out, until a key or a click picks a row; a new folder starts without it)
+// (set once they were read out, until a key or a click picks a row; a new folder starts without it); mouse: where it
+// is over the window (what is under it is asked at each paint, so scrolling and sorting need no second look)
 #[derive(Default)]
-struct UsageUi { h: HWND, prev: HWND, pane: usize, gen: usize, dir: String, want: Option<String>, list: Vec<URow>, head: String, max: u64, total: u64, done: bool, failed: bool, sel: Option<usize>, top: usize, rows: usize, w: i32, wheel: i32, said: Option<String>, whole: bool }
+struct UsageUi { h: HWND, prev: HWND, pane: usize, gen: usize, dir: String, want: Option<String>, list: Vec<URow>, head: String, max: u64, total: u64, done: bool, failed: bool, sel: Option<usize>, top: usize, rows: usize, w: i32, wheel: i32, said: Option<String>, whole: bool, mouse: Option<(i32, i32)> }
+
+impl UsageUi {
+    // The strip's cells, from its left end: cell k is row k's; the last may be the rest (usage_strip), which always
+    // takes the "n more" row.
+    fn strip(&self, g: &Geo, dpi: i32) -> (Vec<(i32, i32)>, bool) {
+        usage_strip(self.list.iter().filter(|r| r.more == 0).map(|r| r.bytes), self.total, g.strip.right - g.strip.left, 3 * dpi / 96, 1)
+    }
+
+    // The row at a point: one on screen, or the one whose cell of the strip it is (the rest: the first in it).
+    fn at(&self, g: &Geo, dpi: i32, (x, y): (i32, i32)) -> Option<usize> {
+        let k = if inside(g.strip, x, y) { self.strip(g, dpi).0.iter().rposition(|c| x - g.strip.left >= c.0) } else {
+            g.rows.iter().position(|r| inside(*r, x, y)).map(|j| self.top + j)
+        };
+        k.filter(|&k| k < self.list.len())
+    }
+}
 
 thread_local! {
     static UI: RefCell<UsageUi> = RefCell::new(UsageUi::default());
@@ -500,16 +545,17 @@ pub(crate) fn usage_summing() -> Option<String> {
     ui(|u| (!u.h.0.is_null() && !u.done && !u.failed).then(|| u.dir.clone()))
 }
 
-struct Geo { h: i32, head: RECT, rows: Vec<RECT>, foot: RECT }
+struct Geo { h: i32, head: RECT, strip: RECT, rows: Vec<RECT>, foot: RECT }
 
 fn geo(dpi: i32, n: usize, w: i32) -> Geo {
     let s = |v: i32| v * dpi / 96;
     let (pad, rh) = (s(6), s(RH));
     let head = RECT { left: pad, top: pad, right: w - pad, bottom: pad + s(30) };
-    let top = head.bottom + s(4);
+    let strip = RECT { left: pad + s(8), top: head.bottom + s(2), right: w - pad - s(8), bottom: head.bottom + s(12) };
+    let top = strip.bottom + s(8);
     let rows = (0..n as i32).map(|k| RECT { left: pad, top: top + k * rh, right: w - pad, bottom: top + (k + 1) * rh }).collect();
     let foot = RECT { left: pad, top: top + n as i32 * rh + s(2), right: w - pad, bottom: top + n as i32 * rh + s(26) };
-    Geo { h: foot.bottom + pad, head, rows, foot }
+    Geo { h: foot.bottom + pad, head, strip, rows, foot }
 }
 
 // A row's cells: icon, name, note (calculating / partial), size, share, bar.
@@ -564,7 +610,7 @@ unsafe fn usage_go(dir: String, want: Option<String>) {
     let (h, main) = (ui(|u| u.h), app(|a| a.main));
     let gen = usage_start(Some(&dir), main);
     HUNG.store(false, Ordering::Relaxed); // the last folder's place: relay_tick looks at this one's next
-    ui(|u| *u = UsageUi { gen, dir, want, h: u.h, prev: u.prev, pane: u.pane, rows: u.rows, w: u.w, ..Default::default() });
+    ui(|u| *u = UsageUi { gen, dir, want, h: u.h, prev: u.prev, pane: u.pane, rows: u.rows, w: u.w, mouse: u.mouse, ..Default::default() });
     usage_tell(false, true); // quietly "Folder usage, <folder> · Reading…": the last folder's name doesn't linger
     _ = InvalidateRect(Some(h), None, false);
 }
@@ -728,6 +774,7 @@ unsafe fn paint_usage(h: HWND) {
     let g = geo(dpi, n, w);
     let (dir, head, rows, max, total, done, failed) =
         ui(|u| (u.dir.clone(), u.head.clone(), u.list[top.min(len)..(top + n).min(len)].to_vec(), u.max, u.total, u.done, u.failed));
+    let ((cells_x, rest), hot) = ui(|u| (u.strip(&g, dpi), u.mouse.and_then(|m| u.at(&g, dpi, m))));
     let (ilist, p, s) = (small_ilist(), pal(), |v: i32| v * dpi / 96);
     buffered(h, |dc, rc| {
         fill(dc, rc, p.card);
@@ -735,20 +782,31 @@ unsafe fn paint_usage(h: HWND) {
         let sum_w = s(300);
         text(dc, RECT { left: g.head.left + s(8), right: g.head.right - sum_w, ..g.head }, &dir, font, p.text, DT_LEFT | DT_PATH_ELLIPSIS);
         text(dc, RECT { left: g.head.right - sum_w + s(8), right: g.head.right - s(8), ..g.head }, &head, small, p.sub, DT_RIGHT);
-        fill(dc, RECT { top: g.head.bottom + s(1), bottom: g.head.bottom + s(2), ..g.head }, p.line);
+        // the whole, shared out: the picked row's cell and the one under the mouse stand out
+        if cells_x.is_empty() { round_fill(dc, g.strip, s(3), p.line, p.card) }
+        let (inks, last) = (strip_inks(&p, accent, hc_colors().is_some()), cells_x.len().saturating_sub(1));
+        let cell_of = |k: Option<usize>| if rest { k.map(|k| k.min(last)) } else { k };
+        for (k, &(l, r)) in cells_x.iter().enumerate() {
+            let ink = inks[if cell_of(sel) == Some(k) { 0 } else if cell_of(hot) == Some(k) { 1 } else if rest && k == last { 3 } else { 2 }];
+            let (c, half) = (RECT { left: g.strip.left + l, right: g.strip.left + r, ..g.strip }, (r - l) / 2);
+            round_fill(dc, c, s(3), ink, p.card);
+            // only the strip's own ends stay round
+            if k > 0 { fill(dc, RECT { right: c.right - half, ..c }, ink) }
+            if k < last { fill(dc, RECT { left: c.left + half, ..c }, ink) }
+        }
+        fill(dc, RECT { top: g.strip.bottom + s(5), bottom: g.strip.bottom + s(6), ..g.head }, p.line);
         if rows.is_empty() {
             let msg = if failed { tr("Can't read this folder", "이 폴더를 읽을 수 없음") } else if done { tr("Empty folder", "빈 폴더") } else { usage_reading(HUNG.load(Ordering::Relaxed), KO.load(Ordering::Relaxed)) };
-            text(dc, RECT { top: g.head.bottom + s(4), bottom: g.head.bottom + s(84), ..g.head }, msg, font, p.sub, DT_CENTER);
+            text(dc, RECT { top: g.strip.bottom + s(8), bottom: g.strip.bottom + s(88), ..g.head }, msg, font, p.sub, DT_CENTER);
         }
         for (j, (r, row)) in rows.iter().zip(&g.rows).enumerate() {
             let on = sel == Some(top + j);
             let (ink, sub) = if on { (on_color(accent), picked_sub(accent)) } else { (p.text, p.sub) };
-            if on { fill(dc, *row, accent) }
+            if on || hot == Some(top + j) { round_fill(dc, *row, s(4), if on { accent } else { p.pill }, p.card) }
             let [icon, name, note, size, pct, bar] = cells(*row, dpi);
             let ix = if r.more > 0 { -1 } else { type_icon(&r.name, r.folder) };
-            if let Some(hi) = ilist.as_ref().filter(|_| ix >= 0).and_then(|il| il.GetIcon(ix, ILD_NORMAL.0).ok()) {
-                _ = DrawIconEx(dc, icon.left, icon.top, hi, s(16), s(16), 0, None, DI_NORMAL);
-                _ = DestroyIcon(hi);
+            if let Some(il) = ilist.as_ref().filter(|_| ix >= 0) {
+                shell_icon(dc, il, ix, RECT { right: icon.left + s(16), bottom: icon.top + s(16), ..icon });
             }
             let label = match (r.more, KO.load(Ordering::Relaxed)) {
                 (0, _) => r.name.clone(),
@@ -772,6 +830,11 @@ unsafe fn paint_usage(h: HWND) {
                 fill(dc, RECT { right: bar.left + len, ..track }, if r.done { ink_bar } else { blend(ink_bar, back, 0.5) });
             }
         }
+        // where the rows on screen sit in the whole list, in the right margin as in the favourites list
+        if len > n {
+            let (t, b) = thumb(g.strip.bottom + s(8), g.foot.top - s(2), n as i32, len as i32, top as i32, s(16));
+            fill(dc, RECT { left: w - s(5), top: t, right: w - s(2), bottom: b }, p.line);
+        }
         fill(dc, RECT { top: g.foot.top, bottom: g.foot.top + s(1), ..g.foot }, p.line);
         let hint = tr("→ into a folder · ← up · Enter: select it in the pane · Ctrl+Enter: open the folder · Esc: close", "→ 폴더 안으로 · ← 위로 · Enter: 패널에서 선택 · Ctrl+Enter: 폴더 열기 · Esc: 닫기");
         text(dc, g.foot, hint, small, p.sub, DT_CENTER);
@@ -784,16 +847,37 @@ pub(crate) extern "system" fn usage_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_PAINT => paint_usage(h),
             WM_ERASEBKGND => return LRESULT(1),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                let (x, y) = xy(lp);
-                let (dpi, (n, w, top, len)) = (app(|a| a.dpi), ui(|u| (u.rows, u.w, u.top, u.list.len())));
-                if let Some(j) = geo(dpi, n, w).rows.iter().position(|r| inside(*r, x, y)).filter(|j| top + j < len) {
-                    ui(|u| (u.sel, u.whole) = (Some(top + j), false));
+                let ((x, y), dpi) = (xy(lp), app(|a| a.dpi));
+                let g = ui(|u| geo(dpi, u.rows, u.w));
+                if let Some(k) = ui(|u| u.at(&g, dpi, (x, y))) {
+                    // a cell of the strip may be a row off screen
+                    ui(|u| (u.sel, u.whole, u.top) = (Some(k), false, ev_scroll(u.top, k, u.rows)));
                     usage_tell(false, false); // the mouse's pick keeps the name right, unsaid
                     _ = InvalidateRect(Some(h), None, false);
-                    if msg == WM_LBUTTONDBLCLK {
+                    // the strip only picks: its rest is no one folder to go into
+                    if msg == WM_LBUTTONDBLCLK && !inside(g.strip, x, y) {
                         usage_into();
                     }
                 }
+            }
+            WM_MOUSEMOVE => {
+                let (at, dpi) = (xy(lp), app(|a| a.dpi));
+                let (entered, moved) = ui(|u| {
+                    let g = geo(dpi, u.rows, u.w);
+                    let was = u.mouse.replace(at);
+                    (was.is_none(), was.and_then(|m| u.at(&g, dpi, m)) != u.at(&g, dpi, at))
+                });
+                if entered {
+                    let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                    _ = TrackMouseEvent(&mut t);
+                }
+                if moved {
+                    _ = InvalidateRect(Some(h), None, false);
+                }
+            }
+            WM_MOUSELEAVE => {
+                ui(|u| u.mouse = None);
+                _ = InvalidateRect(Some(h), None, false);
             }
             WM_MOUSEWHEEL => {
                 // touchpads send less than a notch at a time: the rest waits in u.wheel
@@ -851,6 +935,67 @@ mod tests {
         assert_eq!(usage_head(true, &half, false), "2.0 KB · 하위 폴더 0/1 계산됨");
         (half[1].done, half[1].partial) = (true, true);
         assert_eq!(usage_head(false, &half, true), "2.0 KB · all counted · partial");
+    }
+
+    #[test]
+    fn usage_strip_cells() {
+        let strip = |sizes: &[u64], total, w| usage_strip(sizes.iter().copied(), total, w, 3, 1);
+        assert_eq!(strip(&[50, 30, 20], 100, 100), (vec![(0, 49), (50, 79), (80, 100)], false));
+        assert_eq!((strip(&[], 0, 100), strip(&[0, 0], 0, 100), strip(&[5], 5, 0)), ((vec![], false), (vec![], false), (vec![], false)));
+        assert_eq!(strip(&[7, 0], 7, 100), (vec![(0, 100)], false)); // one item; one of 0 bytes has no cell
+        assert_eq!(strip(&[99, 1], 100, 100), (vec![(0, 96), (97, 100)], false)); // a sliver at the end can still be seen
+        // slivers go together, and so does what isn't among the sizes (the "n more" row)
+        assert_eq!(strip(&[1; 2000], 2000, 700), (vec![(0, 700)], true));
+        assert_eq!(strip(&[60, 10], 100, 100), (vec![(0, 59), (60, 69), (70, 100)], true));
+        assert_eq!(strip(&[u64::MAX / 2; 2], u64::MAX - 1, 1400), (vec![(0, 699), (700, 1400)], false));
+        // side by side from end to end, whatever the sizes and the width
+        for sizes in [vec![1000, 400, 90, 5, 5, 1], vec![1; 300], vec![u64::MAX / 4; 4], vec![1 << 60, 1, 1]] {
+            for more in [0, 1, 1 << 50] {
+                for w in 1..900 {
+                    let (cells, _) = strip(&sizes, sizes.iter().sum::<u64>().saturating_add(more), w);
+                    assert!(cells[0].0 == 0 && cells[cells.len() - 1].1 == w, "{w}: {cells:?}");
+                    assert!(cells.iter().all(|c| c.0 < c.1) && cells.windows(2).all(|c| c[0].1 < c[1].0), "{w}: {cells:?}");
+                }
+            }
+        }
+    }
+
+    // A point on the strip and one on a row give the same item; the rest gives the first in it.
+    #[test]
+    fn usage_under_the_mouse() {
+        let more = URow { bytes: 100, done: true, more: 5, ..Default::default() };
+        let u = UsageUi { list: vec![row("a", 600), row("b", 300), more], total: 1000, top: 1, ..Default::default() };
+        for dpi in [96, 144, 192] {
+            let g = geo(dpi, 3, 760 * dpi / 96);
+            assert!(g.head.bottom <= g.strip.top && g.strip.bottom < g.rows[0].top);
+            let (cells, rest) = u.strip(&g, dpi);
+            assert_eq!((cells.len(), rest), (3, true));
+            for (k, c) in cells.iter().enumerate() {
+                assert_eq!([c.0, c.1 - 1].map(|x| u.at(&g, dpi, (g.strip.left + x, g.strip.top))), [Some(k); 2]);
+            }
+            assert_eq!([0, 1, 2].map(|j| u.at(&g, dpi, (g.rows[j].left, g.rows[j].top))), [Some(1), Some(2), None]);
+            assert_eq!(u.at(&g, dpi, (g.head.left, g.head.top)), None);
+        }
+    }
+
+    // Each kind of cell is told from the next paler one and the palest from the plate, for every selection colour;
+    // in high contrast the picked one from the others, and all from the plate.
+    #[test]
+    fn usage_strip_colours() {
+        for p in [&LIGHT, &DARK] {
+            for (name, a) in p.accents {
+                let [on, hot, cell, rest] = strip_inks(p, a, false);
+                for (x, y) in [(on, hot), (hot, cell), (cell, rest), (rest, p.card)] {
+                    assert!(contrast(x, y) >= 1.1, "{name}: {x:06X} by {y:06X} {:.2}", contrast(x, y));
+                }
+            }
+        }
+        for (window, window_text, gray, hl) in [(0x202020, 0xFFFFFF, 0xA6A6A6, 0x8EE3F0), (0x000000, 0xFFFFFF, 0x3FF23F, 0x1AEBFF), (0xFFFFFF, 0x000000, 0x600000, 0x37006E)] {
+            let p = hc_palette(&SysColors { face: window, face_text: window_text, window, window_text, gray, hl, hl_text: window });
+            let inks = strip_inks(&p, hl, true);
+            assert!(inks.iter().all(|&c| [window_text, gray, hl].contains(&c) && contrast(c, p.card) >= 4.5), "{inks:06X?}");
+            assert!(contrast(inks[0], inks[2]) >= 1.3 && inks[0] != inks[1], "{inks:06X?}");
+        }
     }
 
     // What a screen reader is given: the row as drawn, and the window's name with the folder and its total.
