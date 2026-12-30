@@ -1264,6 +1264,41 @@ pub(crate) fn load_ini(dir: &Path) -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
+/// Next to grids.ini: the last good one, copied before a save writes over it (ini_backup).
+pub(crate) const INI_BAK: &str = "grids.ini.bak";
+
+/// A grids.ini the disk lost (power gone, a USB drive pulled): a NUL in it, or not one `key=value` line. Kept this
+/// narrow so a file cut down by hand ("dark=1" alone) still counts as the user's.
+pub(crate) fn ini_damaged(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let key = |k: &str| k.starts_with(|c: char| c.is_ascii_alphabetic()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    text.contains('\0') || !text.lines().any(|l| l.split_once('=').is_some_and(|(k, _)| key(k)))
+}
+
+/// load_ini for the start: a damaged grids.ini gives the text of a good grids.ini.bak instead (true). No grids.ini at
+/// all stays a new install (deleting it is how to start over). A backup that is there but can't be read is an error
+/// (Retry / Cancel): going on with defaults would soon write them over it.
+pub(crate) fn load_ini_or_bak(dir: &Path) -> std::io::Result<(Option<String>, bool)> {
+    let text = load_ini(dir)?;
+    // qdir.ini's text (no grids.ini) isn't judged
+    if !text.as_deref().is_some_and(ini_damaged) || !dir.join("grids.ini").try_exists()? {
+        return Ok((text, false));
+    }
+    match std::fs::read(dir.join(INI_BAK)).map(|b| String::from_utf8_lossy(&b).into_owned()) {
+        Ok(b) if !ini_damaged(&b) && looks_like_session(&b) => Ok((Some(b), true)),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(std::io::Error::new(e.kind(), format!("{INI_BAK}: {e}"))),
+        _ => Ok((text, false)),
+    }
+}
+
+/// Copies the grids.ini at `path` to grids.ini.bak if it is a good one; a damaged one never replaces the backup.
+/// A failure is let go: the save that follows matters more.
+pub(crate) fn ini_backup(path: &Path) {
+    if let Some(t) = std::fs::read_to_string(path).ok().filter(|t| !ini_damaged(t) && looks_like_session(t)) {
+        _ = write_ini(&path.with_file_name(INI_BAK), &t);
+    }
+}
+
 // Write next to `path` and swap it in, so a cut-off write never leaves half an ini; on failure the old file stays.
 // On failure it tells whether grids.ini.tmp itself could not be made (true: the folder takes no new file)
 // or a later step failed (false: writing it, or swapping it in while something holds grids.ini).
@@ -1753,6 +1788,16 @@ mod tests {
             "lang=en",
         ];
         assert_eq!(Session::default().to_ini(), lines(&want));
+    }
+
+    #[test]
+    fn damaged_ini() {
+        for t in ["", " \r\n\n", "\0\0\0\0", "cols=2,2\ndark=1\n\0\0", "\u{feff}", "no lines here", "=1\n", "한글=1\n", "a b=1\n"] {
+            assert!(ini_damaged(t), "{t:?}");
+        }
+        for t in ["dark=1", "\u{feff}dark=1\r\n", "; note\nwin_at=x\n", "p0=", &Session::default().to_ini(), &every().to_ini()] {
+            assert!(!ini_damaged(t), "{t:?}");
+        }
     }
 
     // The grids.ini table in both READMEs ("What grids.ini holds" / "grids.ini에 들어 있는 것") names every key to_ini

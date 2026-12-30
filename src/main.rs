@@ -276,8 +276,9 @@ fn main() -> Result<()> {
         let shell_refs = hold_shell_refs(); // Windows' own copies count on it; waited for after the message loop
         // A grids.ini that is there but unreadable (locked, no access) must not be overwritten with defaults:
         // retry, or quit before anything could save. The language is not known yet, so both.
-        let ini = loop {
-            match load_ini(ini_path().parent().unwrap_or(Path::new("."))) {
+        // `restored`: it was damaged and its last backup is used, told once the window is up.
+        let (ini, restored) = loop {
+            match load_ini_or_bak(ini_path().parent().unwrap_or(Path::new("."))) {
                 Ok(t) => break t,
                 Err(e) => {
                     let text = HSTRING::from(format!(
@@ -654,13 +655,17 @@ fn main() -> Result<()> {
         let unread = unread.map(|path| session_unopened_note(KO.load(Ordering::Relaxed), &path));
         let unread = unread.or_else(|| send_lost.then(|| tr(SEND_LOST.0, SEND_LOST.1).to_string()));
         // one start tip (start_tip_tick) once the window is in front; not on a new install (the tour has the stage),
-        // a safe start, a crash last time or a session file that didn't open (their notes matter more, a minimized one's comes later)
-        app(|a| a.start_tip_due = !fresh && !safe && hung == 0 && crashed.is_none() && unread.is_none());
-        if safe || hung > 0 || crashed.is_some() {
-            // one note for all, so the last one doesn't hide the others (the crash, the session file that didn't
-            // open, the network folders left as tabs, the safe start); a sign-in start still minimized: once it is first shown
+        // a safe start, a crash last time, settings restored from the backup or a session file that didn't open (their
+        // notes matter more, a minimized one's comes later)
+        app(|a| a.start_tip_due = !fresh && !safe && hung == 0 && crashed.is_none() && !restored && unread.is_none());
+        if safe || hung > 0 || crashed.is_some() || restored {
+            // one note for all, so the last one doesn't hide the others (the crash, the backup, the session file that
+            // didn't open, the network folders left as tabs, the safe start); a sign-in start still minimized: once it is first shown
             let hang = (hung > 0).then(|| app(|a| hang_note(a.s.ko, hung, a.s.tabs_on)));
-            let first = [crashed, unread, hang].into_iter().flatten().reduce(|c, u| safe_note_after(Some(&c), u));
+            let restored = restored.then(|| {
+                tr("The settings file was damaged · restored from the last backup (grids.ini.bak)", "설정 파일이 손상되어 마지막 백업으로 되돌렸습니다 (grids.ini.bak)").to_string()
+            });
+            let first = [crashed, restored, unread, hang].into_iter().flatten().reduce(|c, u| safe_note_after(Some(&c), u));
             start_note(app(|a| a.quiet != Quiet::No), safe, first);
         } else if let Some(text) = unread {
             warn(text); // a warning: a pane's "Not connected" doesn't replace it (say_waiting)
@@ -5369,7 +5374,7 @@ mod tests {
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
         both.extend([format!("`{}*.txt`", rename::JOURNAL_PREFIX), format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{}`", keys_window::SHEET_FILE), format!("`%TEMP%\\{COMPARE_FILE}`")]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
-        both.push(format!("`{USER_KEYS_FILE}`"));
+        both.extend([USER_KEYS_FILE, INI_BAK].map(|f| format!("`{f}`")));
         both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));
         // the Programs folder comes from SHGetKnownFolderPath, so only the shortcut's name ends a backticked path
         both.extend([hkcu(&format!("{}\\{}", autostart::APP_PATHS, autostart::APP_KEY)), format!("\\{}`", autostart::LNK_NAME)]);

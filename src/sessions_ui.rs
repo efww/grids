@@ -87,8 +87,12 @@ pub(crate) struct IniWriter {
     path: PathBuf,
     q: Mutex<IniQ>,
     cv: Condvar,
-    io: Mutex<()>, // held for every write (worker and last save): one grids.ini.tmp at a time, no older text last
+    // held for every write (worker and last save): one grids.ini.tmp at a time, no older text last.
+    // Inside: when the worker last tried to copy grids.ini to grids.ini.bak
+    io: Mutex<Option<Instant>>,
 }
+
+const INI_BAK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
 struct IniQ {
@@ -103,7 +107,7 @@ struct IniQ {
 
 impl IniWriter {
     pub(crate) fn new(path: PathBuf) -> Self {
-        IniWriter { path, q: Mutex::new(IniQ::default()), cv: Condvar::new(), io: Mutex::new(()) }
+        IniWriter { path, q: Mutex::new(IniQ::default()), cv: Condvar::new(), io: Mutex::new(None) }
     }
 
     // Hand in `text` (replacing one still waiting); its number, or None once closed.
@@ -134,9 +138,14 @@ impl IniWriter {
     }
 
     fn write_job(&self, n: u64, text: String) {
-        let _io = lock(&self.io);
+        let mut io = lock(&self.io);
         if lock(&self.q).written >= n {
             return; // the last save wrote a newer text meanwhile
+        }
+        // before this run's first save and hourly; a failed try counts too, so a stuck share isn't asked every 5 seconds
+        if !io.is_some_and(|t| t.elapsed() < INI_BAK_EVERY) {
+            *io = Some(Instant::now());
+            ini_backup(&self.path);
         }
         let out = ini_out(&write_ini(&self.path, &text));
         let mut q = lock(&self.q);
@@ -1505,6 +1514,55 @@ mod tests {
         assert_eq!(w.take_done(), None);
         assert_eq!(std::fs::read_to_string(dir.join("grids.ini")).unwrap(), "a=3\n");
         assert!(w.push("a=4\n".into()).unwrap() > n);
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_ini_comes_back_from_the_backup() {
+        let dir = ini_dir("bak");
+        let (ini, bak) = (dir.join("grids.ini"), dir.join(INI_BAK));
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let save = |w: &IniWriter, t: &str| {
+            w.push(t.into()).unwrap();
+            let (n, text) = w.wait_job();
+            w.write_job(n, text);
+            assert_eq!(w.take_done().unwrap().1, IniOut::Saved);
+        };
+        // each writer is a new run of Grids: its first save copies the file it writes over
+        let run = |t: &str| save(&IniWriter::new(ini.clone()), t);
+        let good = Session { ko: true, ..Session::default() }.to_ini();
+        run(&good);
+        assert!(!bak.exists()); // there was no grids.ini to copy
+        let w = IniWriter::new(ini.clone());
+        save(&w, "cols=1\ndark=1\n");
+        assert_eq!(read(&bak), good);
+        save(&w, "cols=1\ndark=0\n"); // within the hour: not again
+        assert_eq!(read(&bak), good);
+        assert_eq!(load_ini_or_bak(&dir).unwrap(), (Some("cols=1\ndark=0\n".into()), false)); // a good file: itself
+        for lost in ["", "\0\0\0\0"] {
+            std::fs::write(&ini, lost).unwrap();
+            assert_eq!(load_ini_or_bak(&dir).unwrap(), (Some(good.clone()), true));
+            run("cols=1\n"); // the damaged file isn't copied over the backup
+            assert_eq!((read(&ini).as_str(), read(&bak)), ("cols=1\n", good.clone()));
+        }
+        // cut down by hand to no layout line: the user's, taken as it is, but not worth a backup
+        std::fs::write(&ini, "dark=1").unwrap();
+        assert_eq!(load_ini_or_bak(&dir).unwrap(), (Some("dark=1".into()), false));
+        run("cols=1\n");
+        assert_eq!(read(&bak), good);
+        // no grids.ini: a new install, whatever the backup; an empty qdir.ini isn't judged
+        std::fs::remove_file(&ini).unwrap();
+        assert_eq!(load_ini_or_bak(&dir).unwrap(), (None, false));
+        std::fs::write(dir.join("qdir.ini"), "").unwrap();
+        assert_eq!(load_ini_or_bak(&dir).unwrap(), (Some(String::new()), false));
+        // a backup damaged too, or gone: as without one; one that can't be read is an error
+        std::fs::write(&ini, "").unwrap();
+        std::fs::write(&bak, "\0\0").unwrap();
+        assert_eq!(load_ini_or_bak(&dir).unwrap(), (Some(String::new()), false));
+        std::fs::remove_file(&bak).unwrap();
+        assert_eq!(load_ini_or_bak(&dir).unwrap(), (Some(String::new()), false));
+        std::fs::create_dir(&bak).unwrap();
+        assert!(load_ini_or_bak(&dir).is_err());
         _ = std::fs::remove_dir_all(&dir);
     }
 
