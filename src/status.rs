@@ -896,9 +896,10 @@ pub(crate) unsafe fn update_status() {
         let awake = AWAKE.load(Ordering::Relaxed);
         // a copy joining the line or getting its turn shows at once
         let waiting = if busy { queued() } else { 0 };
+        let del = fastdel_note(KO.load(Ordering::Relaxed)); // Ctrl+Shift+Del's progress
         let zoom = app(|a| a.zoom);
         let rev = SEL_REV[i].load(Ordering::Relaxed);
-        let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{only}|{busy}|{awake}|{waiting}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1));
+        let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{only}|{busy}|{del:?}|{awake}|{waiting}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1));
         // a big selection still changing isn't settled: no key is kept (not the last settled one either:
         // the selection may go back to it), so the next look runs this again
         if app(|a| a.status_key != key) {
@@ -1684,7 +1685,12 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderV
         parts.push(only_sel_text(ko, n));
     }
     if busy {
-        parts.push(copy_note(ko, AWAKE.load(Ordering::Relaxed), queued()));
+        // Ctrl+Shift+Del's run counts in COPYING too: "copying" is said only for the others
+        let del = fastdel_note(ko);
+        if COPYING.load(Ordering::Relaxed) > del.iter().len() {
+            parts.push(copy_note(ko, AWAKE.load(Ordering::Relaxed), queued()));
+        }
+        parts.extend(del);
     } else if vol_key(path).is_some() {
         // asked off the UI thread (a dead share would stall it); the last answer for this drive stays meanwhile
         disk = known_disk(path);
@@ -2134,7 +2140,7 @@ pub(crate) unsafe fn taskbar_button_created() {
 
 /// The status line's updates and every TIMER_STATUS tick (minimized too): the jobs' progress onto the button.
 pub(crate) unsafe fn taskbar_progress() {
-    let now = combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress()]);
+    let now = combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress(), fastdel_progress()]);
     let main = app(|a| a.main);
     let (tb, try_it) = TASKBAR.with(|t| {
         let t = t.borrow();

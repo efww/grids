@@ -487,6 +487,12 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
             app(|x| x.held = Some(vk.0));
             only_selected(a);
         }
+        // held, it asks (or stops) once
+        KeyRoute::FastDelete => {
+            if !repeat {
+                fastdel_key(a);
+            }
+        }
         // held, it compares once
         KeyRoute::Diff => {
             app(|x| x.held = Some(vk.0));
@@ -858,6 +864,7 @@ pub(crate) enum KeyRoute {
     QuickFind,
     RestoreSel,
     OnlySel,
+    FastDelete,
     Diff,
     Lock,
     Glance,
@@ -1049,6 +1056,9 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_DIVIDE if !ctrl && !alt && list() => RestoreSel,
         // Ctrl+Shift+X: only the selected items stay in the list; again: all of them (Ctrl+X stays the view's cut)
         VK_X if ctrl && shift && !alt && list() => OnlySel,
+        // Ctrl+Shift+Del: the selection deleted for good without Explorer's engine; again: stop (Del and Shift+Del
+        // stay the view's)
+        VK_DELETE if ctrl && shift && !alt && list() => FastDelete,
         // '/': go to an item by any part of its name, the list as it is (Firefox's and vim's find; no file name has a '/',
         // so Explorer's type-to-find never wanted it)
         VK_OEM_2 if !ctrl && !shift && !alt && c.slash && list() => QuickFind,

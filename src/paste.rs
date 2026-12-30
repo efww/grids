@@ -108,8 +108,13 @@ pub(crate) fn block_shutdown(copying: usize, progress_window: bool) -> bool {
 // A critical end (ENDSESSION_CRITICAL) can't be refused, so it isn't. Returns the answer: TRUE = go ahead.
 pub(crate) unsafe fn query_end_session(h: HWND, lp: LPARAM) -> LRESULT {
     let critical = lp.0 as u32 & ENDSESSION_CRITICAL != 0;
-    if !critical && block_shutdown(COPYING.load(Ordering::Relaxed), own_windows().1) {
-        let why = tr("Copying or moving files — wait for it to finish", "파일 복사·이동 중 — 끝날 때까지 기다려 주세요");
+    let (jobs, window) = (COPYING.load(Ordering::Relaxed), own_windows().1);
+    if !critical && block_shutdown(jobs, window) {
+        let why = if fastdel_on() && jobs <= 1 && !window {
+            tr("Deleting files — wait for it to finish", "파일 삭제 중 — 끝날 때까지 기다려 주세요")
+        } else {
+            tr("Copying or moving files — wait for it to finish", "파일 복사·이동 중 — 끝날 때까지 기다려 주세요")
+        };
         if ShutdownBlockReasonCreate(h, &HSTRING::from(why)).is_ok() {
             BLOCKING.store(true, Ordering::Relaxed);
         }
@@ -170,7 +175,7 @@ unsafe fn power_request() -> Option<HANDLE> {
     let mut h = POWER_REQ.load(Ordering::Relaxed);
     if h == 0 {
         // shown to an administrator by powercfg /requests; the string is copied, so it need only last the call
-        let why = HSTRING::from(tr("Grids: copying or moving files", "Grids: 파일 복사·이동 중"));
+        let why = HSTRING::from(tr("Grids: copying, moving or deleting files", "Grids: 파일 복사·이동·삭제 중"));
         let ctx = REASON_CONTEXT {
             Version: 0, // POWER_REQUEST_CONTEXT_VERSION
             Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
@@ -1626,6 +1631,10 @@ pub(crate) unsafe fn copy_done_msg(main: HWND) {
     let unpacked = UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()).take(); // its own words (unpack.rs, pack.rs)
     if let Some((i, dir, name)) = PACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         pick_later(main, i, dir, name, Duration::from_secs(5)); // the new ZIP selected once the list has it
+    }
+    // what Ctrl+Shift+Del couldn't delete, or didn't get to, stays selected
+    if let Some((picked, left)) = FASTDEL_LEFT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        reselect_left(&picked, &left);
     }
     if !done.is_empty() || unpacked.is_some() {
         ask_space(false); // the drive buttons' bars: the target filled up, a move freed its source

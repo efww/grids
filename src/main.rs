@@ -98,6 +98,7 @@ mod pack;
 mod quickfind;
 mod undelete;
 mod split;
+mod fastdel;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -150,6 +151,7 @@ use pack::*;
 use quickfind::*;
 use undelete::*;
 use split::*;
+use fastdel::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -5047,6 +5049,8 @@ mod tests {
                 "| F8 / Shift+F8 |", "선택 3/12 · 이름", select_pattern::sel_step_note(true, 3, 12, "이름", false, false), START),
             ("only_sel_text", "| Ctrl+Shift+X |", "Showing only the 12 selected · Ctrl+Shift+X shows all", select_pattern::only_sel_text(false, 12),
                 "| Ctrl+Shift+X |", "선택한 12개만 보는 중 · Ctrl+Shift+X로 모두 보기", select_pattern::only_sel_text(true, 12), START),
+            ("doing_text", "- **Fast permanent delete**", "Deleting for good 2/5 · node_modules · 12345 files gone · Ctrl+Shift+Del again stops", fastdel::doing_text(false, 2, 5, "node_modules", 12345, false),
+                "- **빠른 영구 삭제**", "영구 삭제 중 2/5 · node_modules · 파일 12345개 지움 · Ctrl+Shift+Del 다시 누르면 중지", fastdel::doing_text(true, 2, 5, "node_modules", 12345, false), START),
             ("tab_note", addr, "Tab 3/12", nav::tab_note(2, 12, "Documents", false), addr, "Tab 3/12", nav::tab_note(2, 12, "문서", true), START),
             ("run_sel_note", addr, "Handed 3 items to code", nav::run_sel_note("code", 3, 0, false), addr, "code에 3개 넘김", nav::run_sel_note("code", 3, 0, true), START),
             ("toggle_note", "| F11 |", "Full screen · F11 to return", full(false), "| F11 |", "전체 화면 · F11로 돌아가기", full(true), START),
@@ -5183,7 +5187,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 53] = [
+    const SOURCES: [(&str, &str); 54] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5230,6 +5234,7 @@ mod tests {
         ("pack.rs", include_str!("pack.rs")),
         ("undelete.rs", include_str!("undelete.rs")),
         ("split.rs", include_str!("split.rs")),
+        ("fastdel.rs", include_str!("fastdel.rs")),
         ("tour.rs", include_str!("tour.rs")),
         ("tray.rs", include_str!("tray.rs")),
         ("tree.rs", include_str!("tree.rs")),
@@ -8427,6 +8432,7 @@ mod tests { tr("in", "안") }
             "Esc" => VK_ESCAPE,
             "Space" => VK_SPACE,
             "Insert" => VK_INSERT,
+            "Del" => VK_DELETE,
             "PgDn" => VK_NEXT,
             "PgUp" => VK_PRIOR,
             "←" => VK_LEFT,
@@ -8589,6 +8595,9 @@ mod tests { tr("in", "안") }
         // Ctrl+Shift+X: the list's; the boxes and a rename box keep theirs, Ctrl+X stays the view's cut
         assert_eq!((l("Ctrl+Shift+X"), route("addr", "Ctrl+Shift+X"), route("filter", "Ctrl+Shift+X"), route("rename", "Ctrl+Shift+X")), (OnlySel, BoxKey, BoxKey, Shell));
         assert_eq!((l("Ctrl+X"), l("Ctrl+Alt+Shift+X")), (Shell, Typing));
+        // Ctrl+Shift+Del: the list's only (never from a box being typed in); Del, Shift+Del, Ctrl+Del stay the view's
+        assert_eq!((l("Ctrl+Shift+Del"), route("addr", "Ctrl+Shift+Del"), route("filter", "Ctrl+Shift+Del"), route("rename", "Ctrl+Shift+Del")), (FastDelete, BoxKey, BoxKey, Shell));
+        assert_eq!((l("Del"), l("Shift+Del"), l("Ctrl+Del"), l("Ctrl+Alt+Shift+Del")), (Shell, Shell, Shell, Shell));
         assert_eq!(route_with("", "Space", true, 9, Some(Duration::from_millis(300))), Shell);
         assert_eq!(l("Space"), Peek);
         assert_eq!((l("Ctrl+Shift+S"), l("Ctrl+F4"), l("Shift+Num+"), l("Num\u{2212}")), (Save, FocusAddr, Match(false), Match(true)));
