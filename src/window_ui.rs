@@ -783,6 +783,8 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_DEFOPEN => toggle_default_open(h),
                 ID_WINE => toggle_wine(h),
                 ID_ASSOC => toggle_assoc(),
+                ID_DESK_SAVE => save_desk_icons(h),
+                ID_DESK_BACK => restore_desk_icons(h),
                 // a failure says so itself and changes nothing, so only a success gets toggle_said's note
                 ID_AUTOSTART => toggle_said(ID_AUTOSTART, false, || toggle_autostart()),
                 // its warning after the note: a switch off half done (shortcut gone, key left) does change the state
@@ -4174,8 +4176,9 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 16] = [
 ];
 // Settings that work with Windows rather than in Grids (calling it up, starting, the notification area, Explorer),
 // set once and seldom touched again: the Windows integration submenu, just above the theme item. Its letters are all its own.
+// The last two are commands, not switches: make_menus puts a separator above them.
 pub(crate) const VIEW_WIN_ITEM: (&str, &str) = ("Wi&ndows integration", "Windows 연동(&N)");
-pub(crate) const VIEW_WIN: [(usize, &str, &str); 15] = [
+pub(crate) const VIEW_WIN: [(usize, &str, &str); 17] = [
     (ID_HOTKEY, "Bring Grids to &front from anywhere\tWin+Alt+E", "어디서나 Grids 불러오기(&F)\tWin+Alt+E"),
     (ID_BRING_HERE, "&Bring Grids to the desktop I'm using", "Grids를 지금 쓰는 데스크톱으로 불러오기(&B)"),
     (ID_TO_MOUSE, "Win+Alt+E brings Grids to the &monitor with the mouse", "Win+Alt+E로 부르면 마우스가 있는 모니터로(&M)"),
@@ -4191,6 +4194,8 @@ pub(crate) const VIEW_WIN: [(usize, &str, &str); 15] = [
     (ID_WINE, "Win+E opens Grids instead of &Explorer", "Win+E로 탐색기 대신 Grids 열기(&E)"),
     (ID_EXT_TAB, "Open folders from other a&pps in a new tab", "다른 앱에서 연 폴더는 새 탭으로(&P)"),
     (ID_ASSOC, "&Open session files (.grids) with Grids", "세션 파일(.grids)을 Grids로 열기(&O)"),
+    (ID_DESK_SAVE, "Save &desktop icon positions", "바탕 화면 아이콘 자리 저장(&D)"),
+    (ID_DESK_BACK, "P&ut desktop icons back where saved", "저장한 아이콘 자리로 되돌리기(&U)"),
 ];
 // Toolbar buttons also on the view menu, so the keyboard (Alt / F10) reaches them: the buttons' own commands.
 // Change layout comes first, the theme just above Follow Windows light/dark.
@@ -4388,6 +4393,9 @@ pub(crate) unsafe fn make_menus() -> Result<HMENU> {
         if id == ID_FOLLOW {
             let win = CreatePopupMenu()?;
             for (id, en, ko) in VIEW_WIN {
+                if id == ID_DESK_SAVE {
+                    AppendMenuW(win, MF_SEPARATOR, 0, PCWSTR::null())?;
+                }
                 item(win, MF_STRING, id, tr(en, ko))?;
             }
             item(view, MF_POPUP, win.0 as usize, tr(VIEW_WIN_ITEM.0, VIEW_WIN_ITEM.1))?;

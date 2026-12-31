@@ -1939,8 +1939,8 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
             ("The colour of selected items and the active pane's outline", "선택한 항목과 지금 패널 테두리의 색")
         }
         _ if head && VIEW_WIN.iter().any(|v| v.0 == id) => (
-            "Working with Windows: calling Grids up, starting, notification area, Explorer",
-            "Windows와 함께 쓰는 설정: 불러오기·시작 시 실행·알림 영역·탐색기 연결",
+            "With Windows: calling Grids up, starting, tray icon, Explorer, desktop icons",
+            "Windows와 함께 쓰기: 불러오기·시작 시 실행·알림 영역·탐색기·바탕 화면 아이콘",
         ),
         id if id == ID_TB_LAYOUT as usize => ("Pick how many panes there are and how they're laid out", "패널 개수와 배치를 고릅니다"),
         id if id == ID_TB_THEME as usize => ("Switches between light and dark colours", "밝은 색과 어두운 색을 오갑니다"),
@@ -1974,6 +1974,8 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_WINE => ("Win+E and the taskbar's File Explorer open Grids; pick again to undo", "Win+E와 작업 표시줄의 파일 탐색기가 Grids를 엽니다 (다시 누르면 원래대로)"),
         ID_EXT_TAB => ("A folder opened from another app opens in a new tab, or where it's open", "다른 앱에서 연 폴더를 새 탭으로, 이미 열려 있으면 그 패널로 엽니다"),
         ID_ASSOC => ("Saved sessions get Grids' icon and open in Grids when double-clicked", "저장한 세션 파일에 Grids 아이콘을 달고 더블클릭하면 Grids로 엽니다"),
+        ID_DESK_SAVE => ("Keeps where the desktop icons are, for the monitors connected now", "바탕 화면 아이콘 자리를 지금 모니터 구성의 것으로 저장합니다"),
+        ID_DESK_BACK => ("Moves the icons back where saved for these monitors; asks first", "이 모니터 구성으로 저장한 자리로 아이콘을 옮깁니다 (먼저 물어봄)"),
         ID_FOLLOW => ("Light or dark changes along with Windows' setting", "Windows 설정에 맞춰 라이트·다크가 바뀝니다"),
         ID_ACCENT_SYS => ("Selections take Windows' accent colour and follow its changes", "Windows 강조 색을 쓰고, 바뀌면 같이 바뀝니다"),
         ID_ACCENT_PICK => ("Pick any colour for selections", "선택 색을 직접 고릅니다"),

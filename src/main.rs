@@ -116,6 +116,7 @@ mod diskimage;
 mod guide;
 mod envsync;
 mod openatlogin;
+mod desk_icons;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -185,6 +186,7 @@ use diskimage::*;
 use guide::*;
 use envsync::*;
 use openatlogin::*;
+use desk_icons::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -5201,7 +5203,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_COLS, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC];
+        let quiet = [ID_GATHER, ID_COLS, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -5599,6 +5601,7 @@ mod tests {
             (format!("MAX_NET={MAX_NET}"), drive_en, format!("(up to {MAX_NET}, by name; a share that"), drive_ko, format!("(이름순 최대 {MAX_NET}개, 이미 드라이브")),
             (format!("SESSIONS_MAX={SESSIONS_MAX}"), "- **Jump list**", format!("(the newest {SESSIONS_MAX} in the `sessions` folder)"), "- **점프 목록**", format!("`sessions` 폴더의 최근 {SESSIONS_MAX}개)")),
             (format!("WIN_PLACES={WIN_PLACES}"), "- **Window place per monitor setup**", format!("the last {WIN_PLACES} setups"), "- **모니터 구성별 창 위치**", format!("(최근 {WIN_PLACES}개 구성)")),
+            (format!("DESK_SETS={DESK_SETS}"), "- **Desktop icons back in place**", format!("(the last {DESK_SETS} saved)"), "- **바탕 화면 아이콘 자리 되돌리기**", format!("(최근에 저장한 {DESK_SETS}개까지)")),
             (format!("SEND_MAX={send}"), "- **File list as a table**", format!("Up to {} items.", commas(send)), "- **파일 목록을 표로 복사**", format!("최대 {}개.", commas(send))),
             (format!("SEND_MAX={send}"), "- **Add to the clipboard**", format!("Up to {} items.", commas(send)), "- **클립보드에 더하기**", format!("최대 {}개.", commas(send))),
             (format!("EXPLORER_MAX={EXPLORER_MAX}"), "- **Open in Explorer**", format!("(up to {})", commas(EXPLORER_MAX as u64)), "- **탐색기에서 열기**", format!("(최대 {}개)", commas(EXPLORER_MAX as u64))),
@@ -5771,6 +5774,8 @@ mod tests {
                 "시작 팁:", "팁: Alt+F7 — 이 폴더와 하위 폴더의 파일 내용에서 글자 찾기 (모든 단축키: Ctrl+/)", start_tip_text(0, true), START),
             ("undel_done_text", undel_en, "Restored 3 items · report.docx…", undelete::undel_done_text(3, "report.docx", false),
                 undel_ko, "3개 되살림 · 보고서.docx…", undelete::undel_done_text(3, "보고서.docx", true), START),
+            ("desk_saved_note", "- **Desktop icons back in place**", "Saved the places of 38 desktop icons (2 monitors)", desk_saved_note(false, 38, 2),
+                "- **바탕 화면 아이콘 자리 되돌리기**", "바탕 화면 아이콘 38개의 자리를 저장함 (모니터 2대)", desk_saved_note(true, 38, 2), START),
             ("undel_nothing_text", undel_en, "Nothing deleted from this folder is in the Recycle Bin", undelete::undel_nothing_text(undelete::Nothing::None, false),
                 undel_ko, "이 폴더에서 지운 항목이 휴지통에 없음", undelete::undel_nothing_text(undelete::Nothing::None, true), START),
         ];
@@ -5873,7 +5878,7 @@ mod tests {
         both.extend([rename::JOURNAL_PREFIX, organize::COPY_JOURNAL].map(|p| format!("`{p}*.txt`")));
         both.extend([format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{}`", keys_window::SHEET_FILE), format!("`%TEMP%\\{COMPARE_FILE}`"), format!("`%TEMP%\\{GUIDE_FILE}`")]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
-        both.extend([USER_KEYS_FILE, INI_BAK].map(|f| format!("`{f}`")));
+        both.extend([USER_KEYS_FILE, INI_BAK, DESK_FILE].map(|f| format!("`{f}`")));
         both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));
         // the Programs folder comes from SHGetKnownFolderPath, so only the shortcut's name ends a backticked path
         both.extend([hkcu(&format!("{}\\{}", autostart::APP_PATHS, autostart::APP_KEY)), format!("\\{}`", autostart::LNK_NAME)]);
@@ -5899,10 +5904,11 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 71] = [
+    const SOURCES: [(&str, &str); 72] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
+        ("desk_icons.rs", include_str!("desk_icons.rs")),
         ("dialog_jump.rs", include_str!("dialog_jump.rs")),
         ("dupes.rs", include_str!("dupes.rs")),
         ("docparse.rs", include_str!("docparse.rs")),
