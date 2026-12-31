@@ -2520,6 +2520,8 @@ pub(crate) unsafe fn send_all(srcs: Vec<String>, dsts: Vec<String>) {
 pub(crate) const ID_AGAIN: usize = 560;
 pub(crate) const M_AGAIN_COPY: (&str, &str) = ("Again: Copy {n} selected items  (&.)\t→ {to}", "다시: 선택한 {n}개 복사(&.)\t→ {to}");
 pub(crate) const M_AGAIN_MOVE: (&str, &str) = ("Again: Move {n} selected items  (&.)\t→ {to}", "다시: 선택한 {n}개 이동(&.)\t→ {to}");
+// its name where neither the count nor the folder is known (a user's key in the shortcut list)
+pub(crate) const M_AGAIN_ANY: (&str, &str) = ("Again: copy or move to the last folder sent to  (&.)", "다시: 방금 보낸 폴더로 복사·이동(&.)");
 
 // The "Again" row for `last` (move, folder) with the selection `srcs` (`keys` = src_keys) in folder `here`:
 // None = not shown (nothing sent yet, a shell place, or the folder this pane shows); Some(false) = grey (a move

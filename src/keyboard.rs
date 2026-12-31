@@ -630,6 +630,13 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
         // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once.
         // It comes before Ctrl+Shift+1 … 8's view change, Ctrl+J, Ctrl+Shift+G, Ctrl+Shift+K and Ctrl+F8 (user_key_skip lets those be a user's).
         KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns | KeyRoute::GroupBy => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
+            // one of Grids' own items runs when the keys are let go: held on, the key would pick in the menu that opens
+            (Some(u), _) if !repeat && own_action(&u.what).is_some() => {
+                app(|x| x.held = Some(vk.0));
+                MENU_KEY.set(None); // Ctrl+M's and Alt+F1's, had their release been missed: `held` is this key's now
+                PLACE_KEY.set(None);
+                OWN_KEY.set(Some((a, u, list())));
+            }
             (Some(u), _) if !repeat => user_run(a, &u, list()),
             (Some(_), _) => {}
             (None, KeyRoute::View(n)) => {
@@ -672,6 +679,21 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
 
 // What a user's own key does in pane i.
 pub(crate) unsafe fn user_run(i: usize, u: &UserKey, in_list: bool) {
+    match own_action(&u.what).flatten() {
+        Some(OwnAct::Menu(_)) if !in_list => return warn(format!("{}: {}", u.cap, tr("⇄ menu items run only from the file list", "파일 목록에서 쓰는 키(⇄ 메뉴)"))),
+        // keys false: its ↓ is for a menu that opens, and this one may not
+        Some(OwnAct::Menu(c)) => {
+            if let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) {
+                open_in_menu(h, i, false, Some(c));
+            }
+            return;
+        }
+        Some(OwnAct::View(id)) => {
+            _ = PostMessageW(Some(app(|a| a.main)), WM_COMMAND, WPARAM(id), LPARAM(0));
+            return;
+        }
+        None => {}
+    }
     match send_action(&u.what) {
         Some((mv, dst)) => send_key(i, &u.cap, dst, mv, in_list),
         None => go_text(i, &u.what, false, &u.cap, false),
@@ -772,7 +794,7 @@ pub(crate) struct UserKey {
     pub(crate) shift: bool,
     pub(crate) alt: bool,
     pub(crate) cap: String,  // as the shortcut list writes it: "Ctrl+Shift+F12"
-    pub(crate) what: String, // as typed in the address bar: a folder, `..`, a file, a command; or send_action's
+    pub(crate) what: String, // as typed in the address bar: a folder, `..`, a file, a command; or send_action's, own_action's
 }
 
 // Why a line of grids-keys.txt is left out.
@@ -784,6 +806,7 @@ pub(crate) enum KeySkip {
     Taken, // one of Grids' own keys
     Twice, // the same key on a line above
     Dest,  // "copy > …" / "move > …" to something send_dst_ok turns down
+    Item,  // "menu > …" / "view > …" with no such letter or name there
 }
 
 // "copy > D:\Backup" / "move > D:\Sorted", the actions only grids-keys.txt has: (move, folder), quotes around the
@@ -797,6 +820,26 @@ pub(crate) fn send_action(what: &str) -> Option<(bool, &str)> {
     };
     let dst = dst.trim();
     Some((mv, dst.strip_prefix('"').and_then(|d| d.strip_suffix('"')).map_or(dst, str::trim)))
+}
+
+// One of Grids' own items on a user's key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum OwnAct {
+    Menu(char),  // the ⇄ menu's item with that letter
+    View(usize), // a View menu item's command
+}
+
+// "menu > F" / "view > Dim background panes", only in grids-keys.txt too. None: neither form; Some(None): one of
+// them, but no such letter or name.
+pub(crate) fn own_action(what: &str) -> Option<Option<OwnAct>> {
+    let (verb, item) = what.split_once('>')?;
+    let (verb, item) = (verb.trim(), item.trim());
+    if verb.eq_ignore_ascii_case("view") {
+        return Some(view_item(item).map(OwnAct::View));
+    }
+    let mut cs = item.chars();
+    let letter = cs.next().map(|c| c.to_ascii_uppercase()).filter(|&c| cs.next().is_none() && send_item(c).is_some());
+    verb.eq_ignore_ascii_case("menu").then(|| letter.map(OwnAct::Menu))
 }
 
 // A folder a key may send to: a whole path (X:\… or \\server\share…) spelled the one plain way. send_check compares
@@ -896,7 +939,8 @@ pub(crate) fn parse_user_keys(text: &str) -> (Vec<UserKey>, Vec<(usize, String, 
         let cap = [(ctrl, "Ctrl+"), (alt, "Alt+"), (shift, "Shift+")].iter().filter(|m| m.0).map(|m| m.1).collect::<String>() + &name;
         let twice = keys.iter().any(|u| (u.vk, u.ctrl, u.shift, u.alt) == (vk, ctrl, shift, alt));
         let bad_dst = send_action(what).is_some_and(|(_, dst)| !send_dst_ok(dst));
-        match user_key_skip(vk, ctrl, shift, alt).or(twice.then_some(KeySkip::Twice)).or(bad_dst.then_some(KeySkip::Dest)) {
+        let bad_item = own_action(what) == Some(None);
+        match user_key_skip(vk, ctrl, shift, alt).or(twice.then_some(KeySkip::Twice)).or(bad_dst.then_some(KeySkip::Dest)).or(bad_item.then_some(KeySkip::Item)) {
             Some(why) => skipped.push((n + 1, cap, why)),
             None => keys.push(UserKey { vk, ctrl, shift, alt, cap, what: what.to_string() }),
         }
@@ -915,12 +959,14 @@ pub(crate) fn user_keys_note(n: usize, skipped: &[(usize, String, KeySkip)], ko:
             (KeySkip::Taken, false) => "a key Grids already uses, skipped",
             (KeySkip::Twice, false) => "already on a line above, skipped",
             (KeySkip::Dest, false) => "the folder to send to must be a full path such as D:\\Sorted (no / or ..), skipped",
+            (KeySkip::Item, false) => "no such letter in the ⇄ menu or name in the View menu, skipped",
             (KeySkip::Bad, true) => "'키 = 할 일' 줄이 아니라 건너뜀",
             (KeySkip::Plain, true) => "Ctrl·Alt가 없고 F 키도 아니라 건너뜀",
             (KeySkip::AltGr, true) => "Ctrl+Alt+글자·숫자는 AltGr 글자 입력이라 쓸 수 없음",
             (KeySkip::Taken, true) => "Grids가 이미 쓰는 키라 건너뜀",
             (KeySkip::Twice, true) => "위 줄에 이미 있는 키라 건너뜀",
             (KeySkip::Dest, true) => "보낼 폴더는 D:\\정리함처럼 전체 경로로(/나 .. 없이) 적어야 해서 건너뜀",
+            (KeySkip::Item, true) => "⇄ 메뉴에 없는 글자이거나 보기 메뉴에 없는 이름이라 건너뜀",
         };
         t += &if ko { format!(" · {key}: {why}({line}번째 줄)") } else { format!(" · {key}: {why} (line {line})") };
         if skipped.len() > 1 {
@@ -940,6 +986,8 @@ const USER_KEYS_TEMPLATE: &str = "\u{feff}# Grids: your own shortcuts / 내 단�
 #   a word without \\ or : goes to the recent or favourite folder with it in its name / \\나 : 없는 낱말은 그 이름이 든 최근·즐겨찾기 폴더로 갑니다\r\n\
 # Only in this file: copy > folder, move > folder send the items selected in the file list there (a full path, no menu).\r\n\
 # 이 파일에서만 쓰는 형식: copy > 폴더, move > 폴더는 파일 목록에서 고른 항목을 그 폴더로 바로 복사·이동합니다(전체 경로로).\r\n\
+# Also only here: menu > letter runs the ⇄ menu's item with that underlined letter, view > name a View menu item by its name there.\r\n\
+# 역시 이 파일에서만: menu > 글자는 ⇄ 메뉴에서 밑줄 친 그 글자의 기능을, view > 이름은 보기 메뉴에 보이는 그 이름의 항목을 바로 실행합니다.\r\n\
 # Keys: Ctrl / Alt / Shift + a letter, a digit or F1-F24, with Ctrl or Alt (an F key alone too).\r\n\
 # 키: Ctrl / Alt / Shift + 글자, 숫자, F1~F24. Ctrl이나 Alt가 있어야 합니다(F 키는 혼자도 됨).\r\n\
 # Grids' own keys are skipped and the status line says why; Ctrl+Alt+letter types a character (AltGr), so it can't be used.\r\n\
@@ -953,7 +1001,10 @@ const USER_KEYS_TEMPLATE: &str = "\u{feff}# Grids: your own shortcuts / 내 단�
 # Alt+F12 = wt\r\n\
 # Ctrl+F9 = ..\\..\r\n\
 # Ctrl+F11 = copy > D:\\Backup\r\n\
-# Ctrl+F12 = move > D:\\Sorted\r\n";
+# Ctrl+F12 = move > D:\\Sorted\r\n\
+# Ctrl+Shift+F9 = menu > F\r\n\
+# Alt+F11 = view > Dim background panes\r\n\
+# Ctrl+Shift+F11 = view > 촘촘한 간격\r\n";
 
 thread_local! {
     static USER_KEYS: RefCell<Vec<UserKey>> = const { RefCell::new(Vec::new()) };
@@ -1669,6 +1720,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         UP_KEY.set(None);
         COLS_KEY.set(None);
         GROUPBY_KEY.set(None);
+        OWN_KEY.set(None);
         ctrl_hint_off(); // Ctrl+click, Ctrl+drag, Ctrl+wheel: no keycaps, and the input goes on as ever
         kbd_tip_hide(); // nor the tooltip of a toolbar button picked from the keys
     }
@@ -1745,6 +1797,8 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             if !((vk == VK_F8.0 && (repeat || mods[0])) || (vk == VK_CONTROL.0 && repeat)) {
                 GROUPBY_KEY.set(None);
             }
+            // and a user's key for one of Grids' own items: only its repeats and its Ctrl, Shift or Alt's keep it
+            OWN_KEY.set(OWN_KEY.take().filter(|(_, u, _)| own_key_waits(u.vk, vk, repeat)));
             let (armed, _) = menu_key_step(MENU_ARM.get(), true, vk, repeat, mods);
             MENU_ARM.set(armed.filter(|_| in_main));
             // Ctrl alone: the keycaps wait for it to stay held; anything else drops them (the key goes on as ever)
@@ -1865,6 +1919,16 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
                     return up == VK_F8;
                 }
             }
+            // a user's key for one of Grids' own items: once it, Ctrl, Shift and Alt are all up. That release is
+            // swallowed whichever it is: an Alt's would start the hidden system menu.
+            if let Some((i, u, in_list)) = OWN_KEY.take() {
+                if [VIRTUAL_KEY(u.vk), VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(down) {
+                    OWN_KEY.set(Some((i, u, in_list)));
+                } else if app(|a| i < a.s.panes() && a.panes[i].is_some()) {
+                    user_run(i, &u, in_list);
+                    return true;
+                }
+            }
             // Ctrl+Alt+arrow: the panes take the moved splitter once the arrow, Ctrl or Alt is let go
             if matches!(VIRTUAL_KEY(m.wParam.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_CONTROL | VK_MENU) {
                 end_nudge();
@@ -1919,8 +1983,17 @@ thread_local! {
     pub(crate) static COLS_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // the pane Ctrl+F8 was pressed in: its menu of groupings opens once Ctrl and F8 are both up
     pub(crate) static GROUPBY_KEY: Cell<Option<usize>> = const { Cell::new(None) };
+    // a user's key for one of Grids' own items (own_action): the pane it was pressed in, the key, whether in the
+    // file list; it runs once the key, Ctrl, Shift and Alt are all up
+    pub(crate) static OWN_KEY: Cell<Option<(usize, UserKey, bool)>> = const { Cell::new(None) };
     // Alt or F10 pressed alone: the view menu opens when it is let go (menu_key_step)
     pub(crate) static MENU_ARM: Cell<Option<u16>> = const { Cell::new(None) };
+}
+
+// A key going down while OWN_KEY waits on `own`: a repeat of it or of Ctrl, Shift or Alt leaves it waiting; any other
+// key, and any fresh press (an Alt after Alt+Tab away and back), drops it.
+fn own_key_waits(own: u16, vk: u16, repeat: bool) -> bool {
+    repeat && [own, VK_CONTROL.0, VK_SHIFT.0, VK_MENU.0].contains(&vk)
 }
 
 /// Keys that type into Explorer's find-as-you-type: letters, digits, punctuation, the IME's (Korean) keys.
@@ -2046,7 +2119,10 @@ mod tests {
         // the file made for the user reads as nothing at all, its examples included
         assert_eq!(parse_user_keys(USER_KEYS_TEMPLATE), (vec![], vec![]));
         // and each example in it (and in the shortcut list's row) is a key that works
-        for ex in ["Ctrl+Shift+F12 = D:\\Projects", "Alt+F12 = wt", "Ctrl+F9 = ..\\..", "Ctrl+F11 = copy > D:\\Backup", "Ctrl+F12 = move > D:\\Sorted"] {
+        for ex in [
+            "Ctrl+Shift+F12 = D:\\Projects", "Alt+F12 = wt", "Ctrl+F9 = ..\\..", "Ctrl+F11 = copy > D:\\Backup", "Ctrl+F12 = move > D:\\Sorted",
+            "Ctrl+Shift+F9 = menu > F", "Alt+F11 = view > Dim background panes", "Ctrl+Shift+F11 = view > 촘촘한 간격",
+        ] {
             assert!(USER_KEYS_TEMPLATE.contains(&format!("# {ex}")), "{ex}");
             assert_eq!(parse_user_keys(ex).0.len(), 1, "{ex}");
         }
@@ -2089,8 +2165,61 @@ mod tests {
         }
     }
 
+    // "menu > letter" / "view > name": what reads as one, what is left out and why.
+    #[test]
+    fn user_keys_own() {
+        use OwnAct::*;
+        for (what, want) in [
+            ("menu > F", Some(Some(Menu('F')))),
+            ("MENU>f", Some(Some(Menu('F')))),
+            ("menu > >", Some(Some(Menu('>')))),
+            ("menu > 0", Some(Some(Menu('0')))),
+            ("view > Dim background panes", Some(Some(View(ID_DIM_IDLE)))),
+            ("View > 다른 패널 흐리게", Some(Some(View(ID_DIM_IDLE)))),
+            ("view > compact SPACING", Some(Some(View(ID_COMPACT)))),
+            ("view > Change layout", Some(Some(View(ID_TB_LAYOUT as usize)))),
+            ("view > 레이아웃 바꾸기…", Some(Some(View(ID_TB_LAYOUT as usize)))),
+            ("view > show hidden files", Some(Some(View(ID_HIDDEN)))),
+            ("menu >", Some(None)),
+            ("menu > 1", Some(None)),
+            ("menu > FF", Some(None)),
+            ("menu > 가", Some(None)),
+            ("view >", Some(None)),
+            ("view > nothing", Some(None)),
+            ("menu", None),
+            ("menu file > F", None),
+            (r"copy > D:\Backup", None),
+            (r"D:\Projects", None),
+            ("wt", None),
+        ] {
+            assert_eq!(own_action(what), want, "{what}");
+            assert!(want.is_none() || send_action(what).is_none(), "{what}");
+        }
+        // signs that mean something on a line of the file: '#' starts a comment only at its head, the first '=' ends the key
+        for c in ['#', '=', '/', '?', '`', ',', '.', ';', '\'', '\\'] {
+            let (keys, skipped) = parse_user_keys(&format!("Ctrl+F9 = menu > {c}"));
+            assert_eq!((keys.len(), skipped), (1, vec![]), "{c}");
+            assert_eq!(own_action(&keys[0].what), Some(Some(Menu(c))));
+        }
+        let bad = parse_user_keys("Ctrl+F9 = menu > 1\nCtrl+F11 = view > x");
+        assert_eq!(bad, (vec![], vec![(1, "Ctrl+F9".to_string(), KeySkip::Item), (2, "Ctrl+F11".to_string(), KeySkip::Item)]));
+        // every View item answers to its own name, in either language, and to no other's
+        for (id, en, ko) in view_items() {
+            for name in [en, ko] {
+                assert_eq!(view_item(&menu_shown(name)), Some(id), "{name}");
+            }
+        }
+        // while it waits to be let go
+        let (f9, alt) = (VK_F9.0, VK_MENU.0);
+        assert!(own_key_waits(f9, f9, true) && own_key_waits(f9, alt, true) && own_key_waits(f9, VK_CONTROL.0, true));
+        assert!(!own_key_waits(f9, alt, false) && !own_key_waits(f9, f9, false) && !own_key_waits(f9, VK_TAB.0, true));
+    }
+
     #[test]
     fn user_keys_notes() {
+        let item = [(2, "Alt+F11".to_string(), KeySkip::Item)];
+        assert!(user_keys_note(0, &item, false).contains("Alt+F11: no such letter in the ⇄ menu"));
+        assert!(user_keys_note(0, &item, true).contains("Alt+F11: ⇄ 메뉴에 없는 글자"));
         let dest = [(2, "Ctrl+F12".to_string(), KeySkip::Dest)];
         assert!(user_keys_note(0, &dest, false).contains(r"Ctrl+F12: the folder to send to must be a full path such as D:\Sorted"));
         assert!(user_keys_note(0, &dest, true).contains(r"Ctrl+F12: 보낼 폴더는 D:\정리함처럼 전체 경로로"));
@@ -2121,6 +2250,11 @@ mod tests {
         let desc = |rows: &[KeyRow], at: usize| rows[at..at + 2].iter().map(|r| r.desc.clone()).collect::<Vec<_>>();
         assert_eq!(desc(&en[0], base_en[0].len()), ["Copy the selection → D:\\Backup", "Move the selection → D:\\Sorted"]);
         assert_eq!(desc(&ko[0], base_ko[0].len()), ["고른 항목 복사 → D:\\Backup", "고른 항목 이동 → D:\\Sorted"]);
+        // one of Grids' own items reads by its name on the menu
+        let (users, _) = parse_user_keys("Ctrl+Shift+F9 = menu > f\nAlt+F11 = view > dim background panes");
+        let (en, ko) = (key_rows(&keys_text(KEYS_EN, &users, false)), key_rows(&keys_text(KEYS_KO, &users, true)));
+        assert_eq!(desc(&en[0], base_en[0].len()), ["⇄ menu: Select duplicate files in this folder (same content)", "View: Dim background panes"]);
+        assert_eq!(desc(&ko[0], base_ko[0].len()), ["⇄ 메뉴: 이 폴더의 중복 파일 찾아 선택 (내용 기준)", "보기: 다른 패널 흐리게"]);
         // no file: the edit row alone
         assert_eq!(key_rows(&keys_text(KEYS_EN, &[], false))[0].len(), base_en[0].len() + 1);
     }

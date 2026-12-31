@@ -6654,19 +6654,25 @@ mod tests { tr("in", "안") }
     // never both: a new ⇄ item has to go in one of them. And the rows that stop a job are all in M_STOPS.
     #[test]
     fn send_rows_cover() {
-        let skip = [M_AGAIN_COPY, M_SWAP, M_LOCK, M_GROUP, M_UNGROUP, M_STAMP, M_GREP, M_USAGE, M_RESTORE, M_PAIRS, M_DIFF, M_LINK, M_WM_PANE];
         let [en, ko] = send_rows();
-        assert_eq!((en.len(), ko.len(), menu_slots().len()), (SEND_ROWS.len(), SEND_ROWS.len(), SEND_ROWS.len() + skip.len()));
+        assert_eq!((en.len(), ko.len(), menu_slots().len()), (SEND_ROWS.len(), SEND_ROWS.len(), SEND_ROWS.len() + SEND_KEYED.len()));
         for slot in menu_slots() {
-            // copy and move show no count in the list, so theirs are other names with the same letters
+            // copy, move and "Again" show no count in the list, so theirs are other names with the same letters
             let row = |t: &(&'static str, &'static str)| match *t {
                 M_COPY => M_COPY_ANY,
                 M_MOVE => M_MOVE_ANY,
+                M_AGAIN_COPY => M_AGAIN_ANY,
                 t => t,
             };
             let listed = slot.iter().filter(|t| SEND_ROWS.iter().any(|r| r.0 == row(t))).count();
-            assert_eq!(listed + slot.iter().filter(|t| skip.contains(t)).count(), 1, "{slot:?}");
+            assert_eq!(listed + slot.iter().filter(|t| SEND_KEYED.contains(&row(t))).count(), 1, "{slot:?}");
             assert_eq!((mnemonic(row(&slot[0]).0), mnemonic(row(&slot[0]).1)), (mnemonic(slot[0].0), mnemonic(slot[0].1)));
+            // a user's key ("menu > F") takes every slot's letter, the same one in both languages, typed in either case
+            let c = mnemonic(slot[0].0).unwrap();
+            assert_eq!(mnemonic(slot[0].1), Some(c), "{slot:?}");
+            for typed in [c, c.to_ascii_lowercase()] {
+                assert_eq!(own_action(&format!("menu > {typed}")), Some(Some(OwnAct::Menu(c))), "{slot:?}");
+            }
             for t in slot {
                 let stop = t.0.starts_with("Stop ");
                 assert_eq!(M_STOPS.contains(t), stop, "{t:?}");

@@ -270,6 +270,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // looks again once that click is handled.
             WM_ACTIVATE => {
                 MENU_ARM.set(None); // an Alt+Tab's Alt: let go here or elsewhere, it opens no menu
+                OWN_KEY.set(None); // nor runs the user's key it was pressed with
                 let (state, min) = ((wp.0 & 0xffff) as u32, wp.0 >> 16 & 0xffff != 0);
                 if state == WA_INACTIVE {
                     ctrl_hint_off(); // its Ctrl let go elsewhere never comes here

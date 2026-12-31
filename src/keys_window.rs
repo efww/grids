@@ -46,7 +46,16 @@ pub(crate) fn key_rows(text: &str) -> [Vec<KeyRow>; 2] {
 pub(crate) fn keys_text(base: &str, users: &[UserKey], ko: bool) -> String {
     let (keys, mouse) = base.split_once("\n\n").unwrap_or((base, ""));
     let mut t = format!("{keys}\n# {}\n", if ko { USER_KEYS_GROUP.1 } else { USER_KEYS_GROUP.0 });
+    let pick = |t: (&'static str, &'static str)| menu_shown(if ko { t.1 } else { t.0 });
     for u in users {
+        let own = own_action(&u.what).flatten().and_then(|act| match act {
+            OwnAct::Menu(c) => send_item(c).map(|t| format!("{}: {}", pick(SEND_GROUP), pick(t))),
+            OwnAct::View(id) => view_items().find(|v| v.0 == id).map(|v| format!("{}: {}", pick(("View", "보기")), pick((v.1, v.2)))),
+        });
+        if let Some(what) = own {
+            t += &format!("{}\t{what}\n", u.cap);
+            continue;
+        }
         let what = match (send_action(&u.what), ko) {
             (Some((false, dst)), false) => format!("Copy the selection → {dst}"),
             (Some((true, dst)), false) => format!("Move the selection → {dst}"),
@@ -57,9 +66,9 @@ pub(crate) fn keys_text(base: &str, users: &[UserKey], ko: bool) -> String {
         t += &format!("{}\t{what}\n", u.cap);
     }
     t += if ko {
-        "Ctrl+E\t이 목록에서: 내 단축키 파일(grids.exe 옆 grids-keys.txt)을 편집기로 열기. 한 줄에 하나씩 'Ctrl+Shift+F12 = D:\\Projects', 'Alt+F12 = wt'처럼 적고 저장하면 Grids로 돌아올 때 적용 (파일 목록·폴더 트리에서 동작; 더블클릭이나 Enter도)"
+        "Ctrl+E\t이 목록에서: 내 단축키 파일(grids.exe 옆 grids-keys.txt)을 편집기로 열기. 한 줄에 하나씩 'Ctrl+Shift+F12 = D:\\Projects', 'Alt+F12 = wt', 'Ctrl+Shift+F9 = menu > F'(⇄ 메뉴의 F)처럼 적고 저장하면 Grids로 돌아올 때 적용 (파일 목록·폴더 트리에서 동작; 더블클릭이나 Enter도)"
     } else {
-        "Ctrl+E\tIn this list: open your own shortcuts (grids-keys.txt next to grids.exe) in an editor. Write one per line, such as 'Ctrl+Shift+F12 = D:\\Projects' or 'Alt+F12 = wt', save, and they apply when you come back to Grids (in the file list and the folder tree; double-click or Enter here too)"
+        "Ctrl+E\tIn this list: open your own shortcuts (grids-keys.txt next to grids.exe) in an editor. Write one per line, such as 'Ctrl+Shift+F12 = D:\\Projects', 'Alt+F12 = wt' or 'Ctrl+Shift+F9 = menu > F' (F in the ⇄ menu), save, and they apply when you come back to Grids (in the file list and the folder tree; double-click or Enter here too)"
     };
     format!("{t}\n\n{mouse}")
 }
@@ -94,7 +103,7 @@ pub(crate) fn menu_shown(s: &str) -> String {
 const SEND_GROUP: (&str, &str) = ("⇄ menu", "⇄ 메뉴");
 
 // (item, a number open_in_help knows it by, whether that asks for its submenu's heading). Not among them: what has a
-// keyboard row of its own, "Again" and WinMerge (send_rows_cover in main.rs names them).
+// keyboard row of its own, "Again" and WinMerge (SEND_KEYED).
 pub(crate) const SEND_ROWS: [((&str, &str), usize, bool); 38] = [
     (M_COPY_ANY, ID_COPY_TO, true),
     (M_MOVE_ANY, ID_MOVE_TO, true),
@@ -136,6 +145,15 @@ pub(crate) const SEND_ROWS: [((&str, &str), usize, bool); 38] = [
     (M_DOCCMP, ID_DOCCMP, false),
 ];
 
+// The ⇄ items SEND_ROWS leaves out; a user's key ("menu > T") can name these too.
+pub(crate) const SEND_KEYED: [(&str, &str); 13] =
+    [M_AGAIN_ANY, M_SWAP, M_LOCK, M_GROUP, M_UNGROUP, M_STAMP, M_GREP, M_USAGE, M_RESTORE, M_PAIRS, M_DIFF, M_LINK, M_WM_PANE];
+
+// The ⇄ item with that letter (upper case, as mnemonic gives it); a pane's digit is none.
+pub(crate) fn send_item(letter: char) -> Option<(&'static str, &'static str)> {
+    SEND_ROWS.iter().map(|r| r.0).chain(SEND_KEYED).find(|t| mnemonic(t.0) == Some(letter))
+}
+
 // The rows in English and in Korean, one for one: the item's name and its menu help.
 pub(crate) fn send_rows() -> [Vec<KeyRow>; 2] {
     let row = |name: &str, id: usize, head: bool, group: &str, ko: bool| KeyRow {
@@ -168,12 +186,23 @@ const VIEW_WORDS: [(usize, &str); 7] = [
     (ID_PRACTICE, "튜토리얼 tutorial 따라하기"),
 ];
 
+// Every plain View menu item, the language one too: (command, English, Korean).
+pub(crate) fn view_items() -> impl Iterator<Item = (usize, &'static str, &'static str)> {
+    VIEW_BUTTONS.into_iter().chain(VIEW_TOP).chain(VIEW_WIN).chain([(ID_LANG, VIEW_LANG, VIEW_LANG)]).chain(VIEW_END)
+}
+
+// A View item's command by its name on the menu, in either language: any case, with or without its last "…".
+pub(crate) fn view_item(name: &str) -> Option<usize> {
+    let plain = |s: &str| s.trim_end_matches(['…', '.']).to_lowercase();
+    let name = plain(name);
+    view_items().find(|v| [v.1, v.2].iter().any(|n| plain(&menu_shown(n)) == name)).map(|v| v.0)
+}
+
 // The rows in English and in Korean, one for one: the item's name, and its menu help after what a switch is now
 // (state, asked once an item; None: not a switch).
 fn view_rows(state: impl Fn(usize) -> Option<bool>) -> [Vec<KeyRow>; 2] {
-    let lang = (ID_LANG, VIEW_LANG, VIEW_LANG);
     let mut out = [Vec::new(), Vec::new()];
-    for &(id, en, ko) in VIEW_BUTTONS.iter().chain(&VIEW_TOP).chain(&VIEW_WIN).chain([&lang]).chain(&VIEW_END).filter(|v| !VIEW_SKIP.contains(&v.0)) {
+    for (id, en, ko) in view_items().filter(|v| !VIEW_SKIP.contains(&v.0)) {
         let on = state(id);
         for (k, name, group, now) in [(0, en, VIEW_GROUP.0, ["Off now · ", "On now · "]), (1, ko, VIEW_GROUP.1, ["지금 끔 · ", "지금 켬 · "])] {
             let desc = format!("{}{}", on.map_or("", |on| now[on as usize]), view_help(id, false, k == 1).unwrap_or_default());
