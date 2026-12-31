@@ -7,6 +7,8 @@ use windows::Win32::UI::Controls::EM_SETCUEBANNER;
 // Num+ selects every match. This box only moves the focus: ↓ / F3 the next match, ↑ / Shift+F3 the one before (both
 // wrap), Enter stays there, Esc goes back to the focus and selection it had. Names are read once on opening.
 // Insert / Ctrl+Space (Total Commander's Insert, fzf's Tab) picks the item found: from then on moving keeps the picks.
+// Shift+Enter (Explorer's Shift+click, vim's v + /) selects from the item focused on opening, or the last one picked, to
+// the item found.
 
 const QF_MAX: usize = SEND_MAX as usize; // items looked in, as bulk_select's limit
 
@@ -160,6 +162,26 @@ pub(crate) fn keep_sel(sel: &[String], focus: Option<&str>) -> bool {
     }
 }
 
+/// Where item `k` of the names read before, called `name`, is in the names read now: still in its place, that one, not
+/// another of the same name (search results); else by its name.
+pub(crate) fn still_at(parse: &[String], k: usize, name: &str) -> Option<usize> {
+    if parse.get(k).is_some_and(|p| p == name) { Some(k) } else { parse.iter().position(|p| p == name) }
+}
+
+/// The items Shift+Enter selects, as the list shows them (`order`: view_order's): `from` (None: the first item) to `to`,
+/// either way round. None: one of the two isn't shown (in a collapsed group).
+pub(crate) fn qf_span(order: &[i32], from: Option<usize>, to: usize) -> Option<&[i32]> {
+    let at = |k: usize| order.iter().position(|&x| x as usize == k);
+    let (a, b) = (from.map_or(Some(0), at)?, at(to)?);
+    Some(&order[a.min(b)..=a.max(b)])
+}
+
+/// The status line after Shift+Enter: the span's ends as the list shows them, and how many are selected in it.
+pub(crate) fn qf_span_note(ko: bool, first: &str, last: &str, n: usize) -> String {
+    let what = if n == 1 { first.to_string() } else { format!("{first} ~ {last}") };
+    if ko { format!("{what} · {n}개 선택") } else { format!("{what} · {n} selected") }
+}
+
 pub(crate) struct QfGeo {
     pub(crate) h: i32,
     pub(crate) label: RECT,
@@ -205,6 +227,7 @@ struct Qf {
     picking: bool,           // Insert / Ctrl+Space was used: moving on keeps the pane's selection, which is the picks
     picks: u32,              // while picking: how many are selected
     on: bool,                // ... and whether the item found is one of them
+    anchor: Option<(usize, String)>, // Shift+Enter selects from here: the item focused on opening, then the last one picked
 }
 
 thread_local! {
@@ -240,13 +263,23 @@ unsafe fn read_names(fv: &IFolderView2) -> (usize, Vec<String>, Vec<String>) {
 unsafe fn reread(fv: &IFolderView2) {
     let (n, disp, parse) = read_names(fv);
     qf(|s| {
-        let was = s.cur.and_then(|k| Some((k, s.parse.get(k)?)));
-        // still in its place: that one, not another of the same name (search results)
-        s.cur = was.and_then(|(k, p)| if parse.get(k) == Some(p) { Some(k) } else { parse.iter().position(|x| x == p) });
+        s.cur = s.cur.and_then(|k| still_at(&parse, k, s.parse.get(k)?));
         s.start = s.start.min(parse.len().saturating_sub(1));
         s.hay = disp.iter().zip(&parse).map(|(d, p)| qf_hay(d, p)).collect();
         (s.count, s.disp, s.parse) = (n, disp, parse);
     });
+}
+
+// The names read again, and the match shown along with them.
+unsafe fn reread_found(fv: &IFolderView2, edit: HWND) {
+    reread(fv);
+    let q = text_of(edit);
+    qf(|s| s.found = s.cur.and_then(|k| quick_find(&s.hay, &q, k, 0)));
+}
+
+// The item found, while the list's focus is on it.
+fn qf_shown() -> Option<usize> {
+    qf(|s| s.found.map(|f| f.0).filter(|&k| s.cur == Some(k)))
 }
 
 // The names still those read: the same count, item k the same one.
@@ -309,7 +342,8 @@ pub(crate) unsafe fn open_quickfind(i: usize) {
     };
     popup_chrome(h);
     let hay = disp.iter().zip(&parse).map(|(d, p)| qf_hay(d, p)).collect();
-    qf(|x| *x = Qf { h, w, label_w: sz.cx, pane: i, path, count: n, hay, disp, parse, start, sel, focus, ..Qf::default() });
+    let anchor = focus.clone().map(|f| (start, f));
+    qf(|x| *x = Qf { h, w, label_w: sz.cx, pane: i, path, count: n, hay, disp, parse, start, sel, focus, anchor, ..Qf::default() });
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), 1, font);
     _ = MoveWindow(edit, g.edit.left, g.edit.top, g.edit.right - g.edit.left, g.edit.bottom - g.edit.top, false);
     let cue = HSTRING::from(tr("Part of a name", "이름 일부"));
@@ -317,8 +351,8 @@ pub(crate) unsafe fn open_quickfind(i: usize) {
     // taken off in WM_DESTROY, however the box goes
     a11y_name(edit, Some(&if KO.load(Ordering::Relaxed) { format!("패널 {} 빠른 찾기", i + 1) } else { format!("Pane {} quick find", i + 1) }));
     let keys = tr(
-        "↓ or F3 next match · ↑ or Shift+F3 previous · Insert or Ctrl+Space pick it, then type the next name · Enter stay there, picks kept · Esc go back, picks undone",
-        "↓ 또는 F3 다음 일치 · ↑ 또는 Shift+F3 이전 · Insert 또는 Ctrl+Space 골라 담고 다음 이름 치기 · Enter 그 자리에, 고른 것 유지 · Esc 되돌리기, 고른 것 취소",
+        "↓ or F3 next match · ↑ or Shift+F3 previous · Insert or Ctrl+Space pick it, then type the next name · Shift+Enter select everything from the starting item (or the last one picked) to it · Enter stay there, picks kept · Esc go back, picks undone",
+        "↓ 또는 F3 다음 일치 · ↑ 또는 Shift+F3 이전 · Insert 또는 Ctrl+Space 골라 담고 다음 이름 치기 · Shift+Enter 시작 항목(또는 마지막으로 담은 항목)부터 여기까지 모두 선택 · Enter 그 자리에, 고른 것 유지 · Esc 되돌리기, 고른 것 취소",
     );
     a11y_desc(edit, Some(keys));
     qf(|x| x.edit = edit);
@@ -384,18 +418,15 @@ unsafe fn qf_pick() {
     // already found, not the text, and the text's selection is posted, so it comes after the syllable.
     ime_finish(edit);
     let Some(fv) = qf_view() else { return qf_close(false) };
-    let shown = || qf(|s| s.found.map(|f| f.0).filter(|&k| s.cur == Some(k)));
-    let Some(k) = shown() else {
+    let Some(k) = qf_shown() else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
     let (picking, back) = qf(|s| (s.picking, !s.picking && keep_sel(&s.sel, s.focus.as_deref())));
     if back || !fresh(&fv, Some(k)) {
-        reread(&fv);
-        let q = text_of(edit);
-        qf(|s| s.found = s.cur.and_then(|k| quick_find(&s.hay, &q, k, 0)));
+        reread_found(&fv, edit);
     }
-    let Some(k) = shown() else {
+    let Some(k) = qf_shown() else {
         // the item is gone: on to another match, for the next press to pick
         _ = MessageBeep(MB_ICONWARNING);
         return qf_run(0);
@@ -416,6 +447,10 @@ unsafe fn qf_pick() {
     let picks = count() as u32;
     let (w, label_w) = qf(|s| {
         (s.picking, s.on, s.picks) = (true, on, picks);
+        // not one just taken out: Shift+Enter would select it again
+        if on {
+            s.anchor = Some((k, s.parse[k].clone()));
+        }
         (s.w, s.label_w)
     });
     if !picking {
@@ -429,6 +464,54 @@ unsafe fn qf_pick() {
     let line = qf_line(true);
     qf(|s| s.said = line);
     say_only(&pick_speech(on, picks, KO.load(Ordering::Relaxed)));
+}
+
+// Shift+Enter: the items from the anchor to the item found, as the list shows them, added to the selection; then the box
+// closes as with Enter. When that can't be, the box stays and nothing is selected.
+unsafe fn qf_range() {
+    let (h, edit) = qf(|s| (s.h, s.edit));
+    ime_finish(edit); // as in qf_pick
+    let Some(fv) = qf_view() else { return qf_close(false) };
+    if qf_shown().is_none() {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    // always read again: the same count can hide items renamed or reordered
+    reread_found(&fv, edit);
+    _ = InvalidateRect(Some(h), None, false);
+    let Some(to) = qf_shown() else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return qf_run(0);
+    };
+    let n = qf(|s| s.count);
+    if n > QF_MAX {
+        return warn(tr("Too many items to select up to here (over 10,000)", "항목이 너무 많아 여기까지 선택할 수 없음 (1만 개 초과)").into());
+    }
+    let from = qf(|s| s.anchor.as_ref().map(|(k, p)| still_at(&s.parse, *k, p)));
+    if from == Some(None) {
+        return warn(tr("The starting item is gone, nothing selected · pick another with Insert", "시작 항목이 사라져 선택하지 않음 · Insert로 다른 시작 항목을 고르세요").into());
+    }
+    let order = view_order(&fv, n as i32);
+    let Some(span) = qf_span(&order, from.flatten(), to) else {
+        return warn(tr("The start or the end is in a collapsed group, nothing selected", "시작이나 끝 항목이 접힌 묶음 안에 있어 선택하지 않음").into());
+    };
+    // nothing picked yet: moving to the item found dropped what was selected on opening
+    let back = if qf(|s| !s.picking && keep_sel(&s.sel, s.focus.as_deref())) { sel_now() } else { Vec::new() };
+    let add = |k: i32| match is_selected(&fv, k) {
+        Some(false) => fv.SelectItem(k, SVSI_SELECT.0 as u32).is_ok(),
+        on => on == Some(true),
+    };
+    _ = fv.SetRedraw(false);
+    for k in back {
+        add(k as i32);
+    }
+    let picked = span.iter().filter(|&&k| add(k)).count();
+    _ = fv.SetRedraw(true);
+    _ = fv.SelectItem(to as i32, (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32);
+    let name = |k: i32| qf(|s| s.disp.get(k as usize).cloned()).unwrap_or_default();
+    let note = qf_span_note(KO.load(Ordering::Relaxed), &name(span[0]), &name(span[span.len() - 1]), picked);
+    qf_close(false);
+    set_note(note);
 }
 
 // Where the items selected on opening are in the names just read again, in ascending order.
@@ -491,7 +574,7 @@ pub(crate) unsafe fn qf_gone(i: Option<usize>) {
     }
 }
 
-/// Keys in the box: ↓ / F3, ↑ / Shift+F3, Insert / Ctrl+Space, Enter, Esc (Tab does nothing); the rest is typing
+/// Keys in the box: ↓ / F3, ↑ / Shift+F3, Insert / Ctrl+Space, (Shift+)Enter, Esc (Tab does nothing); the rest is typing
 /// (Shift+Insert and Ctrl+Insert too), no pane shortcut acts behind it. None: not the box's key, key() goes on.
 pub(crate) unsafe fn qf_key(m: &MSG) -> Option<bool> {
     let (h, edit) = qf(|s| (s.h, s.edit));
@@ -503,10 +586,14 @@ pub(crate) unsafe fn qf_key(m: &MSG) -> Option<bool> {
     let vk = VIRTUAL_KEY(m.wParam.0 as u16);
     match vk {
         VK_ESCAPE => qf_close(true),
-        // its repeats must not open the item found
+        // its repeats must not open the item found (or all that Shift+Enter selected)
         VK_RETURN if !alt => {
             app(|a| a.held = Some(VK_RETURN.0));
-            qf_close(false);
+            if shift && !ctrl {
+                qf_range();
+            } else {
+                qf_close(false);
+            }
         }
         VK_DOWN if !ctrl && !alt => qf_run(1),
         VK_UP if !ctrl && !alt => qf_run(-1),
@@ -774,5 +861,27 @@ mod tests {
         assert!(!keep_sel(&v(&["a"]), Some("a")));
         assert!(keep_sel(&v(&["b"]), Some("a")) && keep_sel(&v(&["b"]), None));
         assert!(keep_sel(&v(&["a", "b"]), Some("a")));
+    }
+
+    #[test]
+    fn quick_find_range() {
+        let list: Vec<i32> = (0..6).collect();
+        assert_eq!(qf_span(&list, Some(1), 4), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(qf_span(&list, Some(4), 1), Some(&[1, 2, 3, 4][..])); // upwards
+        assert_eq!(qf_span(&list, Some(2), 2), Some(&[2][..]));
+        assert_eq!(qf_span(&list, None, 2), Some(&[0, 1, 2][..])); // no focus on opening: from the first item
+        // grouped: the places shown, not the numbers between; 1 and 3 are in a collapsed group
+        let grouped = [5, 0, 4, 2];
+        assert_eq!(qf_span(&grouped, Some(0), 2), Some(&[0, 4, 2][..]));
+        assert_eq!(qf_span(&grouped, Some(2), 5), Some(&grouped[..]));
+        assert_eq!(qf_span(&grouped, None, 4), Some(&[5, 0, 4][..]));
+        assert_eq!((qf_span(&grouped, Some(1), 2), qf_span(&grouped, Some(0), 3), qf_span(&[], None, 0)), (None, None, None));
+        // the start after the names are read again: in its place (of two alike, that one), moved, gone
+        let now = ["a", "b", "a", "c"].map(String::from);
+        assert_eq!((still_at(&now, 2, "a"), still_at(&now, 1, "c"), still_at(&now, 9, "b"), still_at(&now, 1, "x")), (Some(2), Some(3), Some(1), None));
+        let note = |ko, n| qf_span_note(ko, "IMG_0412.jpg", "IMG_0587.jpg", n);
+        assert_eq!(note(true, 176), "IMG_0412.jpg ~ IMG_0587.jpg · 176개 선택");
+        assert_eq!(note(false, 176), "IMG_0412.jpg ~ IMG_0587.jpg · 176 selected");
+        assert_eq!((note(true, 1), note(false, 1)), ("IMG_0412.jpg · 1개 선택".into(), "IMG_0412.jpg · 1 selected".into()));
     }
 }

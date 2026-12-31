@@ -1373,7 +1373,7 @@ pub(crate) fn sel_step_note(ko: bool, k: usize, n: usize, name: &str, wrapped: b
 
 // The view's `n` items in the list's own order (groups, sort); each item once at most, never more than n steps. A
 // collapsed group's items are not in it.
-unsafe fn view_order(fv: &IFolderView2, n: i32) -> Vec<i32> {
+pub(crate) unsafe fn view_order(fv: &IFolderView2, n: i32) -> Vec<i32> {
     let visible_after = |k: i32| {
         let mut next = -1;
         let hr = (Interface::vtable(fv).GetVisibleItem)(Interface::as_raw(fv), k, false.into(), &mut next);
