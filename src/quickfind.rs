@@ -5,12 +5,16 @@ use windows::Win32::UI::Controls::EM_SETCUEBANNER;
 // Directory Opus' find-as-you-type, Firefox's '/', vim's and less' '/' with n / N, VS Code's file tree find. Explorer's
 // own type-to-find only matches a name's start, within a second of the last key; the Ctrl+F filter hides the rest and
 // Num+ selects every match. This box only moves the focus: ↓ / F3 the next match, ↑ / Shift+F3 the one before (both
-// wrap), Enter stays there, Esc goes back to the focus and selection it had. Names are read once on opening.
+// wrap), Enter stays there, Esc goes back to the focus and selection it had. Names are read from
+// the first on, a part at a time (Everything, VS Code): typing goes first, and a match is shown once it is sure.
 // Insert / Ctrl+Space (Total Commander's Insert, fzf's Tab) picks the item found: from then on moving keeps the picks.
 // Shift+Enter (Explorer's Shift+click, vim's v + /) selects from the item focused on opening, or the last one picked, to
 // the item found.
 
-const QF_MAX: usize = SEND_MAX as usize; // items looked in, as bulk_select's limit
+const TIMER_READ: usize = 1; // on the box: the next part of the names
+const FIRST_MS: u64 = 30; // read before the box shows: most folders whole
+const PART_MS: u64 = 12; // read per tick
+const WATCH_MS: u32 = 500; // "No match" shown: whether the list has filled up more meanwhile
 
 /// A name as it is compared, never as it is kept: letters a Mac stored apart joined, then lower case. Both sides go
 /// through this one order: lower-casing can itself make a combining mark (İ).
@@ -109,38 +113,127 @@ pub(crate) fn spec_initials(spec: &str, name: &str) -> bool {
     spec_words(&find_key(spec)).any(|w| name_has(&name, w))
 }
 
-/// The match of `query` (every word, any case, anywhere in the name) from item `from` in `hay`: dir 0 at `from` or
-/// after, 1 after it, -1 before it; past an end it wraps. (item, which match counting from 1, how many match)
-pub(crate) fn quick_find(hay: &[String], query: &str, from: usize, dir: i32) -> Option<(usize, usize, usize)> {
-    let words: Vec<String> = query.split_whitespace().map(find_key).collect();
-    if words.is_empty() {
-        return None;
-    }
-    let hits: Vec<usize> = (0..hay.len()).filter(|&k| words.iter().all(|w| name_has(&hay[k], w))).collect();
-    if hits.is_empty() {
-        return None;
-    }
-    let p = match dir {
-        0 => hits.iter().position(|&k| k >= from).unwrap_or(0),
-        d if d > 0 => hits.iter().position(|&k| k > from).unwrap_or(0),
-        _ => hits.iter().rposition(|&k| k < from).unwrap_or(hits.len() - 1),
-    };
-    Some((hits[p], p + 1, hits.len()))
+/// (item, which match counting from 1, how many match)
+type Found = Option<(usize, usize, usize)>;
+
+/// A list's names, read a part at a time in passes from the first item to the last, and the typed words' matches in them.
+#[derive(Default)]
+struct Names {
+    count: usize,       // the view's ItemCount
+    at: usize,          // this pass has read up to here; names kept past it are the last pass's
+    again: bool,        // the list changed during this pass: another follows it
+    hay: Vec<String>,   // qf_hay of each item
+    disp: Vec<String>,  // its name as shown
+    parse: Vec<String>, // its parsing name: the same item after the view changed
+    words: Vec<String>, // find_key of each word typed
+    hits: Vec<usize>,   // the items with every word, among the first `seen`
+    seen: usize,
 }
 
-/// The count at the box's right: "3/12", "No match", nothing before a word is typed; over 10,000 items it says only
-/// the first ones are looked in.
-pub(crate) fn qf_count(found: Option<(usize, usize, usize)>, typed: bool, capped: bool, ko: bool) -> String {
-    let cap = match (capped, ko) {
-        (false, _) => "",
-        (true, false) => " · first 10,000",
-        (true, true) => " · 앞 1만 개",
-    };
+impl Names {
+    fn done(&self) -> bool {
+        self.at >= self.count && !self.again
+    }
+
+    /// The names may be others now: all are read again. A pass under way ends first, or a list that keeps growing would
+    /// never be read past its start. True: none was under way.
+    fn stale(&mut self) -> bool {
+        let idle = self.done();
+        self.again |= !idle && self.at > 0;
+        if idle {
+            self.at = 0;
+        }
+        idle
+    }
+
+    /// The view holds `n` items now.
+    fn resize(&mut self, n: usize) {
+        if n != self.count {
+            self.stale();
+            self.count = n;
+        }
+    }
+
+    /// The next items' (name as shown, parsing name). From the first that isn't the one kept there, those kept go.
+    fn put(&mut self, got: Vec<(String, String)>) {
+        for (d, p) in got {
+            if self.parse.get(self.at) != Some(&p) || self.disp.get(self.at) != Some(&d) {
+                self.cut(self.at);
+                self.hay.push(qf_hay(&d, &p));
+                self.disp.push(d);
+                self.parse.push(p);
+            }
+            self.at += 1;
+        }
+        if self.at >= self.count {
+            self.cut(self.count);
+            if std::mem::take(&mut self.again) {
+                self.at = 0;
+            }
+        }
+        self.look();
+    }
+
+    fn cut(&mut self, n: usize) {
+        self.hay.truncate(n);
+        self.disp.truncate(n);
+        self.parse.truncate(n);
+        self.hits.truncate(self.hits.partition_point(|&k| k < n));
+        self.seen = self.seen.min(n);
+    }
+
+    fn look(&mut self) {
+        let Names { hay, words, hits, seen, .. } = self;
+        if !words.is_empty() {
+            hits.extend((*seen..hay.len()).filter(|&k| words.iter().all(|w| name_has(&hay[k], w))));
+        }
+        *seen = hay.len();
+    }
+
+    /// What is typed: every word, any case, anywhere in the name.
+    fn search(&mut self, query: &str) {
+        let words: Vec<String> = query.split_whitespace().map(find_key).collect();
+        if words != self.words {
+            self.words = words;
+            self.hits.clear();
+            self.seen = 0;
+            self.look();
+        }
+    }
+
+    /// The match from item `from`: dir 0 at `from` or after, 1 after it, -1 before it; past an end it wraps. The outer
+    /// None: not known before more is read, so what it does say is what the whole list gives, only "how many" grows.
+    fn find(&self, from: usize, dir: i32) -> Option<Found> {
+        let (hits, done) = (&self.hits, self.done() || self.words.is_empty());
+        let p = if dir < 0 {
+            hits.partition_point(|&k| k < from).checked_sub(1).filter(|_| done || self.hay.len() >= from)
+        } else {
+            Some(hits.partition_point(|&k| k < from + dir as usize)).filter(|&p| p < hits.len())
+        };
+        let p = match p {
+            Some(p) => p,
+            None if !done => return None,
+            None if hits.is_empty() => return Some(None),
+            None if dir < 0 => hits.len() - 1,
+            None => 0,
+        };
+        Some(Some((hits[p], p + 1, hits.len())))
+    }
+}
+
+/// The count at the box's right: "3/12" ("3/12+" while names are still read), "No match", nothing before a word is typed.
+fn qf_count(found: Found, typed: bool, more: bool, ko: bool) -> String {
     match found {
-        Some((_, k, n)) => format!("{k}/{n}{cap}"),
-        None if typed => format!("{}{cap}", if ko { "없음" } else { "No match" }),
+        Some((_, k, n)) => format!("{k}/{n}{}", if more { "+" } else { "" }),
+        None if typed => if ko { "없음" } else { "No match" }.into(),
         None => String::new(),
     }
+}
+
+/// In that count's place while it isn't known yet; short while picking, to fit after "✓ 3 · " in a narrow box.
+fn qf_waiting(at: usize, count: usize, picking: bool, ko: bool) -> String {
+    let pct = at.min(count) * 100 / count.max(1);
+    format!("{}… {pct}%", if picking { "" } else if ko { "찾는 중" } else { "Searching" })
 }
 
 /// Before that count while picking: how many are selected in the pane, "✓ 3 · 2/5".
@@ -154,10 +247,10 @@ pub(crate) fn qf_picked(picks: Option<u32>, count: String) -> String {
 
 /// Whether the first pick brings back what was selected on opening: not the focused item alone, which got selected by
 /// moving to it, not by hand.
-pub(crate) fn keep_sel(sel: &[String], focus: Option<&str>) -> bool {
+pub(crate) fn keep_sel(sel: &[(usize, String)], focus: Option<&(usize, String)>) -> bool {
     match sel {
         [] => false,
-        [one] => focus != Some(one.as_str()),
+        [one] => focus != Some(one),
         _ => true,
     }
 }
@@ -213,21 +306,67 @@ struct Qf {
     label_w: i32,
     pane: usize,
     path: String,
-    count: usize,       // the view's ItemCount when the names were read
-    hay: Vec<String>,   // qf_hay of each item read (the first QF_MAX)
-    disp: Vec<String>,  // its name as shown
-    parse: Vec<String>, // its parsing name: the same item after the view changed
-    start: usize,       // the item focused on opening: the first search starts there
-    cur: Option<usize>, // the item found now
-    found: Option<(usize, usize, usize)>,
+    names: Names,
+    start: usize,                 // the item focused on opening: the first search starts there
+    cur: Option<(usize, String)>, // the item found now, and its parsing name
+    want: Option<i32>,            // the search (its dir) whose match isn't known yet: more names are being read
+    found: Found,
+    name: String,            // the name shown of the item found
     moved: bool,             // the focus / selection was changed: Esc puts it back
-    sel: Vec<String>,        // parsing names selected on opening
-    focus: Option<String>,   // and the one focused
+    sel: Vec<(usize, String)>, // the items selected on opening, and their parsing names
+    focus: Option<(usize, String)>, // and the one focused
     said: String,            // the last result read out
     picking: bool,           // Insert / Ctrl+Space was used: moving on keeps the pane's selection, which is the picks
     picks: u32,              // while picking: how many are selected
     on: bool,                // ... and whether the item found is one of them
     anchor: Option<(usize, String)>, // Shift+Enter selects from here: the item focused on opening, then the last one picked
+}
+
+impl Qf {
+    // The match from the item found last (where it is now), else from the one focused on opening. None: not known yet.
+    fn look(&mut self, dir: i32) -> Option<Found> {
+        if self.names.words.is_empty() {
+            return Some(None);
+        }
+        if let Some((k, name)) = &mut self.cur {
+            match still_at(&self.names.parse, *k, name) {
+                Some(now) => *k = now,
+                None if self.names.done() => self.cur = None,
+                None => return None,
+            }
+        }
+        let from = self.cur.as_ref().map_or(self.start.min(self.names.count.saturating_sub(1)), |c| c.0);
+        self.names.find(from, dir)
+    }
+
+    fn set_found(&mut self, found: Found) {
+        self.name = found.and_then(|f| self.names.disp.get(f.0).cloned()).unwrap_or_default();
+        self.found = found;
+    }
+
+    // "No match" is what the box says.
+    fn none(&self) -> bool {
+        self.found.is_none() && self.want.is_none() && !self.names.words.is_empty()
+    }
+
+    // The view holds `n` items now. Names read again may have a match where there was none: it is waited for.
+    fn resize(&mut self, n: usize) {
+        self.names.resize(n);
+        if self.none() && !self.names.done() {
+            self.want = Some(0);
+        }
+    }
+
+    fn shown(&self) -> Option<usize> {
+        self.found.map(|f| f.0).filter(|&k| self.cur.as_ref().is_some_and(|c| c.0 == k))
+    }
+
+    // More names were read: the item found stays found, with its place and count as they are now.
+    fn settle(&mut self) {
+        if let (true, Some(found), true) = (self.shown().is_some(), self.look(0), self.cur.is_some()) {
+            self.set_found(found);
+        }
+    }
 }
 
 thread_local! {
@@ -246,51 +385,118 @@ fn label() -> &'static str {
     tr("Find", "찾기")
 }
 
-// (count, as shown, parsing names) of the view's first QF_MAX items
-unsafe fn read_names(fv: &IFolderView2) -> (usize, Vec<String>, Vec<String>) {
-    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0) as usize;
-    let (mut disp, mut parse) = (Vec::new(), Vec::new());
-    for k in 0..n.min(QF_MAX) {
+unsafe fn count_of(fv: &IFolderView2) -> usize {
+    fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0) as usize
+}
+
+// (as shown, parsing name) of the view's items from `k` to `n`, for `time` at most, one at least. No borrow of QF is
+// held here: the shell may call back in.
+unsafe fn read_from(fv: &IFolderView2, k: usize, n: usize, time: Duration) -> Vec<(String, String)> {
+    let since = Instant::now();
+    let mut got = Vec::new();
+    for k in k..n {
         let it = fv.GetItem::<IShellItem>(k as i32).ok();
         let name = |kind| it.as_ref().and_then(|it| it.GetDisplayName(kind).ok()).map(|p| pwstr(p)).unwrap_or_default();
-        disp.push(name(SIGDN_NORMALDISPLAY));
-        parse.push(name(SIGDN_PARENTRELATIVEPARSING));
+        got.push((name(SIGDN_NORMALDISPLAY), name(SIGDN_PARENTRELATIVEPARSING)));
+        if since.elapsed() >= time {
+            break;
+        }
     }
-    (n, disp, parse)
+    got
 }
 
-// The names read again (an item made or deleted meanwhile: the view updates itself); the item found stays found.
-unsafe fn reread(fv: &IFolderView2) {
-    let (n, disp, parse) = read_names(fv);
-    qf(|s| {
-        s.cur = s.cur.and_then(|k| still_at(&parse, k, s.parse.get(k)?));
-        s.start = s.start.min(parse.len().saturating_sub(1));
-        s.hay = disp.iter().zip(&parse).map(|(d, p)| qf_hay(d, p)).collect();
-        (s.count, s.disp, s.parse) = (n, disp, parse);
+// Reads on for `ms` if there is more to read or the view holds another number of items; the timer does the rest.
+unsafe fn qf_read(fv: &IFolderView2, ms: u64) {
+    let n = count_of(fv);
+    let (h, at, done) = qf(|s| {
+        s.resize(n);
+        (s.h, s.names.at, s.names.done())
     });
+    if !done {
+        let got = read_from(fv, at, n, Duration::from_millis(ms));
+        qf(|s| {
+            // not when the box went, or another read came in between
+            if s.h == h && s.names.at == at && s.names.count == n {
+                s.names.put(got);
+            }
+        });
+    }
+    qf_timer();
 }
 
-// The names read again, and the match shown along with them.
-unsafe fn reread_found(fv: &IFolderView2, edit: HWND) {
-    reread(fv);
-    let q = text_of(edit);
-    qf(|s| s.found = s.cur.and_then(|k| quick_find(&s.hay, &q, k, 0)));
+// On a key: names that may be others now (`stale`, or another number of items) are read again, a small folder whole.
+unsafe fn qf_renew(fv: &IFolderView2, stale: bool) {
+    let idle = qf(|s| if stale { s.names.stale() } else { s.names.done() });
+    qf_read(fv, if idle { FIRST_MS } else { 0 });
+}
+
+unsafe fn qf_timer() {
+    let (h, done, none) = qf(|s| (s.h, s.names.done(), s.none()));
+    if h.0.is_null() {
+        return;
+    }
+    if done && !none {
+        _ = KillTimer(Some(h), TIMER_READ);
+    } else {
+        SetTimer(Some(h), TIMER_READ, if done { WATCH_MS } else { USER_TIMER_MINIMUM }, None);
+    }
+}
+
+// Every name read again at once.
+unsafe fn read_all(fv: &IFolderView2) {
+    let n = count_of(fv);
+    let got = read_from(fv, 0, n, Duration::MAX);
+    qf(|s| {
+        (s.names.count, s.names.at, s.names.again) = (n, 0, false);
+        s.names.put(got);
+    });
 }
 
 // The item found, while the list's focus is on it.
 fn qf_shown() -> Option<usize> {
-    qf(|s| s.found.map(|f| f.0).filter(|&k| s.cur == Some(k)))
+    qf(|s| s.shown())
 }
 
-// The names still those read: the same count, item k the same one.
-unsafe fn fresh(fv: &IFolderView2, k: Option<usize>) -> bool {
-    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(-1);
-    if n < 0 || qf(|s| s.count) != n as usize {
-        return false;
+unsafe fn name_at(fv: &IFolderView2, k: usize) -> Option<String> {
+    let it = fv.GetItem::<IShellItem>(k as i32).ok()?;
+    it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok().map(|p| pwstr(p))
+}
+
+// Item k is still the one read there.
+unsafe fn fresh(fv: &IFolderView2, k: usize) -> bool {
+    let now = name_at(fv, k).unwrap_or_default();
+    qf(|s| s.names.parse.get(k) == Some(&now))
+}
+
+/// An item selected on opening, known by its name alone: the focused one if it has that name, else its number stays
+/// unknown (no item is at usize::MAX, so sel_now looks the names up).
+fn sel_named(name: String, focus: Option<&(usize, String)>) -> (usize, String) {
+    (focus.filter(|f| f.1 == name).map_or(usize::MAX, |f| f.0), name)
+}
+
+// The selected items (the first 10,000) and their parsing names.
+unsafe fn selected(fv: &IFolderView2, focus: Option<&(usize, String)>) -> Vec<(usize, String)> {
+    let max = (fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0) as usize).min(SEND_MAX as usize);
+    // the raw call: past the last one it answers S_FALSE, which the wrapper takes for success
+    let next = |from: i32| {
+        let mut k = -1;
+        let hr = (Interface::vtable(fv).GetSelectedItem)(Interface::as_raw(fv), from, &mut k);
+        (hr == S_OK && k >= from.max(0)).then_some(k)
+    };
+    let (mut ks, mut at) = (Vec::new(), -1);
+    while ks.len() < max {
+        // documented as "at or after": when it answers the same item again, the one after it is asked for
+        let Some(k) = next(at).and_then(|k| if k == at { next(at + 1) } else { Some(k) }) else { break };
+        ks.push(k as usize);
+        at = k;
     }
-    let Some(k) = k else { return true };
-    let now = fv.GetItem::<IShellItem>(k as i32).ok().and_then(|it| it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()).map(|p| pwstr(p));
-    now.is_some() && qf(|s| s.parse.get(k).cloned()) == now
+    if ks.len() == max {
+        return ks.into_iter().filter_map(|k| Some((k, name_at(fv, k)?))).collect();
+    }
+    // not all told: by name alone
+    let Ok(arr) = fv.Items::<IShellItemArray>(SVGIO_SELECTION) else { return Vec::new() };
+    let name = |k| arr.GetItemAt(k).ok()?.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok().map(|p| pwstr(p));
+    (0..max as u32).filter_map(|k| Some(sel_named(name(k)?, focus))).collect()
 }
 
 // The pane's view while it still shows the folder the box opened on.
@@ -308,17 +514,12 @@ pub(crate) unsafe fn open_quickfind(i: usize) {
     }
     let (main, font, fh, dpi, path) = app(|a| (a.main, a.font, a.fh, a.dpi, a.s.paths[i].clone()));
     let Some(fv) = view_of::<IFolderView2>(i) else { return };
-    let (n, disp, parse) = read_names(&fv);
-    let start = fv.GetFocusedItem().ok().filter(|&k| k >= 0).map_or(0, |k| k as usize).min(parse.len().saturating_sub(1));
-    let focus = fv.GetFocusedItem().ok().filter(|&k| k >= 0).and_then(|k| fv.GetItem::<IShellItem>(k).ok()).and_then(|it| it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()).map(|p| pwstr(p));
-    let mut sel = Vec::new();
-    if let Ok(arr) = fv.Items::<IShellItemArray>(SVGIO_SELECTION) {
-        for k in 0..arr.GetCount().unwrap_or(0).min(QF_MAX as u32) {
-            if let Some(p) = arr.GetItemAt(k).ok().and_then(|it| it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()) {
-                sel.push(pwstr(p));
-            }
-        }
-    }
+    let mut names = Names::default();
+    names.resize(count_of(&fv));
+    names.put(read_from(&fv, 0, names.count, Duration::from_millis(FIRST_MS)));
+    let start = fv.GetFocusedItem().ok().filter(|&k| k >= 0).map(|k| k as usize);
+    let focus = start.and_then(|k| Some((k, name_at(&fv, k)?)));
+    let sel = selected(&fv, focus.as_ref());
     let s = |v: i32| v * dpi / 96;
     let mut rc = RECT::default();
     // a DirectUIHWND list: view_list finds nothing, so the shell view's window, in the same place
@@ -341,9 +542,8 @@ pub(crate) unsafe fn open_quickfind(i: usize) {
         return;
     };
     popup_chrome(h);
-    let hay = disp.iter().zip(&parse).map(|(d, p)| qf_hay(d, p)).collect();
-    let anchor = focus.clone().map(|f| (start, f));
-    qf(|x| *x = Qf { h, w, label_w: sz.cx, pane: i, path, count: n, hay, disp, parse, start, sel, focus, anchor, ..Qf::default() });
+    let (start, anchor) = (start.unwrap_or(0), focus.clone());
+    qf(|x| *x = Qf { h, w, label_w: sz.cx, pane: i, path, names, start, sel, focus, anchor, ..Qf::default() });
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), 1, font);
     _ = MoveWindow(edit, g.edit.left, g.edit.top, g.edit.right - g.edit.left, g.edit.bottom - g.edit.top, false);
     let cue = HSTRING::from(tr("Part of a name", "이름 일부"));
@@ -357,11 +557,12 @@ pub(crate) unsafe fn open_quickfind(i: usize) {
     a11y_desc(edit, Some(keys));
     qf(|x| x.edit = edit);
     _ = SetFocus(Some(edit));
+    qf_timer();
 }
 
 // Typing (dir 0, from the item found, else the one focused on opening), ↓ / F3 (1), ↑ / Shift+F3 (-1): the match is
 // focused and selected alone (while picking: only focused, every item's selection as it was), shown, and read out.
-// Names gone stale are read again first; the folder left: it closes.
+// Names gone stale are read again first; the folder left: it closes. A match not known yet is waited for (qf_tick).
 unsafe fn qf_run(dir: i32) {
     let (h, edit) = qf(|s| (s.h, s.edit));
     if h.0.is_null() {
@@ -369,27 +570,64 @@ unsafe fn qf_run(dir: i32) {
     }
     let Some(fv) = qf_view() else { return qf_close(false) };
     let q = text_of(edit);
-    let find = || qf(|s| quick_find(&s.hay, &q, s.cur.unwrap_or(s.start), dir));
-    let mut found = find();
-    if !fresh(&fv, found.map(|f| f.0)) {
-        reread(&fv);
-        found = find();
+    qf(|s| s.names.search(&q));
+    qf(|s| s.want = Some(dir));
+    qf_renew(&fv, false);
+    qf_look(&fv, h);
+}
+
+// The next part of the names is read: then the match waited for, or the count of the one shown.
+unsafe fn qf_tick(h: HWND) {
+    let Some(fv) = qf_view() else { return qf_close(false) };
+    qf_read(&fv, PART_MS);
+    // asked again: the shell calls may have let the box close (then it has no pane) or the folder change
+    let Some(fv) = qf_view() else { return qf_close(false) };
+    if qf(|s| s.want.is_some()) {
+        return qf_look(&fv, h);
     }
-    qf(|s| s.found = found);
+    qf(|s| s.settle());
+    if qf(|s| s.found.is_some()) {
+        // a match already read out isn't read again for its final count
+        let line = qf_line(true);
+        qf(|s| s.said = line);
+    }
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+// The search wanted (Qf::want) is made, if the names read so far tell its match.
+unsafe fn qf_look(fv: &IFolderView2, h: HWND) {
+    let Some(dir) = qf(|s| s.want) else { return }; // the box closed meanwhile
+    let mut hit = qf(|s| s.look(dir));
+    if hit.flatten().is_some_and(|f| !fresh(fv, f.0)) {
+        // another item is there now: known at once in a small folder, else once the names are read again up to it
+        qf_renew(fv, true);
+        hit = qf(|s| if s.names.done() { s.look(dir) } else { None });
+    }
+    let Some(found) = hit else {
+        qf(|s| s.set_found(None));
+        _ = InvalidateRect(Some(h), None, false);
+        return;
+    };
+    let typed = qf(|s| {
+        s.want = None;
+        s.set_found(found);
+        !s.names.words.is_empty()
+    });
+    qf_timer(); // "No match" is watched
     if let Some((k, _, _)) = found {
-        let picking = qf(|s| s.picking);
-        let on = if picking { is_selected(&fv, k as i32) } else { None };
+        let (picking, name) = qf(|s| (s.picking, s.names.parse.get(k).cloned().unwrap_or_default()));
+        let on = if picking { is_selected(fv, k as i32) } else { None };
         // picking and its state can't be read: not moved to, that could undo a pick
         if on.is_some() == picking && fv.SelectItem(k as i32, move_flags(on)).is_ok() {
-            qf(|s| (s.cur, s.moved) = (Some(k), true));
+            qf(|s| (s.cur, s.moved) = (Some((k, name)), true));
         }
         let picks = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0).max(0) as u32;
         qf(|s| (s.on, s.picks) = (on == Some(true), picks));
-    } else if dir != 0 && !q.trim().is_empty() {
+    } else if dir != 0 && typed {
         _ = MessageBeep(MB_ICONWARNING);
     }
     _ = InvalidateRect(Some(h), None, false);
-    let line = qf_line(!q.trim().is_empty());
+    let line = qf_line(typed);
     // each new result once (a step to the only match again is read again: dir != 0)
     if !line.is_empty() && (dir != 0 || qf(|s| s.said != line)) {
         qf(|s| s.said = line.clone());
@@ -397,15 +635,16 @@ unsafe fn qf_run(dir: i32) {
     }
 }
 
-// The result as read out: the count, the name found, and "Selected" when that one is picked.
+// The result as read out: the count (once it is final), the name found, and "Selected" when that one is picked.
 fn qf_line(typed: bool) -> String {
     let ko = KO.load(Ordering::Relaxed);
     qf(|s| {
-        let count = qf_count(s.found, typed, s.count > QF_MAX, ko);
-        match s.found.and_then(|f| s.disp.get(f.0)) {
-            Some(name) if s.picking && s.on => format!("{count} · {name}, {}", if ko { "선택됨" } else { "Selected" }),
-            Some(name) => format!("{count} · {name}"),
-            None => count,
+        let on = if !(s.picking && s.on) { "" } else if ko { ", 선택됨" } else { ", Selected" };
+        match s.found {
+            Some(_) if !s.names.done() => format!("{}{on}", s.name),
+            Some(_) => format!("{} · {}{on}", qf_count(s.found, typed, false, ko), s.name),
+            None if s.want.is_some() => String::new(),
+            None => qf_count(None, typed, false, ko),
         }
     })
 }
@@ -418,15 +657,18 @@ unsafe fn qf_pick() {
     // already found, not the text, and the text's selection is posted, so it comes after the syllable.
     ime_finish(edit);
     let Some(fv) = qf_view() else { return qf_close(false) };
-    let Some(k) = qf_shown() else {
+    if qf_shown().is_none() {
         _ = MessageBeep(MB_ICONWARNING);
         return;
-    };
-    let (picking, back) = qf(|s| (s.picking, !s.picking && keep_sel(&s.sel, s.focus.as_deref())));
-    if back || !fresh(&fv, Some(k)) {
-        reread_found(&fv, edit);
     }
-    let Some(k) = qf_shown() else {
+    let (picking, back) = qf(|s| (s.picking, !s.picking && keep_sel(&s.sel, s.focus.as_ref())));
+    let sel = if back { sel_now(&fv).0 } else { Vec::new() };
+    let shown = |stale| {
+        qf_renew(&fv, stale);
+        qf(|s| s.settle());
+        qf_shown().filter(|&k| fresh(&fv, k))
+    };
+    let Some(k) = shown(false).or_else(|| shown(true)) else {
         // the item is gone: on to another match, for the next press to pick
         _ = MessageBeep(MB_ICONWARNING);
         return qf_run(0);
@@ -439,7 +681,7 @@ unsafe fn qf_pick() {
     };
     if back {
         _ = fv.SetRedraw(false);
-        for k in sel_now() {
+        for k in sel {
             _ = fv.SelectItem(k as i32, SVSI_SELECT.0 as u32);
         }
         _ = fv.SetRedraw(true);
@@ -449,7 +691,7 @@ unsafe fn qf_pick() {
         (s.picking, s.on, s.picks) = (true, on, picks);
         // not one just taken out: Shift+Enter would select it again
         if on {
-            s.anchor = Some((k, s.parse[k].clone()));
+            s.anchor = s.cur.clone();
         }
         (s.w, s.label_w)
     });
@@ -476,18 +718,19 @@ unsafe fn qf_range() {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
+    if count_of(&fv) > SEND_MAX as usize {
+        return warn(tr("Too many items to select up to here (over 10,000)", "항목이 너무 많아 여기까지 선택할 수 없음 (1만 개 초과)").into());
+    }
     // always read again: the same count can hide items renamed or reordered
-    reread_found(&fv, edit);
+    read_all(&fv);
+    qf(|s| s.settle());
     _ = InvalidateRect(Some(h), None, false);
     let Some(to) = qf_shown() else {
         _ = MessageBeep(MB_ICONWARNING);
         return qf_run(0);
     };
-    let n = qf(|s| s.count);
-    if n > QF_MAX {
-        return warn(tr("Too many items to select up to here (over 10,000)", "항목이 너무 많아 여기까지 선택할 수 없음 (1만 개 초과)").into());
-    }
-    let from = qf(|s| s.anchor.as_ref().map(|(k, p)| still_at(&s.parse, *k, p)));
+    let n = qf(|s| s.names.count);
+    let from = qf(|s| s.anchor.as_ref().map(|(k, p)| still_at(&s.names.parse, *k, p)));
     if from == Some(None) {
         return warn(tr("The starting item is gone, nothing selected · pick another with Insert", "시작 항목이 사라져 선택하지 않음 · Insert로 다른 시작 항목을 고르세요").into());
     }
@@ -496,7 +739,7 @@ unsafe fn qf_range() {
         return warn(tr("The start or the end is in a collapsed group, nothing selected", "시작이나 끝 항목이 접힌 묶음 안에 있어 선택하지 않음").into());
     };
     // nothing picked yet: moving to the item found dropped what was selected on opening
-    let back = if qf(|s| !s.picking && keep_sel(&s.sel, s.focus.as_deref())) { sel_now() } else { Vec::new() };
+    let back = if qf(|s| !s.picking && keep_sel(&s.sel, s.focus.as_ref())) { sel_now(&fv).0 } else { Vec::new() };
     let add = |k: i32| match is_selected(&fv, k) {
         Some(false) => fv.SelectItem(k, SVSI_SELECT.0 as u32).is_ok(),
         on => on == Some(true),
@@ -508,19 +751,26 @@ unsafe fn qf_range() {
     let picked = span.iter().filter(|&&k| add(k)).count();
     _ = fv.SetRedraw(true);
     _ = fv.SelectItem(to as i32, (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32);
-    let name = |k: i32| qf(|s| s.disp.get(k as usize).cloned()).unwrap_or_default();
+    let name = |k: i32| qf(|s| s.names.disp.get(k as usize).cloned()).unwrap_or_default();
     let note = qf_span_note(KO.load(Ordering::Relaxed), &name(span[0]), &name(span[span.len() - 1]), picked);
     qf_close(false);
     set_note(note);
 }
 
-// Where the items selected on opening are in the names just read again, in ascending order.
-fn sel_now() -> Vec<usize> {
+// Where the items selected on opening are now, in ascending order, and the one focused. Each still in its place: only
+// those are looked at; else every name is read again.
+unsafe fn sel_now(fv: &IFolderView2) -> (Vec<usize>, Option<usize>) {
+    let (sel, focus) = qf(|s| (s.sel.clone(), s.focus.clone()));
+    if sel.iter().chain(&focus).all(|(k, name)| name_at(fv, *k).as_ref() == Some(name)) {
+        return (sel.into_iter().map(|x| x.0).collect(), focus.map(|f| f.0));
+    }
+    read_all(fv);
     qf(|s| {
-        let at: std::collections::HashMap<&str, usize> = s.parse.iter().enumerate().map(|(k, p)| (p.as_str(), k)).collect();
-        let mut ks: Vec<usize> = s.sel.iter().filter_map(|p| at.get(p.as_str()).copied()).collect();
+        let at: std::collections::HashMap<&str, usize> = s.names.parse.iter().enumerate().map(|(k, p)| (p.as_str(), k)).collect();
+        let place = |x: &(usize, String)| at.get(x.1.as_str()).copied();
+        let mut ks: Vec<usize> = sel.iter().filter_map(place).collect();
         ks.sort_unstable();
-        ks
+        (ks, focus.as_ref().and_then(place))
     })
 }
 
@@ -530,12 +780,9 @@ unsafe fn qf_restore() {
         return;
     }
     let Some(fv) = qf_view() else { return };
-    // always read again: the same count can hide items renamed or reordered, and stale indexes select the wrong ones
-    reread(&fv);
-    let ks = sel_now();
-    // rposition: of two items with one name, the one sel_now takes
-    let focus = qf(|s| s.focus.as_ref().and_then(|p| s.parse.iter().rposition(|x| x == p)));
-    let Some(first) = focus.or(ks.first().copied()).or(qf(|s| s.cur)) else { return };
+    let (ks, focus) = sel_now(&fv);
+    let cur = || qf(|s| s.cur.as_ref().and_then(|(k, p)| still_at(&s.names.parse, *k, p)));
+    let Some(first) = focus.or(ks.first().copied()).or_else(cur) else { return };
     let mine = if ks.binary_search(&first).is_ok() { SVSI_SELECT.0 } else { 0 };
     _ = fv.SetRedraw(false);
     _ = fv.SelectItem(first as i32, (mine | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32);
@@ -613,9 +860,12 @@ pub(crate) unsafe fn qf_key(m: &MSG) -> Option<bool> {
 unsafe fn qf_paint(h: HWND) {
     let (font, fh, dpi) = app(|a| (a.font, a.fh, a.dpi));
     let typed = !text_of(qf(|s| s.edit)).trim().is_empty();
-    let (w, found, capped, name) = qf(|s| (s.w, s.found, s.count > QF_MAX, s.found.and_then(|f| s.disp.get(f.0).cloned()).unwrap_or_default()));
+    let (w, found, name, waits) = qf(|s| (s.w, s.found, s.name.clone(), s.want.is_some()));
+    let (at, all, more) = qf(|s| (s.names.at, s.names.count, !s.names.done()));
     let (picks, on) = qf(|s| (s.picking.then_some(s.picks), s.picking && s.on));
-    let count = qf_picked(picks, qf_count(found, typed, capped, KO.load(Ordering::Relaxed)));
+    let ko = KO.load(Ordering::Relaxed);
+    let count = if waits { qf_waiting(at, all, picks.is_some(), ko) } else { qf_count(found, typed, more, ko) };
+    let count = qf_picked(picks, count);
     buffered(h, |dc, rc| {
         let mut sz = SIZE::default();
         let old = SelectObject(dc, font.into());
@@ -627,7 +877,7 @@ unsafe fn qf_paint(h: HWND) {
         frame(dc, rc, 1, pal().line);
         text(dc, g.label, label(), font, pal().sub, DT_LEFT);
         fill(dc, g.field, pal().pill);
-        let ink = if found.is_none() && typed { pal().warn } else { pal().text };
+        let ink = if found.is_none() && typed && !waits { pal().warn } else { pal().text };
         text(dc, g.info, &count, font, ink, DT_LEFT);
         // the name found beside its count: the list's selection is drawn faint while the box has the focus; ✓: picked
         let s = |v: i32| v * dpi / 96;
@@ -646,6 +896,7 @@ pub(crate) extern "system" fn qf_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_ERASEBKGND => return LRESULT(1),
             WM_CTLCOLOREDIT => return edit_colors(wp),
             WM_COMMAND if (wp.0 >> 16 & 0xffff) as u32 == EN_CHANGE => qf_run(0),
+            WM_TIMER if wp.0 == TIMER_READ => qf_tick(h),
             WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             WM_DESTROY => {
                 // the box's name comes off out of the state borrow (the reader may call back in)
@@ -667,6 +918,113 @@ mod tests {
 
     fn hay(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| qf_hay(n, n)).collect()
+    }
+
+    fn pairs(names: &[String]) -> Vec<(String, String)> {
+        names.iter().map(|n| (n.clone(), n.clone())).collect()
+    }
+
+    // The search over names all read
+    fn quick_find(hay: &[String], query: &str, from: usize, dir: i32) -> Found {
+        let mut n = Names { count: hay.len(), at: hay.len(), hay: hay.to_vec(), ..Names::default() };
+        n.search(query);
+        n.find(from, dir).unwrap()
+    }
+
+    // Names put in by parts of any size: what is told early is what the whole list gives.
+    #[test]
+    fn quick_find_by_parts() {
+        let all: Vec<String> = (0..40).map(|k| if [3, 4, 17, 30].contains(&k) { format!("여권 {k}.jpg") } else { format!("{k}.txt") }).collect();
+        for (part, query) in [1, 7, 16, 40].into_iter().flat_map(|p| [(p, "여권"), (p, "ㅇㄱ"), (p, "17"), (p, "없는"), (p, "")]) {
+            for (from, dir) in (0..40).flat_map(|f| [(f, 0), (f, 1), (f, -1)]) {
+                let whole = quick_find(&all, query, from, dir);
+                let mut n = Names::default();
+                n.resize(all.len());
+                n.search(query);
+                for got in all.chunks(part) {
+                    n.put(pairs(got));
+                    if let Some(f) = n.find(from, dir) {
+                        assert_eq!(f.map(|f| (f.0, f.1)), whole.map(|f| (f.0, f.1)), "{query} {from} {dir} by {part}");
+                    }
+                }
+                assert_eq!((n.done(), n.find(from, dir)), (true, Some(whole)));
+            }
+        }
+        // told as soon as it is sure: forwards at the first match, backwards once all before the start is read
+        let mut n = Names { count: 40, words: vec!["여권".into()], ..Names::default() };
+        n.put(pairs(&all[..10]));
+        assert_eq!((n.find(0, 0), n.find(4, 1), n.find(20, 0)), (Some(Some((3, 1, 2))), None, None));
+        assert_eq!((n.find(10, -1), n.find(11, -1), n.find(3, -1)), (Some(Some((4, 2, 2))), None, None));
+        // past the 10,000th
+        let many: Vec<String> = (0..25_000).map(|k| format!("scan_{k:05}.pdf")).collect();
+        let mut n = Names { count: many.len(), words: vec!["24999".into()], ..Names::default() };
+        many.chunks(700).for_each(|got| n.put(pairs(got)));
+        assert_eq!(n.find(0, 0), Some(Some((24_999, 1, 1))));
+    }
+
+    // Items made or deleted while the names are read: another pass, and the names end up those of the list.
+    #[test]
+    fn quick_find_list_changes() {
+        let list = |r: std::ops::Range<i32>| r.map(|k| format!("a{k}")).collect::<Vec<_>>();
+        let part = |n: &mut Names, now: &[String]| {
+            n.resize(now.len());
+            n.put(now.iter().skip(n.at).take(10).map(|s| (s.clone(), s.clone())).collect());
+        };
+        let renamed = [list(0..30), list(70..90)].concat();
+        for now in [list(-1..50), list(5..50), list(0..12), list(0..90), renamed, Vec::new()] {
+            for before in [2, 5] {
+                let mut n = Names::default();
+                n.search("a");
+                (0..before).for_each(|_| part(&mut n, &list(0..50)));
+                assert_eq!(n.stale(), before == 5);
+                (0..20).for_each(|_| part(&mut n, &now));
+                assert!(n.done() && n.parse == now && n.disp == now && n.hay == now && n.hits.iter().copied().eq(0..now.len()));
+            }
+        }
+        // one more item at every part: still read on to its end, the matches read so far kept
+        let mut n = Names::default();
+        n.search("a30");
+        (0..8).for_each(|k| part(&mut n, &list(0..50 + k)));
+        assert_eq!((n.done(), n.find(0, 0)), (false, Some(Some((30, 1, 1)))));
+    }
+
+    // The item found while names are read again: by its name, where it is now
+    #[test]
+    fn quick_find_keeps_the_item() {
+        let mut s = Qf { start: 45, ..Qf::default() };
+        let mut now: Vec<String> = (0..50).map(|k| format!("a{k}")).collect();
+        s.names.resize(50);
+        s.names.search("a4");
+        s.names.put(pairs(&now[..20]));
+        assert_eq!(s.look(0), None); // the start isn't read yet
+        s.names.put(pairs(&now[20..]));
+        assert_eq!(s.look(0), Some(Some((45, 7, 11))));
+        s.cur = Some((45, "a45".into()));
+        s.set_found(Some((45, 7, 11)));
+        now.insert(0, "a".into());
+        s.names.resize(51);
+        s.names.put(pairs(&now[..20]));
+        s.settle();
+        assert_eq!((s.look(1), s.found, s.name.as_str()), (None, Some((45, 7, 11)), "a45"));
+        s.names.put(pairs(&now[20..]));
+        s.settle();
+        assert_eq!((s.found, s.shown(), s.name.as_str()), (Some((46, 7, 11)), Some(46), "a45"));
+    }
+
+    // "No match", then the shell fills the list up more: looked for again, not left at that
+    #[test]
+    fn quick_find_none_then_more() {
+        let mut s = Qf::default();
+        s.resize(1);
+        s.names.search("b");
+        s.names.put(pairs(&["a".into()]));
+        assert_eq!(s.look(0), Some(None));
+        s.resize(1); // nothing new
+        assert_eq!((s.none(), s.want), (true, None));
+        s.resize(2);
+        assert_eq!((s.none(), s.want, s.look(0)), (false, Some(0), None));
+        s.names.put(pairs(&["a".into(), "b".into()]));
+        assert_eq!(s.look(0), Some(Some((1, 1, 1))));
     }
 
     #[test]
@@ -832,8 +1190,9 @@ mod tests {
         assert_eq!(qf_count(None, true, false, false), "No match");
         assert_eq!(qf_count(None, true, false, true), "없음");
         assert_eq!(qf_count(None, false, false, true), "");
-        assert_eq!(qf_count(Some((0, 1, 2)), true, true, false), "1/2 · first 10,000");
-        assert_eq!(qf_count(Some((0, 1, 2)), true, true, true), "1/2 · 앞 1만 개");
+        assert_eq!(qf_count(Some((7, 3, 12)), true, true, true), "3/12+"); // names still being read
+        assert_eq!([false, true].map(|ko| qf_waiting(4_000, 10_000, false, ko)), ["Searching… 40%", "찾는 중… 40%"]);
+        assert_eq!(qf_picked(Some(12), qf_waiting(9, 10, true, true)), "✓ 12 · … 90%");
         // the field keeps 90 DIP and the count room in a narrow pane; never wider than the box
         for picking in [false, true] {
             let g = qf_geo(40, 16, 96, 300, picking);
@@ -856,11 +1215,14 @@ mod tests {
         assert_eq!(count(Some(0), None, true, false), "✓ 0 · No match");
         assert_eq!(count(Some(2), None, true, true), "✓ 2 · 없음");
         // what was selected on opening comes back with the first pick, unless it was only the focused item
-        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(!keep_sel(&[], Some("a")) && !keep_sel(&[], None));
-        assert!(!keep_sel(&v(&["a"]), Some("a")));
-        assert!(keep_sel(&v(&["b"]), Some("a")) && keep_sel(&v(&["b"]), None));
-        assert!(keep_sel(&v(&["a", "b"]), Some("a")));
+        let (a, b) = ((0, "a".to_string()), (1, "b".to_string()));
+        assert!(!keep_sel(&[], Some(&a)) && !keep_sel(&[], None));
+        assert!(!keep_sel(&[a.clone()], Some(&a)));
+        assert!(keep_sel(&[b.clone()], Some(&a)) && keep_sel(&[b.clone()], None));
+        assert!(keep_sel(&[a.clone(), b], Some(&a)));
+        // selected items known by name alone: the focused one is still told apart
+        assert!(!keep_sel(&[sel_named("a".into(), Some(&a))], Some(&a)));
+        assert!(keep_sel(&[sel_named("b".into(), Some(&a))], Some(&a)) && keep_sel(&[sel_named("a".into(), None)], None));
     }
 
     #[test]
