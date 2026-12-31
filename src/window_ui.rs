@@ -483,6 +483,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // a folder was renamed or removed somewhere: only queued (shell_change), looked at by TIMER_SHELL
             WM_SHELL_CHANGE => shell_change(h, wp, lp),
             WM_TIMER if wp.0 == TIMER_SHELL => shell_tick(h),
+            WM_TIMER if wp.0 == TIMER_MOVED => moved_tick(h),
             WM_TIMER if wp.0 == TIMER_ENV => {
                 _ = KillTimer(Some(h), TIMER_ENV);
                 env_sync();

@@ -241,7 +241,7 @@ fn moved_on_disk(from: &str, to: &str) -> bool {
 pub(crate) unsafe fn watch_folders(h: HWND) {
     static DESKTOP: [u16; 2] = [0; 2]; // an empty ID list: the desktop, with every folder under it
     let e = SHChangeNotifyEntry { pidl: DESKTOP.as_ptr() as *mut ITEMIDLIST, fRecursive: true.into() };
-    let ev = (SHCNE_RENAMEFOLDER.0 | SHCNE_RMDIR.0) as i32;
+    let ev = (SHCNE_RENAMEFOLDER.0 | SHCNE_RMDIR.0 | SHCNE_RENAMEITEM.0) as i32;
     SHELL_REG.store(SHChangeNotifyRegister(h, SHCNRF_ShellLevel | SHCNRF_NewDelivery, ev, WM_SHELL_CHANGE, 1, &e), Ordering::Relaxed);
 }
 
@@ -278,6 +278,68 @@ pub(crate) unsafe fn bin_change(wp: WPARAM, lp: LPARAM) {
     bin_soon();
 }
 
+// ---------- a drag that moved files: what went where, and that Ctrl+Z undoes it ----------
+// On one drive Windows moves a dropped file without a word, so a slip of the hand looks like a lost file (Gmail's
+// "moved · Undo"). The shell's rename notices right after a drag (dragged_from) are gathered and told once.
+
+struct Moved {
+    name: String, // the first one's
+    to: String,
+    n: usize,
+}
+
+thread_local! {
+    static MOVED: Cell<Option<Moved>> = const { Cell::new(None) };
+}
+
+const MOVED_CHECKED: usize = 256; // past this many the rest of the drag is only counted, its paths not read
+
+// (name, folder it is in now) when `old` → `new` is what a drag out of `from` (None: the folder tree, folders only)
+// did. Not a rename in place, nor anything in or out of the Recycle Bin.
+fn drag_moved(from: Option<&str>, old: &str, new: &str, folder: bool) -> Option<(String, String)> {
+    let ((was, _), (to, name)) = (split_file(old)?, split_file(new)?);
+    let ours = from.map_or(folder, |f| same_dir(f, &was));
+    (ours && !same_dir(&was, &to) && !in_bin(old) && !in_bin(new)).then_some((name, to))
+}
+
+unsafe fn moved_add(h: HWND, one: impl FnOnce() -> Option<(String, String)>) {
+    let next = match MOVED.take() {
+        Some(m) if m.n >= MOVED_CHECKED => Moved { n: m.n + 1, ..m },
+        had => {
+            let Some((name, to)) = one() else {
+                MOVED.set(had);
+                return;
+            };
+            match had {
+                Some(m) if same_dir(&m.to, &to) => Moved { n: m.n + 1, ..m },
+                _ => Moved { name, to, n: 1 },
+            }
+        }
+    };
+    MOVED.set(Some(next));
+    SetTimer(Some(h), TIMER_MOVED, 500, None);
+}
+
+// TIMER_MOVED: no more for 0.5 s. Already taken back (Ctrl+Z at once): nothing said.
+pub(crate) unsafe fn moved_tick(h: HWND) {
+    _ = KillTimer(Some(h), TIMER_MOVED);
+    let Some(m) = MOVED.take() else { return };
+    if fixed_drive(&m.to) && missing(&format!("{}\\{}", m.to.trim_end_matches('\\'), m.name)) {
+        return;
+    }
+    set_note(moved_text(&m.name, m.n, &m.to, KO.load(Ordering::Relaxed)));
+}
+
+pub(crate) fn moved_text(name: &str, n: usize, to: &str, ko: bool) -> String {
+    let (name, to) = (mid_cut(name, 40), mid_cut(&place_label(to), 40));
+    match (ko, n) {
+        (true, 0 | 1) => format!("옮김: {name} → {to} · Ctrl+Z로 되돌리기"),
+        (true, _) => format!("옮김: {name} 외 {}개 → {to} · Ctrl+Z로 되돌리기", n - 1),
+        (false, 0 | 1) => format!("Moved: {name} → {to} · Ctrl+Z undoes"),
+        (false, _) => format!("Moved: {name} and {} more → {to} · Ctrl+Z undoes", n - 1),
+    }
+}
+
 // WM_SHELL_CHANGE: the two ID lists become paths (copied while locked), and a change that concerns a pane, a tab,
 // the recent list, a favourite or an earlier queued change waits for TIMER_SHELL. No disk calls here.
 pub(crate) unsafe fn shell_change(h: HWND, wp: WPARAM, lp: LPARAM) {
@@ -295,8 +357,19 @@ pub(crate) unsafe fn shell_change(h: HWND, wp: WPARAM, lp: LPARAM) {
         }
         String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)])
     };
+    // a file: only for the note after a drag, else let go of unread
+    if ev as u32 & SHCNE_RENAMEITEM.0 != 0 {
+        if let Some(from) = dragged_from() {
+            moved_add(h, || drag_moved(from.as_deref(), &path(0), &path(1), false));
+        }
+        _ = SHChangeNotification_Unlock(lock);
+        return;
+    }
     let change = if ev as u32 & SHCNE_RENAMEFOLDER.0 != 0 {
         let (old, new) = (path(0), path(1));
+        if let Some(from) = dragged_from() {
+            moved_add(h, || drag_moved(from.as_deref(), &old, &new, true));
+        }
         // a new name that cannot be read (or one inside the Recycle Bin) counts as a removal: shell_tick still checks
         // that the pane's folder is really gone before it moves.
         if new.is_empty() || in_bin(&new) { Change::Removed(old) } else { Change::Renamed(old, new) }
@@ -6049,6 +6122,42 @@ pub(crate) unsafe fn name(pidl: *const ITEMIDLIST, kind: SIGDN) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_moved_only_its_own() {
+        let got = |name: &str, to: &str| Some((name.to_string(), to.to_string()));
+        let work = Some(r"C:\Work");
+        assert_eq!(drag_moved(work, r"C:\Work\a.docx", r"C:\Pics\a.docx", false), got("a.docx", r"C:\Pics"));
+        assert_eq!(drag_moved(work, r"C:\Work\sub", r"C:\Pics\sub", true), got("sub", r"C:\Pics"));
+        assert_eq!(drag_moved(work, r"C:\Work\a.docx", r"C:\Work\sub\a (2).docx", false), got("a (2).docx", r"C:\Work\sub"));
+        assert_eq!(drag_moved(Some(r"c:\work\"), r"C:\Work\a.docx", r"C:\Pics\a.docx", false), got("a.docx", r"C:\Pics"));
+        // renamed in place (any case), or moved out of another folder
+        assert_eq!(drag_moved(work, r"C:\Work\a.docx", r"C:\Work\b.docx", false), None);
+        assert_eq!(drag_moved(work, r"C:\Work\a.docx", r"c:\WORK\b.docx", false), None);
+        assert_eq!(drag_moved(work, r"C:\Other\a.docx", r"C:\Pics\a.docx", false), None);
+        assert_eq!(drag_moved(work, r"C:\Work\sub\a.docx", r"C:\Pics\a.docx", false), None);
+        // the Recycle Bin, either way
+        assert_eq!(drag_moved(work, r"C:\Work\a.docx", r"C:\$Recycle.Bin\S-1\$R1.docx", false), None);
+        assert_eq!(drag_moved(Some(r"C:\$Recycle.Bin\S-1"), r"C:\$Recycle.Bin\S-1\$R1.docx", r"C:\Work\a.docx", false), None);
+        // drive roots, a share, a path that can't be read
+        assert_eq!(drag_moved(Some(r"D:\"), r"D:\a.txt", r"D:\x\a.txt", false), got("a.txt", r"D:\x"));
+        assert_eq!(drag_moved(Some(r"D:\x"), r"D:\x\a.txt", r"D:\a.txt", false), got("a.txt", r"D:\"));
+        assert_eq!(drag_moved(Some(r"\\nas\p"), r"\\nas\p\a.txt", r"\\nas\p\x\a.txt", false), got("a.txt", r"\\nas\p\x"));
+        assert_eq!(drag_moved(work, r"C:\Work\a.docx", "", false), None);
+        // out of the folder tree: folders only, from anywhere
+        assert_eq!(drag_moved(None, r"C:\Work\sub", r"C:\Pics\sub", true), got("sub", r"C:\Pics"));
+        assert_eq!(drag_moved(None, r"C:\Work\sub", r"C:\Work\sub2", true), None);
+        assert_eq!(drag_moved(None, r"C:\Work\a.docx", r"C:\Pics\a.docx", false), None);
+    }
+
+    #[test]
+    fn moved_words() {
+        assert_eq!(moved_text("보고서.docx", 1, r"C:\Me\사진", true), "옮김: 보고서.docx → 사진 · Ctrl+Z로 되돌리기");
+        assert_eq!(moved_text("보고서.docx", 3, r"C:\Me\사진", true), "옮김: 보고서.docx 외 2개 → 사진 · Ctrl+Z로 되돌리기");
+        assert_eq!(moved_text("Report.docx", 1, r"C:\Me\Pictures", false), "Moved: Report.docx → Pictures · Ctrl+Z undoes");
+        assert_eq!(moved_text("Report.docx", 3, r"C:\Me\Pictures", false), "Moved: Report.docx and 2 more → Pictures · Ctrl+Z undoes");
+        assert!(moved_text(&"a".repeat(200), 1, r"C:\x", false).contains('…'));
+    }
 
     #[test]
     fn drop_label_words() {

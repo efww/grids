@@ -2718,13 +2718,84 @@ pub(crate) fn dbl_step(gen0: usize, gen_now: usize, held: bool, waited: Duration
 
 // The UI thread's WH_GETMESSAGE hook. The shell's list takes presses in loops of its own (marquee, capture, COM
 // calls, accessibility queries) that never come back to the main loop between two quick clicks; every message
-// taken off this thread's queue, by any loop, passes here. Only left presses are looked at, without COM, MSAA or
-// a second borrow of the app: the pair is told from where and when the presses were, the rest once let go.
+// taken off this thread's queue, by any loop, passes here. For the pair only left presses are looked at, without COM,
+// MSAA or a second borrow of the app: it is told from where and when the presses were, the rest once let go.
 pub(crate) unsafe extern "system" fn press_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wp.0 == PM_REMOVE.0 as usize && lp.0 != 0 {
+        note_drag(&*(lp.0 as *const MSG));
         note_press(&*(lp.0 as *const MSG));
     }
     CallNextHookEx(None, code, wp, lp)
+}
+
+// A left press in a pane's list or the folder tree, and when it was let go: what the shell says was moved out of
+// that folder right after is this drag's (shell_change → moved_tick).
+struct Drag {
+    from: Option<String>, // the pane's folder; None: the folder tree
+    x: i32,
+    y: i32,
+    up: Option<Instant>, // let go, away from the press and over Grids
+}
+
+thread_local! {
+    static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+}
+
+// Any other press or key ends it, so Ctrl+V, Ctrl+Z and the ⇄ menu's moves are never taken for a drag's. No COM or disk.
+unsafe fn note_drag(m: &MSG) {
+    match m.message {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => DRAG.set(drag_start(m)),
+        WM_RBUTTONDOWN => DRAG.set(None),
+        WM_KEYDOWN | WM_SYSKEYDOWN if !matches!(VIRTUAL_KEY(m.wParam.0 as u16), VK_CONTROL | VK_SHIFT | VK_MENU) => DRAG.set(None),
+        WM_LBUTTONUP => {
+            let Some(d) = DRAG.take() else { return };
+            // already let go: a caption drag or resize ending, which must not restart the 10 seconds
+            if d.up.is_some() {
+                return DRAG.set(Some(d));
+            }
+            // by the pointer, not m.hwnd: OLE's own window has the mouse during a drag
+            let (cx, cy) = (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG));
+            let mut pid = 0;
+            GetWindowThreadProcessId(WindowFromPoint(m.pt), Some(&mut pid));
+            // dropped on another program, the move is that program's: Ctrl+Z here would undo something else
+            if !is_click((d.x, d.y), (m.pt.x, m.pt.y), cx, cy) && pid == windows::Win32::System::Threading::GetCurrentProcessId() {
+                DRAG.set(Some(Drag { up: Some(Instant::now()), ..d }));
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn drag_start(m: &MSG) -> Option<Drag> {
+    let from = APP.try_with(|a| {
+        let a = a.try_borrow().ok()?;
+        if a.tree_hwnd == m.hwnd || IsChild(a.tree_hwnd, m.hwnd).as_bool() {
+            return Some(None);
+        }
+        let i = a.panes.iter().position(|p| p.as_ref().is_some_and(|p| p.hwnd == m.hwnd || IsChild(p.hwnd, m.hwnd).as_bool()))?;
+        // no indexing: a panic in this hook aborts the process
+        let from = a.s.paths.get(i)?;
+        list_class(m.hwnd).then(|| Some(from.clone()))
+    });
+    Some(Drag { from: from.ok().flatten()?, x: m.pt.x, y: m.pt.y, up: None })
+}
+
+// Let go within SM_CXDRAG / SM_CYDRAG (either side) of the press: no drag.
+fn is_click(down: (i32, i32), up: (i32, i32), cx: i32, cy: i32) -> bool {
+    (up.0 - down.0).abs() <= cx && (up.1 - down.1).abs() <= cy
+}
+
+// `up`: how long ago the button was let go, None while it is held.
+fn drag_fresh(up: Option<Duration>) -> bool {
+    up.is_some_and(|t| t <= Duration::from_secs(10))
+}
+
+// Where the drag that has just ended began: Some(None) is the folder tree. None: no drag, or too long ago.
+pub(crate) fn dragged_from() -> Option<Option<String>> {
+    let d = DRAG.take()?;
+    let from = drag_fresh(d.up.map(|t| t.elapsed())).then(|| d.from.clone());
+    DRAG.set(Some(d));
+    from
 }
 
 unsafe fn note_press(m: &MSG) {
@@ -3285,6 +3356,16 @@ pub(crate) unsafe fn toggle_extensions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_or_click() {
+        assert!(is_click((100, 100), (104, 96), 4, 4));
+        assert!(!is_click((100, 100), (105, 100), 4, 4));
+        assert!(!is_click((100, 100), (100, 95), 4, 4));
+        assert!(!drag_fresh(None)); // still held
+        assert!(drag_fresh(Some(Duration::from_secs(10))));
+        assert!(!drag_fresh(Some(Duration::from_millis(10_001))));
+    }
 
     // Ctrl+Alt+Enter's status line: what it did, then the step that really comes next
     #[test]

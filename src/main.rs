@@ -897,7 +897,7 @@ mod tests {
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
-        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL, TIMER_ENV, TIMER_DEL]);
+        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL, TIMER_ENV, TIMER_DEL, TIMER_MOVED]);
         distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT, TIMER_FIRST]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
@@ -5707,6 +5707,8 @@ mod tests {
             ("slow folder", tool_en, "Slow folder: filters once you pause · Enter applies now", slow_en, tool_ko, "느린 폴더: 다 친 뒤 거르기 · Enter로 바로 적용", slow_ko, START),
             ("follow_text", "- **Panes follow renamed folders**", "Followed renamed folder", nav::follow_text(false, r"C:\Work\Report"),
                 "- **이름이 바뀐 폴더 따라가기**", "폴더 이름이 바뀌어 따라감", nav::follow_text(true, r"C:\Work\Report"), START),
+            ("moved_text", "- **Moved by a drag**", "Moved: Report.docx and 2 more → Pictures · Ctrl+Z undoes", nav::moved_text("Report.docx", 3, r"C:\Me\Pictures", false),
+                "- **끌어서 옮긴 파일 알림**", "옮김: 보고서.docx 외 2개 → 사진 · Ctrl+Z로 되돌리기", nav::moved_text("보고서.docx", 3, r"C:\Me\사진", true), START),
             ("follow_text", bar_en, "Followed renamed folder", nav::follow_text(false, r"C:\Work\Report"), bar_ko, "폴더 이름이 바뀌어 따라감", nav::follow_text(true, r"C:\Work\Report"), START),
             ("gone_text", bar_en, "Not found: …", nav::gone_text(false, 1, "…", "…"), bar_ko, "없는 폴더: …", nav::gone_text(true, 1, "…", "…"), START),
             ("unplug_text", "- **Drive removed, drive back**", "Drive E: was removed · moved to This PC", nav::unplug_text(false, false, "E:", 1),
