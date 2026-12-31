@@ -1619,13 +1619,48 @@ pub(crate) struct DiffMarks {
     pub(crate) same: usize, // files on both sides left alone
 }
 
-// Names match in any case. Only on one side: marked there. On both: the one more than 2 seconds newer is marked;
+// The partner in `b` of each of `a`: (name, Some(a folder)), or None for one to match by its name alone (a link). The
+// same name in any case first, as Windows matches them; then, of what is left on both sides, names alike once the
+// letters a Mac stored apart are joined (find_key), if just one of that kind is left on each side.
+pub(crate) fn pair_names(a: &[(&str, Option<bool>)], b: &[(&str, Option<bool>)]) -> Vec<Option<usize>> {
+    use std::collections::{HashMap, HashSet};
+    let low = |v: &[(&str, Option<bool>)]| v.iter().map(|(n, _)| n.to_lowercase()).collect::<Vec<_>>();
+    let (la, lb) = (low(a), low(b));
+    let index: HashMap<&String, usize> = lb.iter().enumerate().map(|(j, n)| (n, j)).collect();
+    let mut out: Vec<Option<usize>> = la.iter().map(|n| index.get(n).copied()).collect();
+    let mut left: HashMap<(String, bool), (Vec<usize>, Vec<usize>)> = HashMap::new();
+    for (i, (name, dir)) in a.iter().enumerate() {
+        if let (None, Some(dir)) = (out[i], dir) {
+            left.entry((find_key(name), *dir)).or_default().0.push(i);
+        }
+    }
+    if left.is_empty() {
+        return out;
+    }
+    let matched: HashSet<&String> = la.iter().collect();
+    for (j, (name, dir)) in b.iter().enumerate().filter(|(j, _)| !matched.contains(&lb[*j])) {
+        if let Some(both) = dir.and_then(|dir| left.get_mut(&(find_key(name), dir))) {
+            both.1.push(j);
+        }
+    }
+    for (x, y) in left.into_values() {
+        if let ([i], [j]) = (x.as_slice(), y.as_slice()) {
+            out[*i] = Some(*j);
+        }
+    }
+    out
+}
+
+// Names match as pair_names has it. Only on one side: marked there. On both: the one more than 2 seconds newer is marked;
 // times alike (or one not read) but sizes known and different: both. A date not read never counts as newer.
 pub(crate) fn diff_marks(a: &[DiffItem], b: &[DiffItem]) -> DiffMarks {
-    let index: std::collections::HashMap<String, usize> = b.iter().enumerate().map(|(j, (n, ..))| (n.to_lowercase(), j)).collect();
+    fn files(v: &[DiffItem]) -> Vec<(&str, Option<bool>)> {
+        v.iter().map(|(n, ..)| (n.as_str(), Some(false))).collect()
+    }
+    let pairs = pair_names(&files(a), &files(b));
     let mut m = DiffMarks { a: vec![false; a.len()], b: vec![true; b.len()], same: 0 };
-    for (i, (name, size, time)) in a.iter().enumerate() {
-        let Some(&j) = index.get(&name.to_lowercase()) else {
+    for (i, (_, size, time)) in a.iter().enumerate() {
+        let Some(j) = pairs[i] else {
             m.a[i] = true;
             continue;
         };
@@ -2439,6 +2474,28 @@ mod tests {
         assert_eq!(diff_marks(&[], &[]), DiffMarks { a: vec![], b: vec![], same: 0 });
         assert_eq!(diff_marks(&a, &[]), DiffMarks { a: vec![true], b: vec![], same: 0 });
         assert_eq!(diff_marks(&[], &b), DiffMarks { a: vec![], b: vec![true], same: 0 });
+    }
+
+    #[test]
+    fn diff_marks_loose_names() {
+        const T: u64 = 133_000_000_000_000_000;
+        // 한글.txt as a Mac stores it
+        const LOOSE: &str = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.txt";
+        let file = |n: &str| item(n, Some(1), Some(T));
+        let (mac, pc) = ([file(LOOSE)], [file("한글.TXT")]);
+        assert_eq!(diff_marks(&mac, &pc), DiffMarks { a: vec![false], b: vec![false], same: 1 });
+        assert_eq!(diff_marks(&pc, &mac), DiffMarks { a: vec![false], b: vec![false], same: 1 });
+        // both ways stored on one side: the same way stored goes first, the other is a file of its own
+        let both = [file(LOOSE), file("한글.txt")];
+        assert_eq!(diff_marks(&both, &pc), DiffMarks { a: vec![true, false], b: vec![false], same: 1 });
+        assert_eq!(diff_marks(&mac, &both), DiffMarks { a: vec![false], b: vec![false, true], same: 1 });
+        // two left for one: can't tell, so all differ
+        let half = [file(LOOSE), file("한\u{1100}\u{1173}\u{11AF}.txt")];
+        assert_eq!(diff_marks(&half, &pc), DiffMarks { a: vec![true, true], b: vec![true], same: 0 });
+        // a file and a folder, or a link, are never paired that way
+        for (a, b, want) in [(Some(false), Some(false), Some(0)), (Some(true), Some(true), Some(0)), (Some(false), Some(true), None), (Some(false), None, None), (None, None, None)] {
+            assert_eq!(pair_names(&[(LOOSE, a)], &[("한글.txt", b)]), [want], "{a:?} {b:?}");
+        }
     }
 
     #[test]

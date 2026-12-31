@@ -1540,6 +1540,7 @@ pub(crate) struct UpdItem {
 #[derive(Debug, Default)]
 pub(crate) struct UpdPlan {
     pub(crate) copy: Vec<(PathBuf, PathBuf)>, // (source, the target's folder it goes into, already there)
+    pub(crate) names: HashMap<PathBuf, String>, // source → the name of the file it replaces, where that is stored another way (pair_names)
     pub(crate) new: usize,       // not in the target
     pub(crate) newer: usize,     // replaces an older file
     pub(crate) same: usize,      // files alike: left
@@ -1575,9 +1576,9 @@ pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize,
             plan.unread += names.len();
             continue;
         };
-        let items: Vec<UpdItem> = all.into_iter().filter(|it| names.contains(&it.name.to_lowercase())).collect();
-        plan.unread += names.len().saturating_sub(items.len()); // gone since they were picked
-        upd_walk(&dir, items, dst, list, cap, &mut plan);
+        let here = all.iter().filter(|it| names.contains(&it.name.to_lowercase())).count();
+        plan.unread += names.len().saturating_sub(here); // gone since they were picked
+        upd_walk(&dir, all, Some((&names, &mut taken)), dst, list, cap, &mut plan);
     }
     if let Some(last) = plan.last.1.take() {
         plan.same -= 1;
@@ -1589,15 +1590,34 @@ pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize,
     plan
 }
 
-fn upd_walk(src: &Path, items: Vec<UpdItem>, dst: &Path, list: Lister, cap: usize, plan: &mut UpdPlan) {
+// For the selection's own folders: the names picked there, and the target names spoken for by any pick.
+type UpdTop<'a> = Option<(&'a std::collections::HashSet<String>, &'a mut std::collections::HashSet<String>)>;
+
+// `items`: all that `src` holds, so that a file not picked (`top`) keeps its own partner in the target.
+fn upd_walk(src: &Path, items: Vec<UpdItem>, mut top: UpdTop, dst: &Path, list: Lister, cap: usize, plan: &mut UpdPlan) {
     // a target folder not read is never taken as empty: a whole-folder copy into it would replace unasked
     let Ok(there) = list(dst) else {
         plan.unread += 1;
         return;
     };
-    // names in any case, as Windows matches them (Report.txt replaces report.txt)
-    let there: std::collections::HashMap<String, UpdItem> = there.into_iter().map(|t| (t.name.to_lowercase(), t)).collect();
-    for it in items {
+    // a resumed copy ends as the first would have: by the names as Windows matches them only
+    fn kinds(v: &[UpdItem], resume: bool) -> Vec<(&str, Option<bool>)> {
+        v.iter().map(|t| (t.name.as_str(), (!t.link && !resume).then_some(t.dir))).collect()
+    }
+    let pairs = pair_names(&kinds(&items, plan.resume), &kinds(&there, plan.resume));
+    for (it, pair) in items.iter().zip(pairs) {
+        let low = it.name.to_lowercase();
+        if top.as_ref().is_some_and(|(picked, _)| !picked.contains(&low)) {
+            continue;
+        }
+        let mut pair = pair.map(|j| &there[j]);
+        let apart = pair.map(|t| t.name.to_lowercase()).filter(|n| *n != low); // stored another way
+        if let (Some(name), Some((_, taken))) = (&apart, &mut top) {
+            // another folder's pick goes there: this one lands beside it, as new
+            if !taken.insert(name.clone()) {
+                pair = None;
+            }
+        }
         plan.seen += 1;
         if plan.seen > cap {
             plan.over = true;
@@ -1606,7 +1626,7 @@ fn upd_walk(src: &Path, items: Vec<UpdItem>, dst: &Path, list: Lister, cap: usiz
             return;
         }
         let from = src.join(&it.name);
-        match there.get(&it.name.to_lowercase()) {
+        match pair {
             _ if it.link => plan.odd += 1,
             None => {
                 plan.new += 1;
@@ -1614,7 +1634,7 @@ fn upd_walk(src: &Path, items: Vec<UpdItem>, dst: &Path, list: Lister, cap: usiz
             }
             Some(t) if t.link || t.dir != it.dir => plan.odd += 1,
             Some(t) if it.dir => match list(&from) {
-                Ok(sub) => upd_walk(&from, sub, &dst.join(&t.name), list, cap, plan),
+                Ok(sub) => upd_walk(&from, sub, None, &dst.join(&t.name), list, cap, plan),
                 Err(_) => plan.unread += 1,
             },
             Some(t) if plan.resume => {
@@ -1633,6 +1653,9 @@ fn upd_walk(src: &Path, items: Vec<UpdItem>, dst: &Path, list: Lister, cap: usiz
             Some(t) => match (it.time, t.time) {
                 (Some(a), Some(b)) if a.saturating_sub(b) > DIFF_SLACK => {
                     plan.newer += 1;
+                    if apart.is_some() {
+                        plan.names.insert(from.clone(), t.name.clone());
+                    }
                     plan.copy.push((from, dst.to_path_buf()));
                 }
                 (Some(a), Some(b)) if b.saturating_sub(a) > DIFF_SLACK => plan.kept += 1,
@@ -1657,9 +1680,9 @@ fn upd_list(dir: &Path) -> std::io::Result<Vec<UpdItem>> {
 }
 
 // The plan on one undoable shell copy. `ask`: Windows asks before it replaces a file, as in any copy; update_plan's
-// never does (it holds only what the target lacks or has older).
+// never does (it holds only what the target lacks or has older). `names`: UpdPlan's; the others keep their own.
 // Ok((aborted, items that couldn't be queued: a long path …, skipped)).
-unsafe fn upd_copy(copy: &[(PathBuf, PathBuf)], ask: bool) -> Result<(bool, usize)> {
+unsafe fn upd_copy(copy: &[(PathBuf, PathBuf)], names: &HashMap<PathBuf, String>, ask: bool) -> Result<(bool, usize)> {
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
     let quiet = if ask { FILEOPERATION_FLAGS(0) } else { FOF_NOCONFIRMATION };
     op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD | quiet)?;
@@ -1671,8 +1694,10 @@ unsafe fn upd_copy(copy: &[(PathBuf, PathBuf)], ask: bool) -> Result<(bool, usiz
         if last.as_ref().map_or(true, |(p, _)| *p != to.as_path()) {
             last = item(to).ok().map(|t| (to.as_path(), t));
         }
+        let name = names.get(from).map(|n| HSTRING::from(n.as_str()));
+        let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
         let queued = match (item(from), &last) {
-            (Ok(f), Some((_, t))) => op.CopyItem(&f, t, PCWSTR::null(), None).is_ok(),
+            (Ok(f), Some((_, t))) => op.CopyItem(&f, t, name, None).is_ok(),
             _ => false,
         };
         bad += usize::from(!queued);
@@ -1740,7 +1765,7 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
             return Err(ERROR_CANCELLED.to_hresult().into());
         }
         let plan = update_plan(&srcs, Path::new(&dst), &upd_list, NEWER_CAP, false);
-        let (aborted, bad) = if plan.copy.is_empty() { (false, 0) } else { upd_copy(&plan.copy, false)? };
+        let (aborted, bad) = if plan.copy.is_empty() { (false, 0) } else { upd_copy(&plan.copy, &plan.names, false)? };
         Ok(newer_text(ko, &to, &plan, aborted, bad))
     });
 }
@@ -1944,7 +1969,7 @@ pub(crate) unsafe fn cut_copies_tick(main: HWND) {
             }
             // no cap: past one, the record would go with nothing copied
             let plan = update_plan(&srcs, Path::new(&dst), &upd_list, usize::MAX, true);
-            let done = if plan.copy.is_empty() { Ok((false, 0)) } else { upd_copy(&plan.copy, true) };
+            let done = if plan.copy.is_empty() { Ok((false, 0)) } else { upd_copy(&plan.copy, &HashMap::new(), true) };
             // the drive went away before the answer: nothing copied, so the record stays and it is asked again
             // (by reach, not by what wasn't read: a folder denied or a source deleted would be asked about forever)
             if matches!(done, Ok((false, bad)) if bad == plan.copy.len()) && !cut_in_reach(&srcs, &dst) {
@@ -2058,7 +2083,7 @@ unsafe fn keep_copy(plan: &mut KeepPlan, dst: &Path) -> Result<(SkelMade, bool, 
         plan.copy.retain(|(_, to)| !gone.contains(to));
     }
     let cut = all - plan.copy.len();
-    let (aborted, bad) = match upd_copy(&plan.copy, true) {
+    let (aborted, bad) = match upd_copy(&plan.copy, &HashMap::new(), true) {
         Err(e) if is_cancel(e.code()) => (true, 0), // said all the same: the folders made stay
         done => done?,
     };
@@ -2924,6 +2949,84 @@ mod tests {
         }
         assert_eq!(newer_text(false, "Backup", &p, false, 1).0, "New and changed only → Backup: 3 items copied · 2 older files replaced (read-only too) · 1 unchanged skipped · 1 newer in the target left as they were · 1 with the same date but another size left · 2 links or file / folder clashes skipped · 4 couldn't be read, skipped");
         assert_eq!(newer_text(true, "백업", &UpdPlan { same: 5, ..Default::default() }, false, 0), ("새 것만 복사 → 백업: 복사할 것 없음 · 같은 파일 5개 건너뜀".to_string(), false));
+    }
+
+    // names a Mac stored apart (LOOSE) against the joined ones
+    #[test]
+    fn update_plan_loose_names() {
+        const T: u64 = 133_000_000_000_000_000;
+        const NEW: u64 = T + 9 * DIFF_SLACK;
+        const HALF: &str = "한\u{1100}\u{1173}\u{11AF}.txt"; // 한글.txt, only its second letter apart
+        const DIR: &str = "\u{1100}\u{1161}"; // 가
+        let f = |n: &str, time: u64| UpdItem { name: n.into(), size: Some(1), time: Some(time), ..Default::default() };
+        let d = |n: &str| UpdItem { name: n.into(), dir: true, ..Default::default() };
+        let plan = |disk: &[(&str, Vec<UpdItem>)], tops: &[&str], resume: bool| {
+            let fake = |p: &Path| disk.iter().find(|(d, _)| Path::new(d) == p).map(|(_, v)| v.clone()).ok_or(std::io::ErrorKind::NotFound.into());
+            update_plan(&strs(tops), Path::new(r"E:\b"), &fake, 100, resume)
+        };
+        let pb = |s: &str| PathBuf::from(s);
+        let loose = format!(r"C:\s\{LOOSE}");
+        let as_there = |from: &str| HashMap::from([(pb(from), "한글.txt".to_string())]);
+        // newer: one file replaced, by the name it has there; no newer: the same file
+        let p = plan(&[(r"C:\s", vec![f(LOOSE, NEW)]), (r"E:\b", vec![f("한글.txt", T)])], &[&loose], false);
+        assert_eq!((p.copy, p.names, p.new, p.newer), (vec![(pb(&loose), pb(r"E:\b"))], as_there(&loose), 0, 1));
+        let p = plan(&[(r"C:\s", vec![f(LOOSE, T)]), (r"E:\b", vec![f("한글.txt", T)])], &[&loose], false);
+        assert_eq!((p.copy.len(), p.names.len(), p.same), (0, 0, 1));
+        // down into the folder stored the other way
+        let (top, sub) = (format!(r"C:\s\{DIR}"), format!(r"C:\s\{DIR}\{LOOSE}"));
+        let p = plan(&[(r"C:\s", vec![d(DIR)]), (&top, vec![f(LOOSE, NEW), f("x", T)]), (r"E:\b", vec![d("가")]), (r"E:\b\가", vec![f("한글.txt", T)])], &[&top], false);
+        assert_eq!(p.copy, [(pb(&sub), pb(r"E:\b\가")), (pb(&format!(r"{top}\x")), pb(r"E:\b\가"))]);
+        assert_eq!((p.names, p.new, p.newer), (as_there(&sub), 1, 1));
+        // a folder there by a file's name: still new, not a clash
+        let p = plan(&[(r"C:\s", vec![f(LOOSE, NEW)]), (r"E:\b", vec![d("한글.txt")])], &[&loose], false);
+        assert_eq!((p.new, p.odd, p.names.len()), (1, 0, 0));
+        // both ways stored in the source: the same way stored is the partner, picked or not, and the other is new
+        let disk = [(r"C:\s", vec![f(LOOSE, NEW), f("한글.txt", NEW)]), (r"E:\b", vec![f("한글.txt", T)])];
+        for (tops, newer) in [(vec![loose.as_str(), r"C:\s\한글.txt"], 1), (vec![loose.as_str()], 0)] {
+            let p = plan(&disk, &tops, false);
+            assert_eq!((p.new, p.newer, p.names.len()), (1, newer, 0));
+            assert_eq!(p.copy[0], (pb(&loose), pb(r"E:\b")));
+        }
+        // picks from two folders never take turns on one file: the one of its name has it, else the first
+        for (other, newer) in [("한글.txt", 0), (HALF, 1)] {
+            let second = format!(r"C:\t\{other}");
+            let disk = [(r"C:\s", vec![f(LOOSE, NEW)]), (r"C:\t", vec![f(other, T)]), (r"E:\b", vec![f("한글.txt", T)])];
+            let p = plan(&disk, &[&loose, &second], false);
+            assert_eq!((p.new, p.newer, p.same, p.odd, p.names.len()), (1, newer, 1 - newer, 0, newer), "{other}");
+        }
+        // a resumed copy ends as the first would have: beside it, under its own name
+        let p = plan(&[(r"C:\s", vec![f(LOOSE, NEW)]), (r"E:\b", vec![f("한글.txt", T)])], &[&loose], true);
+        assert_eq!((p.copy, p.names.len(), p.new), (vec![(pb(&loose), pb(r"E:\b"))], 0, 1));
+    }
+
+    // really copied: the target's file has the new text under the name it had, with no second one beside it
+    #[test]
+    fn update_copy_loose_names() {
+        let root = std::env::temp_dir().join(format!("grids-newer-{}", std::process::id()));
+        for (from, to) in [(LOOSE, "한글.txt"), ("한글.txt", LOOSE)] {
+            _ = std::fs::remove_dir_all(&root);
+            let (src, dst) = (root.join("src"), root.join("dst"));
+            for (dir, name, data) in [(&src, from, "new"), (&dst, to, "old")] {
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join(name), data).unwrap();
+            }
+            let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+            std::fs::File::options().write(true).open(dst.join(to)).unwrap().set_modified(old).unwrap();
+            let plan = update_plan(&[src.join(from).to_string_lossy().into_owned()], &dst, &upd_list, 100, false);
+            assert_eq!((plan.newer, plan.new), (1, 0), "{to:?}");
+            unsafe {
+                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                assert_eq!(upd_copy(&plan.copy, &plan.names, false).unwrap(), (false, 0));
+                if com {
+                    CoUninitialize();
+                }
+            }
+            let names: Vec<String> = upd_list(&dst).unwrap().into_iter().map(|t| t.name).collect();
+            assert_eq!(names, [to]);
+            assert_eq!(std::fs::read_to_string(dst.join(to)).unwrap(), "new", "{to:?}");
+            assert!(src.join(from).is_file()); // the original stays
+        }
+        _ = std::fs::remove_dir_all(&root);
     }
 
     fn strs(v: &[&str]) -> Vec<String> {
