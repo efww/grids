@@ -528,8 +528,8 @@ pub(crate) unsafe fn open_ev() {
     a11y_desc(
         edit,
         Some(tr(
-            "↑/↓ choose a result · Enter show it in its folder · Ctrl+Enter open the folder · Alt+O only under this folder · Esc close",
-            "↑/↓ 결과 고르기 · Enter 그 폴더에서 보기 · Ctrl+Enter 폴더 안으로 · Alt+O 이 폴더 아래에서만 · Esc 닫기",
+            "↑/↓ choose a result · Enter show it in its folder · Ctrl+Enter open the folder · Alt+O only under this folder · Ctrl+C copy the result picked with ↑/↓ · Esc close",
+            "↑/↓ 결과 고르기 · Enter 그 폴더에서 보기 · Ctrl+Enter 폴더 안으로 · Alt+O 이 폴더 아래에서만 · Ctrl+C ↑/↓로 고른 결과 복사 · Esc 닫기",
         )),
     );
     ev(|e| {
@@ -704,7 +704,7 @@ unsafe fn border_under(h: HWND) -> Option<usize> {
 unsafe fn ev_move(d: i32) {
     ev_tip_hide();
     let ko = KO.load(Ordering::Relaxed);
-    let (h, line) = ev(|e| {
+    let (h, edit, picked, line) = ev(|e| {
         let was = e.sel;
         e.sel = ev_step(e.sel, e.hits.len(), d);
         if let Some(k) = e.sel {
@@ -716,8 +716,11 @@ unsafe fn ev_move(d: i32) {
         if let Some(l) = &line {
             e.said = l.clone();
         }
-        (e.h, line)
+        (e.h, e.edit, e.sel.is_some(), line)
     });
+    if picked {
+        box_unpick(edit); // also when the row stays (the only result, either end)
+    }
     _ = InvalidateRect(Some(h), None, false);
     if let Some(t) = line {
         say_only(&t);
@@ -736,14 +739,15 @@ unsafe fn ev_sort_by(col: usize) {
     ev_send();
 }
 
-// Keys in the search box: moves in the list, Enter, Esc, Alt+O. None: not the box's key, key() goes on.
+// Keys in the search box: moves in the list, Enter, Esc, Alt+O, Ctrl+C on a result. None: not the box's key,
+// key() goes on.
 pub(crate) unsafe fn ev_key(m: &MSG) -> Option<bool> {
     let edit = ev(|e| e.edit);
     if edit.0.is_null() || m.hwnd != edit {
         return None;
     }
     let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
-    let (ctrl, alt) = (down(VK_CONTROL), down(VK_MENU));
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     let page = ev(|e| e.rows) as i32;
     match VIRTUAL_KEY(m.wParam.0 as u16) {
         VK_ESCAPE => ev_close(true),
@@ -777,6 +781,29 @@ pub(crate) unsafe fn ev_key(m: &MSG) -> Option<bool> {
         VK_PRIOR if !alt => ev_move(-page),
         VK_NEXT if !alt => ev_move(page),
         VK_O if alt && !ctrl => ev_toggle_scope(),
+        VK_C if ctrl && !shift && !alt => {
+            // a drive (no folder it is in) isn't copied
+            let (current, path) = ev(|e| {
+                let hit = e.sel.and_then(|k| e.hits.get(k)).filter(|h| !h.dir.is_empty());
+                (ev_enter_plan(e.stale, e.waiting, e.failed, e.sel.is_some()) == EvEnter::Open, hit.map(ev_full))
+            });
+            let what = found_copy(box_picked(edit), current, path.is_some());
+            if what == FoundCopy::Text {
+                return Some(false);
+            }
+            app(|a| a.held = Some(VK_C.0)); // its repeats must not copy the list's selection over it after
+            match path.filter(|_| what == FoundCopy::File) {
+                None => _ = MessageBeep(MB_ICONWARNING),
+                Some(p) => {
+                    // failed: said why, the popup stays
+                    if copy_found(p) {
+                        // to the list, not where the focus was (the address bar, a button): Ctrl+V pastes there
+                        ev_close(false);
+                        focus_view(app(|a| a.s.active));
+                    }
+                }
+            }
+        }
         _ => return Some(false),
     }
     Some(true)

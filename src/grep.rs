@@ -298,7 +298,7 @@ pub(crate) fn gr_line(h: &GrHit, ko: bool) -> String {
 
 // the popup; `last`: the text the running (or last) search was started with, `gen` its generation; `icons`: each
 // extension's icon (lower case; -1: none to be had), asked of the shell once; `kept`: the rows are the last popup's;
-// `went`: the row Enter or a click went to, closing the popup; `at`: the folder the pane shows once it closes
+// `went`: the row Enter, a click or Ctrl+C took, closing the popup; `at`: the folder the pane shows once it closes
 #[derive(Default)]
 struct Gr { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, at: String, w: i32, last: Option<String>, gen: u64, hits: Vec<GrHit>, st: GrState, n: Counts, icons: std::collections::HashMap<String, i32>, kept: bool, went: Option<usize> }
 
@@ -450,17 +450,18 @@ unsafe fn gr_poll() {
 }
 
 unsafe fn gr_move(d: i32) {
-    let list = gr(|s| s.list);
+    let (edit, list) = gr(|s| (s.edit, s.list));
     let n = SendMessageW(list, LB_GETCOUNT, None, None).0.max(0) as usize;
     let cur = SendMessageW(list, LB_GETCURSEL, None, None).0;
     let Some(k) = ev_step((cur >= 0).then_some(cur as usize), n, d) else { return };
     SendMessageW(list, LB_SETCURSEL, Some(WPARAM(k)), None);
+    box_unpick(edit); // also when the row stays (the only result, either end)
     let ko = KO.load(Ordering::Relaxed);
     gr(|s| s.hits.get(k).map(|h| gr_line(h, ko))).inspect(|line| say_only(line));
 }
 
-/// Keys in the popup: the list keys, Enter, Esc and Alt+F7 (closes); the rest is typing, no pane shortcut acts
-/// behind it. None: not the popup's key.
+/// Keys in the popup: the list keys, Enter, Ctrl+C on a row, Esc and Alt+F7 (closes); the rest is typing, no pane
+/// shortcut acts behind it. None: not the popup's key.
 pub(crate) unsafe fn gr_key(m: &MSG) -> Option<bool> {
     let (h, edit, list) = gr(|s| (s.h, s.edit, s.list));
     if h.0.is_null() || !(m.hwnd == edit || m.hwnd == list || m.hwnd == h) { return None; }
@@ -485,6 +486,30 @@ pub(crate) unsafe fn gr_key(m: &MSG) -> Option<bool> {
         }
         k @ (VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) if !alt => gr_move(match k { VK_UP => -1, VK_DOWN => 1, VK_PRIOR => -rows, _ => rows }),
         VK_TAB => {}
+        VK_C if ctrl && !shift && !alt => {
+            let q = text_of(edit);
+            let k = usize::try_from(SendMessageW(list, LB_GETCURSEL, None, None).0).ok();
+            let (same, hit) = gr(|s| (s.last.as_deref() == Some(q.as_str()), k.and_then(|k| s.hits.get(k).cloned())));
+            let what = found_copy(box_picked(edit), same, hit.is_some());
+            if what == FoundCopy::Text {
+                if m.hwnd == edit { return Some(false); }
+                _ = SetFocus(Some(edit));
+                return Some(true);
+            }
+            app(|a| a.held = Some(VK_C.0)); // its repeats must not copy the list's selection over it after
+            match hit.filter(|_| what == FoundCopy::File) {
+                None => _ = MessageBeep(MB_ICONWARNING),
+                Some(hit) => {
+                    // failed: said why, the popup stays
+                    if copy_found(Path::new(&hit.dir).join(&hit.name).to_string_lossy().into_owned()) {
+                        gr(|s| s.went = k); // WM_DESTROY keeps the rows; the pane stays, so `at` does too
+                        // to the list, not where the focus was (the address bar, a button): Ctrl+V pastes there
+                        gr_close(false);
+                        focus_view(app(|a| a.s.active));
+                    }
+                }
+            }
+        }
         _ if m.hwnd != edit && !alt => _ = SetFocus(Some(edit)),
         _ => return Some(false),
     }

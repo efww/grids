@@ -135,6 +135,26 @@ unsafe fn global_bytes(b: &[u8]) -> Option<HGLOBAL> {
     Some(h)
 }
 
+// With the clipboard open: `list` replaces what it holds, marked as a copy. false: not written.
+unsafe fn write_files(list: &[String]) -> bool {
+    // both blocks ready before the clipboard is emptied
+    let Some(hd) = global_bytes(&dropfiles_bytes(list)) else { return false };
+    let Some(he) = global_bytes(&DROPEFFECT_COPY.0.to_le_bytes()) else {
+        _ = GlobalFree(Some(hd));
+        return false;
+    };
+    if EmptyClipboard().is_err() || SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hd.0))).is_err() {
+        _ = GlobalFree(Some(hd));
+        _ = GlobalFree(Some(he));
+        return false;
+    }
+    // after a successful SetClipboardData the system owns the block; a list without the effect pastes as a copy
+    if SetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect")), Some(HANDLE(he.0))).is_err() {
+        _ = GlobalFree(Some(he));
+    }
+    true
+}
+
 // With the clipboard open: read, merge and write in one go, so no other program's copy lands in between.
 unsafe fn add_open(add: &[String]) -> Added {
     let mut existing = Vec::new();
@@ -146,9 +166,8 @@ unsafe fn add_open(add: &[String]) -> Added {
             existing.push(String::from_utf16_lossy(&buf[..n.min(buf.len())]));
         }
     }
-    let effect_fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
     let mut effect = None;
-    if let Ok(h) = GetClipboardData(effect_fmt) {
+    if let Ok(h) = GetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect"))) {
         let p = GlobalLock(HGLOBAL(h.0)) as *const u32;
         if !p.is_null() {
             effect = Some(*p);
@@ -169,20 +188,8 @@ unsafe fn add_open(add: &[String]) -> Added {
     if m.added == 0 {
         return Added::AllThere(m.list.len());
     }
-    // both blocks ready before the clipboard is emptied
-    let Some(hd) = global_bytes(&dropfiles_bytes(&m.list)) else { return Added::Failed };
-    let Some(he) = global_bytes(&DROPEFFECT_COPY.0.to_le_bytes()) else {
-        _ = GlobalFree(Some(hd));
+    if !write_files(&m.list) {
         return Added::Failed;
-    };
-    if EmptyClipboard().is_err() || SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hd.0))).is_err() {
-        _ = GlobalFree(Some(hd));
-        _ = GlobalFree(Some(he));
-        return Added::Failed;
-    }
-    // after a successful SetClipboardData the system owns the block; a list without the effect pastes as a copy
-    if SetClipboardData(effect_fmt, Some(HANDLE(he.0))).is_err() {
-        _ = GlobalFree(Some(he));
     }
     Added::Done { added: m.added, total: m.list.len(), folders: folder_count(&m.list), same: m.same_name }
 }
@@ -219,6 +226,63 @@ pub(crate) unsafe fn add_to_clip(picked: std::result::Result<Vec<String>, Pick>)
         Err(ClipBusy(who)) => clip_busy_note(ko, &who),
     };
     warn(note);
+}
+
+// ---------- Ctrl+C on a result in the finders (Everything's search, Alt+F7) ----------
+// After Everything's own result list, Listary and Alfred: the file found is copied, the pane stays where it was.
+
+/// What Ctrl+C in a finder copies.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum FoundCopy {
+    Text, // the characters selected in the box, as ever
+    File, // the row picked
+    Beep, // nothing to copy
+}
+
+/// `text`: characters are selected in the box; `current`: the list is the typed text's answer; `picked`: a row that
+/// can be copied is picked.
+pub(crate) fn found_copy(text: bool, current: bool, picked: bool) -> FoundCopy {
+    match () {
+        _ if text => FoundCopy::Text,
+        _ if current && picked => FoundCopy::File,
+        _ => FoundCopy::Beep,
+    }
+}
+
+pub(crate) fn found_note(ko: bool, name: &str) -> String {
+    if ko { format!("복사함: {name} · Ctrl+V로 붙여 넣기") } else { format!("Copied {name} · Ctrl+V pastes it") }
+}
+
+/// Puts the file found on the clipboard and says so, or why not (false). The disk isn't asked, so a NAS that is off
+/// can't stall the window: a file gone since is told by the paste.
+pub(crate) unsafe fn copy_found(path: String) -> bool {
+    let ko = KO.load(Ordering::Relaxed);
+    let why = match clip_open(app(|x| x.main)).map(|_open| write_files(std::slice::from_ref(&path))) {
+        Ok(true) => {
+            set_note(found_note(ko, &short_name(&path)));
+            return true;
+        }
+        Ok(false) => tr("Could not write to the clipboard", "클립보드에 쓰지 못함").into(),
+        Err(ClipBusy(who)) => clip_busy_note(ko, &who),
+    };
+    warn(why);
+    false
+}
+
+/// Characters are selected in the finder's box.
+pub(crate) unsafe fn box_picked(edit: HWND) -> bool {
+    let (mut s, mut e) = (0u32, 0u32);
+    SendMessageW(edit, EM_GETSEL, Some(WPARAM(&mut s as *mut u32 as usize)), Some(LPARAM(&mut e as *mut u32 as isize)));
+    s != e
+}
+
+/// ↑/↓ on a picked row: the box's selection (the last search comes back selected) gives way to the caret at its end,
+/// so Ctrl+C means the row.
+pub(crate) unsafe fn box_unpick(edit: HWND) {
+    if box_picked(edit) {
+        let end = GetWindowTextLengthW(edit) as usize;
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +333,36 @@ mod tests {
             }
             let plain = clip_note(ko, 4, 12, 5, 0);
             assert!(s.starts_with(&plain) && s.len() > plain.len() && !s.contains('{'), "{s}");
+        }
+    }
+
+    #[test]
+    fn found_copy_and_note() {
+        for (text, current, picked, want) in [
+            (true, true, true, FoundCopy::Text), // what is tinted in the box is what is copied
+            (true, false, false, FoundCopy::Text),
+            (false, true, true, FoundCopy::File),
+            (false, false, true, FoundCopy::Beep), // the list is still the old text's
+            (false, true, false, FoundCopy::Beep), // no result, or a drive
+            (false, false, false, FoundCopy::Beep),
+        ] {
+            assert_eq!(found_copy(text, current, picked), want, "{text} {current} {picked}");
+        }
+        assert_eq!(found_note(false, "report.pdf"), "Copied report.pdf · Ctrl+V pastes it");
+        assert_eq!(found_note(true, "보고서.pdf"), "복사함: 보고서.pdf · Ctrl+V로 붙여 넣기");
+    }
+
+    #[test]
+    fn found_paths_as_dropfiles() {
+        for (name, dir, want) in [
+            ("보고서 최종.pdf", r"D:\문서\새 폴더", r"D:\문서\새 폴더\보고서 최종.pdf"),
+            ("a b.txt", "C:", r"C:\a b.txt"), // right on a drive, as Everything names it
+            ("x", "D:\\", r"D:\x"),
+        ] {
+            let hit = EvHit { name: name.into(), dir: dir.into(), folder: false, size: None, modified: None, icon: None };
+            let b = dropfiles_bytes(&[ev_full(&hit)]);
+            let w: Vec<u16> = b[20..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            assert_eq!(String::from_utf16(&w).unwrap(), format!("{want}\0\0"));
         }
     }
 
