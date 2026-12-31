@@ -752,7 +752,7 @@ fn main() -> Result<()> {
         unregister_restart(); // closed by the user: not to come back after a reboot
         // The window is gone; copies still running finish first. Waiting keeps COM calls and messages
         // moving, in case a shell extension calls back into this apartment.
-        PHOTOS_STOP.store(true, Ordering::Relaxed); // smaller photo copies: the one being made is the last; a PDF of photos: stopped and removed
+        PHOTOS_STOP.store(true, Ordering::Relaxed); // smaller photo copies: the ones being made (up to 4) are the last; a PDF of photos: stopped and removed
         RECODE_STOP.store(true, Ordering::Relaxed); // UTF-8 copies of text files: the same
         PRINT_STOP.store(true, Ordering::Relaxed); // documents to the printer: the one just handed over is the last
         PACK_STOP.store(true, Ordering::Relaxed); // a ZIP being written: stopped and removed

@@ -15,6 +15,7 @@ use windows::Win32::System::Com::StructuredStorage::{PROPBAG2, PROPVARIANT};
 pub(crate) const ID_PHOTO: usize = 1155; // ⇄ menu: + 0 small, + 1 medium, + 2 large (1154 is ID_EXPLORER)
 pub(crate) const PHOTO_EDGES: [u32; 3] = [1280, 1920, 2560];
 pub(crate) const PIXEL_MAX: u64 = 250_000_000; // bigger pictures count as unreadable (a 200 MP phone photo still goes)
+const PIXEL_ALONE: u64 = 30_000_000; // bigger ones are decoded one at a time (12 and 24 MP photos go side by side)
 const JPEG_QUALITY: f32 = 0.85;
 const TAKEN_JPEG: &str = "/app1/ifd/exif/{ushort=36867}"; // EXIF DateTimeOriginal
 // decoded pixel formats whose colour profile doesn't fit the RGB copy (CMYK and greyscale originals)
@@ -40,8 +41,8 @@ pub(crate) fn is_photo_pick(p: usize) -> bool {
 
 // a run is under way: the menu entry is grey meanwhile
 static SHRINKING: AtomicBool = AtomicBool::new(false);
-// Grids is closing, or Windows asks to restart / sign out: the worker stops before its next photo
-// (the window waits for JOBS; a restart is let through once the photo being made is done). Cleared by the next run.
+// Grids is closing, or Windows asks to restart / sign out: no thread takes another photo
+// (the window waits for JOBS; a restart is let through once the photos being made, up to 4, are done). Cleared by the next run.
 pub(crate) static PHOTOS_STOP: AtomicBool = AtomicBool::new(false);
 
 // the run's photos done and of, for the taskbar button (read only while SHRINKING)
@@ -101,13 +102,14 @@ pub(crate) fn upright(w: usize, h: usize, px: Vec<u8>, o: u16) -> (usize, usize,
     if o >= 5 { (h, w, out) } else { (w, h, out) }
 }
 
+fn stem_ext(file: &str) -> (&str, &str) {
+    file.rsplit_once('.').filter(|(s, _)| !s.is_empty()).unwrap_or((file, ""))
+}
+
 // "IMG_1234 (1920px).jpg", " (k)" from the second try on. A JPEG keeps its own extension, as does a PNG made PNG;
 // other pictures get ".jpg", or ".png" when they keep see-through pixels.
 pub(crate) fn shrunk_name(file: &str, edge: u32, png: bool, k: u32) -> String {
-    let (stem, ext) = match file.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, e),
-        _ => (file, ""),
-    };
+    let (stem, ext) = stem_ext(file);
     let same: &[&str] = if png { &["png"] } else { &["jpg", "jpeg", "jpe"] };
     let ext = match same.iter().any(|x| x.eq_ignore_ascii_case(ext)) {
         true => ext,
@@ -131,6 +133,7 @@ pub(crate) struct ShrinkCount {
 enum Shrunk {
     Made,
     Small,   // no bigger than the size asked for already
+    Online,  // an online-only cloud file, left alone
     Unsaved, // the copy couldn't be written next to it
 }
 
@@ -192,7 +195,7 @@ pub(crate) unsafe fn shrink_photos(src: usize, k: usize, picked: std::result::Re
     let photos: Vec<String> = picked.unwrap_or_default().into_iter().filter(|p| shrink_ext(p)).collect();
     let (n, ko) = (photos.len(), KO.load(Ordering::Relaxed));
     photo_job(n, progress_text(ko, 0, n), move || {
-        let c = shrink_all(&photos, edge, ko);
+        let c = shrink_all(&photos, edge, ko, photo_workers());
         *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(done_text(ko, &c));
     });
 }
@@ -227,6 +230,11 @@ pub(crate) unsafe fn photo_job(n: usize, note: String, work: impl FnOnce() + Sen
 // Photo `k` of the run is next: the taskbar's count, and `text` on the status line.
 pub(crate) fn photo_step(k: usize, shown: &mut Instant, text: impl FnOnce() -> String) {
     SHRUNK.store(k, Ordering::Relaxed);
+    photo_note(k, shown, text);
+}
+
+// `text` on the status line, with `k` photos done.
+fn photo_note(k: usize, shown: &mut Instant, text: impl FnOnce() -> String) {
     // the status line at most once a second: each new note is read out by screen readers
     if k > 0 && shown.elapsed() >= Duration::from_secs(1) {
         *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text());
@@ -238,33 +246,112 @@ fn progress_text(ko: bool, k: usize, n: usize) -> String {
     if ko { format!("사진 줄이는 중 {k}/{n}…") } else { format!("Shrinking photos {k}/{n}…") }
 }
 
-// Worker thread: one photo after the other; a failure only counts against that photo.
-unsafe fn shrink_all(photos: &[String], edge: u32, ko: bool) -> ShrinkCount {
-    let mut c = ShrinkCount::default();
-    let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else {
-        c.bad = photos.len();
-        return c;
+// How many photos are worked on at once.
+fn photo_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
+// Held while a big photo is decoded, so several never fill the memory at once.
+fn big_alone(w: u32, h: u32) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static BIG: Mutex<()> = Mutex::new(());
+    (w as u64 * h as u64 > PIXEL_ALONE).then(|| BIG.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+// `one` for every photo in `groups` (their numbers, 0.. in all) on up to `workers` threads, this one among them, each
+// with a WIC factory of its own; a group stays on one thread, in its order. `step`: on this thread, before each photo it
+// takes; `done` counts the finished ones, `over` stops every thread before its next. Returns what each photo gave, in
+// their order: None: stopped before it, Some(None): it couldn't be read.
+unsafe fn share_photos<T: Send + Sync>(
+    groups: &[Vec<usize>],
+    workers: usize,
+    low_mem: bool,
+    over: &AtomicBool,
+    done: &AtomicUsize,
+    one: &(impl Fn(&IWICImagingFactory, usize) -> Option<T> + Sync),
+    step: &mut dyn FnMut(usize),
+) -> Vec<Option<Option<T>>> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    let n = groups.iter().map(Vec::len).sum::<usize>();
+    let factory = || CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER);
+    let Ok(own) = factory() else { return (0..n).map(|_| Some(None)).collect() };
+    let out: Vec<OnceLock<Option<T>>> = (0..n).map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let work = |wic: &IWICImagingFactory, step: &mut dyn FnMut(usize)| {
+        while let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed)) {
+            for &k in group {
+                step(k);
+                if over.load(Ordering::Relaxed) {
+                    return;
+                }
+                // a photo that trips its codec only counts against that photo
+                _ = out[k].set(catch_unwind(AssertUnwindSafe(|| one(wic, k))).unwrap_or(None));
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        // a helper that can't start, or gets no factory, leaves its share to the others
+        for _ in 1..workers.min(groups.len()) {
+            _ = std::thread::Builder::new().name("grids-photos".into()).spawn_scoped(s, || {
+                _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // the window first
+                if low_mem {
+                    crate::status::low_mem_priority();
+                }
+                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                // caught here: scope would pass a helper's panic on; the factory is let go in here, before COM
+                _ = catch_unwind(AssertUnwindSafe(|| {
+                    if let Ok(wic) = factory() {
+                        work(&wic, &mut |_| {});
+                    }
+                }));
+                if com {
+                    CoUninitialize();
+                }
+            });
+        }
+        work(&own, step);
+    });
+    out.into_iter().map(OnceLock::into_inner).collect()
+}
+
+// The photos' numbers, those of one name but for the extension (in any case) together: a.heic and a.jpg both become
+// "a (1920px).jpg", and taken in turn the " (2)" always goes to the later one.
+fn name_groups(photos: &[String]) -> Vec<Vec<usize>> {
+    let (mut at, mut out) = (HashMap::new(), Vec::<Vec<usize>>::new());
+    for (k, p) in photos.iter().enumerate() {
+        let g = *at.entry(stem_ext(base_name(p)).0.to_lowercase()).or_insert(out.len());
+        if g == out.len() {
+            out.push(Vec::new());
+        }
+        out[g].push(k);
+    }
+    out
+}
+
+// Worker thread: the photos on up to `workers` threads; a failure only counts against that photo.
+unsafe fn shrink_all(photos: &[String], edge: u32, ko: bool, workers: usize) -> ShrinkCount {
+    let one = |wic: &IWICImagingFactory, k: usize| {
+        let m = std::fs::metadata(&photos[k]).ok()?; // gone since the menu, or its folder was
+        if held_cloud_only(m.file_attributes()) {
+            return Some(Shrunk::Online);
+        }
+        m.is_file().then(|| shrink_file(wic, &photos[k], edge, m.modified().ok()))?.ok()
     };
     let mut shown = Instant::now();
-    for (k, p) in photos.iter().enumerate() {
-        if PHOTOS_STOP.load(Ordering::Relaxed) {
-            break;
-        }
-        photo_step(k, &mut shown, || progress_text(ko, k, photos.len()));
-        let Ok(m) = std::fs::metadata(p) else {
-            c.bad += 1; // gone since the menu, or its folder was
-            continue;
-        };
-        if held_cloud_only(m.file_attributes()) {
-            c.online += 1;
-            continue;
-        }
-        match m.is_file().then(|| shrink_file(&wic, p, edge, m.modified().ok())) {
-            Some(Ok(Shrunk::Made)) => c.made += 1,
-            Some(Ok(Shrunk::Small)) => c.small += 1,
-            Some(Ok(Shrunk::Unsaved)) => c.unsaved += 1,
-            _ => c.bad += 1,
-        }
+    let mut step = |_| {
+        let k = SHRUNK.load(Ordering::Relaxed);
+        photo_note(k, &mut shown, || progress_text(ko, k, photos.len()));
+    };
+    let mut c = ShrinkCount::default();
+    for r in share_photos(&name_groups(photos), workers, false, &PHOTOS_STOP, &SHRUNK, &one, &mut step).into_iter().flatten() {
+        *match r {
+            Some(Shrunk::Made) => &mut c.made,
+            Some(Shrunk::Small) => &mut c.small,
+            Some(Shrunk::Online) => &mut c.online,
+            Some(Shrunk::Unsaved) => &mut c.unsaved,
+            None => &mut c.bad,
+        } += 1;
     }
     c
 }
@@ -283,6 +370,7 @@ pub(crate) unsafe fn orient_taken(frame: &IWICBitmapFrameDecode, jpeg: bool) -> 
 
 // One photo: an Err is a picture that couldn't be read (or encoded).
 unsafe fn shrink_file(wic: &IWICImagingFactory, path: &str, edge: u32, modified: Option<std::time::SystemTime>) -> Result<Shrunk> {
+    let _alone; // declared first: let go after the decoder and what it holds
     let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
     let kind = dec.GetContainerFormat()?;
     let (jpeg, png_in) = (kind == GUID_ContainerFormatJpeg, kind == GUID_ContainerFormatPng);
@@ -293,6 +381,7 @@ unsafe fn shrink_file(wic: &IWICImagingFactory, path: &str, edge: u32, modified:
         return Err(E_OUTOFMEMORY.into());
     }
     let Some(to) = fit_size(w, h, edge) else { return Ok(Shrunk::Small) };
+    _alone = big_alone(w, h);
     let (orient, taken) = orient_taken(&frame, jpeg);
     let ctx = rgb_profiles(wic, &frame);
     let (ow, oh, px) = upright_px(wic, &frame, to, orient)?;
@@ -483,6 +572,7 @@ fn same_marks(looks: &[Look]) -> Vec<(usize, usize)> {
 
 // One picture read small; an Err is one that can't be compared.
 unsafe fn look_at(wic: &IWICImagingFactory, path: &str, m: &std::fs::Metadata) -> Result<Look> {
+    let _alone; // as in shrink_file
     let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
     let kind = dec.GetContainerFormat()?;
     let frame = dec.GetFrame(0)?;
@@ -492,6 +582,7 @@ unsafe fn look_at(wic: &IWICImagingFactory, path: &str, m: &std::fs::Metadata) -
     if dec.GetFrameCount()? != 1 || w as u64 * h as u64 > PIXEL_MAX || (w.min(h) as usize) < SIDE {
         return Err(E_FAIL.into());
     }
+    _alone = big_alone(w, h);
     let jpeg = kind == GUID_ContainerFormatJpeg;
     let (orient, taken) = orient_taken(&frame, jpeg);
     let to = READ_SIDE as u32;
@@ -517,27 +608,34 @@ unsafe fn look_at(wic: &IWICImagingFactory, path: &str, m: &std::fs::Metadata) -
 }
 
 // None: stopped.
-unsafe fn look_all(paths: &[String], stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<Vec<Look>> {
-    let mut looks = Vec::new();
-    let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else { return Some(looks) };
-    for (k, p) in paths.iter().enumerate() {
-        if stop() {
-            return None;
-        }
-        tell(base_name(p), k as u64, paths.len() as u64);
+unsafe fn look_all(paths: &[String], workers: usize, stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<Vec<Look>> {
+    let one = |wic: &IWICImagingFactory, k: usize| {
         // is_file: not a link; online-only cloud files are never downloaded for this
-        let m = std::fs::symlink_metadata(p).ok().filter(|m| m.is_file() && m.file_attributes() & ONLINE_ONLY == 0);
-        looks.extend(m.and_then(|m| look_at(&wic, p, &m).ok()));
-    }
-    Some(looks)
+        let m = std::fs::symlink_metadata(&paths[k]).ok().filter(|m| m.is_file() && m.file_attributes() & ONLINE_ONLY == 0)?;
+        look_at(wic, &paths[k], &m).ok()
+    };
+    let (over, done) = (AtomicBool::new(false), AtomicUsize::new(0));
+    // only this thread can ask `stop`: it passes it on to the others
+    let mut step = |k: usize| match stop() {
+        true => over.store(true, Ordering::Relaxed),
+        false => tell(base_name(&paths[k]), done.load(Ordering::Relaxed) as u64, paths.len() as u64),
+    };
+    let each: Vec<Vec<usize>> = (0..paths.len()).map(|k| vec![k]).collect();
+    let looks = share_photos(&each, workers, true, &over, &done, &one, &mut step);
+    // asked once more: the others may have taken the last photos
+    (!over.load(Ordering::Relaxed) && !stop()).then(|| looks.into_iter().flatten().flatten().collect())
 }
 
 /// The copies among the pictures `paths` (of one folder), and how many couldn't be compared. None: stopped.
 /// On a thread of its own; `tell`: the picture being read, pictures done, of.
 pub(crate) fn same_photos(paths: &[String], stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<(Vec<SamePair>, usize)> {
+    same_photos_on(paths, photo_workers(), stop, tell)
+}
+
+fn same_photos_on(paths: &[String], workers: usize, stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<(Vec<SamePair>, usize)> {
     let looks = unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let looks = look_all(paths, stop, tell);
+        let looks = look_all(paths, workers, stop, tell);
         if com {
             CoUninitialize();
         }
@@ -940,7 +1038,7 @@ mod tests {
             let names = ["a.jpg", "a.png", "a (1280px).jpg", "a (1280px).png", "side.jpg", "side (1280px).jpg", "wide.png", "dot.png", "flat.png", "clear.png", "fake.jpg"];
             let paths = names.map(|n| d.join(n).to_string_lossy().into_owned());
             let mut told = Vec::new();
-            let got = same_photos(&paths, &|| false, &mut |_, done, of| told.push((done, of)));
+            let got = same_photos_on(&paths, 1, &|| false, &mut |_, done, of| told.push((done, of)));
             let stopped = same_photos(&paths, &|| true, &mut |_, _, _| {});
             _ = std::fs::remove_dir_all(&d);
             let (pairs, left) = got.expect("not stopped");
@@ -950,6 +1048,56 @@ mod tests {
             assert_eq!(left, 3, "flat, see-through, not a picture");
             assert_eq!((told.len(), told[0], told[10]), (11, (0, 11), (10, 11)));
             assert_eq!(stopped, None);
+        }
+    }
+
+    // Four threads make the same files, counts and pairs as one, the " (2)" on the same photo.
+    #[test]
+    fn photos_on_four_threads_as_on_one() {
+        unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let top = std::env::temp_dir().join(format!("grids-threads-{}", std::process::id()));
+            _ = std::fs::remove_dir_all(&top);
+            let runs = [1, 4].map(|workers: usize| {
+                let d = top.join(workers.to_string());
+                std::fs::create_dir_all(&d).unwrap();
+                make_pic(&wic, &d.join("a.png"), 1600, 800, false, 1, "");
+                make_pic(&wic, &d.join("A.bmp"), 1400, 1400, false, 1, ""); // a PNG inside: its copy wants a.png's name
+                make_pic(&wic, &d.join("c.jpg"), 1600, 1200, true, 6, "2024:05:01 12:34:56");
+                for n in ["c1.jpg", "c2.jpg", "c3.jpg"] {
+                    std::fs::copy(d.join("c.jpg"), d.join(n)).unwrap();
+                }
+                make_pic(&wic, &d.join("small.png"), 800, 600, false, 1, "");
+                std::fs::write(d.join("fake.jpg"), b"not a picture").unwrap();
+                let full = |n: &str| d.join(n).to_string_lossy().into_owned();
+                let photos = ["a.png", "c.jpg", "c1.jpg", "small.png", "c2.jpg", "A.bmp", "fake.jpg", "c3.jpg", "gone.jpg"].map(full);
+                assert_eq!(name_groups(&photos), [vec![0, 5], vec![1], vec![2], vec![3], vec![4], vec![6], vec![7], vec![8]]);
+                let c = shrink_all(&photos, 1280, false, workers);
+                assert_eq!(c, ShrinkCount { made: 6, small: 1, online: 0, bad: 2, unsaved: 0 }, "{workers} threads");
+                let size = |n: &str| {
+                    let l = look(&wic, &d.join(n));
+                    (l.0, l.1)
+                };
+                assert_eq!((size("a (1280px).png"), size("A (1280px) (2).png")), ((1280, 640), (1280, 1280)), "{workers} threads");
+                let mut names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                let paths: Vec<String> = names.iter().map(|n| full(n)).collect();
+                let same = same_photos_on(&paths, workers, &|| false, &mut |_, _, _| {}).expect("not stopped");
+                assert_eq!((same.0.len(), same.1), (6, 1), "{workers} threads");
+                assert_eq!(same_photos_on(&paths, workers, &|| true, &mut |_, _, _| {}), None);
+                let bytes: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+                (names, bytes, same)
+            });
+            _ = std::fs::remove_dir_all(&top);
+            assert_eq!((&runs[0].0, &runs[0].2), (&runs[1].0, &runs[1].2));
+            assert!(runs[0].1 == runs[1].1, "the files differ");
+            // a panic costs its own photo only
+            let (each, done) = ((0..9).map(|k| vec![k]).collect::<Vec<_>>(), AtomicUsize::new(0));
+            let one = |_: &IWICImagingFactory, k: usize| if k == 2 { panic!("photo 2, on purpose") } else { Some(k) };
+            let got = share_photos(&each, 4, false, &AtomicBool::new(false), &done, &one, &mut |_| {});
+            assert_eq!(got, (0..9).map(|k| Some((k != 2).then_some(k))).collect::<Vec<_>>());
+            assert_eq!(done.into_inner(), 9);
         }
     }
 }

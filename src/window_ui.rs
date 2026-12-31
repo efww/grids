@@ -942,7 +942,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             // Windows restart / sign-out: no WM_CLOSE comes. Refused only while a copy or move of ours runs,
             // with the reason on Windows' "this app is preventing restart" screen.
-            // Smaller photo copies stop after the one being made, so they hold the restart only that long.
+            // Smaller photo copies stop after the ones being made (up to 4), so they hold the restart only that long.
             WM_QUERYENDSESSION => {
                 PHOTOS_STOP.store(true, Ordering::Relaxed);
                 RECODE_STOP.store(true, Ordering::Relaxed); // UTF-8 copies of text files: the same
