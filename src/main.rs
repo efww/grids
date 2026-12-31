@@ -9888,6 +9888,9 @@ mod tests { tr("in", "안") }
         assert_eq!((route("addr", "Ctrl+Alt+Enter"), route("addr", "Alt+Shift+Enter")), (AddrGo(false), AddrGo(false)));
         assert_eq!((l("Alt+Enter"), route("filter", "Alt+Enter")), (Shell, FilterApply));
         assert_eq!(route("filter", "Ctrl+Shift+Enter"), FilterApply);
+        // Ctrl+Alt+Enter: the list's pane sizes, tabs on or off; the boxes and a rename box keep their Enter
+        assert_eq!((l("Ctrl+Alt+Enter"), route_with("", "Ctrl+Alt+Enter", false, 9, None), l("Ctrl+Alt+Shift+Enter")), (Size, Size, Shell));
+        assert_eq!((route("filter", "Ctrl+Alt+Enter"), route("rename", "Ctrl+Alt+Enter")), (FilterApply, Shell));
         // the filter's Shift+Enter: a Windows search of the folder and its subfolders; every other Enter but Ctrl+Enter applies
         assert_eq!((route("filter", "Shift+Enter"), route("filter", "Enter")), (FilterSearch, FilterApply));
         assert_eq!((route("filter", "Alt+Shift+Enter"), route("filter", "Ctrl+Alt+Shift+Enter")), (FilterApply, FilterApply));

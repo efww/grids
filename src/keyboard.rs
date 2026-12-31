@@ -267,6 +267,14 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
             }
         }
         KeyRoute::Nudge(dx, dy) => nudge_split(dx, dy, repeat),
+        // held, one step; the Enter still down never reaches the list once Ctrl or Alt is let go (Alt+Enter is
+        // Explorer's Properties, Enter opens)
+        KeyRoute::Size => {
+            if !repeat {
+                app(|x| x.held = Some(VK_RETURN.0));
+                step_size();
+            }
+        }
         KeyRoute::Back => {
             key_used(TIP_BACK);
             browse(a, SBSP_NAVIGATEBACK);
@@ -1037,6 +1045,7 @@ pub(crate) enum KeyRoute {
     MovePane(i32, i32),
     Swap(i32, i32),
     Nudge(i32, i32),
+    Size,
     Split(bool),
     ClosePane,
     Back,
@@ -1271,6 +1280,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // Ctrl+Enter: the chosen folders as tabs behind this one, Ctrl+Shift+Enter: the focused folder in a new tab,
         // gone to (a browser's Ctrl+click / Ctrl+Shift+click). Files, no folder or tabs off: the view's own Enter.
         VK_RETURN if ctrl && !alt && tabs && list() => OpenTabs(shift),
+        // Ctrl+Alt+Enter: this pane wide, all even, the sizes before (VS Code's Toggle Editor Group Sizes)
+        VK_RETURN if ctrl && alt && !shift && list() => Size,
         // Insert: flip the focused item's selection and step down, as in Total Commander; held, it auto-repeats
         // (Ctrl+Insert / Shift+Insert stay Explorer's copy / paste)
         VK_INSERT if !ctrl && !shift && !alt && list() => Mark,

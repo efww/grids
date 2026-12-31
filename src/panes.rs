@@ -1185,6 +1185,65 @@ pub(crate) unsafe fn end_nudge() {
     }
 }
 
+// Ctrl+Alt+Enter: the active pane wide with the others still in view, then all even, then the sizes before (size_step).
+pub(crate) unsafe fn step_size() {
+    if app(|a| a.drag.is_some()) {
+        return;
+    }
+    if app(|a| a.s.panes() <= 1) {
+        return warn(tr("Only one pane is open: nothing to resize", "패널이 하나뿐이라 크기를 바꿀 것이 없음").into());
+    }
+    // where its ring starts, as toggle_zoom's
+    let pane = app(|a| a.panes.get(a.s.active).and_then(|p| p.as_ref()).map(|p| p.hwnd));
+    let from = pane.and_then(|h| pane_fx_now(h).or_else(|| shown_rect(h)));
+    let done = app(|a| {
+        let g = geo(a);
+        let room = Room { w: g.w - g.pad - g.gx, h: g.bot - g.top, gap: g.gap, min: 60 * a.dpi / 96 };
+        let now = (a.s.colr.clone(), a.s.rowr.clone());
+        let m = size_step(&a.s.heights, &now, a.s.active, a.step_memo.as_ref(), a.zoom.is_some(), &room)?;
+        let next = size_step(&a.s.heights, &m.set, a.s.active, Some(&m), false, &room).map(|n| n.step);
+        let step = m.step;
+        (a.s.colr, a.s.rowr) = m.set.clone();
+        a.zoom = None;
+        a.step_memo = Some(m);
+        Some((step, next))
+    });
+    let Some((step, next)) = done else {
+        return warn(tr("No room to widen this pane · make the window bigger", "지금 패널을 넓힐 자리가 없음 · 창을 키워 보세요").into());
+    };
+    relayout();
+    redraw_all();
+    if let (Some(h), Some(from)) = (pane, from) {
+        if let Some(to) = shown_rect(h) {
+            pane_fx_start([Some((h, from, to)), None]);
+        }
+    }
+    set_note(size_note(step, next, KO.load(Ordering::Relaxed)));
+}
+
+/// What Ctrl+Alt+Enter just did, and what pressing it again does (`next`; not said once back at the start).
+pub(crate) fn size_note(step: SizeStep, next: Option<SizeStep>, ko: bool) -> String {
+    use SizeStep::*;
+    let did = match (step, ko) {
+        (Wide, false) => "This pane wide",
+        (Wide, true) => "지금 패널 넓게",
+        (Even, false) => "All panes even",
+        (Even, true) => "모든 패널 고르게",
+        (Back, false) => return "Back to the sizes before".into(),
+        (Back, true) => return "원래 크기로".into(),
+    };
+    let then = match (next, ko) {
+        (Some(Wide), false) => " · again: this pane wide",
+        (Some(Wide), true) => " · 다시 누르면 지금 패널 넓게",
+        (Some(Even), false) => " · again: all panes even",
+        (Some(Even), true) => " · 다시 누르면 모두 고르게",
+        (Some(Back), false) => " · again: the sizes before",
+        (Some(Back), true) => " · 다시 누르면 원래 크기",
+        (None, _) => "",
+    };
+    format!("{did}{then}")
+}
+
 // Full repaint of everything once a drag/resize/layout change is over, so nothing stale survives.
 pub(crate) unsafe fn redraw_all() {
     let main = app(|a| a.main);
@@ -3226,6 +3285,20 @@ pub(crate) unsafe fn toggle_extensions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Ctrl+Alt+Enter's status line: what it did, then the step that really comes next
+    #[test]
+    fn size_notes() {
+        use SizeStep::*;
+        let both = |step, next| (size_note(step, next, false), size_note(step, next, true));
+        let is = |en: &str, ko: &str| (en.to_string(), ko.to_string());
+        assert_eq!(both(Wide, Some(Even)), is("This pane wide · again: all panes even", "지금 패널 넓게 · 다시 누르면 모두 고르게"));
+        assert_eq!(both(Wide, Some(Back)), is("This pane wide · again: the sizes before", "지금 패널 넓게 · 다시 누르면 원래 크기"));
+        assert_eq!(both(Even, Some(Back)), is("All panes even · again: the sizes before", "모든 패널 고르게 · 다시 누르면 원래 크기"));
+        assert_eq!(both(Even, Some(Wide)), is("All panes even · again: this pane wide", "모든 패널 고르게 · 다시 누르면 지금 패널 넓게"));
+        assert_eq!(both(Wide, None), is("This pane wide", "지금 패널 넓게"));
+        assert_eq!(both(Back, Some(Wide)), is("Back to the sizes before", "원래 크기로"));
+    }
 
     #[test]
     fn name_pad_measured() {

@@ -570,6 +570,7 @@ Ctrl+P\tGo to an open folder: type part of its name or path (Korean initial cons
 Alt+Shift+← / → / ↑ / ↓\tPane to the left / right / above / below\n\
 Ctrl+Alt+Shift+← / → / ↑ / ↓\tSwap the active pane with the one to the left / right / above / below (folder, history and selection stay; also in the ⇄ menu)\n\
 Ctrl+Alt+← / → / ↑ / ↓\tMove the active pane's splitter that way (hold to keep going; the panes follow on release)\n\
+Ctrl+Alt+Enter\tMake the active pane wide and tall with the others still in view; again: all panes even; once more: the sizes they had (from the file list)\n\
 Alt+Shift+-\tSplit the active pane down: a new pane under it opens the same folder and takes the focus (up to 4 in a column)\n\
 Alt+Shift+=\tSplit the active pane right: a new column after it opens the same folder and takes the focus (up to 4 columns)\n\
 Ctrl+Shift+W\tClose the active pane: the pane next to it (above or left first) takes its room and the focus; the others keep their place and size (Ctrl+Shift+T brings it back)\n\
@@ -687,6 +688,7 @@ Ctrl+P\t열어 둔 폴더로 가기: 이름이나 경로 일부를 입력(초성
 Alt+Shift+← / → / ↑ / ↓\t왼쪽·오른쪽·위·아래 패널로 이동\n\
 Ctrl+Alt+Shift+← / → / ↑ / ↓\t지금 패널을 왼쪽·오른쪽·위·아래 패널과 자리 바꾸기 (폴더·방문 기록·선택 유지, ⇄ 메뉴에도 있음)\n\
 Ctrl+Alt+← / → / ↑ / ↓\t지금 패널의 경계선을 그쪽으로 옮기기 (누르고 있으면 계속, 손을 떼면 패널이 맞춰짐)\n\
+Ctrl+Alt+Enter\t다른 패널을 보면서 지금 패널만 가로세로로 넓게, 다시 누르면 모두 고르게, 한 번 더 누르면 원래 크기로 (파일 목록에서)\n\
 Alt+Shift+-\t지금 패널을 위아래로 나누기: 바로 아래 새 패널에 같은 폴더가 열리고 포커스가 감 (한 열에 4개까지)\n\
 Alt+Shift+=\t지금 패널을 좌우로 나누기: 바로 오른쪽 새 열에 같은 폴더가 열리고 포커스가 감 (열 4개까지)\n\
 Ctrl+Shift+W\t지금 패널 닫기: 이웃 패널(위·왼쪽 먼저)이 그 자리를 채우고 포커스를 받음, 다른 패널의 자리와 크기는 그대로 (Ctrl+Shift+T로 되살리기)\n\

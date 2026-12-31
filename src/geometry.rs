@@ -305,6 +305,81 @@ pub(crate) fn nudge_target(h: &[usize], active: usize, dx: i32, dy: i32) -> Opti
     }
 }
 
+/// Column shares and each column's row shares (Session's colr, rowr).
+pub(crate) type Ratios = (Vec<f64>, Vec<Vec<f64>>);
+
+/// The grid's size, the gap between panes and the least a pane may be, in px.
+#[derive(Clone, Copy)]
+pub(crate) struct Room {
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+    pub(crate) gap: i32,
+    pub(crate) min: i32,
+}
+
+/// What Ctrl+Alt+Enter does, in turn.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum SizeStep {
+    Wide,
+    Even,
+    Back,
+}
+
+/// Ctrl+Alt+Enter's last step (runtime only): it goes on from there while the layout and sizes are still the ones it set.
+pub(crate) struct StepMemo {
+    heights: Vec<usize>,
+    first: Ratios, // before the first press
+    pub(crate) set: Ratios,
+    active: usize,
+    pub(crate) step: SizeStep,
+}
+
+/// Px the `n` panes along a side `len` long share.
+fn shared(len: i32, n: usize, gap: i32) -> f64 {
+    (len - gap * (n as i32 - 1)).max(1) as f64
+}
+
+/// Cell `k` at two thirds, the others alike in the rest and no smaller than the minimum; one that big already: as it is.
+fn widen(r: &mut [f64], k: usize, len: i32, room: &Room) {
+    let others = r.len() as f64 - 1.0;
+    let want = (2.0f64 / 3.0).min(1.0 - others * room.min as f64 / shared(len, r.len(), room.gap));
+    if others > 0.0 && want > r[k] {
+        r.fill((1.0 - want) / others);
+        r[k] = want;
+    }
+}
+
+/// Ctrl+Alt+Enter, as VS Code's Toggle Editor Group Sizes: pane `active` wide, then all even, then as before the first
+/// press, from sizes `now`. Another pane active since: that one wide, from the first sizes. A step that would move
+/// nothing is passed over, but out of a zoom the wide one always comes. None: no step changes anything.
+pub(crate) fn size_step(h: &[usize], now: &Ratios, active: usize, memo: Option<&StepMemo>, zoomed: bool, room: &Room) -> Option<StepMemo> {
+    use SizeStep::*;
+    let memo = memo.filter(|m| m.heights == h && m.set == *now);
+    let first = memo.map_or(now, |m| &m.first);
+    let order = match memo.filter(|m| m.active == active && !zoomed).map(|m| m.step) {
+        Some(Wide) => [Even, Back, Wide],
+        Some(Even) => [Back, Wide, Even],
+        _ => [Wide, Even, Back],
+    };
+    // less than a pixel apart: a drag snapped to the even spot, ratios rounded in a session file
+    let near = |a: &[f64], b: &[f64], len: i32| a.iter().zip(b).all(|(x, y)| (x - y).abs() * shared(len, a.len(), room.gap) < 1.0);
+    order.into_iter().find_map(|step| {
+        let set: Ratios = match step {
+            Wide => {
+                let (mut cols, mut rows) = first.clone();
+                let (c, r) = slot(h, active);
+                widen(&mut cols, c, room.w, room);
+                widen(&mut rows[c], r, room.h, room);
+                (cols, rows)
+            }
+            Even => (even(h.len()), h.iter().map(|&n| even(n)).collect()),
+            Back => first.clone(),
+        };
+        let same = near(&set.0, &now.0, room.w) && set.1.iter().zip(&now.1).all(|(a, b)| near(a, b, room.h));
+        (!same || zoomed).then(|| StepMemo { heights: h.to_vec(), first: first.clone(), set, active, step })
+    })
+}
+
 /// (column, row) of each slot off screen: the cell its pane last had (runtime only, never saved).
 pub(crate) type Homes = [Option<(usize, usize)>; MAXP];
 
@@ -1112,6 +1187,93 @@ mod tests {
         // columns of different heights: the row index is the pane's own column's
         assert_eq!(nudge_target(&[1, 3], 3, 0, 1), Some((Hit::Row(1, 1), 1)));
         assert_eq!(nudge_target(&[3, 2], 4, 0, 1), Some((Hit::Row(1, 0), 1)));
+    }
+
+    // Presses Ctrl+Alt+Enter with pane `active`: the step taken, the sizes now in `now`.
+    fn press(h: &[usize], now: &mut Ratios, active: usize, memo: &mut Option<StepMemo>, room: &Room) -> Option<SizeStep> {
+        let m = size_step(h, now, active, memo.as_ref(), false, room)?;
+        *now = m.set.clone();
+        for r in std::iter::once(&now.0).chain(&now.1) {
+            assert!((r.iter().sum::<f64>() - 1.0).abs() < 1e-9 && r.iter().all(|&x| x > 0.0), "{r:?}");
+        }
+        let step = m.step;
+        *memo = Some(m);
+        Some(step)
+    }
+
+    const ROOM: Room = Room { w: 1600, h: 900, gap: 8, min: 60 };
+
+    #[test]
+    fn size_steps_go_round() {
+        use SizeStep::*;
+        // 2x2, columns of different heights, 4 columns, one column: sizes of the user's own come back
+        let cases: [(&[usize], usize, Ratios); 4] = [
+            (&[2, 2], 3, (vec![0.6, 0.4], vec![vec![0.3, 0.7], vec![0.55, 0.45]])),
+            (&[1, 3], 2, (vec![0.6, 0.4], vec![vec![1.0], vec![0.5, 0.2, 0.3]])),
+            (&[1, 1, 1, 1], 1, (vec![0.4, 0.2, 0.2, 0.2], vec![vec![1.0]; 4])),
+            (&[3], 0, (vec![1.0], vec![vec![0.2, 0.3, 0.5]])),
+        ];
+        for (h, active, first) in cases {
+            let (mut now, mut memo) = (first.clone(), None);
+            let (c, r) = slot(h, active);
+            for _ in 0..2 {
+                assert_eq!(press(h, &mut now, active, &mut memo, &ROOM), Some(Wide), "{h:?}");
+                assert!(h.len() == 1 || (now.0[c] - 2.0 / 3.0).abs() < 1e-9, "{h:?}");
+                assert!(h[c] == 1 || (now.1[c][r] - 2.0 / 3.0).abs() < 1e-9, "{h:?}");
+                for o in (0..h.len()).filter(|&o| o != c) {
+                    assert_eq!(now.1[o], first.1[o]); // other columns keep their rows
+                }
+                assert_eq!(press(h, &mut now, active, &mut memo, &ROOM), Some(Even), "{h:?}");
+                assert_eq!(now, (even(h.len()), h.iter().map(|&n| even(n)).collect()));
+                assert_eq!(press(h, &mut now, active, &mut memo, &ROOM), Some(Back), "{h:?}");
+                assert_eq!(now, first);
+            }
+        }
+    }
+
+    #[test]
+    fn size_steps_skip_and_start_over() {
+        use SizeStep::*;
+        let h = [2, 2];
+        // even to begin with (within a pixel): wide and even take turns
+        let (mut now, mut memo) = ((vec![0.5002, 0.4998], vec![even(2), even(2)]), None);
+        let steps: Vec<_> = (0..4).map(|_| press(&h, &mut now, 0, &mut memo, &ROOM).unwrap()).collect();
+        assert_eq!(steps, [Wide, Even, Wide, Even]);
+        // bigger than two thirds already: left so, and the first press evens
+        let big = (vec![0.8, 0.2], vec![vec![0.7, 0.3], even(2)]);
+        let (mut now, mut memo) = (big.clone(), None);
+        assert_eq!(press(&h, &mut now, 0, &mut memo, &ROOM), Some(Even));
+        assert_eq!(press(&h, &mut now, 0, &mut memo, &ROOM), Some(Back));
+        assert_eq!(now, big);
+        // another pane: wide from the first sizes, which still come back
+        let own = (vec![0.6, 0.4], vec![vec![0.4, 0.6], vec![0.3, 0.7]]);
+        let (mut now, mut memo) = (own.clone(), None);
+        press(&h, &mut now, 0, &mut memo, &ROOM);
+        assert_eq!(press(&h, &mut now, 2, &mut memo, &ROOM), Some(Wide));
+        assert_eq!(now.1[0], own.1[0]); // the column left is not still tall in the old pane's row
+        assert_eq!(press(&h, &mut now, 2, &mut memo, &ROOM), Some(Even));
+        assert_eq!(press(&h, &mut now, 2, &mut memo, &ROOM), Some(Back));
+        assert_eq!(now, own);
+        // a border moved in between: those are the sizes to go back to now
+        press(&h, &mut now, 0, &mut memo, &ROOM);
+        now.0 = vec![0.55, 0.45];
+        now.1[0] = vec![0.6, 0.4];
+        let moved = now.clone();
+        let steps: Vec<_> = (0..3).map(|_| press(&h, &mut now, 0, &mut memo, &ROOM).unwrap()).collect();
+        assert_eq!((steps, now), (vec![Wide, Even, Back], moved));
+        // another layout: from its own sizes
+        let mut now = (even(2), vec![vec![1.0], even(2)]);
+        assert_eq!(press(&[1, 2], &mut now, 0, &mut memo, &ROOM), Some(Wide));
+        // out of a zoom: wide, even when it is wide already
+        assert_eq!(size_step(&[1, 2], &now, 0, memo.as_ref(), true, &ROOM).map(|m| (m.step, m.set)), Some((Wide, now)));
+        // the others keep 60 px: 4 columns in 400 px, and no room at all
+        let narrow = Room { w: 400, gap: 0, ..ROOM };
+        let four = (even(4), vec![vec![1.0]; 4]);
+        let mut now = four.clone();
+        assert_eq!(press(&[1; 4], &mut now, 0, &mut None, &narrow), Some(Wide));
+        assert!(now.0[1..].iter().all(|r| (r * 400.0 - 60.0).abs() < 1e-6), "{now:?}");
+        assert!(size_step(&[1; 4], &four, 0, None, false, &Room { w: 200, ..narrow }).is_none());
+        assert!(size_step(&[1], &(even(1), vec![even(1)]), 0, None, false, &ROOM).is_none()); // one pane
     }
 
     #[test]

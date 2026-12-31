@@ -1930,8 +1930,8 @@ pub(crate) fn help_text(area: HelpArea, ko: bool) -> &'static str {
             "상태줄: 방금 일어난 일 · 누르면 최근 알림, 기다리는 복사 취소, 모두 끝나면 PC 끄기 (Ctrl+Shift+I)",
         ),
         Border => (
-            "Border between panes: drag to resize (it snaps in line with other panes, hold Shift to move it freely) · double-click: back to even sizes · Ctrl+Alt+← / → / ↑ / ↓: move it from the keys",
-            "패널 사이 경계: 끌어서 크기 조절 (가까이 가면 다른 패널과 줄이 맞게 붙음, Shift를 누르면 자유롭게) · 더블클릭: 같은 크기로 · Ctrl+Alt+← / → / ↑ / ↓: 키보드로 옮기기",
+            "Border between panes: drag to resize (it snaps in line with other panes, hold Shift to move it freely) · double-click: back to even sizes · Ctrl+Alt+← / → / ↑ / ↓: move it from the keys · Ctrl+Alt+Enter: this pane wide, all even, as before",
+            "패널 사이 경계: 끌어서 크기 조절 (가까이 가면 다른 패널과 줄이 맞게 붙음, Shift를 누르면 자유롭게) · 더블클릭: 같은 크기로 · Ctrl+Alt+← / → / ↑ / ↓: 키보드로 옮기기 · Ctrl+Alt+Enter: 지금 패널 넓게, 모두 고르게, 원래대로",
         ),
         Toolbar => (
             "Top toolbar: layout, sessions, favourites, drives and places (in a narrow window the rest behind …) · F6: reach it from the keys · Alt+F1: drives menu",
