@@ -135,7 +135,7 @@ fn free_left(s: &FreeScan, ko: bool) -> String {
 }
 
 // "312 files (8.4 GB)" / "파일 312개(8.4 GB)"
-fn free_count(n: usize, bytes: u64, ko: bool) -> String {
+pub(crate) fn free_count(n: usize, bytes: u64, ko: bool) -> String {
     match (ko, n) {
         (true, _) => format!("파일 {n}개({})", human(bytes)),
         (false, 1) => format!("1 file ({})", human(bytes)),

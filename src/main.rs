@@ -107,6 +107,7 @@ mod unsynced;
 mod conflicts;
 mod recent_changes;
 mod long_paths;
+mod fetch;
 mod freeup;
 mod split;
 mod fastdel;
@@ -181,6 +182,7 @@ use unsynced::*;
 use conflicts::*;
 use recent_changes::*;
 use long_paths::*;
+use fetch::*;
 use freeup::*;
 use split::*;
 use fastdel::*;
@@ -777,6 +779,7 @@ fn main() -> Result<()> {
         PRINT_STOP.store(true, Ordering::Relaxed); // documents to the printer: the one just handed over is the last
         PACK_STOP.store(true, Ordering::Relaxed); // a ZIP being written: stopped and removed
         SPLIT_STOP.store(true, Ordering::Relaxed); // a file being split or joined: stopped, its new files removed
+        fetch_stop(); // online-only files being downloaded: it only reads, so it isn't waited for
         TIDY_STOP.store(true, Ordering::SeqCst); // a look for empty folders, junk files or split-up names: ended, nothing asked
         TOUCH_STOP.store(true, Ordering::SeqCst); // a look for the folders' newest files: the same
         for job in JOBS.take() {
@@ -856,7 +859,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_HAVE_TO + k), OpenPick::Shell);
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_KEEP_TO + k, ID_HAVE_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_LOGIN, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_ORG_PART, ID_ORG_PART + 1, ID_ORG_PART + 2, ID_ORG_PART + 3, ID_ORG_PART + 4, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_NEWER_STOP, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_LOGIN, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_ORG_PART, ID_ORG_PART + 1, ID_ORG_PART + 2, ID_ORG_PART + 3, ID_ORG_PART + 4, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FETCH, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_NEWER_STOP, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell.into_iter().chain(ID_WALL..ID_WALL + WALL_ROWS) {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
             menu.push(p);
@@ -5045,7 +5048,7 @@ mod tests {
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_COPIES, M_COPIES), (ID_LOGIN, M_LOGIN), (ID_EMPTY, M_EMPTY), (ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE), (ID_COMPOSE, M_COMPOSE_STOP), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_DUPES, M_SAME_STOP), (ID_SAME, M_SAME), (ID_OLDVER, M_OLDVER), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_PAIRS, M_PAIRS), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
-            (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE), (ID_UNSYNCED, M_UNSYNCED), (ID_CONFLICTS, M_CONFLICTS), (ID_FREEUP, M_FREEUP), (ID_CHANGED, M_CHANGED), (ID_CHANGED, M_CHANGED_STOP), (ID_LONGPATH, M_LONGPATH), (ID_LONGPATH, M_LONGPATH_STOP),
+            (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE), (ID_UNSYNCED, M_UNSYNCED), (ID_CONFLICTS, M_CONFLICTS), (ID_FETCH, M_FETCH), (ID_FETCH, M_FETCH_STOP), (ID_FREEUP, M_FREEUP), (ID_CHANGED, M_CHANGED), (ID_CHANGED, M_CHANGED_STOP), (ID_LONGPATH, M_LONGPATH), (ID_LONGPATH, M_LONGPATH_STOP),
             (ID_NEWER_STOP, M_NEWER_STOP), (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP), (ID_RECODE, M_RECODE), (ID_MERGE, M_MERGE), (ID_PRINT, M_PRINT), (ID_PRINT, M_PRINT_STOP),
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
@@ -5141,7 +5144,7 @@ mod tests {
         }
         // left to open_in_help on purpose, and title rows
         let worst = OpenInState { alone: true, on_disk: false, busy: true, no_unblock: true, ..none };
-        for id in [0, ID_AGAIN, ID_OPEN_TO, ID_COPY_TO, ID_MOVE_TO, ID_UNSYNCED, ID_CONFLICTS, ID_FREEUP, ID_LINK, ID_EXPLORER, ID_WT_TABS, ID_LIST, ID_RESTORE, ID_KEEP_CHOOSE, ID_UNBLOCK, ID_TOUCH + 2] {
+        for id in [0, ID_AGAIN, ID_OPEN_TO, ID_COPY_TO, ID_MOVE_TO, ID_UNSYNCED, ID_CONFLICTS, ID_FETCH, ID_FREEUP, ID_LINK, ID_EXPLORER, ID_WT_TABS, ID_LIST, ID_RESTORE, ID_KEEP_CHOOSE, ID_UNBLOCK, ID_TOUCH + 2] {
             assert_eq!(ko(id, false, worst), "", "{id}");
         }
         // every line there is, in both languages
@@ -5968,7 +5971,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 75] = [
+    const SOURCES: [(&str, &str); 76] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -6029,6 +6032,7 @@ mod tests {
         ("conflicts.rs", include_str!("conflicts.rs")),
         ("recent_changes.rs", include_str!("recent_changes.rs")),
         ("long_paths.rs", include_str!("long_paths.rs")),
+        ("fetch.rs", include_str!("fetch.rs")),
         ("freeup.rs", include_str!("freeup.rs")),
         ("split.rs", include_str!("split.rs")),
         ("fastdel.rs", include_str!("fastdel.rs")),
@@ -6646,8 +6650,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 51] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_COPIES], &[M_LOGIN], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 52] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_COPIES], &[M_LOGIN], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FETCH, M_FETCH_STOP], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // Every ⇄ slot is a row of the shortcut list or left out on purpose (a keyboard row of its own, "Again", WinMerge),

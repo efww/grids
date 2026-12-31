@@ -274,9 +274,9 @@ pub(crate) fn off_end() {
     POWER_OFF.store(OFF_NO, Ordering::SeqCst);
 }
 
-// A job of ours, or the shell's progress window.
+// A job of ours (a cloud download isn't in COPYING), or the shell's progress window.
 pub(crate) unsafe fn off_busy() -> bool {
-    block_shutdown(COPYING.load(Ordering::Relaxed), own_windows().1)
+    fetch_progress().is_some() || block_shutdown(COPYING.load(Ordering::Relaxed), own_windows().1)
 }
 
 // Its line picked in the recent notes menu; `was`: set when the menu opened, so the line then meant clearing it.
@@ -286,7 +286,7 @@ pub(crate) unsafe fn off_pick(was: bool) {
         set_note(tr("The PC won't be turned off", "PC 끄기 예약을 해제함").into());
     } else if off_busy() {
         POWER_OFF.store(OFF_ARMED, Ordering::SeqCst);
-        set_note(tr("The PC turns off once all copies and moves are done · undo: Ctrl+Shift+I", "복사·이동이 모두 끝나면 PC를 끕니다 · 해제: Ctrl+Shift+I").into());
+        set_note(tr("The PC turns off once everything is done · undo: Ctrl+Shift+I", "모두 끝나면 PC를 끕니다 · 해제: Ctrl+Shift+I").into());
     } else {
         // over while the menu was up: how it ended was never watched
         warn(tr("Everything is already done · the PC stays on", "이미 모두 끝나 PC 끄기를 예약하지 않음").into());
@@ -354,9 +354,9 @@ fn off_step(total: Duration, gap: Duration) -> OffStep {
 
 fn off_head(ko: bool, secs: u64) -> String {
     match (ko, secs) {
-        (true, _) => format!("복사·이동이 끝났습니다. {secs}초 뒤 PC를 끕니다"),
-        (false, 1) => "Copying and moving is done. The PC turns off in 1 second".into(),
-        (false, _) => format!("Copying and moving is done. The PC turns off in {secs} seconds"),
+        (true, _) => format!("모두 끝났습니다. {secs}초 뒤 PC를 끕니다"),
+        (false, 1) => "Everything is done. The PC turns off in 1 second".into(),
+        (false, _) => format!("Everything is done. The PC turns off in {secs} seconds"),
     }
 }
 
@@ -2925,8 +2925,8 @@ mod tests {
         ] {
             assert_eq!(off_step(ms(total), ms(gap)), step, "{total} {gap}");
         }
-        assert_eq!(off_head(true, 60), "복사·이동이 끝났습니다. 60초 뒤 PC를 끕니다");
-        assert_eq!(off_head(false, 60), "Copying and moving is done. The PC turns off in 60 seconds");
+        assert_eq!(off_head(true, 60), "모두 끝났습니다. 60초 뒤 PC를 끕니다");
+        assert_eq!(off_head(false, 60), "Everything is done. The PC turns off in 60 seconds");
         assert!(off_head(false, 1).ends_with("in 1 second"));
         // a warning calls it off, waiting or counting down, and it is said why
         for state in [OFF_ARMED, OFF_COUNTING] {

@@ -1970,6 +1970,9 @@ pub(crate) const M_UNDELETE: (&str, &str) = ("Restore items deleted from this fo
 pub(crate) const M_UNSYNCED: (&str, &str) = ("Find files not uploaded to the cloud yet…  (&^)", "아직 클라우드에 올라가지 않은 파일 찾기…(&^)");
 // '~' in a tail: '^' is taken too
 pub(crate) const M_CONFLICTS: (&str, &str) = ("Find conflict copies in this cloud folder…  (&~)", "클라우드 충돌 사본 찾기…(&~)");
+// '{' in a tail: '~' is taken too
+pub(crate) const M_FETCH: (&str, &str) = ("Download online-only files now…  (&{)", "온라인 전용 파일 미리 내려받기…(&{)");
+pub(crate) const M_FETCH_STOP: (&str, &str) = ("Stop downloading ({p}%)  (&{)", "내려받기 중지(&{) ({p}%)");
 // '%' in a tail: '~' is taken too. "Old": not used, or where Windows doesn't keep the date opened not changed, for FREE_DAYS
 pub(crate) const M_FREEUP: (&str, &str) = ("Make old cloud files online-only to free space…  (&%)", "오래된 클라우드 파일을 온라인 전용으로 바꿔 공간 비우기…(&%)");
 // '$' in a tail: '~' is taken too
@@ -2014,8 +2017,8 @@ pub(crate) const M_WM_PAIR: (&str, &str) = ("Compa&re the 2 selected items with 
 pub(crate) const M_WM_PANE: (&str, &str) = ("Compa&re this folder with WinMerge", "이 폴더를 WinMerge로 비교(&R)");
 
 // The rows that stop a job under way, each in its item's place with the same letter.
-pub(crate) const M_STOPS: [(&str, &str); 11] =
-    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP];
+pub(crate) const M_STOPS: [(&str, &str); 12] =
+    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP];
 
 // A row as the menu shows it is one of those, in either language.
 pub(crate) fn stop_row(text: &str) -> bool {
@@ -2170,6 +2173,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_UNDELETE => MI_UNDELETE,
             ID_UNSYNCED => MI_UNSYNCED,
             ID_CONFLICTS => MI_CONFLICTS,
+            ID_FETCH => MI_FETCH,
             ID_FREEUP => MI_FREEUP,
             ID_CHANGED => MI_STAMP, // Recent
             ID_LONGPATH => MI_COMPOSE, // Rename
