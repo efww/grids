@@ -222,7 +222,7 @@ pub(crate) unsafe fn online(req: &PeekReq) -> Option<WIN32_FIND_DATAW> {
 }
 
 /// The folder-listing entry of `path` when it is online-only, asked or not.
-unsafe fn listed_online(path: &str) -> Option<WIN32_FIND_DATAW> {
+pub(crate) unsafe fn listed_online(path: &str) -> Option<WIN32_FIND_DATAW> {
     listed(path).filter(|d| cloud_only(d.dwFileAttributes))
 }
 

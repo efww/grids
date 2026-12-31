@@ -500,6 +500,8 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_UNSYNCED => unsynced_msg(wp.0),
             WM_CONFLICTS => conflicts_msg(wp.0),
             WM_CHANGED => changed_msg(wp.0, lp.0 as usize),
+            WM_IMAGE => open_image(h),
+            WM_IMAGE_DONE => image_done(h, lp),
             WM_QUICK_PINS => quick_pins_msg(),
             WM_SIZE_DONE => update_status(), // the selection's size is in: shown now, not at the next tick
             WM_DISK_DONE => disk_done(),
@@ -2487,7 +2489,7 @@ pub(crate) fn unlock_pane(panes: &[Option<(usize, usize)>], want: (usize, usize)
     panes.iter().position(|p| *p == Some(want))
 }
 
-unsafe fn waiting_pane(want: (usize, usize)) -> Option<usize> {
+pub(crate) unsafe fn waiting_pane(want: (usize, usize)) -> Option<usize> {
     let panes: Vec<_> = app(|a| a.panes.iter().enumerate().map(|(i, p)| p.as_ref().map(|p| (p.hwnd.0 as usize, pane_gen(i)))).collect());
     unlock_pane(&panes, want)
 }
@@ -2574,9 +2576,10 @@ unsafe fn invoke_id(cm: &IContextMenu, id: usize) {
 
 // Eject (`id` of `cm`'s `menu`) picked on drive `c`'s button: the panes on it step off to This PC first and the
 // command waits for them (TIMER_EJECT). False: nothing to wait for (no pane there, a CD/DVD, whose letter stays
-// once ejected and so never brings the panes back): the caller runs it now.
+// once ejected and so never brings the panes back; a disk image Grids opened does lose it, and isn't one): the caller
+// runs it now.
 unsafe fn eject_held(c: u8, cm: &IContextMenu, menu: HMENU, id: usize) -> bool {
-    if app(|a| a.drives.iter().any(|d| d.0 == c && d.1 == 5)) {
+    if !image_drive(c) && app(|a| a.drives.iter().any(|d| d.0 == c && d.1 == 5)) {
         return false; // DRIVE_CDROM
     }
     let panes = release_drive(c, false);
@@ -3109,6 +3112,7 @@ pub(crate) unsafe fn refresh_drives() -> bool {
             a.drives.sort_by_key(|d| d.0);
         });
     }
+    images_gone(went);
     eject_drop(went); // an Eject held for a drive gone meanwhile (pulled by hand)
     // after the buttons: panes on a letter that went open This PC, ones moved off a letter that came back go home
     if went | back != 0 {

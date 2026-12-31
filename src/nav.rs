@@ -3500,7 +3500,7 @@ pub(crate) unsafe fn net_tick(h: HWND) {
 
 // Held: a dialog, a menu, a capture, a drag or resize (hold_state), a mouse button down, or an edit box in a list or
 // the tree (a rename; the address bar and the filter don't count) has the keys.
-unsafe fn net_held(main: HWND) -> bool {
+pub(crate) unsafe fn net_held(main: HWND) -> bool {
     let (enabled, menu, busy) = hold_state(main);
     let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
     let f = GetFocus();
@@ -5138,9 +5138,8 @@ unsafe fn lone_folder(sv: &IShellView) -> Option<IShellItem> {
     (real_folder(attr) && attr & SFGAO_FILESYSTEM.0 != 0).then_some(it)
 }
 
-// The selection when it is exactly one file on disk named *.grids / *.qdr holding a Grids layout, and Windows was
-// not told to open .grids with another app: its path. A folder of that name, or anything else: None (the view opens it).
-unsafe fn lone_session(sv: &IShellView) -> Option<String> {
+// The selection when it is exactly one file on disk: its path.
+unsafe fn lone_file(sv: &IShellView) -> Option<String> {
     let arr = sv.cast::<IFolderView2>().ok()?.GetSelection(false).ok()?;
     if arr.GetCount().ok()? != 1 {
         return None;
@@ -5150,7 +5149,18 @@ unsafe fn lone_session(sv: &IShellView) -> Option<String> {
     if attr & SFGAO_FILESYSTEM.0 == 0 || attr & SFGAO_FOLDER.0 != 0 {
         return None;
     }
-    let path = pwstr(it.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
+    Some(pwstr(it.GetDisplayName(SIGDN_FILESYSPATH).ok()?))
+}
+
+// The selection when it is exactly one disk image that Windows would mount and show in an Explorer window: its path.
+unsafe fn lone_image(sv: &IShellView) -> Option<String> {
+    lone_file(sv).filter(|p| mounts_here(p))
+}
+
+// The selection when it is exactly one file on disk named *.grids / *.qdr holding a Grids layout, and Windows was
+// not told to open .grids with another app: its path. A folder of that name, or anything else: None (the view opens it).
+unsafe fn lone_session(sv: &IShellView) -> Option<String> {
+    let path = lone_file(sv)?;
     let p = Path::new(&path);
     // a big file is no session: not read on this thread
     if !is_session_file(p) || std::fs::metadata(p).ok()?.len() > 1 << 20 || !panes_open_sessions() {
@@ -5194,6 +5204,12 @@ impl ICommDlgBrowser_Impl for Host_Impl {
                 });
                 _ = PostMessageW(Some(main), WM_OPEN_ARGS, WPARAM(0), LPARAM(0));
                 return Ok(());
+            }
+            // a disk image: its contents in this pane; asked about and mounted outside this callback
+            if let Some(path) = (!modded).then(|| sv.ok().ok().and_then(|v| lone_image(v))).flatten() {
+                if pick_image(self.0.load(Ordering::SeqCst), path) {
+                    return Ok(());
+                }
             }
             if !modded && default_open_on() {
                 if let Some(it) = sv.ok().ok().and_then(|v| lone_folder(v)) {
