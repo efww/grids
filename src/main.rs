@@ -115,6 +115,7 @@ mod syntax;
 mod diskimage;
 mod guide;
 mod envsync;
+mod openatlogin;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -183,6 +184,7 @@ use doccmp::*;
 use diskimage::*;
 use guide::*;
 use envsync::*;
+use openatlogin::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -843,7 +845,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_HAVE_TO + k), OpenPick::Shell);
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_KEEP_TO + k, ID_HAVE_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_LOGIN, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -5005,7 +5007,7 @@ mod tests {
         let shell = [
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
-            (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_COPIES, M_COPIES), (ID_EMPTY, M_EMPTY), (ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE), (ID_COMPOSE, M_COMPOSE_STOP), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_DUPES, M_SAME_STOP), (ID_SAME, M_SAME), (ID_OLDVER, M_OLDVER), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
+            (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_COPIES, M_COPIES), (ID_LOGIN, M_LOGIN), (ID_EMPTY, M_EMPTY), (ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE), (ID_COMPOSE, M_COMPOSE_STOP), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_DUPES, M_SAME_STOP), (ID_SAME, M_SAME), (ID_OLDVER, M_OLDVER), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_PAIRS, M_PAIRS), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
             (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE), (ID_UNSYNCED, M_UNSYNCED), (ID_CONFLICTS, M_CONFLICTS), (ID_FREEUP, M_FREEUP), (ID_CHANGED, M_CHANGED), (ID_CHANGED, M_CHANGED_STOP), (ID_LONGPATH, M_LONGPATH), (ID_LONGPATH, M_LONGPATH_STOP),
             (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP), (ID_RECODE, M_RECODE), (ID_MERGE, M_MERGE), (ID_PRINT, M_PRINT), (ID_PRINT, M_PRINT_STOP),
@@ -5030,13 +5032,13 @@ mod tests {
     // sure it says nothing (open_in_help's line stays). Every line keeps the menu help's rules.
     #[test]
     fn grey_reasons() {
-        let fine = OpenInState { picked: Ok(1), no_dirs: true, archive: true, on_disk: true, alone: false, busy: false, no_unblock: false, merge: true, docs: true };
+        let fine = OpenInState { picked: Ok(1), no_dirs: true, archive: true, on_disk: true, alone: false, busy: false, no_unblock: false, merge: true, docs: true, login: NoLogin::Fine };
         let none = OpenInState { picked: Err(Pick::Empty), no_dirs: false, archive: false, ..fine };
         let ko = |id: usize, head: bool, s: OpenInState| grey_why(id, head, &s, true).unwrap_or("");
         // nothing selected: every item that needs a selection says so, headings too
         let needs = [
             (ID_INUSE, false), (ID_CLIPADD, false), (ID_PRINT, false), (ID_HASH, false), (ID_DOCCMP, false), (ID_UNBLOCK, false), (ID_RECODE, false), (ID_MERGE, false),
-            (ID_GROUP, false), (ID_UNGROUP, false), (ID_STAMP, false), (ID_COPIES, false), (ID_PACK_TO, true), (ID_UNPACK_TO, true), (ID_SKEL_CHOOSE, true), (ID_NEWER_CHOOSE, true),
+            (ID_GROUP, false), (ID_UNGROUP, false), (ID_STAMP, false), (ID_COPIES, false), (ID_LOGIN, false), (ID_PACK_TO, true), (ID_UNPACK_TO, true), (ID_SKEL_CHOOSE, true), (ID_NEWER_CHOOSE, true),
             (ID_SPLIT, true), (ID_ORG, true), (ID_TOUCH, true), (ID_TOUCH, false), (ID_TOUCH_DIRS, false), (ID_PHOTO, false), (ID_PHOTO_PDF, false), (ID_DOC_PICS, false),
         ];
         for (id, head) in needs {
@@ -5071,6 +5073,11 @@ mod tests {
         assert!(ko(ID_SPLIT, true, OpenInState { no_dirs: false, ..fine }).contains("하나만"));
         assert!(ko(ID_COPIES, false, OpenInState { picked: Ok(2), ..fine }).contains("하나만"));
         assert_eq!(ko(ID_COPIES, false, OpenInState { no_dirs: false, ..fine }), "");
+        // to open at sign-in: up to 10, none in the Startup folder already, and Grids has its own setting
+        assert!(ko(ID_LOGIN, false, OpenInState { picked: Ok(LOGIN_MAX + 1), ..fine }).contains(&format!("{LOGIN_MAX}개까지")));
+        assert_eq!(ko(ID_LOGIN, false, OpenInState { picked: Ok(LOGIN_MAX), on_disk: false, ..fine }), "");
+        assert!(ko(ID_LOGIN, false, OpenInState { login: NoLogin::Startup, ..fine }).contains("시작 프로그램 폴더"));
+        assert!(ko(ID_LOGIN, false, OpenInState { login: NoLogin::Grids, ..fine }).contains("Windows 연동"));
         // only the folder structure needs a folder
         assert!(ko(ID_SKEL_CHOOSE, true, fine).contains("폴더를 고르세요"));
         assert_eq!(ko(ID_SKEL_CHOOSE, true, OpenInState { no_dirs: false, ..fine }), "");
@@ -5102,7 +5109,7 @@ mod tests {
         for picked in [Err(Pick::Empty), Err(Pick::TooMany), Err(Pick::Unreadable), Ok(1), Ok(HASH_MAX + 1)] {
             for bits in 0..128 {
                 let on = |b: usize| bits >> b & 1 == 1;
-                let s = OpenInState { picked, no_dirs: on(0), archive: on(1), on_disk: on(2), alone: on(3), busy: on(4), no_unblock: false, merge: on(5), docs: on(6) };
+                let s = OpenInState { picked, no_dirs: on(0), archive: on(1), on_disk: on(2), alone: on(3), busy: on(4), no_unblock: false, merge: on(5), docs: on(6), login: [NoLogin::Fine, NoLogin::Startup, NoLogin::Grids][bits % 3] };
                 for (id, head) in (0..2000).flat_map(|id| [(id, false), (id, true)]) {
                     let (en, ko) = (grey_why(id, head, &s, false), grey_why(id, head, &s, true));
                     assert_eq!(en.is_some(), ko.is_some(), "{id}");
@@ -5110,7 +5117,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 16);
+        assert_eq!(seen.len(), 19);
         for (en, ko) in seen {
             assert!(!en.chars().any(hangul) && ko.chars().any(hangul), "{en} / {ko}");
             for text in [en, ko] {
@@ -5889,7 +5896,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 70] = [
+    const SOURCES: [(&str, &str); 71] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5913,6 +5920,7 @@ mod tests {
         ("listing.rs", include_str!("listing.rs")),
         ("load_popup.rs", include_str!("load_popup.rs")),
         ("nav.rs", include_str!("nav.rs")),
+        ("openatlogin.rs", include_str!("openatlogin.rs")),
         ("organize.rs", include_str!("organize.rs")),
         ("paint.rs", include_str!("paint.rs")),
         ("panes.rs", include_str!("panes.rs")),
@@ -6562,8 +6570,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 50] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_COPIES], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 51] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_COPIES], &[M_LOGIN], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // Every ⇄ slot is a row of the shortcut list or left out on purpose (a keyboard row of its own, "Again", WinMerge),

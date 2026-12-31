@@ -2380,6 +2380,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     _ = AppendMenuW(menu, label.0, ID_STAMP, &HSTRING::from(label.1));
     let one = picked.as_ref().is_ok_and(|p| p.len() == 1 && group_ok(p, &here));
     _ = AppendMenuW(menu, if one { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_COPIES, &HSTRING::from(tr2(M_COPIES)));
+    login_menu(menu, picked); // wherever they are; ticked when all of them are on
     menu_group(menu, G_FOLDER, starts);
     empty_menu(menu, is_fs(&here)); // whatever is selected
     undelete_menu(menu, &here); // whatever is selected too
@@ -2598,7 +2599,7 @@ unsafe fn link_item(i: usize) -> Option<String> {
     Some(pwstr(it.GetDisplayName(SIGDN_FILESYSPATH).ok()?))
 }
 
-fn is_lnk(path: &str) -> bool {
+pub(crate) fn is_lnk(path: &str) -> bool {
     Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
 }
 
@@ -2664,7 +2665,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_LOGIN || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -2683,6 +2684,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_UNGROUP, picked, _) => ungroup_folders(src, picked),
         (ID_STAMP, picked, _) => start_stamp_copy(src, picked),
         (ID_COPIES, picked, _) => copies_from_list(src, picked), // checked again there; the clipboard read now
+        (ID_LOGIN, picked, _) => login_pick(picked), // checked again there
         (p, picked, _) if is_org_pick(p) => organize(src, org_level(p), picked),
         (p, picked, _) if is_photo_pick(p) => shrink_photos(src, p - ID_PHOTO, picked),
         (ID_PHOTO_PDF, picked, _) => photos_to_pdf(src, picked), // checked again there

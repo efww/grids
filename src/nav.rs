@@ -1877,6 +1877,8 @@ pub(crate) const M_STAMP_N: (&str, &str) = ("Make a dated &backup copy of {n} se
 pub(crate) const M_STAMP: (&str, &str) = ("Make a dated &backup copy of the selected items  (Shift+F5)", "선택한 항목의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
 // '_' in a tail: every letter and the other signs are taken; it is also what joins the two names
 pub(crate) const M_COPIES: (&str, &str) = ("Make a copy for each name in the copied list  (&_)", "복사한 목록의 이름마다 사본 만들기(&_)");
+// '|' in a tail: every letter and the other signs are taken
+pub(crate) const M_LOGIN: (&str, &str) = ("Open the selected items when Windows starts  (&|)", "선택한 항목을 Windows 켤 때 자동으로 열기(&|)");
 pub(crate) const M_EMPTY: (&str, &str) = ("Remove &empty folders in this folder…", "이 폴더 안의 빈 폴더 지우기…(&E)");
 // in the place of M_EMPTY, M_JUNK and M_COMPOSE while that one looks through its folder
 pub(crate) const M_EMPTY_STOP: (&str, &str) = ("Stop looking for &empty folders", "빈 폴더 찾기 중지(&E)");
@@ -2085,6 +2087,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_UNGROUP => MI_UNGROUP,
             ID_STAMP => MI_STAMP,
             ID_COPIES => MI_COPY,
+            ID_LOGIN => MI_LOGIN,
             ID_EMPTY => MI_EMPTY,
             ID_JUNK => MI_JUNK,
             ID_COMPOSE => MI_COMPOSE,
@@ -2127,13 +2130,14 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
 
 // The ⇄ menu's top rows get menu_glyph's icon, faint on a grey row; a submenu heading by its first_cmd. Not under
 // high contrast: a lit row's highlight there could swallow a fixed-colour icon. `icons` lives until after DestroyMenu.
+// Nor on a checked row: Windows may draw only a faint frame around the icon there instead of a ✓.
 unsafe fn menu_glyphs(menu: HMENU, icons: &mut MenuGlyphs) {
     if HC_ON.load(Ordering::Relaxed) {
         return;
     }
     for pos in 0..GetMenuItemCount(Some(menu)).max(0) as u32 {
         let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_ID | MIIM_SUBMENU | MIIM_STATE, ..Default::default() };
-        if GetMenuItemInfoW(menu, pos, true, &mut mi).is_err() {
+        if GetMenuItemInfoW(menu, pos, true, &mut mi).is_err() || mi.fState.0 & MFS_CHECKED.0 != 0 {
             continue;
         }
         let id = if mi.hSubMenu.is_invalid() { Some(mi.wID as usize).filter(|&id| id != 0) } else { first_cmd(mi.hSubMenu) };
@@ -2376,6 +2380,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<
         no_unblock: zone_policy_hidden(),
         merge: merge_ok(&picked, no_dirs, &here),
         docs: docpics_ok(&picked, no_dirs, &here),
+        login: no_login(&picked),
     };
     let (mut shown, mut direct) = (menu, None);
     if let Some(letter) = want {
@@ -2698,7 +2703,7 @@ fn go_trim(p: &str) -> String {
     }
 }
 
-unsafe fn go_path(t: GoTarget) -> Option<String> {
+pub(crate) unsafe fn go_path(t: GoTarget) -> Option<String> {
     match t {
         GoTarget::Place(p) => Some(p.to_string()),
         GoTarget::Temp => Some(go_trim(&std::env::temp_dir().to_string_lossy())).filter(|p| !p.is_empty()),

@@ -1919,6 +1919,7 @@ pub(crate) struct OpenInState {
     pub(crate) no_unblock: bool, // hidden by an administrator's policy
     pub(crate) merge: bool,      // merge_ok: CSV or text files of one type
     pub(crate) docs: bool,       // docpics_ok: a document it can take the pictures out of
+    pub(crate) login: NoLogin,   // one that can't be set to open at sign-in
 }
 
 thread_local! {
@@ -2188,6 +2189,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_UNGROUP => ("Moves what's inside up into this folder, then removes the empty folder", "폴더 안의 항목을 이 폴더로 꺼내고 빈 폴더를 지웁니다"),
             ID_STAMP => ("Copies with the date and time in the name; Ctrl+Z removes them", "이름에 날짜·시각을 붙인 사본을 만듭니다 (Ctrl+Z로 지움)"),
             ID_COPIES => ("One copy per name copied from Excel or Notepad: Form_Kim.xlsx; asks first", "엑셀·메모장에서 복사한 이름마다 양식_홍길동처럼 사본을 만듭니다 (먼저 물어봄)"),
+            ID_LOGIN => ("They open by themselves when you sign in (up to 10); ticked: again stops it", "로그인하면 저절로 열리게 합니다 (10개까지, 체크된 것은 다시 누르면 해제)"),
             ID_EMPTY => ("Empty subfolders here go to the Recycle Bin after asking; Ctrl+Z", "하위의 빈 폴더를 물어본 뒤 휴지통으로 보냅니다 (Ctrl+Z로 되돌림)"),
             ID_JUNK => ("Mac, Windows, Office leftovers to the Recycle Bin (or for good); asks first", "맥·Thumbs.db·오피스 ~$ 찌꺼기를 물어본 뒤 휴지통(없으면 영구 삭제)으로"),
             ID_COMPOSE => ("Names whose letters came apart on a Mac, joined in subfolders too; asks first", "맥에서 풀려 온 한글·é 이름을 하위 폴더까지 합칩니다 (먼저 물어봄)"),
@@ -2271,6 +2273,13 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
             ID_DUPES | ID_SAME => when(!s.on_disk, off_disk).or(when(s.busy, busy)),
             // the selection, wherever it is
             ID_INUSE | ID_CLIPADD | ID_PRINT => unpicked,
+            ID_LOGIN => unpicked
+                .or(when(n > LOGIN_MAX, ("More than 10 items are selected: select up to 10", "고른 항목이 10개를 넘음: 10개까지만 고르세요")))
+                .or(match s.login {
+                    NoLogin::Fine => None,
+                    NoLogin::Startup => Some(("Already in the Startup folder: select the original instead", "이미 시작 프로그램 폴더 안에 있음: 원본을 고르세요")),
+                    NoLogin::Grids => Some(("For Grids: View > Windows integration > Start with Windows", "Grids는 보기 > Windows 연동 > Windows 시작 시 실행에서 켜세요")),
+                }),
             p if is_pack_pick(p) || is_newer_pick(p) => unpicked,
             p if is_unpack_pick(p) => unpicked.or(when(!s.archive, ("No archive is selected: select ZIP, 7z or RAR files", "고른 압축 파일이 없음: ZIP·7z·RAR 파일을 고르세요"))),
             p if is_skel_pick(p) => unpicked.or(when(s.no_dirs, ("Only files are selected: select a folder", "파일만 골랐음: 폴더를 고르세요"))),

@@ -743,7 +743,7 @@ unsafe fn empty_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool)
 
 // One shell delete for every path: one progress window, one undo record. A path the shell can't name
 // (too long a path …) is left out, not the whole lot. Windows still warns before anything is deleted for good.
-unsafe fn delete_all<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<IFileOperation> {
+pub(crate) unsafe fn delete_all<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<IFileOperation> {
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
     op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD)?;
     let mut any = false;

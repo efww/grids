@@ -57,20 +57,21 @@ unsafe fn run_value() -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..(n as usize / 2).min(1024)]).trim_end_matches('\0').to_string())
 }
 
-unsafe fn approved_value() -> Option<Vec<u8>> {
+pub(crate) unsafe fn approved_value(key: &str, name: &str) -> Option<Vec<u8>> {
     let (mut buf, mut n) = ([0u8; 64], 64u32);
-    RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(APPROVED_KEY), &HSTRING::from(RUN_NAME), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as _), Some(&mut n)).ok().ok()?;
+    RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as _), Some(&mut n)).ok().ok()?;
     Some(buf[..(n as usize).min(64)].to_vec())
 }
 
 /// Checked in the View menu only when Windows will really start this exe: moved Grids or switched off in
 /// Task Manager shows unchecked, and one click registers it again.
 pub(crate) unsafe fn autostart_on() -> bool {
-    this_exe().is_some_and(|e| run_value().is_some_and(|c| run_owned(&c, &e))) && !approved_value().is_some_and(|d| approved_off(&d))
+    this_exe().is_some_and(|e| run_value().is_some_and(|c| run_owned(&c, &e))) && !approved_value(APPROVED_KEY, RUN_NAME).is_some_and(|d| approved_off(&d))
 }
 
-unsafe fn delete_value(key: &str) -> bool {
-    let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(RUN_NAME));
+/// True = no such value is left.
+pub(crate) unsafe fn delete_value(key: &str, name: &str) -> bool {
+    let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name));
     r.is_ok() || r == ERROR_FILE_NOT_FOUND
 }
 
@@ -78,12 +79,12 @@ unsafe fn delete_value(key: &str) -> bool {
 /// True = Windows now does what was asked.
 pub(crate) unsafe fn set_autostart(on: bool) -> bool {
     if !on {
-        return delete_value(RUN_KEY);
+        return delete_value(RUN_KEY, RUN_NAME);
     }
     let Some(cmd) = this_exe().map(|e| run_command(&e)).filter(|c| run_fits(c)) else { return false };
     let data: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
     let set = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), &HSTRING::from(RUN_NAME), REG_SZ.0, Some(data.as_ptr() as _), (data.len() * 2) as u32);
-    set.is_ok() && delete_value(APPROVED_KEY) && autostart_on()
+    set.is_ok() && delete_value(APPROVED_KEY, RUN_NAME) && autostart_on()
 }
 
 // View menu click: flips what is really registered; a failure says so in the status line.
@@ -248,7 +249,7 @@ unsafe fn link_target(file: &Path) -> Option<String> {
 }
 
 // A shortcut's (program, arguments): None = no file there, ("", "") = a file that isn't a readable shortcut.
-unsafe fn link_read(file: &Path) -> Option<(String, String)> {
+pub(crate) unsafe fn link_read(file: &Path) -> Option<(String, String)> {
     match std::fs::symlink_metadata(file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return Some(Default::default()),
@@ -268,7 +269,7 @@ unsafe fn link_read(file: &Path) -> Option<(String, String)> {
 
 // Make: a new shortcut. Fix: Grids' own loaded and only its target, folder and icon changed, so a Shortcut key or
 // Run setting given to it stays. `args` empty: the shortcut's arguments are left as they are.
-unsafe fn write_link(file: &Path, exe: &str, fix: bool, args: &str) -> Result<()> {
+pub(crate) unsafe fn write_link(file: &Path, exe: &str, fix: bool, args: &str) -> Result<()> {
     let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
     let pf = link.cast::<IPersistFile>()?;
     let at = HSTRING::from(file.as_os_str());
@@ -290,7 +291,7 @@ unsafe fn write_link(file: &Path, exe: &str, fix: bool, args: &str) -> Result<()
     pf.Save(&at, true)
 }
 
-unsafe fn link_notify(event: SHCNE_ID, file: &Path) {
+pub(crate) unsafe fn link_notify(event: SHCNE_ID, file: &Path) {
     let wide = HSTRING::from(file.as_os_str());
     SHChangeNotify(event, SHCNF_PATHW, Some(wide.as_ptr() as _), None);
 }
