@@ -1,3 +1,4 @@
+use crate::syntax::{lang_of, Lang};
 use crate::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, WIN32_FIND_DATAW};
@@ -13,10 +14,10 @@ use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum TextKind {
-    Plain,    // wrapped
-    Code,     // fixed-width, not wrapped
-    Markdown, // headings, bullets and code blocks styled
-    Document, // wrapped body with table rows
+    Plain,      // wrapped
+    Code(Lang), // fixed-width, not wrapped, coloured by its language
+    Markdown,   // headings, bullets and code blocks styled
+    Document,   // wrapped body with table rows
 }
 
 pub(crate) enum Body {
@@ -419,7 +420,7 @@ pub(crate) unsafe fn content_of(req: &PeekReq, online: Option<&WIN32_FIND_DATAW>
         }),
         Reader::Markdown => text_body(path, TextKind::Markdown),
         Reader::Plain => text_body(path, TextKind::Plain),
-        Reader::Code => text_body(path, TextKind::Code),
+        Reader::Code => text_body(path, TextKind::Code(lang_of(e))),
         Reader::Html => read_head(path, TEXT_MAX).map(|(b, cut)| Body::Text { text: html_text(&decode_text(&b)), kind: TextKind::Plain, cut }),
         Reader::Eml => read_head(path, 4 << 20).map(|(b, cut)| Body::Text { text: eml_text(&b, KO.load(Ordering::Relaxed)), kind: TextKind::Plain, cut }),
         Reader::Url => url_card(path),
@@ -1551,6 +1552,31 @@ mod tests {
         for ft in [134_129_520_000_000_000u64, 134_285_904_000_000_000] {
             // 2026-01-15 and 2026-07-15 12:00 UTC: one in each season
             assert_eq!(when_ft(ft), Some(date_min(local_date(ft))));
+        }
+    }
+
+    // Every CODE extension's colouring takes any line, whatever the one before left open, and cuts it between characters.
+    #[test]
+    fn code_colours_any_line() {
+        use crate::syntax::{spans, State};
+        let lines = [
+            "한글 \"글😀\\", "'가'나 /* 다", "\\한 `라 <!-- 😀", "", "<태그 a='", "[구역] ; # -- :: //", "- 이름: '값' = 1", "\"\"\" */ --> ` ]] #> 끝", "@#$%", "'\\", "</>",
+        ];
+        for e in CODE {
+            let mut state = State::Code;
+            for l in lines.iter().chain(lines.iter().rev()) {
+                let (got, next) = spans(lang_of(e), l, state);
+                state = next;
+                let mut at = 0;
+                for (r, _) in got {
+                    assert!(at <= r.start && l.get(r.clone()).is_some_and(|t| !t.is_empty()), "{e}: {r:?} in {l:?}");
+                    at = r.end;
+                }
+            }
+        }
+        // these have marks of their own, not a near group's
+        for e in ["vb", "vbs", "tex", "asm", "php", "vue", "diff", "sln"] {
+            assert_eq!(lang_of(e), Lang::None, "{e}");
         }
     }
 

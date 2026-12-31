@@ -1,3 +1,4 @@
+use crate::syntax::{spans, Ink, Lang, Span, State};
 use crate::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitializeWithStream};
 
@@ -1084,7 +1085,7 @@ unsafe fn open_reader(h: HWND) {
     }
     // code and tables: fixed-width and not wrapped. Only copied under the lock
     let words = peek_job().done.as_ref().and_then(|d| {
-        let wide = matches!(d.body, Body::Table { .. } | Body::Text { kind: TextKind::Code, .. });
+        let wide = matches!(d.body, Body::Table { .. } | Body::Text { kind: TextKind::Code(_), .. });
         read_text(&d.body, KO.load(Ordering::Relaxed)).map(|t| (t, wide))
     });
     let Some((words, wide)) = words else {
@@ -1511,6 +1512,7 @@ pub(crate) struct Line {
     pub(crate) h: i32,
     pub(crate) no: usize, // source line number, for the code gutter
     w: i32,               // a markdown code line's width, px (0: not measured)
+    inks: Vec<Span>,      // source code: its coloured pieces
     table: Option<(Vec<Vec<String>>, Vec<i32>)>, // rows and column widths; a markdown table is one Line a row
 }
 
@@ -1874,11 +1876,14 @@ unsafe fn md_table_lines(dc: HDC, rows: Vec<(usize, Style, Vec<String>)>, mut y:
             }
         }
         h += 2 * py + 1;
-        out.push(Line { text: String::new(), style, y, h, no, w: 0, table: Some((vec![cells], widths.clone())) });
+        out.push(Line { text: String::new(), style, y, h, no, w: 0, inks: Vec::new(), table: Some((vec![cells], widths.clone())) });
         y += h;
     }
     out
 }
+
+// Longer code lines (minified files) stay in one colour: a piece's width comes back in 16 bits (paint_inks).
+const INK_MAX: usize = 500;
 
 // Heights of every line at this width, measured once per item and width; painting then draws only what shows.
 unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b: &BodyFont, dpi: i32) -> (i32, bool) {
@@ -1887,11 +1892,13 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b:
     }
     let src: Vec<(String, Style)> = match kind {
         TextKind::Markdown => md_lines(text),
-        TextKind::Code => text.lines().map(|l| (l.to_string(), Style::Mono)).collect(),
+        TextKind::Code(_) => text.lines().map(|l| (l.to_string(), Style::Mono)).collect(),
         TextKind::Plain => text.lines().map(|l| (l.to_string(), Style::Plain)).collect(),
         TextKind::Document => text.lines().map(|l| (l.to_string(), Style::Plain)).collect(),
     };
     let md = kind == TextKind::Markdown;
+    let lang = if let TextKind::Code(lang) = kind { lang } else { Lang::None };
+    let mut state = State::Code;
     let mut y = 0;
     let capped = src.len() > TEXT_LINES;
     let mut lines = Vec::with_capacity(src.len().min(TEXT_LINES));
@@ -1917,7 +1924,7 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b:
             }
             let rh = b.fh + scale(8);
             let h = rh * rows.len() as i32;
-            lines.push(Line { text: String::new(), style: st, y, h, no: no + 1, w: 0, table: Some((rows, widths)) });
+            lines.push(Line { text: String::new(), style: st, y, h, no: no + 1, w: 0, inks: Vec::new(), table: Some((rows, widths)) });
             y += h;
             continue;
         }
@@ -1964,7 +1971,12 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b:
             Style::H3 => lh / 3,
             _ => 0,
         };
-        lines.push(Line { text: t, style: st, y, h, no: no + 1, w, table: None });
+        let (mut inks, next) = spans(lang, &t, state);
+        state = next;
+        if t.chars().nth(INK_MAX).is_some() {
+            inks = Vec::new();
+        }
+        lines.push(Line { text: t, style: st, y, h, no: no + 1, w, inks, table: None });
         y += h + if matches!(st, Style::H1 | Style::H2) { dpi / 24 } else { 0 };
     }
     view(|v| v.layout = Some((gen, width, lines, y, capped)));
@@ -2082,7 +2094,7 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
     let s = |v: i32| v * dpi / 96;
     let b = body_fonts(dc, dpi, font);
     let rh = b.fh + s(8); // a table's rows, as layout measured them
-    let gutter = if kind == TextKind::Code { s(44) * b.pct / 100 } else { 0 };
+    let gutter = if matches!(kind, TextKind::Code(_)) { s(44) * b.pct / 100 } else { 0 };
     let width = area.right - area.left - gutter - s(8);
     let pic_size = pic.map(|p| {
         let k = ((area.right - area.left) as f32 / p.w as f32)
@@ -2157,6 +2169,10 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
                 }
                 let mono = l.style == Style::Mono;
                 let left = area.left + gutter - if mono { sx } else { 0 };
+                if !l.inks.is_empty() && !HC_ON.load(Ordering::Relaxed) {
+                    paint_inks(dc, left, top, area.right, l, b.styled[0]);
+                    continue;
+                }
                 let r = RECT { left, top, right: if mono { left + 100_000 } else { area.right - s(8) }, bottom: top + l.h };
                 let flags = if mono { DT_SINGLELINE | DT_EXPANDTABS } else { WRAP };
                 text_flags(dc, r, &l.text, style_font(l.style, &b), pal().text, flags);
@@ -2170,6 +2186,35 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
             text_flags(dc, r, &note, font, pal().sub, DT_SINGLELINE);
         }
     });
+}
+
+// A code line piece by piece, each where the last one ended; tab stops count from the line's start, as DrawTextW's.
+unsafe fn paint_inks(dc: HDC, left: i32, top: i32, right: i32, l: &Line, font: HFONT) {
+    let [teal, _, _, blue, orange, green] = KIND_INK[DARK_ON.load(Ordering::Relaxed) as usize];
+    let old = SelectObject(dc, font.into());
+    SetBkMode(dc, TRANSPARENT);
+    let (mut x, mut at) = (left, 0);
+    let ends = l.inks.iter().flat_map(|(r, ink)| [(r.start, None), (r.end, Some(ink))]);
+    for (end, ink) in ends.chain([(l.text.len(), None)]) {
+        if x > right {
+            break;
+        }
+        let w: Vec<u16> = l.text[at..end].encode_utf16().collect();
+        at = end;
+        if w.is_empty() {
+            continue;
+        }
+        let rgb = match ink {
+            None => pal().text,
+            Some(Ink::Comment) => green,
+            Some(Ink::Str) => orange,
+            Some(Ink::Key) => blue,
+            Some(Ink::Num) => teal,
+        };
+        SetTextColor(dc, cref(rgb));
+        x += TabbedTextOutW(dc, x, top, &w, None, left) & 0xFFFF; // height << 16 | width
+    }
+    SelectObject(dc, old);
 }
 
 /// Whether a table's cell is a number, to stand at the right: "1,234.5", "-3", "85.3%".

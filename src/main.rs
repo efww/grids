@@ -107,6 +107,7 @@ mod recent_changes;
 mod split;
 mod fastdel;
 mod doccmp;
+mod syntax;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -5623,7 +5624,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 62] = [
+    const SOURCES: [(&str, &str); 63] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5679,6 +5680,7 @@ mod tests {
         ("split.rs", include_str!("split.rs")),
         ("fastdel.rs", include_str!("fastdel.rs")),
         ("doccmp.rs", include_str!("doccmp.rs")),
+        ("syntax.rs", include_str!("syntax.rs")),
         ("tour.rs", include_str!("tour.rs")),
         ("tray.rs", include_str!("tray.rs")),
         ("tree.rs", include_str!("tree.rs")),
@@ -9294,7 +9296,7 @@ mod tests { tr("in", "안") }
         assert_eq!(zoom_of(Some(&Body::Pic(pix()))), ZoomOf::Picture);
         assert_eq!(zoom_of(Some(&Body::Pages { pages: Vec::new(), total: 3, all: 3 })), ZoomOf::Picture);
         for b in [
-            Body::Text { text: String::new(), kind: TextKind::Code, cut: false },
+            Body::Text { text: String::new(), kind: TextKind::Code(syntax::Lang::Rust), cut: false },
             Body::Document { pic: Some(pix()), text: String::new(), cut: false },
             Body::Table { rows: Vec::new(), cut: false, note: String::new() },
             Body::List { head: String::new(), rows: Vec::new(), icons: Vec::new() },
