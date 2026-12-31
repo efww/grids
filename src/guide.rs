@@ -178,7 +178,8 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 14] = [
 ];
 
 // Under the tasks: where the rest is.
-pub(crate) const GUIDE_MORE: [Pair; 2] = [
+pub(crate) const GUIDE_MORE: [Pair; 3] = [
+    ("To try things without touching your own files: View > Practice folder.", "내 파일을 건드리지 않고 연습하려면 보기 > 연습 폴더를 고릅니다."),
     ("What is this button? In Grids, press `Shift+F1` and click it.", "이 버튼이 무엇인지 궁금하면 Grids에서 `Shift+F1`을 누르고 그 버튼을 누릅니다."),
     ("Every shortcut: press `Ctrl+/` in Grids.", "모든 단축키는 Grids에서 `Ctrl+/`를 누르면 나옵니다."),
 ];

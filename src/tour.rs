@@ -81,8 +81,8 @@ fn step_text(i: usize) -> (&'static str, &'static str) {
         _ => (
             tr("View menu", "보기 메뉴"),
             tr(
-                "Folder tree, tabs, hidden files, colours, language and more. All shortcuts: Ctrl+/ · Help: F1.",
-                "폴더 트리·탭·숨김 파일·색·언어 등. 모든 단축키: Ctrl+/ · 도움말: F1.",
+                "Practice folder, folder tree, tabs, hidden files, colours, language and more. All shortcuts: Ctrl+/ · Help: F1.",
+                "연습 폴더·폴더 트리·탭·숨김 파일·색·언어 등. 모든 단축키: Ctrl+/ · 도움말: F1.",
             ),
         ),
     }

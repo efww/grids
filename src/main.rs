@@ -119,6 +119,7 @@ mod openatlogin;
 mod desk_icons;
 mod speak;
 mod wallpaper;
+mod practice;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -191,6 +192,7 @@ use openatlogin::*;
 use desk_icons::*;
 use speak::*;
 use wallpaper::*;
+use practice::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -5232,6 +5234,24 @@ mod tests {
         }
     }
 
+    // The practice folder's files (View > Practice folder): both languages name the same keys, each in the shortcut
+    // window's list (Ctrl+Z, Windows' undo, aside).
+    #[test]
+    fn practice_keys() {
+        let listed: std::collections::BTreeSet<String> = app_key_rows(KEYS_EN).iter().flatten().flat_map(|k| key_words(&k[k.find(':').unwrap() + 1..])).collect();
+        let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
+        for (en, ko) in FILES.iter().flat_map(|(name, text)| [name, text]) {
+            assert!(!en.chars().any(hangul) && ko.chars().any(hangul), "{en} / {ko}");
+            assert_eq!(keys(en), keys(ko), "{en} / {ko}");
+            for key in keys(en) {
+                assert!(key == "Ctrl+Z" || listed.contains(&key), "{en}: {key} is not in the shortcut list");
+            }
+        }
+        for key in ["Ctrl+M", "Shift+F2", "Alt+F7", "Ctrl+Shift+R", "Ctrl+Z"] {
+            assert!(FILES.iter().any(|(_, text)| keys(text.0).contains(key)), "{key}");
+        }
+    }
+
     // A view menu switch flipped by hand says what it is now and how to undo it (toggle_note): every view menu item
     // has an English and a Korean line for on and for off, or is on the list of ones left out on purpose (so a new
     // item can't be missed). Each line keeps the menu help's rules (chip width, no '&', '{' or tab), names the menu
@@ -5239,7 +5259,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_COLS, ID_GROUPBY, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK];
+        let quiet = [ID_GATHER, ID_COLS, ID_GROUPBY, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -5328,7 +5348,7 @@ mod tests {
                 assert_eq!(text.split("\n\n").next().unwrap().lines().count(), 1, "{text}");
             }
         }
-        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_EXT, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
+        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_EXT, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
         for (id, en, _) in VIEW_TOP.iter().chain(&VIEW_END) {
             assert!(left.contains(id) != VIEW_RESET.iter().any(|r| r.0 == *id), "{en}: put back or left out?");
         }
@@ -5920,6 +5940,7 @@ mod tests {
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
         both.extend([rename::JOURNAL_PREFIX, organize::COPY_JOURNAL].map(|p| format!("`{p}*.txt`")));
         both.extend([format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{UNZIP_DIR}`"),format!("`%TEMP%\\{}`", keys_window::SHEET_FILE), format!("`%TEMP%\\{COMPARE_FILE}`"), format!("`%TEMP%\\{GUIDE_FILE}`")]);
+        both.extend([PRACTICE_DIR.0, PRACTICE_DIR.1].map(|d| format!("`%TEMP%\\{d}`")));
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
         both.extend([USER_KEYS_FILE, INI_BAK, DESK_FILE].map(|f| format!("`{f}`")));
         both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));
@@ -5947,7 +5968,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 74] = [
+    const SOURCES: [(&str, &str); 75] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -6021,6 +6042,7 @@ mod tests {
         ("update.rs", include_str!("update.rs")),
         ("usage.rs", include_str!("usage.rs")),
         ("wallpaper.rs", include_str!("wallpaper.rs")),
+        ("practice.rs", include_str!("practice.rs")),
         ("window_ui.rs", include_str!("window_ui.rs")),
     ];
 

@@ -816,6 +816,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_KEYS => open_keys(),
                 ID_NOTES => open_note_log(true), // posted: the view menu is closed by now
                 ID_TOUR => open_tour(),
+                ID_PRACTICE => open_practice(),
                 ID_VIEW_RESET => reset_view(h),
                 ID_GATHER => gather_explorer(),
                 ID_COLS => cols_menu(app(|a| a.s.active)),
@@ -4210,8 +4211,9 @@ pub(crate) const VIEW_BUTTONS: [(usize, &str, &str); 2] = [
     (ID_TB_LAYOUT as usize, "Change &layout…", "레이아웃 바꾸기(&L)…"),
     (ID_TB_THEME as usize, "Light / &dark theme", "라이트/다크 테마(&D)"),
 ];
-pub(crate) const VIEW_END: [(usize, &str, &str); 12] = [
+pub(crate) const VIEW_END: [(usize, &str, &str); 13] = [
     (ID_TOUR, "&Getting started tour", "처음 사용 안내(&G)"),
+    (ID_PRACTICE, "Practice folder  (&J)", "연습 폴더(&J)"), // a tail in English too: J is the only letter no other item has
     (ID_VIEW_RESET, "Re&set view settings…", "보기 설정 처음으로(&S)…"),
     (ID_NOTES, "R&ecent notifications…\tCtrl+Shift+I", "최근 알림(&E)…\tCtrl+Shift+I"),
     (ID_KEY_TIPS, "Show shortcut &tips on the status line", "상태줄에 단축키 팁 표시(&T)"),

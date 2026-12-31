@@ -158,13 +158,14 @@ const VIEW_GROUP: (&str, &str) = ("View menu settings", "보기 메뉴 설정");
 const VIEW_SKIP: [usize; 11] = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
 
 // As KEY_WORDS, for these rows by command: lower case, only words the item's name and help lack.
-const VIEW_WORDS: [(usize, &str); 6] = [
+const VIEW_WORDS: [(usize, &str); 7] = [
     (ID_EXT, "확장자"),
     (ID_TB_THEME as usize, "mode 다크모드"),
     (ID_AUTOSTART, "startup 자동실행"),
     (ID_TRAY, "tray 트레이"),
     (ID_DEFOPEN, "default 기본탐색기"),
     (ID_LANG, "language 언어"),
+    (ID_PRACTICE, "튜토리얼 tutorial 따라하기"),
 ];
 
 // The rows in English and in Korean, one for one: the item's name, and its menu help after what a switch is now
@@ -1347,7 +1348,7 @@ mod tests {
         let theme = ID_TB_THEME as usize;
         let finds = [
             ("확장자", ID_EXT), ("다크모드", theme), ("다크 모드", theme), ("Dark mode", theme), ("startup", ID_AUTOSTART), ("시작 시 실행", ID_AUTOSTART), ("자동 실행", ID_AUTOSTART),
-            ("흐리게", ID_DIM_IDLE), ("dim", ID_DIM_IDLE), ("compact", ID_COMPACT), ("촘촘한", ID_COMPACT), ("tray", ID_TRAY), ("기본 탐색기", ID_DEFOPEN), ("language", ID_LANG), ("업데이트 확인", ID_UPDATES),
+            ("흐리게", ID_DIM_IDLE), ("dim", ID_DIM_IDLE), ("compact", ID_COMPACT), ("촘촘한", ID_COMPACT), ("tray", ID_TRAY), ("기본 탐색기", ID_DEFOPEN), ("language", ID_LANG), ("업데이트 확인", ID_UPDATES), ("tutorial", ID_PRACTICE), ("따라 하기", ID_PRACTICE),
         ];
         for (q, id) in finds {
             let hit = keys_filter(q, &all_en, &all_ko);

@@ -1991,6 +1991,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         id if id == ID_TONE + 3 => ("The dark theme's frame in black, its headers and tree darker too", "다크 테마의 테두리·도구줄은 검정, 머리줄·트리도 더 어둡게"),
         ID_LANG => ("Menus and messages in Korean; pick again for English", "메뉴와 알림을 한국어로 (다시 누르면 영어)"),
         ID_TOUR => ("A short walk through Grids' main parts", "Grids의 주요 부분을 짧게 둘러봅니다"),
+        ID_PRACTICE => ("Opens made-up files to try preview, copying, comparing and renaming on", "내 파일 대신 연습용 파일로 미리보기·복사·비교·이름 바꾸기를 해 봅니다"),
         ID_VIEW_RESET => ("Lists the view settings you changed, to put them all back at once", "처음 상태와 달라진 보기 설정을 보여 주고 한 번에 되돌립니다"),
         ID_KEY_TIPS => ("Keys for what the mouse did, and one hidden key at start, show here", "마우스로 한 일의 단축키와 켤 때 숨은 단축키 하나를 여기 알려 줍니다"),
         ID_CTRL_HINTS => ("Holding Ctrl about a second shows each button's shortcut", "Ctrl을 1초쯤 누르고 있으면 버튼마다 단축키를 보입니다"),

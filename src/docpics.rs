@@ -179,16 +179,16 @@ unsafe fn hwp_files(path: &str, each: &mut dyn FnMut(Option<Vec<u8>>) -> bool) -
 }
 
 // "Report pictures", " (2)" from the second try on: always a new folder, never one that is there.
-fn new_dir(parent: &Path, base: &str) -> Option<PathBuf> {
+pub(crate) fn new_dir(parent: &Path, base: &str) -> std::io::Result<PathBuf> {
     for k in 1..=999 {
         let d = parent.join(group_name(base, k));
         match std::fs::create_dir(&d) {
-            Ok(()) => return Some(d),
+            Ok(()) => return Ok(d),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return None,
+            Err(e) => return Err(e),
         }
     }
-    None
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -242,7 +242,7 @@ unsafe fn take_out(docs: &[String], ko: bool, stop: &dyn Fn() -> bool, tell: &mu
                 return false;
             }
             if dir.is_none() {
-                dir = new_dir(parent, &base); // only now: a document without a picture gets no folder
+                dir = new_dir(parent, &base).ok(); // only now: a document without a picture gets no folder
             }
             let name = format!("{} {:03}", if ko { "사진" } else { "Picture" }, n + 1);
             if !dir.as_ref().is_some_and(|d| save_unique(d, |k| format!("{}.{ext}", group_name(&name, k)), &b).is_ok()) {
