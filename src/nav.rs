@@ -1822,6 +1822,9 @@ unsafe fn open_spread(src: usize, dst: usize, dirs: &[IShellItem], files: usize)
 pub(crate) const M_SWAP: (&str, &str) = ("&Swap places with  (Ctrl+Alt+Shift+arrows)", "자리 바꾸기(&S)  (Ctrl+Alt+Shift+방향키)");
 pub(crate) const M_COPY: (&str, &str) = ("&Copy {n} selected items to", "선택한 {n}개 복사(&C)");
 pub(crate) const M_MOVE: (&str, &str) = ("&Move {n} selected items to", "선택한 {n}개 이동(&M)");
+// the same two in the shortcut list (keys_window.rs), which doesn't count
+pub(crate) const M_COPY_ANY: (&str, &str) = ("&Copy the selected items to", "선택한 항목 복사(&C)");
+pub(crate) const M_MOVE_ANY: (&str, &str) = ("&Move the selected items to", "선택한 항목 이동(&M)");
 // last in the copy / move submenus, under the pane digits and folder names
 pub(crate) const M_CHOOSE: (&str, &str) = ("Choose an&other folder…", "다른 폴더 고르기…(&O)");
 // The grey titles of the groups below. They start with a dash, not a letter: menus match a row without '&' by its
@@ -1928,6 +1931,70 @@ pub(crate) const M_USAGE: (&str, &str) = ("Folder &usage: what takes up space he
 pub(crate) const M_DOCCMP: (&str, &str) = ("Compare the text of the 2 selected documents  (&*)", "선택한 두 문서의 글 비교(&*)");
 pub(crate) const M_WM_PAIR: (&str, &str) = ("Compa&re the 2 selected items with WinMerge", "선택한 2개를 WinMerge로 비교(&R)");
 pub(crate) const M_WM_PANE: (&str, &str) = ("Compa&re this folder with WinMerge", "이 폴더를 WinMerge로 비교(&R)");
+
+// The rows that stop a job under way, each in its item's place with the same letter.
+pub(crate) const M_STOPS: [(&str, &str); 11] =
+    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP];
+
+// A row as the menu shows it is one of those, in either language.
+pub(crate) fn stop_row(text: &str) -> bool {
+    M_STOPS.iter().flat_map(|t| [t.0, t.1]).any(|t| text.starts_with(t.split("{p}").next().unwrap()))
+}
+
+// The letter a menu item underlines: the char after a lone '&' ("&&" is a literal '&').
+pub(crate) fn mnemonic(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '&' {
+            match it.next() {
+                Some('&') => {}
+                n => return n.map(|c| c.to_ascii_uppercase()),
+            }
+        }
+    }
+    None
+}
+
+// What open_in_menu does for one item asked for by its letter (the shortcut list's ⇄ rows).
+#[derive(Debug, PartialEq)]
+pub(crate) enum WantAct {
+    Pick,  // as if picked, no menu
+    Sub,   // only its submenu
+    Whole, // the whole menu: a job runs in its place, and picking the row would stop it
+    Cant,  // grey or not there: why, on the status line
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WantRow {
+    pub(crate) grey: bool,
+    pub(crate) sub: bool,
+    pub(crate) stop: bool,
+}
+
+pub(crate) fn want_act(row: Option<WantRow>) -> WantAct {
+    match row {
+        None | Some(WantRow { grey: true, .. }) => WantAct::Cant,
+        Some(WantRow { stop: true, .. }) => WantAct::Whole,
+        Some(WantRow { sub: true, .. }) => WantAct::Sub,
+        Some(_) => WantAct::Pick,
+    }
+}
+
+// The finished ⇄ menu's top row with that letter: its state, its number and its submenu.
+unsafe fn want_row(menu: HMENU, letter: char) -> Option<(WantRow, usize, HMENU)> {
+    (0..GetMenuItemCount(Some(menu)).max(0) as u32).find_map(|pos| {
+        let mut buf = [0u16; 512];
+        let n = GetMenuStringW(menu, pos, Some(&mut buf), MF_BYPOSITION).max(0) as usize;
+        let text = String::from_utf16_lossy(&buf[..n]);
+        if mnemonic(&text) != Some(letter) {
+            return None;
+        }
+        let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_ID | MIIM_SUBMENU | MIIM_STATE, ..Default::default() };
+        GetMenuItemInfoW(menu, pos, true, &mut mi).ok()?;
+        let row = WantRow { grey: mi.fState.0 & MFS_GRAYED.0 != 0, sub: !mi.hSubMenu.is_invalid(), stop: stop_row(&text) };
+        Some((row, mi.wID as usize, mi.hSubMenu))
+    })
+}
 
 pub(crate) fn tr2(t: (&'static str, &'static str)) -> &'static str {
     tr(t.0, t.1)
@@ -2145,7 +2212,8 @@ unsafe fn menu_columns(menu: HMENU, starts: &[usize], at: POINT) {
 }
 
 // `keys`: opened with Ctrl+M, so a live "Again" row comes up lit and Enter sends there (a click lights nothing).
-pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
+// `want`: one top item by its letter, run without the menu where it can be (want_act).
+pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<char>) {
     // (pane, shown name, folder it held when the menu opened, colour label)
     let items = app(|a| {
         let live = a.panes.iter().enumerate().take(a.s.panes());
@@ -2304,7 +2372,30 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
         no_unblock: zone_policy_hidden(),
         merge: merge_ok(&picked, no_dirs, &here),
     };
-    let pick = with_menu_help(HelpMenu::OpenIn(state), || TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0);
+    let (mut shown, mut direct) = (menu, None);
+    if let Some(letter) = want {
+        let row = want_row(menu, letter); // only now: menu_columns moves the rows
+        match (want_act(row.map(|r| r.0)), row) {
+            (WantAct::Pick, Some((_, id, _))) => direct = Some(id as i32),
+            (WantAct::Sub, Some((_, _, sub))) => shown = sub,
+            (WantAct::Whole, _) => {}
+            (_, row) => {
+                let why = match (row, &picked) {
+                    (Some((r, id, sub)), _) => {
+                        let id = if r.sub { first_cmd(sub) } else { Some(id) };
+                        id.and_then(|id| grey_why(id, r.sub, &state, KO.load(Ordering::Relaxed)))
+                    }
+                    // copy and move: what the menu says in the missing row's place
+                    (None, Err(why)) if [M_COPY.0, M_MOVE.0].iter().any(|m| mnemonic(m) == Some(letter)) => Some(pick_text(why)),
+                    (None, _) => None,
+                };
+                _ = DestroyMenu(menu);
+                return warn(why.unwrap_or(tr("Not available right now", "지금은 쓸 수 없음")).into());
+            }
+        }
+    }
+    let track = || TrackPopupMenu(shown, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0;
+    let pick = direct.unwrap_or_else(|| with_menu_help(HelpMenu::OpenIn(state), track));
     // picked with Enter: its auto-repeats would open a file in the list that gets the focus next
     if GetKeyState(VK_RETURN.0 as i32) < 0 {
         app(|a| a.held = Some(VK_RETURN.0));

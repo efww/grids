@@ -9,8 +9,8 @@ use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 pub(crate) struct KeyRow {
     pub(crate) keys: Vec<String>, // keycaps; in the mouse section, one plain name
     pub(crate) desc: String,
-    pub(crate) group: String, // the keyboard row's topic ("Tabs"), from the "# " line above it, or VIEW_GROUP; "" on a mouse row
-    pub(crate) cmd: usize,    // a View menu setting's command; 0 on the others
+    pub(crate) group: String, // the keyboard row's topic ("Tabs"), from the "# " line above it, or SEND_GROUP / VIEW_GROUP; "" on a mouse row
+    pub(crate) cmd: usize,    // a View menu setting's command, a ⇄ item's letter (SEND_GROUP); 0 on the others
 }
 
 // KEYS_EN / KEYS_KO split into [keyboard, mouse & buttons]. Keys break only at ", " and " / ",
@@ -89,6 +89,65 @@ pub(crate) fn menu_shown(s: &str) -> String {
     out.replace("&&", "\0").replace('&', "").replace('\0', "&").replace("{n}", "N")
 }
 
+// ---------- the ⇄ menu's items as rows, found and run here ----------
+
+const SEND_GROUP: (&str, &str) = ("⇄ menu", "⇄ 메뉴");
+
+// (item, a number open_in_help knows it by, whether that asks for its submenu's heading). Not among them: what has a
+// keyboard row of its own, "Again" and WinMerge (send_rows_cover in main.rs names them).
+pub(crate) const SEND_ROWS: [((&str, &str), usize, bool); 36] = [
+    (M_COPY_ANY, ID_COPY_TO, true),
+    (M_MOVE_ANY, ID_MOVE_TO, true),
+    (M_INUSE, ID_INUSE, false),
+    (M_UNBLOCK, ID_UNBLOCK, false),
+    (M_UNPACK, ID_UNPACK_TO, true),
+    (M_PACK, ID_PACK_TO, true),
+    (M_SKEL, ID_SKEL_TO, true),
+    (M_NEWER, ID_NEWER_TO, true),
+    (M_KEEP, ID_KEEP_TO, true),
+    (M_HASH, ID_HASH, false),
+    (M_ORG, ID_ORG, true),
+    (M_PHOTO, ID_PHOTO, true),
+    (M_RECODE, ID_RECODE, false),
+    (M_MERGE, ID_MERGE, false),
+    (M_TOUCH, ID_TOUCH, true),
+    (M_PRINT, ID_PRINT, false),
+    (M_SPLIT, ID_SPLIT, true),
+    (M_EMPTY, ID_EMPTY, false),
+    (M_JUNK, ID_JUNK, false),
+    (M_COMPOSE, ID_COMPOSE, false),
+    (M_UNDELETE, ID_UNDELETE, false),
+    (M_UNSYNCED, ID_UNSYNCED, false),
+    (M_CONFLICTS, ID_CONFLICTS, false),
+    (M_FREEUP, ID_FREEUP, false),
+    (M_CHANGED, ID_CHANGED, false),
+    (M_LONGPATH, ID_LONGPATH, false),
+    (M_DUPES, ID_DUPES, false),
+    (M_OLDVER, ID_OLDVER, false),
+    (M_LIST, ID_LIST, false),
+    (M_CLIPADD, ID_CLIPADD, false),
+    (M_CLIPSEL, ID_CLIPSEL, false),
+    (M_MKLIST, ID_MKLIST, false),
+    (M_HAVE, ID_HAVE_TO, true),
+    (M_EXPLORER, ID_EXPLORER, false),
+    (M_WT_TABS, ID_WT_TABS, false),
+    (M_DOCCMP, ID_DOCCMP, false),
+];
+
+// The rows in English and in Korean, one for one: the item's name and its menu help.
+pub(crate) fn send_rows() -> [Vec<KeyRow>; 2] {
+    let row = |name: &str, id: usize, head: bool, group: &str, ko: bool| KeyRow {
+        keys: vec![menu_shown(name)],
+        desc: open_in_help(id, head, ko).unwrap_or_default().into(),
+        group: group.into(),
+        cmd: mnemonic(name).map_or(0, |c| c as usize),
+    };
+    [
+        SEND_ROWS.iter().map(|&(n, id, head)| row(n.0, id, head, SEND_GROUP.0, false)).collect(),
+        SEND_ROWS.iter().map(|&(n, id, head)| row(n.1, id, head, SEND_GROUP.1, true)).collect(),
+    ]
+}
+
 // ---------- the View menu's settings as rows, found and switched here ----------
 
 const VIEW_GROUP: (&str, &str) = ("View menu settings", "보기 메뉴 설정");
@@ -142,9 +201,18 @@ pub(crate) enum RowRun {
     User,              // the user's own key of that cap
     Keys(Vec<String>), // this key; several that do different things: one of them, picked from a menu
     Cmd(usize),        // a View menu setting's command
+    Send(char),        // the ⇄ menu's item with that letter
+}
+
+// A ⇄ item's row: its cmd is a letter, not a command.
+fn is_send(r: &KeyRow) -> bool {
+    r.group == SEND_GROUP.0 || r.group == SEND_GROUP.1
 }
 
 pub(crate) fn row_run(r: &KeyRow) -> RowRun {
+    if is_send(r) {
+        return char::from_u32(r.cmd as u32).map_or(RowRun::No, RowRun::Send);
+    }
     if r.cmd != 0 {
         return RowRun::Cmd(r.cmd);
     }
@@ -258,6 +326,14 @@ unsafe fn keys_run(h: HWND) {
             _ = PostMessageW(Some(app(|a| a.main)), WM_COMMAND, WPARAM(id), LPARAM(0));
             return;
         }
+        // the active pane's ⇄ menu, straight to the item
+        RowRun::Send(letter) => {
+            let i = to_pane();
+            if let Some(pane) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) {
+                open_in_menu(pane, i, false, Some(letter));
+            }
+            return;
+        }
         RowRun::No => {
             _ = MessageBeep(MB_ICONWARNING);
             // a mouse row has no group
@@ -317,12 +393,12 @@ unsafe fn keys_say(h: HWND, t: &str) {
 }
 
 fn keys_title() -> &'static str {
-    tr("Shortcuts & settings · Enter runs one", "단축키·설정 · Enter로 실행")
+    tr("Shortcuts, menus & settings · Enter runs one", "단축키·메뉴·설정 · Enter로 실행")
 }
 
 // The two sections' names, drawn and read out.
 fn keys_sections() -> [&'static str; 2] {
-    [tr("Keyboard", "키보드"), tr("Mouse, buttons & settings", "마우스·버튼·설정")]
+    [tr("Keyboard", "키보드"), tr("Mouse, buttons, menus & settings", "마우스·버튼·메뉴·설정")]
 }
 
 // Ctrl+E, or Enter / a double-click on its row: the window closes and the file opens.
@@ -603,8 +679,8 @@ pub(crate) fn named_items(secs: [Vec<String>; 2], rows: &[Vec<KeyRow>; 2], names
 }
 
 // Ctrl+↓ / Ctrl+↑ in the list: the first row of the next group / of this group, or from its first row, of the one
-// before. marks: each shown row's (section, group), so the mouse rows are one group after the last, the View menu's
-// settings the next. None: no such row (the list stays where it is).
+// before. marks: each shown row's (section, group), so the mouse rows are one group after the last, the ⇄ menu's
+// items and the View menu's settings the next two. None: no such row (the list stays where it is).
 pub(crate) fn keys_group_step(marks: &[(usize, &str)], cur: usize, down: bool) -> Option<usize> {
     let mut starts = (0..marks.len()).filter(|&i| i == 0 || marks[i] != marks[i - 1]);
     if down {
@@ -631,7 +707,7 @@ pub(crate) const KEYS_ITEM_MAX: i32 = 255;
 pub(crate) fn keys_match(query: &str, en: &KeyRow, ko: &KeyRow) -> bool {
     let caps = [en, ko].map(|r| r.keys.join(", "));
     let others = KEY_WORDS.iter().filter(|(k, _)| caps.iter().any(|c| c == k)).map(|(_, words)| words.to_string());
-    let others = others.chain(VIEW_WORDS.iter().filter(|(id, _)| *id == en.cmd).map(|(_, words)| words.to_string()));
+    let others = others.chain(VIEW_WORDS.iter().filter(|(id, _)| *id == en.cmd && !is_send(en)).map(|(_, words)| words.to_string()));
     let hay = [en, ko].iter().flat_map(|r| r.keys.iter().chain([&r.desc])).map(|t| t.to_lowercase()).chain(others).collect::<Vec<_>>().join("\n");
     query.split_whitespace().all(|w| name_has(&hay, &w.to_lowercase()))
 }
@@ -641,6 +717,23 @@ pub(crate) fn keys_match(query: &str, en: &KeyRow, ko: &KeyRow) -> bool {
 pub(crate) fn keys_filter(query: &str, shown: &[Vec<KeyRow>; 2], other: &[Vec<KeyRow>; 2]) -> [Vec<usize>; 2] {
     let sec = |s: usize| (0..shown[s].len()).filter(|&j| keys_match(query, &shown[s][j], other[s].get(j).unwrap_or(&shown[s][j]))).collect();
     [sec(0), sec(1)]
+}
+
+// The row lit first among those found (hit: keys_filter's), by its place in the list: the first one, unless the words
+// are all in a ⇄ item's name and no keyboard row starts by saying them (its description up to a ':'). So "중복" lights
+// the duplicate finder, not F8 that only mentions it, and "copy" still the first shortcut. No Korean initials here.
+pub(crate) fn keys_first(query: &str, hit: &[Vec<usize>; 2], shown: &[Vec<KeyRow>; 2], other: &[Vec<KeyRow>; 2]) -> usize {
+    let query = query.to_lowercase();
+    let says = |t: &str| {
+        let t = t.to_lowercase();
+        query.split_whitespace().all(|w| t.contains(w))
+    };
+    let langs = [shown, other];
+    if query.trim().is_empty() || hit[0].iter().any(|&j| langs.iter().any(|l| l[0].get(j).is_some_and(|r| says(r.desc.split(':').next().unwrap())))) {
+        return 0;
+    }
+    let named = |&j: &usize| is_send(&shown[1][j]) && langs.iter().any(|l| l[1].get(j).is_some_and(|r| says(&r.keys[0])));
+    hit[1].iter().position(named).map_or(0, |k| hit[0].len() + k)
 }
 
 // The find box in the title bar, between the title (title_w wide) and the print button: its pill, and the edit inside it a line (lh) high.
@@ -670,6 +763,7 @@ struct KeysList {
     field: RECT,              // the find box's pill in the title bar
     none: Option<(String, i32)>, // nothing matches: the one item's words and height
     found: usize,             // the count last read out
+    first: usize,             // the row lit first (keys_first)
     note: Option<&'static str>, // in the title's place: why the chosen row can't run
 }
 
@@ -711,12 +805,14 @@ pub(crate) unsafe fn open_keys() {
     for (t, _) in texts[0].iter_mut().zip(&all[0]).filter(|(_, r)| row_run(r) != RowRun::No) {
         t.insert_str(t.find(": ").unwrap_or(0), runs);
     }
-    // the View menu's settings last, not in the keyboard section: their long names would widen its key column
-    let [en, kr] = view_rows(|id| view_state(id));
-    let (view, view_other) = if ko { (kr, en) } else { (en, kr) };
-    texts[1].extend(view.iter().map(|r| format!("{}{runs}: {}", r.keys[0], r.desc)));
-    all[1].extend(view);
-    other[1].extend(view_other);
+    // the ⇄ menu's items and the View menu's settings last, not in the keyboard section: their long names would widen
+    // its key column
+    for [en, kr] in [send_rows(), view_rows(|id| view_state(id))] {
+        let (rows, rows_other) = if ko { (kr, en) } else { (en, kr) };
+        texts[1].extend(rows.iter().map(|r| format!("{}{runs}: {}", r.keys[0], r.desc)));
+        all[1].extend(rows);
+        other[1].extend(rows_other);
+    }
     let mut g = keys_geo(&all, &all[0], keys_list_w(w, dpi), dpi, false);
     // on a very high DPI the longest rows outgrow a list item: wider, they wrap into fewer lines
     while w < max_w && keys_tallest(&g, dpi) > KEYS_ITEM_MAX {
@@ -746,7 +842,7 @@ pub(crate) unsafe fn open_keys() {
     let items = named_items(texts.clone(), &all, keys_sections());
     let found = rows.len();
     let width = keys_list_w(w, dpi);
-    KEYS_LIST.set(Some(KeysList { g, rows, bands, all, other, texts, width, stacked, field, none: None, found, note: None }));
+    KEYS_LIST.set(Some(KeysList { g, rows, bands, all, other, texts, width, stacked, field, none: None, found, first: 0, note: None }));
     let title = HSTRING::from(title);
     let Ok(p) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsKeys"), &title, WS_POPUP | WS_CLIPCHILDREN, x, y, w, h, Some(main), None, None, None) else {
         KEYS_LIST.set(None);
@@ -761,7 +857,7 @@ pub(crate) unsafe fn open_keys() {
     if DARK_ON.load(Ordering::Relaxed) {
         _ = SetWindowTheme(lb, w!("DarkMode_Explorer"), PCWSTR::null()); // dark scrollbar
     }
-    a11y_name(lb, Some(tr("Shortcuts and settings, Enter runs one", "단축키·설정 목록, Enter로 실행")));
+    a11y_name(lb, Some(tr("Shortcuts, menu items and settings, Enter runs one", "단축키·메뉴·설정 목록, Enter로 실행")));
     for t in items {
         let t = HSTRING::from(t);
         SendMessageW(lb, LB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
@@ -771,7 +867,7 @@ pub(crate) unsafe fn open_keys() {
     let find = child(p, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), ID_KEYS_FIND, font);
     _ = SetWindowSubclass(find, Some(filter_hint_proc), 4, HINT_KEYS);
     _ = MoveWindow(find, edit.left, edit.top, edit.right - edit.left, edit.bottom - edit.top, false);
-    a11y_name(find, Some(tr("Find shortcuts and settings", "단축키·설정 찾기")));
+    a11y_name(find, Some(tr("Find shortcuts, menu items and settings", "단축키·메뉴·설정 찾기")));
     // zero size, a polite live region: how many rows a search left is read out by itself
     let live = child(p, w!("STATIC"), w!(""), 0, WINDOW_EX_STYLE(0), ID_KEYS_LIVE, HFONT::default());
     keys_live(live, true);
@@ -822,9 +918,10 @@ unsafe fn keys_refilter(h: HWND) {
         let hit = keys_filter(&q, &kl.all, &kl.other);
         let rows = |s: usize| hit[s].iter().map(|&j| kl.all[s][j].clone()).collect::<Vec<_>>();
         let texts = |s: usize| hit[s].iter().map(|&j| kl.texts[s][j].clone()).collect::<Vec<_>>();
-        Some(([rows(0), rows(1)], [texts(0), texts(1)], kl.all[0].clone(), kl.width, kl.stacked))
+        let first = keys_first(&q, &hit, &kl.all, &kl.other);
+        Some(([rows(0), rows(1)], [texts(0), texts(1)], kl.all[0].clone(), kl.width, kl.stacked, first))
     });
-    let Some((secs, texts, key_src, width, stacked)) = picked else { return };
+    let Some((secs, texts, key_src, width, stacked, first)) = picked else { return };
     let mut g = keys_geo(&secs, &key_src, width, dpi, stacked);
     // a long row first in its section takes the title above it too: if that outgrows an item, stack as when opened
     let mut st_now = stacked;
@@ -841,7 +938,7 @@ unsafe fn keys_refilter(h: HWND) {
     let count = secs[0].len() + secs[1].len();
     let q = q.trim();
     let none = (count == 0).then(|| {
-        let t = if KO.load(Ordering::Relaxed) { format!("'{q}'에 맞는 단축키·설정이 없습니다") } else { format!("No shortcuts or settings match '{q}'") };
+        let t = if KO.load(Ordering::Relaxed) { format!("'{q}'에 맞는 단축키·메뉴·설정이 없습니다") } else { format!("No shortcuts, menu items or settings match '{q}'") };
         (t, ui_text_size("Ag").cy + 2 * (KEYS_PAD * dpi / 96))
     });
     let items = match &none {
@@ -856,6 +953,7 @@ unsafe fn keys_refilter(h: HWND) {
         kl.rows = secs.into_iter().flatten().collect();
         kl.g = g;
         kl.none = none.clone();
+        kl.first = first;
         // read out only when the count changes, not at every keystroke (an IME sends one per syllable too)
         let said = (kl.found != count && !q.is_empty()).then_some(count);
         kl.found = count;
@@ -866,7 +964,7 @@ unsafe fn keys_refilter(h: HWND) {
         let t = HSTRING::from(t);
         SendMessageW(lb, LB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
     }
-    SendMessageW(lb, LB_SETCURSEL, Some(WPARAM(if count > 0 { 0 } else { usize::MAX })), None);
+    SendMessageW(lb, LB_SETCURSEL, Some(WPARAM(if count > 0 { first } else { usize::MAX })), None);
     SendMessageW(lb, WM_SETREDRAW, Some(WPARAM(1)), None);
     // the frame too: a scrollbar that came or went is not left drawn as it was
     _ = RedrawWindow(Some(lb), None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ERASE);
@@ -880,11 +978,11 @@ unsafe fn keys_refilter(h: HWND) {
     }
 }
 
-// From the find box to the list, on its first row.
+// From the find box to the list, on the row lit first.
 unsafe fn keys_to_list(h: HWND) {
     let lb = keys_list(h);
-    if KEYS_LIST.with_borrow(|kl| kl.as_ref().is_some_and(|kl| !kl.rows.is_empty())) {
-        SendMessageW(lb, LB_SETCURSEL, Some(WPARAM(0)), None);
+    if let Some(first) = KEYS_LIST.with_borrow(|kl| kl.as_ref().filter(|kl| !kl.rows.is_empty()).map(|kl| kl.first)) {
+        SendMessageW(lb, LB_SETCURSEL, Some(WPARAM(first)), None);
     }
     _ = SetFocus(Some(lb));
 }
@@ -918,8 +1016,8 @@ unsafe fn keys_to_find(h: HWND) {
 // The shortcut window's keys, from key() (keyboard.rs): what isn't taken here is the list's or the find box's
 // (typing, IME included), never a pane shortcut behind it. true: taken.
 // Ctrl+/ closes from anywhere. Esc first empties the find box, then closes. The box's Enter / ↓ / Tab go to the list's
-// first row; the list's Tab and Ctrl+F (anywhere) go to the box. In the list Ctrl+↓ / Ctrl+↑ go from group to group
-// (the box's own Ctrl+arrows stay its).
+// row lit first (keys_first); the list's Tab and Ctrl+F (anywhere) go to the box. In the list Ctrl+↓ / Ctrl+↑ go from
+// group to group (the box's own Ctrl+arrows stay its).
 pub(crate) unsafe fn keys_key(m: &MSG, keys: HWND, ctrl: bool, shift: bool, alt: bool) -> bool {
     let find = keys_find(keys);
     let in_find = !find.0.is_null() && m.hwnd == find;

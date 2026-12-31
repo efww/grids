@@ -5273,8 +5273,7 @@ mod tests {
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
         let mut open_in = vec![M_CHOOSE, M_SAME, M_PHOTO_PDF, M_COPY_ALL];
         for slot in menu_slots() {
-            let stops = [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP];
-            let plain: Vec<_> = slot.iter().filter(|t| !stops.contains(t) && !t.0.contains("{n}")).copied().collect();
+            let plain: Vec<_> = slot.iter().filter(|t| !M_STOPS.contains(t) && !t.0.contains("{n}")).copied().collect();
             open_in.extend(if plain.is_empty() { slot.to_vec() } else { plain });
         }
         let groups = [
@@ -6454,20 +6453,6 @@ mod tests { tr("in", "안") }
         assert_eq!(hint_key_colour(&[0xFF00FF, 0x00FF01, 0]), 0x010203);
     }
 
-    // The letter a menu item underlines: the char after a lone '&' ("&&" is a literal '&').
-    fn mnemonic(s: &str) -> Option<char> {
-        let mut it = s.chars();
-        while let Some(c) = it.next() {
-            if c == '&' {
-                match it.next() {
-                    Some('&') => {}
-                    n => return n.map(|c| c.to_ascii_uppercase()),
-                }
-            }
-        }
-        None
-    }
-
     #[test]
     fn open_in_menu_pane_labels() {
         assert_eq!(pane_label("Pane", 2, "Sage", r"C:\R&D"), r"Pane &3 (Sage)    C:\R&&D");
@@ -6484,6 +6469,83 @@ mod tests { tr("in", "안") }
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
     fn menu_slots() -> [&'static [(&'static str, &'static str)]; 49] {
         [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
+    }
+
+    // Every ⇄ slot is a row of the shortcut list or left out on purpose (a keyboard row of its own, "Again", WinMerge),
+    // never both: a new ⇄ item has to go in one of them. And the rows that stop a job are all in M_STOPS.
+    #[test]
+    fn send_rows_cover() {
+        let skip = [M_AGAIN_COPY, M_SWAP, M_LOCK, M_GROUP, M_UNGROUP, M_STAMP, M_GREP, M_USAGE, M_RESTORE, M_PAIRS, M_DIFF, M_LINK, M_WM_PANE];
+        let [en, ko] = send_rows();
+        assert_eq!((en.len(), ko.len(), menu_slots().len()), (SEND_ROWS.len(), SEND_ROWS.len(), SEND_ROWS.len() + skip.len()));
+        for slot in menu_slots() {
+            // copy and move show no count in the list, so theirs are other names with the same letters
+            let row = |t: &(&'static str, &'static str)| match *t {
+                M_COPY => M_COPY_ANY,
+                M_MOVE => M_MOVE_ANY,
+                t => t,
+            };
+            let listed = slot.iter().filter(|t| SEND_ROWS.iter().any(|r| r.0 == row(t))).count();
+            assert_eq!(listed + slot.iter().filter(|t| skip.contains(t)).count(), 1, "{slot:?}");
+            assert_eq!((mnemonic(row(&slot[0]).0), mnemonic(row(&slot[0]).1)), (mnemonic(slot[0].0), mnemonic(slot[0].1)));
+            for t in slot {
+                let stop = t.0.starts_with("Stop ");
+                assert_eq!(M_STOPS.contains(t), stop, "{t:?}");
+                for s in [t.0, t.1] {
+                    assert_eq!(stop_row(&s.replace("{p}", "37").replace("{n}", "3")), stop, "{s}");
+                }
+            }
+        }
+        for r in en.iter().chain(&ko) {
+            assert!(matches!(row_run(r), RowRun::Send(c) if c != '\0' && c as usize == r.cmd), "{:?}", r.keys);
+            assert!(!r.desc.is_empty() && !r.keys[0].contains(['&', '{', '\t']), "{:?}", r.keys);
+        }
+    }
+
+    // A ⇄ item asked for from the shortcut list: a row that would stop a job is never picked for the user.
+    #[test]
+    fn send_row_acts() {
+        let act = |grey, sub, stop| want_act(Some(WantRow { grey, sub, stop }));
+        assert_eq!(act(false, false, false), WantAct::Pick);
+        assert_eq!(act(false, true, false), WantAct::Sub);
+        assert_eq!(act(false, false, true), WantAct::Whole);
+        for a in [act(true, false, false), act(true, true, false), want_act(None)] {
+            assert_eq!(a, WantAct::Cant);
+        }
+    }
+
+    // The row lit while finding: a ⇄ item named by the words, else the first one as before.
+    #[test]
+    fn send_rows_lit_first() {
+        let (mut en, mut ko) = (key_rows(KEYS_EN), key_rows(KEYS_KO));
+        let [send_en, send_ko] = send_rows();
+        en[1].extend(send_en);
+        ko[1].extend(send_ko);
+        let lit = |q: &str| {
+            let hit = keys_filter(q, &ko, &en);
+            let at = keys_first(q, &hit, &ko, &en);
+            assert_eq!(at, keys_first(q, &hit, &en, &ko), "{q}");
+            let rows: Vec<&KeyRow> = hit.iter().zip(&en).flat_map(|(h, l)| h.iter().map(|&j| &l[j])).collect();
+            (at, row_run(rows[at]))
+        };
+        let finds = [
+            ("중복", M_DUPES), ("duplicate files", M_DUPES), ("체크섬", M_HASH), ("checksum", M_HASH), ("옛 버전", M_OLDVER), ("older versions", M_OLDVER),
+            ("최근에 바뀐", M_CHANGED), ("인쇄", M_PRINT),
+        ];
+        for (q, item) in finds {
+            assert_eq!(lit(q).1, RowRun::Send(mnemonic(item.0).unwrap()), "{q}");
+        }
+        // a shortcut whose description starts by saying it stays first ("duplicate": Ctrl+K, the tab)
+        for q in ["", "탭", "복사", "copy", "zip", "duplicate", "북마크", "분할"] {
+            assert_eq!(lit(q).0, 0, "{q}");
+        }
+        // Korean initials narrow the list but don't move the lit row
+        assert_eq!(lit("ㅊㅋㅅ").0, 0);
+        // the other language short of rows: still found by the shown one, no panic
+        let none = [Vec::new(), Vec::new()];
+        let hit = keys_filter("중복", &ko, &none);
+        let at = keys_first("중복", &hit, &ko, &none) - hit[0].len();
+        assert_eq!(row_run(&ko[1][hit[1][at]]), RowRun::Send(mnemonic(M_DUPES.0).unwrap()));
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it

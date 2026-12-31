@@ -1208,7 +1208,7 @@ pub(crate) extern "system" fn pane_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 (ID_OPEN_IN, _) => {
                     if let Some(i) = pane_of(h) {
-                        open_in_menu(h, i, false);
+                        open_in_menu(h, i, false, None);
                     }
                 }
                 (ID_FAV, _) => {

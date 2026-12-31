@@ -1777,7 +1777,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             if VIRTUAL_KEY(m.wParam.0 as u16) == VK_M {
                 let pane = MENU_KEY.take().filter(|_| armed);
                 if let Some((i, h)) = pane.and_then(|i| app(|a| a.panes.iter().take(a.s.panes()).nth(i)?.as_ref().map(|p| (i, p.hwnd)))) {
-                    open_in_menu(h, i, true);
+                    open_in_menu(h, i, true, None);
                     return true;
                 }
             }

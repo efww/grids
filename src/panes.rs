@@ -236,7 +236,7 @@ pub(crate) unsafe extern "system" fn filter_hint_proc(h: HWND, msg: u32, wp: WPA
         let font = SelectObject(dc, HGDIOBJ(SendMessageW(h, WM_GETFONT, None, None).0 as _));
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, cref(blend(pal().sub, pal().text, 0.2)));
-        let hint = if which == HINT_KEYS { tr("Find shortcuts, settings  Ctrl+F", "단축키·설정 찾기  Ctrl+F") } else { tr("Filter names  Ctrl+F", "이름 필터  Ctrl+F") };
+        let hint = if which == HINT_KEYS { tr("Find keys, menus, settings  Ctrl+F", "단축키·메뉴·설정 찾기  Ctrl+F") } else { tr("Filter names  Ctrl+F", "이름 필터  Ctrl+F") };
         let mut hint: Vec<u16> = hint.encode_utf16().collect();
         DrawTextW(dc, &mut hint, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         SelectObject(dc, font);
