@@ -92,6 +92,7 @@ pub(crate) const ID_NEWS: usize = 1193; // view menu: this version's release pag
 pub(crate) const ID_DESK_SAVE: usize = 1216; // view menu: the desktop icons' places saved (desk_icons.rs; 1211–1215 are ID_ORG_PART's)
 pub(crate) const ID_DESK_BACK: usize = 1217; // view menu: the desktop icons put back there (desk_icons.rs)
 pub(crate) const ID_COLS: usize = 1209; // view menu: which columns the pane's list shows (nav.rs cols_menu; 1208 is ID_COPIES)
+pub(crate) const ID_GROUPBY: usize = 1218; // view menu: the pane's list under group titles (nav.rs group_menu; 1217 is ID_DESK_BACK)
 pub(crate) const ID_TRAY: usize = 1153; // view menu: minimize to the notification area (tray.rs)
 pub(crate) const HOME: &str = "https://github.com/efww/grids";
 pub(crate) const ID_ACCENT: usize = 1400; // + preset index
@@ -126,6 +127,7 @@ pub(crate) const TVM_GETTOOLTIPS: u32 = 0x1119;
 pub(crate) const LVM_GETBKCOLOR: u32 = 0x1000;
 pub(crate) const LVM_SETBKCOLOR: u32 = 0x1001;
 pub(crate) const LVM_GETHEADER: u32 = 0x101F;
+pub(crate) const LVM_ISGROUPVIEWENABLED: u32 = 0x10AF;
 pub(crate) const LVM_GETTOOLTIPS: u32 = 0x104E;
 pub(crate) const LVM_GETCOLUMNORDERARRAY: u32 = 0x103B;
 pub(crate) const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1036;
@@ -631,6 +633,7 @@ Ctrl+Shift+Del\tDelete the selected items for good, without the Recycle Bin: muc
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\tSort by name / date modified / size (again: reverse; the pane keeps it)\n\
 Ctrl+Shift+1 … Ctrl+Shift+8\tView as extra large / large / medium / small icons, list, details, tiles, content (Explorer's numbers; the pane keeps it)\n\
 Ctrl+Shift+K\tColumns in this pane: a menu to show or hide date created, photo size, length and other columns in Details view (the pane keeps them)\n\
+Ctrl+F8\tGroup files by type, date modified, size, name or date created, under titles (Explorer's Group by): 1 … 5 picks, the ticked one again reverses the order, 0 ungroups. Grouped by type, Alt+End goes to the next type; another folder may not keep it\n\
 F7\tNew folder\n\
 Shift+F7\tNew text file (named, selected and ready to rename)\n\
 Ctrl+F7\tMove the selected items into a new folder named after them, ready to rename (Ctrl+Z moves them back)\n\
@@ -749,6 +752,7 @@ Ctrl+Shift+Del\t선택한 항목을 휴지통 없이 영구 삭제: node_modules
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\t이름 / 수정한 날짜 / 크기순 정렬 (다시 누르면 반대 순서, 패널이 기억)\n\
 Ctrl+Shift+1 … Ctrl+Shift+8\t보기 바꾸기: 아주 큰 / 큰 / 보통 / 작은 아이콘, 목록, 자세히, 타일, 내용 (탐색기와 같은 번호, 패널이 기억)\n\
 Ctrl+Shift+K\t이 패널의 열 고르기: 자세히 보기에서 만든 날짜, 사진 크기, 재생 시간 같은 열을 메뉴에서 켜고 끄기 (패널이 기억)\n\
+Ctrl+F8\t묶어 보기: 파일을 유형·수정한 날짜·크기·이름·만든 날짜별 제목 아래로 나누기 (탐색기의 '분류 방법'). 1 … 5로 고르고, 체크된 것을 다시 고르면 반대 순서, 0은 묶지 않음. 유형별로 묶으면 Alt+End가 다음 유형으로 감. 다른 폴더로 가면 유지되지 않을 수 있음\n\
 F7\t새 폴더\n\
 Shift+F7\t새 텍스트 파일 (이름 짓기 바로 시작)\n\
 Ctrl+F7\t선택한 항목을 공통 이름의 새 폴더로 묶고 이름 짓기 바로 시작 (Ctrl+Z로 이동 되돌리기)\n\

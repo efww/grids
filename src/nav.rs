@@ -4445,6 +4445,104 @@ unsafe fn show_col(i: usize, key: PROPERTYKEY, on: bool) -> std::result::Result<
     Ok(())
 }
 
+// ---------- Ctrl+F8: pane i's list under group titles ----------
+// Explorer's Group by, Finder's Use Groups. Not kept as the pane's: another folder opens as Windows has it.
+
+// The menu's rows 1 … 5: column, first direction (dates and size: newest / largest first), name in English and Korean.
+pub(crate) const GROUP_KEYS: [(PROPERTYKEY, i32, [&str; 2]); 5] = {
+    use windows::Win32::Storage::EnhancedStorage::{PKEY_DateCreated, PKEY_DateModified, PKEY_ItemNameDisplay, PKEY_ItemTypeText, PKEY_Size};
+    [
+        (PKEY_ItemTypeText, 1, ["Type", "유형"]),
+        (PKEY_DateModified, -1, ["Date modified", "수정한 날짜"]),
+        (PKEY_Size, -1, ["Size", "크기"]),
+        (PKEY_ItemNameDisplay, 1, ["Name", "이름"]),
+        (PKEY_DateCreated, -1, ["Date created", "만든 날짜"]),
+    ]
+};
+
+// The column a list is grouped by and its direction; Ok(None): not grouped (the shell's empty key).
+pub(crate) unsafe fn top_group(fv: &IFolderView2) -> windows::core::Result<Option<(PROPERTYKEY, i32)>> {
+    let (mut key, mut up) = (PROPERTYKEY::default(), windows::core::BOOL::default());
+    fv.GetGroupBy(&mut key, Some(&mut up))?;
+    Ok((key != PROPERTYKEY::default()).then_some((key, if up.as_bool() { 1 } else { -1 })))
+}
+
+// The menu's rows (text, ticked): GROUP_KEYS, then 0, not grouped. Grouped by some other column, none is ticked.
+pub(crate) fn group_rows(cur: Option<PROPERTYKEY>, ko: bool) -> Vec<(String, bool)> {
+    let mut rows: Vec<_> = GROUP_KEYS.iter().enumerate().map(|(n, g)| (col_label(n, g.2[ko as usize]), cur == Some(g.0))).collect();
+    rows.push((format!("&0  {}", if ko { "묶지 않음" } else { "Not grouped" }), cur.is_none()));
+    rows
+}
+
+// The status line once grouped by GROUP_KEYS[n]. Only by type is Alt+End sure to stop at each title (edge_col).
+pub(crate) fn group_note(ko: bool, n: usize, reversed: bool) -> String {
+    let (_, _, [en, kr]) = GROUP_KEYS[n];
+    let by = if ko { format!("{kr}별로 묶음") } else { format!("Grouped by {}", en.to_lowercase()) };
+    let rev = match (reversed, ko) {
+        (false, _) => "",
+        (true, false) => " (reverse order)",
+        (true, true) => " (반대 순서)",
+    };
+    let next = match (n, ko) {
+        (0, false) => " · Alt+End: next group",
+        (0, true) => " · Alt+End 다음 묶음",
+        _ => "",
+    };
+    format!("{by}{rev}{next}{}", if ko { " · Ctrl+F8, 0으로 풀기" } else { " · Ctrl+F8, 0 to ungroup" })
+}
+
+// The groupings as a menu under pane i's address bar, the one in use ticked.
+pub(crate) unsafe fn group_menu(i: usize) {
+    let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) else { return };
+    let Some(cur) = view_of::<IFolderView2>(i).and_then(|fv| top_group(&fv).ok()) else {
+        return fail(Fail::GroupByHere, "");
+    };
+    let rows = group_rows(cur.map(|c| c.0), KO.load(Ordering::Relaxed));
+    let Ok(menu) = CreatePopupMenu() else { return };
+    for (n, (label, on)) in rows.iter().enumerate() {
+        if n == GROUP_KEYS.len() {
+            _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        let flags = if *on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        _ = AppendMenuW(menu, flags, n + 1, &HSTRING::from(label.as_str()));
+    }
+    let mut rc = RECT::default();
+    if let Some(e) = pane_ctl(i, ID_EDIT) {
+        _ = GetWindowRect(e, &mut rc);
+    }
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0 as usize;
+    _ = DestroyMenu(menu);
+    focus_view(i);
+    if (1..=rows.len()).contains(&pick) {
+        group_by(i, pick - 1);
+    }
+}
+
+// Groups pane i's list by GROUP_KEYS[n], the one in use the other way round; past the last: not grouped. Said only once
+// the view reads back so.
+unsafe fn group_by(i: usize, n: usize) {
+    // asked again: the pane may have moved on while the menu was up
+    let Some((fv, cur)) = view_of::<IFolderView2>(i).and_then(|fv| top_group(&fv).ok().map(|c| (fv, c))) else {
+        return fail(Fail::GroupByHere, "");
+    };
+    let want = GROUP_KEYS.get(n).map(|&(key, first, _)| (key, sort_next(cur, key, first)));
+    let (key, dir) = want.unwrap_or_default();
+    if fv.SetGroupBy(&key, dir >= 0).is_err() || top_group(&fv).ok() != Some(want) {
+        return fail(Fail::GroupByHere, "");
+    }
+    if want.is_none() {
+        return set_note(tr("No longer grouped", "묶음을 풀었음").into());
+    }
+    // taken, but a view that shows no titles (Details always does); a DirectUIHWND list can't be asked
+    let lv = view_list(&fv);
+    let (mut m, mut z) = (FOLDERVIEWMODE(0), 0);
+    let details = fv.GetViewModeAndIconSize(&mut m, &mut z).is_ok() && m == FVM_DETAILS;
+    if !details && !lv.0.is_null() && SendMessageW(lv, LVM_ISGROUPVIEWENABLED, None, None).0 == 0 {
+        return warn(tr("This view shows no group titles · Ctrl+Shift+6 switches to Details", "이 보기 방식에서는 묶음 제목이 안 보임 · Ctrl+Shift+6으로 자세히 보기").into());
+    }
+    set_note(group_note(KO.load(Ordering::Relaxed), n, dir != GROUP_KEYS[n].1));
+}
+
 // Ctrl+Shift+1 … 8 (Explorer's own keys): view mode, icon size, status note.
 pub(crate) const VIEW_KEYS: [(FOLDERVIEWMODE, i32, [&str; 2]); 8] = [
     (FVM_ICON, 256, ["View: Extra large icons", "보기: 아주 큰 아이콘"]),

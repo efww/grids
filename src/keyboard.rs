@@ -628,8 +628,8 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
         }
         // a key of the user's own (grids-keys.txt): in the list or the tree only, never an Edit box (renaming in
         // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once.
-        // It comes before Ctrl+Shift+1 … 8's view change, Ctrl+J, Ctrl+Shift+G and Ctrl+Shift+K (user_key_skip lets those be a user's).
-        KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
+        // It comes before Ctrl+Shift+1 … 8's view change, Ctrl+J, Ctrl+Shift+G, Ctrl+Shift+K and Ctrl+F8 (user_key_skip lets those be a user's).
+        KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns | KeyRoute::GroupBy => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
             (Some(u), _) if !repeat => user_run(a, &u, list()),
             (Some(_), _) => {}
             (None, KeyRoute::View(n)) => {
@@ -647,6 +647,10 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
             (None, KeyRoute::Columns) => {
                 app(|x| x.held = Some(vk.0));
                 COLS_KEY.set(Some(a));
+            }
+            (None, KeyRoute::GroupBy) => {
+                app(|x| x.held = Some(vk.0));
+                GROUPBY_KEY.set(Some(a));
             }
             // held, it opens once; where a user's own Ctrl+Shift+G doesn't act (the boxes), neither does this one
             (None, KeyRoute::SubFolder) => {
@@ -869,9 +873,9 @@ pub(crate) fn user_key_skip(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Opti
     if (k == VK_F10 && !ctrl && !alt) || (k == VK_F4 && alt) {
         return Some(KeySkip::Taken);
     }
-    // Ctrl+Shift+1 … 8 (View), Ctrl+J, Ctrl+Shift+G and Ctrl+Shift+K could be a user's before Grids had them: a user's still comes
+    // Ctrl+Shift+1 … 8 (View), Ctrl+J, Ctrl+Shift+G, Ctrl+Shift+K and Ctrl+F8 could be a user's before Grids had them: a user's still comes
     // first (key())
-    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns)).then_some(KeySkip::Taken)
+    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns | KeyRoute::GroupBy)).then_some(KeySkip::Taken)
 }
 
 // The file's keys, and the lines left out as (line number, the key or line, why). A UTF-8 BOM, blank lines and
@@ -1126,6 +1130,7 @@ pub(crate) enum KeyRoute {
     LinkTarget,
     Arrived,
     Columns,
+    GroupBy,
     Shell,
 }
 
@@ -1286,8 +1291,10 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // (Ctrl+Insert / Shift+Insert stay Explorer's copy / paste)
         VK_INSERT if !ctrl && !shift && !alt && list() => Mark,
         // F8 / Shift+F8: the focus on to the next / previous selected item, the selection kept (VS Code's next / previous
-        // problem); held, it auto-repeats. Ctrl+F8 / Alt+F8 stay the view's.
+        // problem); held, it auto-repeats. Alt+F8 stays the view's.
         VK_F8 if !ctrl && !alt && list() => NextSel(if shift { -1 } else { 1 }),
+        // Ctrl+F8: the list under group titles, by type, date … (in the row of the sort keys, Ctrl+F3 / F5 / F6)
+        VK_F8 if ctrl && !shift && !alt && list() => GroupBy,
         // Alt+End / Alt+Home: on to where the sorted value changes (the next date, first letter …; Excel's Ctrl+arrows),
         // with Shift the items up to there selected too; held, it auto-repeats
         k @ (VK_HOME | VK_END) if alt && !ctrl && list() => Edge(if k == VK_END { 1 } else { -1 }, shift),
@@ -1661,6 +1668,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         LOCK_KEY.set(None);
         UP_KEY.set(None);
         COLS_KEY.set(None);
+        GROUPBY_KEY.set(None);
         ctrl_hint_off(); // Ctrl+click, Ctrl+drag, Ctrl+wheel: no keycaps, and the input goes on as ever
         kbd_tip_hide(); // nor the tooltip of a toolbar button picked from the keys
     }
@@ -1732,6 +1740,10 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             // and Ctrl+Shift+K's menu of columns
             if !((vk == VK_K.0 && (repeat || mods[0] || mods[1])) || ((vk == VK_SHIFT.0 || vk == VK_CONTROL.0) && repeat)) {
                 COLS_KEY.set(None);
+            }
+            // and Ctrl+F8's menu of groupings
+            if !((vk == VK_F8.0 && (repeat || mods[0])) || (vk == VK_CONTROL.0 && repeat)) {
+                GROUPBY_KEY.set(None);
             }
             let (armed, _) = menu_key_step(MENU_ARM.get(), true, vk, repeat, mods);
             MENU_ARM.set(armed.filter(|_| in_main));
@@ -1846,6 +1858,13 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
                     return up == VK_K;
                 }
             }
+            // Ctrl+F8: the groupings once Ctrl and F8 are both up, for the same reasons
+            if matches!(up, VK_F8 | VK_CONTROL) && !down(VK_F8) && !down(VK_CONTROL) {
+                if let Some(i) = GROUPBY_KEY.take().filter(|&i| app(|a| i < a.s.panes() && a.panes[i].is_some())) {
+                    group_menu(i);
+                    return up == VK_F8;
+                }
+            }
             // Ctrl+Alt+arrow: the panes take the moved splitter once the arrow, Ctrl or Alt is let go
             if matches!(VIRTUAL_KEY(m.wParam.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_CONTROL | VK_MENU) {
                 end_nudge();
@@ -1898,6 +1917,8 @@ thread_local! {
     pub(crate) static UP_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // the pane Ctrl+Shift+K was pressed in: its menu of columns opens once Ctrl, Shift and K are all up
     pub(crate) static COLS_KEY: Cell<Option<usize>> = const { Cell::new(None) };
+    // the pane Ctrl+F8 was pressed in: its menu of groupings opens once Ctrl and F8 are both up
+    pub(crate) static GROUPBY_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // Alt or F10 pressed alone: the view menu opens when it is let go (menu_key_step)
     pub(crate) static MENU_ARM: Cell<Option<u16>> = const { Cell::new(None) };
 }
@@ -2030,9 +2051,9 @@ mod tests {
             assert_eq!(parse_user_keys(ex).0.len(), 1, "{ex}");
         }
         assert_eq!(parse_user_keys("").0, vec![]);
-        // the view keys, Ctrl+J, Ctrl+Shift+G and Ctrl+Shift+K stay a user's to take
-        let (keys, skipped) = parse_user_keys("Ctrl+Shift+1 = ..\nCtrl+Shift+8 = wt\nCtrl+Shift+9 = cmd\nCtrl+J = wt\nCtrl+Shift+G = wt\nCtrl+Shift+K = wt");
-        assert_eq!((keys.len(), skipped), (6, vec![]));
+        // the view keys, Ctrl+J, Ctrl+Shift+G, Ctrl+Shift+K and Ctrl+F8 stay a user's to take
+        let (keys, skipped) = parse_user_keys("Ctrl+Shift+1 = ..\nCtrl+Shift+8 = wt\nCtrl+Shift+9 = cmd\nCtrl+J = wt\nCtrl+Shift+G = wt\nCtrl+Shift+K = wt\nCtrl+F8 = wt");
+        assert_eq!((keys.len(), skipped), (7, vec![]));
     }
 
     // "copy > folder" / "move > folder": what reads as one, which folders are taken, and when the key sends.

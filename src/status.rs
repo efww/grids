@@ -1954,6 +1954,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_HIDDEN => ("Hidden files show; a Windows setting, so Explorer too", "숨김 파일을 보입니다 (Windows 설정이라 탐색기도 같이)"),
         ID_GATHER => ("The folders of open Explorer windows open in panes, from this one on", "열린 탐색기 창의 폴더를 지금 패널부터 차례로 엽니다"),
         ID_COLS => ("Show or hide date created, dimensions, length and other columns", "만든 날짜·사진 크기·재생 시간 같은 열을 켜고 끕니다"),
+        ID_GROUPBY => ("Files under titles by type, date, size or name", "파일을 유형·날짜·크기·이름별 제목 아래로 나눠 봅니다"),
         ID_EXT => ("Names end in .txt, .jpg …; a Windows setting, so Explorer too", "이름 뒤에 .txt·.jpg 같은 확장명을 보입니다 (탐색기도 같이)"),
         ID_DBLUP => ("Double-click an empty part of a file list to go up a folder", "파일 목록 빈 곳을 더블클릭하면 위 폴더로 갑니다"),
         ID_SPOT => ("Back in a folder, the item you last had selected there is selected", "다시 들어간 폴더에서 마지막에 골랐던 항목을 골라 둡니다"),

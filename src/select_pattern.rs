@@ -136,6 +136,7 @@ pub(crate) enum Fail {
     ColsHere,
     ColsDetails,
     ColsBusy,
+    GroupByHere,
     PaneMin,
     NoBorder,
     GroupEmpty,
@@ -184,7 +185,7 @@ pub(crate) enum Fail {
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 59] = {
+pub(crate) const FAILS: [Fail; 60] = {
     use Fail::*;
     [
         AddrNotFound, AddrMake, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, DriveLocked, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
@@ -192,7 +193,7 @@ pub(crate) const FAILS: [Fail; 59] = {
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, NoClosedPane, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
         RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing, TabSamePane, CloudNotSynced, CloudNoPlace,
-        ColsHere, ColsDetails, ColsBusy,
+        ColsHere, ColsDetails, ColsBusy, GroupByHere,
     ]
 };
 
@@ -215,6 +216,7 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::ColsHere => ("This column can't be changed here", "여기서는 이 열을 바꿀 수 없음"),
         Fail::ColsDetails => ("Columns show only in Details view · Ctrl+Shift+6 switches to it", "열은 자세히 보기에서만 보임 · Ctrl+Shift+6으로 바꾸기"),
         Fail::ColsBusy => ("The columns are still settling · try again in a moment", "열이 아직 자리 잡는 중 · 잠시 뒤 다시 해 보세요"),
+        Fail::GroupByHere => ("This list can't be grouped here", "여기서는 묶어 볼 수 없음"),
         Fail::PaneMin => ("The pane on that side is already at its smallest", "그쪽 패널이 이미 최소 크기임"),
         Fail::NoBorder => ("No pane border to move that way", "그 방향으로는 옮길 패널 경계가 없음"),
         Fail::GroupEmpty => ("Select the items to group first", "묶을 항목을 먼저 고르세요"),
@@ -1565,6 +1567,12 @@ unsafe fn edge_key_at(fv: &IFolderView2, k: i32, sort: Option<PROPERTYKEY>, date
     edge_key(false, val)
 }
 
+// The column whose groups Alt+End goes by: the sort's, but the type in a list grouped by type (sorted by name there,
+// it would stop at each first letter). The other groupings spread the folders over their groups: the sort's stays.
+pub(crate) fn edge_col(group: Option<PROPERTYKEY>, sort: Option<PROPERTYKEY>) -> Option<PROPERTYKEY> {
+    group.filter(|g| *g == windows::Win32::Storage::EnhancedStorage::PKEY_ItemTypeText).or(sort)
+}
+
 // Alt+End (dir 1) / Alt+Home (-1) in pane i: the item there alone selected, focused and scrolled into view. `extend`
 // (Shift): the items from the focus to there added to the selection.
 pub(crate) unsafe fn step_edge(i: usize, dir: i32, extend: bool) {
@@ -1578,7 +1586,7 @@ pub(crate) unsafe fn step_edge(i: usize, dir: i32, extend: bool) {
         return;
     };
     let order = view_order(&fv, n);
-    let sort = sort.map(|s| s.0);
+    let sort = edge_col(crate::nav::top_group(&fv).ok().flatten().map(|g| g.0), sort.map(|s| s.0));
     let dated = sort.is_some_and(|c| date_column(&c));
     let key = |p: usize| edge_key_at(&fv, order[p], sort, dated);
     let cur = fv.GetFocusedItem().ok().and_then(|c| order.iter().position(|&k| k == c));
@@ -2158,6 +2166,14 @@ mod tests {
         assert_eq!([edge_key(false, EdgeVal::Kind(Some("PDF".into()))), edge_key(false, EdgeVal::Kind(Some(String::new())))], [Kind("PDF".into()), Unknown]);
         // a folder is a folder whatever the column
         assert_eq!([edge_key(true, EdgeVal::Name("a".into())), edge_key(true, EdgeVal::Size(None))], [Folder, Folder]);
+    }
+
+    #[test]
+    fn edge_columns() {
+        use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_ItemNameDisplay, PKEY_ItemTypeText};
+        let (kind, name, date) = (Some(PKEY_ItemTypeText), Some(PKEY_ItemNameDisplay), Some(PKEY_DateModified));
+        assert_eq!([edge_col(kind, name), edge_col(kind, None), edge_col(kind, kind)], [kind; 3]);
+        assert_eq!([edge_col(date, name), edge_col(date, date), edge_col(None, name), edge_col(date, None)], [name, date, name, None]);
     }
 
     #[test]

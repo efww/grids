@@ -2021,6 +2021,22 @@ mod tests {
         assert_eq!([(0, 96), (39, 96), (150, 96), (5000, 96), (0, 144), (150, 144)].map(|(w, dpi)| new_col_w(w, dpi)), [120, 120, 150, 120, 180, 150]);
     }
 
+    // Ctrl+F8: the menu's rows and ticks, the same one picked again turned round, and what the status line says.
+    #[test]
+    fn group_keys() {
+        let [kind, date, size, name, made] = nav::GROUP_KEYS.map(|g| g.0);
+        let ticked = |cur| nav::group_rows(cur, false).iter().map(|r| r.1).collect::<Vec<_>>();
+        assert_eq!(nav::group_rows(None, true).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["&1  유형", "&2  수정한 날짜", "&3  크기", "&4  이름", "&5  만든 날짜", "&0  묶지 않음"]);
+        assert_eq!((ticked(Some(size)), ticked(None)), (vec![false, false, true, false, false, false], vec![false, false, false, false, false, true]));
+        // grouped from the shell's own menu by a column that isn't here: no tick
+        assert!(!ticked(Some(PROPERTYKEY { pid: 99, ..kind })).contains(&true));
+        // type and name A→Z, dates and size newest / largest first; the one in use flips, another one starts afresh
+        assert_eq!(nav::GROUP_KEYS.map(|g| g.1), [1, -1, -1, 1, -1]);
+        assert_eq!([sort_next(Some((date, -1)), date, -1), sort_next(Some((date, 1)), date, -1), sort_next(Some((name, 1)), made, -1)], [1, -1, -1]);
+        assert_eq!(nav::group_note(true, 0, false), "유형별로 묶음 · Alt+End 다음 묶음 · Ctrl+F8, 0으로 풀기");
+        assert_eq!(nav::group_note(false, 1, true), "Grouped by date modified (reverse order) · Ctrl+F8, 0 to ungroup");
+    }
+
     #[test]
     fn columns() {
         let k = |pid| PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid };
@@ -5203,7 +5219,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_COLS, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK];
+        let quiet = [ID_GATHER, ID_COLS, ID_GROUPBY, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -5292,7 +5308,7 @@ mod tests {
                 assert_eq!(text.split("\n\n").next().unwrap().lines().count(), 1, "{text}");
             }
         }
-        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_EXT, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
+        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_EXT, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
         for (id, en, _) in VIEW_TOP.iter().chain(&VIEW_END) {
             assert!(left.contains(id) != VIEW_RESET.iter().any(|r| r.0 == *id), "{en}: put back or left out?");
         }
@@ -9914,8 +9930,11 @@ mod tests { tr("in", "안") }
         assert_eq!(route("addr", "Ctrl+Alt+L"), Typing); // AltGr+L
         assert_eq!((l("Ctrl+Alt+←"), l("Alt+Shift+←"), l("Ctrl+Alt+Shift+↓")), (Nudge(-1, 0), MovePane(-1, 0), Swap(0, 1)));
         assert_eq!((l("Ctrl+Insert"), l("Ctrl+Num+")), (Shell, Shell));
-        // F8 / Shift+F8: the list's step through the selection; the boxes keep theirs, Ctrl+F8 stays the view's
-        assert_eq!((l("F8"), l("Shift+F8"), route("addr", "F8"), l("Ctrl+F8")), (NextSel(1), NextSel(-1), BoxKey, Shell));
+        // F8 / Shift+F8: the list's step through the selection; the boxes keep theirs
+        assert_eq!((l("F8"), l("Shift+F8"), route("addr", "F8")), (NextSel(1), NextSel(-1), BoxKey));
+        // Ctrl+F8: the list's groupings; the boxes and a rename box keep theirs, the other F8s stay the view's
+        assert_eq!((l("Ctrl+F8"), route("addr", "Ctrl+F8"), route("filter", "Ctrl+F8"), route("rename", "Ctrl+F8")), (GroupBy, BoxKey, BoxKey, Shell));
+        assert_eq!((l("Alt+F8"), l("Ctrl+Shift+F8"), l("Ctrl+Alt+F8")), (Shell, Shell, Shell));
         // Alt+End / Alt+Home, with Shift too: the list's jump between groups; the boxes and a rename box keep theirs,
         // End alone, Shift+End and Ctrl+End stay the view's
         assert_eq!((l("Alt+End"), l("Alt+Home"), l("Alt+Shift+End"), l("Alt+Shift+Home")), (Edge(1, false), Edge(-1, false), Edge(1, true), Edge(-1, true)));
