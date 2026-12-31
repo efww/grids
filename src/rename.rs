@@ -1667,11 +1667,52 @@ unsafe fn run_steps(dirs: &[String], steps: &[Move], journal: bool, done: &Atomi
     })
 }
 
+// Items in deeper folders first, the order kept otherwise: a folder picked together with what is in it (search
+// results) is renamed after them, so each step's folder is still where `dirs` says.
+fn deepest_first(dirs: &[String], moves: &mut [Move]) {
+    let depth: Vec<usize> = dirs.iter().map(|d| Path::new(d).components().count()).collect();
+    moves.sort_by_key(|m| std::cmp::Reverse(depth[m.0]));
+}
+
+// Where the folders in `list` are once `moves` (of a batch in `dirs`) are done: one that was renamed, or is inside
+// one that was, takes the new name. All paths are the ones from before the batch, so a swap comes out right too.
+fn dirs_after(list: &[String], dirs: &[String], moves: &[Move]) -> Vec<String> {
+    let to: HashMap<String, &str> = moves.iter().map(|(d, old, new)| (join_path(&dirs[*d], old).to_lowercase(), new.as_str())).collect();
+    let after = |p: &String| {
+        let mut cur = p.clone();
+        // the folder itself, then the ones around it: `cur` still starts with each one's old path when its turn comes
+        for a in Path::new(p).ancestors() {
+            let old = a.to_string_lossy();
+            if let (Some(new), Some(up)) = (to.get(&old.to_lowercase()), a.parent()) {
+                cur = remap_dir(&cur, &old, &join_path(&up.to_string_lossy(), new)).unwrap_or(cur);
+            }
+        }
+        cur
+    };
+    list.iter().map(after).collect()
+}
+
+// The window's items after a batch in `dirs`: each looked up once, by the folder (`was`) and name it had when the
+// batch started; then every path is made again, as only the folder around an item may have been renamed (`now`).
+fn follow_items(items: &mut [(usize, Src)], was: &[String], now: &[String], dirs: &[String], moves: &[Move]) {
+    let to: HashMap<(&str, &str), &str> = moves.iter().map(|(d, from, new)| ((dirs[*d].as_str(), from.as_str()), new.as_str())).collect();
+    for (d, s) in items {
+        let (Some(was), Some(now)) = (was.get(*d), now.get(*d)) else { continue };
+        if let Some(new) = to.get(&(was.as_str(), s.name.as_str())).map(|n| n.to_string()) {
+            s.name = new;
+        }
+        s.path = join_path(now, &s.name);
+    }
+}
+
 // Lets the panes show the new names now rather than when the folder watcher gets to it.
 unsafe fn notify(dirs: &[String], moves: &[Move], items: &[(usize, Src)]) {
+    // by path: an undo's folders are numbered apart from the window's
+    let folders: HashSet<String> = items.iter().filter(|(_, s)| s.is_dir).map(|(_, s)| s.path.to_lowercase()).collect();
     for (d, old, new) in moves {
-        let dir = items.iter().any(|(id, s)| id == d && (s.name == *old || s.name == *new) && s.is_dir);
-        let (a, b) = (HSTRING::from(join_path(&dirs[*d], old)), HSTRING::from(join_path(&dirs[*d], new)));
+        let from = join_path(&dirs[*d], old);
+        let dir = folders.contains(&from.to_lowercase());
+        let (a, b) = (HSTRING::from(from), HSTRING::from(join_path(&dirs[*d], new)));
         SHChangeNotify(if dir { SHCNE_RENAMEFOLDER } else { SHCNE_RENAMEITEM }, SHCNF_PATHW, Some(a.as_ptr() as _), Some(b.as_ptr() as _));
     }
 }
@@ -1706,7 +1747,7 @@ unsafe fn report(h: HWND, note: String, details: Option<String>) {
 unsafe fn do_rename(h: HWND) {
     update_preview();
     let ready = rn(|r| r.err.is_none() && !r.rows.iter().any(|(_, s)| s.blocks()) && r.reading.is_none());
-    let (dirs, moves) = rn(|r| {
+    let (dirs, mut moves) = rn(|r| {
         let m: Vec<Move> = r.items.iter().zip(&r.rows).filter(|(_, (_, s))| *s == Status::Ok).map(|((d, s), (n, _))| (*d, s.name.clone(), n.clone())).collect();
         (r.dirs.clone(), m)
     });
@@ -1715,6 +1756,7 @@ unsafe fn do_rename(h: HWND) {
         return;
     }
     let nonce = nonce();
+    deepest_first(&dirs, &mut moves);
     let steps = plan(&moves, &tmp_name(nonce));
     let total = moves.len() + steps.len(); // the in-use checks, then the steps
     start(h, Job::Rename { dirs, moves, steps, nonce }, total, Vec::new());
@@ -1782,8 +1824,9 @@ enum Outcome {
     // a step failed (name, why): the ones done were put back, but for this many files; true: those are under
     // temporary names a journal tidies later, false: no journal, they stay under their new or temporary name
     Failed(String, String, usize, bool),
+    // dirs, moves: the batch's, paths from before it; now: the window's folders from now on, existing: the names in them
     // keep: r.undo from now on (a batch's undo list; after an undo, what it left as maybe another file)
-    Done { dirs: Vec<String>, moves: Vec<Move>, skipped: Vec<String>, existing: Vec<HashSet<String>>, keep: Vec<Undone> },
+    Done { dirs: Vec<String>, moves: Vec<Move>, skipped: Vec<String>, now: Vec<String>, existing: Vec<HashSet<String>>, keep: Vec<Undone> },
 }
 
 // The worker's outcome, tagged with its run.
@@ -1898,6 +1941,7 @@ unsafe fn run_job(job: Job, items: &[(usize, Src)], wdirs: &[String], p: &Prog) 
                 }
             }
             let nonce = nonce();
+            deepest_first(&dirs, &mut ok);
             let steps = plan(&ok, &tmp_name(nonce));
             p.total.fetch_add(ok.len() + steps.len(), Ordering::Relaxed);
             for m in &ok {
@@ -1935,8 +1979,16 @@ unsafe fn run_job(job: Job, items: &[(usize, Src)], wdirs: &[String], p: &Prog) 
     }
     notify(&dirs, &moves, items);
     // read once every step is over: a swap passes names through temporary ones, and a creation time can move with them
-    let keep = if undoing { kept } else { moves.iter().map(|(d, o, n)| (dirs[*d].clone(), o.clone(), n.clone(), created(&dirs[*d], n).unwrap_or(0))).collect() };
-    Outcome::Done { existing: wdirs.iter().map(|d| folder_names(d)).collect(), dirs, moves, skipped, keep }
+    // (and in the folders as they are named now: one of the batch may hold others of it)
+    let keep = if undoing {
+        let at: Vec<String> = kept.iter().map(|e| e.0.clone()).collect();
+        dirs_after(&at, &dirs, &moves).into_iter().zip(kept).map(|(dir, (_, o, n, born))| (dir, o, n, born)).collect()
+    } else {
+        let at = dirs_after(&dirs, &dirs, &moves);
+        moves.iter().map(|(d, o, n)| (at[*d].clone(), o.clone(), n.clone(), created(&at[*d], n).unwrap_or(0))).collect()
+    };
+    let now = dirs_after(wdirs, &dirs, &moves);
+    Outcome::Done { existing: now.iter().map(|d| folder_names(d)).collect(), now, dirs, moves, skipped, keep }
 }
 
 // Everything that would change the batch goes off while it runs; the preview list and Close stay (Close only beeps).
@@ -2042,17 +2094,10 @@ unsafe fn finished(h: HWND, id: usize) {
                 recover(app(|a| a.main)); // the folder may still be there (a file held a while): tidied now
             }
         }
-        Some(Outcome::Done { dirs, moves, skipped, existing, keep }) => {
-            // the window's files follow: each looked up once, by the name it had when the batch started
-            let to: HashMap<(&str, &str), &str> = moves.iter().map(|(d, from, new)| ((dirs[*d].as_str(), from.as_str()), new.as_str())).collect();
+        Some(Outcome::Done { dirs, moves, skipped, now, existing, keep }) => {
             rn(|r| {
-                for (d, s) in r.items.iter_mut() {
-                    let Some(dir) = r.dirs.get(*d) else { continue };
-                    if let Some(new) = to.get(&(dir.as_str(), s.name.as_str())).map(|n| n.to_string()) {
-                        s.path = join_path(dir, &new);
-                        s.name = new;
-                    }
-                }
+                follow_items(&mut r.items, &r.dirs, &now, &dirs, &moves);
+                r.dirs = now;
                 r.undo = keep;
                 if !run.undo {
                     clear_lists(r); // done with: the files now have those names
@@ -2868,6 +2913,109 @@ mod tests {
         assert!(d_busy);
         assert_eq!(d_names, with_d);
         assert_eq!((a_journals, b_journals, c_journals), (j0, j0, j0));
+    }
+
+    #[test]
+    fn rename_deepest_first_and_dirs_after() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mv = |d: usize, o: &str, n: &str| (d, o.to_string(), n.to_string());
+        // C:\ and C:\a have one '\' each, yet C:\a is deeper; items of one folder (and equally deep ones) keep their order
+        let dirs = v(&[r"C:\", r"C:\a", r"C:\a\b", r"C:\x"]);
+        let mut m = vec![mv(0, "a", "A1"), mv(1, "z", "1"), mv(3, "q", "2"), mv(1, "b", "3"), mv(2, "f", "4")];
+        deepest_first(&dirs, &mut m);
+        assert_eq!(m, [mv(2, "f", "4"), mv(1, "z", "1"), mv(3, "q", "2"), mv(1, "b", "3"), mv(0, "a", "A1")]);
+        // three levels renamed at once, another case in the list, a folder with a longer name beside
+        let moves = [mv(2, "c", "c2"), mv(1, "b", "b2"), mv(0, "a", "a2")];
+        let list = v(&[r"C:\", r"C:\a", r"C:\A\B\C\in", r"C:\a\b\c", r"C:\ab\b", r"C:\a\bc"]);
+        assert_eq!(dirs_after(&list, &dirs, &moves), v(&[r"C:\", r"C:\a2", r"C:\a2\b2\c2\in", r"C:\a2\b2\c2", r"C:\ab\b", r"C:\a2\bc"]));
+        // two folders that swapped names
+        assert_eq!(dirs_after(&v(&[r"C:\a", r"C:\x"]), &dirs, &[mv(0, "a", "x"), mv(0, "x", "a")]), v(&[r"C:\x", r"C:\a"]));
+        assert_eq!(dirs_after(&dirs, &dirs, &[mv(1, "f.txt", "g.txt")]), dirs);
+    }
+
+    // A folder and what is in it, picked together from search results: renamed, put back, renamed again and once more,
+    // whichever of them the pane shows first. A batch that can't finish leaves every name as it was.
+    #[test]
+    fn rename_a_folder_with_its_files() {
+        let root = std::env::temp_dir().join(format!("grids-rename-nested-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let top = root.to_string_lossy().into_owned();
+        let sub = join_path(&top, "보고서");
+        std::fs::create_dir_all(&sub).unwrap();
+        for n in ["보고서 1월.txt", "메모.txt"] {
+            std::fs::write(join_path(&sub, n), n).unwrap();
+        }
+        let names = |dir: &str| {
+            let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let src = |dir: &str, name: &str, is_dir| Src { name: name.into(), is_dir, date: [0; 6], taken: None, song: None, real: None, path: join_path(dir, name) };
+        for folder_first in [true, false] {
+            let (mut dirs, mut items) = if folder_first {
+                (vec![top.clone(), sub.clone()], vec![(0, src(&top, "보고서", true)), (1, src(&sub, "보고서 1월.txt", false)), (1, src(&sub, "메모.txt", false))])
+            } else {
+                (vec![sub.clone(), top.clone()], vec![(0, src(&sub, "보고서 1월.txt", false)), (0, src(&sub, "메모.txt", false)), (1, src(&top, "보고서", true))])
+            };
+            // what do_rename, run_job and finished do
+            let run = |job: Job, dirs: &mut Vec<String>, items: &mut Vec<(usize, Src)>| {
+                let Outcome::Done { dirs: d, moves, skipped, now, existing, keep } = (unsafe { run_job(job, items, dirs, &Prog::default()) }) else {
+                    panic!("not done, folder first: {folder_first}")
+                };
+                follow_items(items, dirs, &now, &d, &moves);
+                *dirs = now;
+                assert!(items.iter().all(|(d, s)| Path::new(&s.path).exists() && existing[*d].contains(&s.name.to_lowercase())));
+                (skipped.len(), keep)
+            };
+            let replace = |from: &str, to: &str, dirs: &[String], items: &[(usize, Src)]| {
+                let mut moves: Vec<Move> = items.iter().filter(|(_, s)| s.name.contains(from)).map(|(d, s)| (*d, s.name.clone(), s.name.replace(from, to))).collect();
+                deepest_first(dirs, &mut moves);
+                Job::Rename { dirs: dirs.to_vec(), steps: plan(&moves, &tmp_name(9_101)), moves, nonce: 9_101 }
+            };
+            let (_, undo) = run(replace("보고서", "Report", &dirs, &items), &mut dirs, &mut items);
+            assert_eq!(names(&top), ["Report"]);
+            assert_eq!(names(&join_path(&top, "Report")), ["Report 1월.txt", "메모.txt"]);
+            assert!(undo.len() == 2 && undo_here(&undo, &dirs));
+            let (skipped, left) = run(Job::Undo(undo), &mut dirs, &mut items);
+            assert_eq!((skipped, left.len()), (0, 0));
+            assert_eq!(names(&top), ["보고서"]);
+            assert_eq!(names(&sub), ["메모.txt", "보고서 1월.txt"]);
+            // again, then a second batch right after it
+            run(replace("보고서", "Report", &dirs, &items), &mut dirs, &mut items);
+            let (_, mut undo) = run(replace("Report", "보고서", &dirs, &items), &mut dirs, &mut items);
+            assert_eq!(names(&top), ["보고서"]);
+            assert_eq!(names(&sub), ["메모.txt", "보고서 1월.txt"]);
+            // the file taken for another one stays, and its undo entry follows the folder put back around it
+            let file = undo.iter().position(|e| e.2 == "보고서 1월.txt").unwrap();
+            let born = std::mem::replace(&mut undo[file].3, 1);
+            let (skipped, mut left) = run(Job::Undo(undo), &mut dirs, &mut items);
+            assert_eq!((skipped, left.len()), (1, 1));
+            assert_eq!(names(&top), ["Report"]);
+            assert!(undo_here(&left, &dirs));
+            left[0].3 = born;
+            run(Job::Undo(left), &mut dirs, &mut items);
+            assert_eq!(names(&join_path(&top, "Report")), ["Report 1월.txt", "메모.txt"]);
+            run(replace("Report", "보고서", &dirs, &items), &mut dirs, &mut items); // as it was, for the other order
+        }
+        // can't finish: the folder's new name is taken; its files swap (their last step comes after the folder moved);
+        // the folder swaps (it moves aside before its file is renamed). run_steps itself: no journal file is written.
+        std::fs::create_dir(join_path(&top, "Taken")).unwrap();
+        let before = (names(&top), names(&sub));
+        let dirs = [top.clone(), sub.clone()];
+        let mv = |d: usize, o: &str, n: &str| (d, o.to_string(), n.to_string());
+        for mut moves in [
+            vec![mv(0, "보고서", "Taken"), mv(1, "메모.txt", "memo.txt")],
+            vec![mv(0, "보고서", "Report"), mv(1, "메모.txt", "보고서 1월.txt"), mv(1, "보고서 1월.txt", "메모.txt")],
+            vec![mv(0, "보고서", "Taken"), mv(0, "Taken", "보고서"), mv(1, "메모.txt", "memo.txt")],
+        ] {
+            deepest_first(&dirs, &mut moves);
+            let steps = plan(&moves, &tmp_name(9_102));
+            let ran = unsafe { run_steps(&dirs, &steps, steps.len() > moves.len(), &AtomicUsize::new(0)) };
+            assert!(matches!(ran, Err((_, _, 0))), "{moves:?}");
+            assert_eq!((names(&top), names(&sub)), before, "{moves:?}");
+            assert_eq!(std::fs::read_to_string(join_path(&sub, "메모.txt")).unwrap(), "메모.txt");
+        }
+        _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
