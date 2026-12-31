@@ -8,6 +8,7 @@ use windows::Win32::UI::Controls::{EM_SETCUEBANNER, MEASUREITEMSTRUCT};
 // Total Commander's and Far's Alt+F10 (find a folder in the tree), fzf's Alt+C. One worker walks the pane's folder,
 // nearest levels first, from the folder listings alone (no file opened) and only gathers paths; typing filters what
 // it has, so no key reads the disk. The popup, its worker's generations and its lock are Alt+F7's (grep.rs).
+// F5 / F6 (Total Commander's copy / move) send the pane's selection to the folder picked; the pane stays where it is.
 
 const SF_EDIT: i32 = 1;
 const SF_LIST: i32 = 2;
@@ -120,6 +121,21 @@ fn sf_status(st: SfState, n: usize, unread: usize, found: Option<usize>, ko: boo
     v.join(" · ")
 }
 
+/// What F5 / F6 would send, at the right of that line; nothing selected: nothing.
+fn sf_hint(sel: usize, ko: bool) -> String {
+    let n = group_digits(sel as u64);
+    match (sel, ko) {
+        (0, _) => String::new(),
+        (_, false) => format!("{n} selected: F5 copy · F6 move"),
+        (_, true) => format!("선택 {n}개: F5 복사 · F6 이동"),
+    }
+}
+
+/// F5 copies (false), F6 moves (true), without Ctrl, Shift or Alt; None: another key.
+fn sf_sends(k: VIRTUAL_KEY, mods: bool) -> Option<bool> {
+    (!mods && (k == VK_F5 || k == VK_F6)).then_some(k == VK_F6)
+}
+
 /// A row as one line, for screen readers: "Invoices · Clients\2025".
 fn sf_line(rel: &str) -> String {
     match sf_split(rel) {
@@ -128,9 +144,10 @@ fn sf_line(rel: &str) -> String {
     }
 }
 
-// the popup; `dirs` only grows, so a place in it names a folder: `shown` the rows, `picked` where ↑/↓ went
+// the popup; `dirs` only grows, so a place in it names a folder: `shown` the rows, `picked` where ↑/↓ went;
+// `sel` how many items the pane had selected at the start, `why` F5 / F6 sent nothing (until the next input)
 #[derive(Default)]
-struct Sf { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, w: i32, gen: u64, dirs: Vec<SfDir>, words: Vec<String>, shown: Vec<usize>, found: usize, picked: Option<usize>, st: SfState, unread: usize }
+struct Sf { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, w: i32, gen: u64, dirs: Vec<SfDir>, words: Vec<String>, shown: Vec<usize>, found: usize, picked: Option<usize>, st: SfState, unread: usize, sel: usize, why: String }
 
 impl Sf {
     fn status(&self, ko: bool) -> String {
@@ -165,15 +182,19 @@ pub(crate) unsafe fn open_subfolder(i: usize) {
     _ = GetMonitorInfoW(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST), &mut mi);
     let (x, y) = ((pr.left + pr.right - g.w) / 2, pr.top + s(36)); // over the pane it looks in
     let at = fit(RECT { left: x, top: y, right: x + g.w, bottom: y + g.h }, mi.rcWork);
+    let sel = if stale(i) { 0 } else { view_of::<IFolderView2>(i).and_then(|fv| fv.ItemCount(SVGIO_SELECTION).ok()).unwrap_or(0).max(0) as usize };
     let prev = GetFocus();
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsSubfolder"), w!(""), WS_POPUP | WS_CLIPCHILDREN, at.left, at.top, at.right - at.left, at.bottom - at.top, Some(main), None, None, None) else { return };
     popup_chrome(h);
     let cue = HSTRING::from(format!("{}  ({})", tr("Part of a subfolder's name, any level down", "하위 폴더 이름 일부 (몇 단계 아래든)"), short_name(&root)));
-    sf(|x| *x = Sf { h, prev, pane: i, root, w: g.w, ..Sf::default() });
+    sf(|x| *x = Sf { h, prev, pane: i, root, w: g.w, sel, ..Sf::default() });
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), SF_EDIT, font);
     _ = MoveWindow(edit, g.edit.left, g.edit.top, g.edit.right - g.edit.left, g.edit.bottom - g.edit.top, false);
     SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
-    a11y_name(edit, Some(tr("Go to a subfolder (Ctrl+Shift+G)", "하위 폴더 바로 가기 (Ctrl+Shift+G)")));
+    // the hint in its name too, drawn or not: F6 elsewhere in Grids moves the focus, here it moves files
+    let name = tr("Go to a subfolder (Ctrl+Shift+G)", "하위 폴더 바로 가기 (Ctrl+Shift+G)");
+    let hint = sf_hint(sel, KO.load(Ordering::Relaxed));
+    a11y_name(edit, Some(&if hint.is_empty() { name.to_string() } else { format!("{name} · {hint}") }));
     let lb = (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32 | WS_VSCROLL.0;
     let list = child(h, w!("LISTBOX"), w!(""), lb, WINDOW_EX_STYLE(0), SF_LIST, font);
     _ = SetWindowSubclass(list, Some(sw_list_proc), 1, 0); // a click on a row: WM_SW_PICK, beside them: WM_SW_REFOCUS
@@ -239,7 +260,10 @@ unsafe fn sf_fill(typed: bool) {
     let words = sf_words(&text_of(edit));
     let ko = KO.load(Ordering::Relaxed);
     let (row, lines, say) = sf(|s| {
-        if typed { s.picked = None; }
+        if typed {
+            s.picked = None;
+            s.why.clear();
+        }
         let (mut shown, found) = sf_filter(&s.dirs, &words);
         let row = sf_row(&mut shown, s.picked);
         let same = !typed && shown == s.shown;
@@ -270,26 +294,37 @@ unsafe fn sf_fill(typed: bool) {
 }
 
 unsafe fn sf_move(d: i32) {
-    let list = sf(|s| s.list);
+    let (h, list) = sf(|s| (s.h, s.list));
     let cur = SendMessageW(list, LB_GETCURSEL, None, None).0;
     let Some(k) = ev_step(usize::try_from(cur).ok(), sf(|s| s.shown.len()), d) else { return };
     SendMessageW(list, LB_SETCURSEL, Some(WPARAM(k)), None);
     let line = sf(|s| {
         s.picked = s.shown.get(k).copied();
+        s.why.clear();
         s.line(k)
     });
+    _ = InvalidateRect(Some(h), None, false);
     if let Some(t) = line { say_only(&t); }
 }
 
-/// Keys in the popup: the list keys, Enter, Esc and Ctrl+Shift+G (closes); the rest is typing, no pane shortcut acts
-/// behind it. None: not the popup's key.
+/// Keys in the popup: the list keys, Enter, F5 / F6, Esc and Ctrl+Shift+G (closes); the rest is typing, no pane
+/// shortcut acts behind it. None: not the popup's key.
 pub(crate) unsafe fn sf_key(m: &MSG) -> Option<bool> {
     let (h, edit, list) = sf(|s| (s.h, s.edit, s.list));
     if h.0.is_null() || !(m.hwnd == edit || m.hwnd == list || m.hwnd == h) { return None; }
     let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     let rows = GR_ROWS as i32;
-    match VIRTUAL_KEY(m.wParam.0 as u16) {
+    let key = VIRTUAL_KEY(m.wParam.0 as u16);
+    if let Some(mv) = sf_sends(key, ctrl || shift || alt) {
+        app(|a| a.held = Some(key.0)); // its repeats must not refresh the list it goes to, nor move the focus on
+        match usize::try_from(SendMessageW(list, LB_GETCURSEL, None, None).0) {
+            Ok(k) => sf_send(k, mv),
+            Err(_) => _ = MessageBeep(MB_ICONWARNING),
+        }
+        return Some(true);
+    }
+    match key {
         VK_ESCAPE => sf_close(true),
         VK_G if ctrl && shift && !alt => if m.lParam.0 & (1 << 30) == 0 { sf_close(true) }, // still held from opening it: nothing
         VK_RETURN if !alt => {
@@ -334,6 +369,33 @@ unsafe fn sf_go(k: usize, tab: bool) {
     focus_view(i);
 }
 
+// F5 / F6 on row k: the pane's whole selection goes to that folder as from the ⇄ menu (its queue, conflict window,
+// Ctrl+Z, "Again" row) and the popup closes. Nothing sent: it stays open for another folder, with why at its bottom.
+unsafe fn sf_send(k: usize, mv: bool) {
+    let Some((to, i, root)) = sf(|s| s.shown.get(k).map(|&d| (Path::new(&s.root).join(&s.dirs[d].rel).to_string_lossy().into_owned(), s.pane, s.root.clone()))) else { return };
+    let ko = KO.load(Ordering::Relaxed);
+    // the pane may show another folder by now: its selection isn't the one meant
+    let here = !stale(i) && app(|a| i < a.s.panes() && a.panes[i].is_some() && same_dir(&a.s.paths[i], &root));
+    let why = if !here {
+        fail_text(Fail::SendChanged, "", ko)
+    } else {
+        match pane_picked(i) {
+            Err(why) => pick_text(&why).to_string(),
+            Ok(srcs) => {
+                if send_key_ok(&srcs, &to, mv) && send_elsewhere(srcs, &to, mv) { return sf_close(true); }
+                fail_text(Fail::SendCant, "", ko)
+            }
+        }
+    };
+    _ = MessageBeep(MB_ICONWARNING);
+    let h = sf(|s| {
+        s.why = why.clone();
+        s.h
+    });
+    _ = InvalidateRect(Some(h), None, false);
+    say_only(&why);
+}
+
 unsafe fn sf_draw(d: &DRAWITEMSTRUCT) {
     let (dc, rc) = (d.hDC, d.rcItem);
     let Some((rel, words)) = sf(|s| s.shown.get(d.itemID as usize).map(|&k| (s.dirs[k].rel.clone(), s.words.clone()))) else { return fill(dc, rc, pal().card) };
@@ -363,7 +425,8 @@ unsafe fn sf_draw(d: &DRAWITEMSTRUCT) {
 unsafe fn sf_paint(h: HWND) {
     let (dpi, fh, font, small, icon_font, accent) = app(|a| (a.dpi, a.fh, a.font, a.small_font, a.icon_font, a.s.accent_now()));
     let ko = KO.load(Ordering::Relaxed);
-    let (w, st, typed, none, line) = sf(|s| (s.w, s.st, !s.words.is_empty(), s.shown.is_empty(), s.status(ko)));
+    let (w, st, typed, none) = sf(|s| (s.w, s.st, !s.words.is_empty(), s.shown.is_empty()));
+    let (failed, line, hint) = sf(|s| (!s.why.is_empty(), if s.why.is_empty() { s.status(ko) } else { s.why.clone() }, sf_hint(s.sel, ko)));
     let (g, status) = gr_geo(fh, dpi, w);
     buffered(h, |dc, rc| {
         fill(dc, rc, pal().card);
@@ -379,8 +442,12 @@ unsafe fn sf_paint(h: HWND) {
         };
         if none { text(dc, g.list, empty, font, pal().sub, DT_CENTER); }
         fill(dc, RECT { bottom: status.top + 1, ..status }, pal().line);
-        let ink = if matches!(st, SfState::Capped | SfState::Wait) { accent_ink(accent, pal().card, pal().text) } else { pal().sub };
+        let ink = if failed || matches!(st, SfState::Capped | SfState::Wait) { accent_ink(accent, pal().card, pal().text) } else { pal().sub };
         text(dc, status, &line, small, ink, DT_LEFT);
+        // no room for both: the hint is the one left out
+        if !hint.is_empty() && text_w(dc, &line, small) + 16 * dpi / 96 + text_w(dc, &hint, small) <= status.right - status.left {
+            text(dc, status, &hint, small, pal().sub, DT_RIGHT);
+        }
     });
 }
 
@@ -465,6 +532,21 @@ mod tests {
         // cut short never reads as finished
         assert_eq!(sf_status(Capped, 50_000, 0, Some(1500), false), "Stopped at the limit (50,000 folders) · 1,500 found · first 200 shown");
         assert!(sf_status(Capped, 50_000, 0, None, true).starts_with("상한에서 멈춤"));
+    }
+
+    #[test]
+    fn subfolder_sends() {
+        // F5 copies, F6 moves; with Ctrl, Shift or Alt they aren't the popup's, and no other key sends
+        assert_eq!((sf_sends(VK_F5, false), sf_sends(VK_F6, false)), (Some(false), Some(true)));
+        assert_eq!((sf_sends(VK_F5, true), sf_sends(VK_F6, true), sf_sends(VK_RETURN, false)), (None, None, None));
+        assert_eq!((sf_hint(3, false), sf_hint(1234, true)), ("3 selected: F5 copy · F6 move".to_string(), "선택 1,234개: F5 복사 · F6 이동".to_string()));
+        assert!(sf_hint(0, false).is_empty() && sf_hint(0, true).is_empty());
+        // a selected folder never into itself or below it; one whose name only starts the same is another folder
+        let picked = [r"C:\일\거래처".to_string(), r"C:\일\a.txt".to_string()];
+        for mv in [false, true] {
+            assert!(!send_key_ok(&picked, r"C:\일\거래처", mv) && !send_key_ok(&picked, r"C:\일\거래처\2025\송장", mv));
+            assert!(send_key_ok(&picked, r"C:\일\거래처2\송장", mv) && send_key_ok(&picked[1..], r"C:\일\거래처\2025\송장", mv));
+        }
     }
 
     // One test, in order: SF_GEN and SF_JOB are the process's own (as grep_walks_a_real_folder).

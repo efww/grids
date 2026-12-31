@@ -61,7 +61,7 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
     if let Some(used) = gr_key(m) {
         return used;
     }
-    // Ctrl+Shift+G's subfolders: its list keys, Enter, Esc and Ctrl+Shift+G; the rest is typing
+    // Ctrl+Shift+G's subfolders: its list keys, Enter, F5 / F6, Esc and Ctrl+Shift+G; the rest is typing
     if let Some(used) = sf_key(m) {
         return used;
     }
@@ -789,7 +789,7 @@ fn send_dst_ok(dst: &str) -> bool {
 
 // A key's selection can go to `dst`: as the ⇄ menu's, but not a copy into the folder it already sits in either
 // (one key press would leave "- Copy" files there).
-fn send_key_ok(srcs: &[String], dst: &str, mv: bool) -> bool {
+pub(crate) fn send_key_ok(srcs: &[String], dst: &str, mv: bool) -> bool {
     send_check(srcs, &src_keys(srcs), dst, mv) == Some(false)
 }
 
