@@ -1875,6 +1875,8 @@ pub(crate) const M_UNGROUP_N: (&str, &str) = ("Take out what's in the {n} select
 pub(crate) const M_UNGROUP: (&str, &str) = ("Take out what's in the selected folders, here  (&,)  (Ctrl+Shift+F7)", "선택한 폴더 풀기(&,) (여기로 꺼내기)  (Ctrl+Shift+F7)");
 pub(crate) const M_STAMP_N: (&str, &str) = ("Make a dated &backup copy of {n} selected items  (Shift+F5)", "선택한 {n}개의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
 pub(crate) const M_STAMP: (&str, &str) = ("Make a dated &backup copy of the selected items  (Shift+F5)", "선택한 항목의 날짜 붙인 사본 만들기(&B)  (Shift+F5)");
+// '_' in a tail: every letter and the other signs are taken; it is also what joins the two names
+pub(crate) const M_COPIES: (&str, &str) = ("Make a copy for each name in the copied list  (&_)", "복사한 목록의 이름마다 사본 만들기(&_)");
 pub(crate) const M_EMPTY: (&str, &str) = ("Remove &empty folders in this folder…", "이 폴더 안의 빈 폴더 지우기…(&E)");
 // in the place of M_EMPTY, M_JUNK and M_COMPOSE while that one looks through its folder
 pub(crate) const M_EMPTY_STOP: (&str, &str) = ("Stop looking for &empty folders", "빈 폴더 찾기 중지(&E)");
@@ -2082,6 +2084,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_GROUP => MI_GROUP,
             ID_UNGROUP => MI_UNGROUP,
             ID_STAMP => MI_STAMP,
+            ID_COPIES => MI_COPY,
             ID_EMPTY => MI_EMPTY,
             ID_JUNK => MI_JUNK,
             ID_COMPOSE => MI_COMPOSE,
@@ -4064,7 +4067,7 @@ pub(crate) const WM_THEME_SYNC: u32 = WM_APP + 47; // Windows light/dark may hav
 pub(crate) const WM_PEEK_HOSTED: u32 = WM_APP + 49; // wParam = preview generation, lParam = 1 shown / 0 failed
 pub(crate) const WM_PEEK_LOST: u32 = WM_APP + 48; // the preview went inactive: close it unless it is active again
 pub(crate) const WM_GROUPED: u32 = WM_APP + 52; // Ctrl+F7 moved everything in; the details stay in GROUPED
-pub(crate) const WM_STAMPED: u32 = WM_APP + 61; // Shift+F5's dated copies are done; the details stay in STAMPED
+pub(crate) const WM_STAMPED: u32 = WM_APP + 61; // Shift+F5's dated copies or Ctrl+M, _'s are done; the details stay in STAMPED or COPIED
 pub(crate) const WM_UNGROUPED: u32 = WM_APP + 80; // Ctrl+Shift+F7's folders are taken apart; the details stay in UNGROUPED
 pub(crate) const WM_MADE: u32 = WM_APP + 81; // Ctrl+M, +'s folders are made; the details stay in MADE
 pub(crate) const WM_EDITED: u32 = WM_APP + 64; // Ctrl+E's files were handed to their editors; lParam = Box<Edited>

@@ -473,6 +473,13 @@ pub(crate) fn made_note(ko: bool, made: usize, there: usize, skipped: usize, why
         (false, 1) => "Made 1 folder".to_string(),
         (false, n) => format!("Made {n} folders"),
     };
+    s += &made_rest(ko, there, skipped, why);
+    s
+}
+
+// " · 3 already there · 1 skipped (CON: not a usable name)": the end of made_note and copied_note
+fn made_rest(ko: bool, there: usize, skipped: usize, why: &str) -> String {
+    let mut s = String::new();
     if there > 0 {
         s += &if ko { format!(" · {there}개는 이미 있음") } else { format!(" · {there} already there") };
     }
@@ -519,26 +526,36 @@ impl Drop for MakingDone {
     }
 }
 
+const BAD_NAME: (&str, &str) = ("not a usable name", "쓸 수 없는 이름");
+
+// The clipboard's list read now: its names, how many lines were skipped and why the first was. None: already said,
+// as `none` when there is no list, as `note` when every line was skipped.
+unsafe fn list_names(main: HWND, none: &str, note: impl Fn(usize, &str) -> String) -> Option<(Vec<String>, usize, String)> {
+    let text = match clip_list(main) {
+        Ok(Some(ClipList::Text(t))) => t,
+        Err(ClipBusy(who)) => {
+            warn(clip_busy_note(KO.load(Ordering::Relaxed), &who));
+            return None;
+        }
+        _ => String::new(), // copied files are no list of new names
+    };
+    let (names, skipped) = folder_list(&text);
+    let why = skipped.first().map_or(String::new(), |s| format!("{}: {}", cut40(s), tr2(BAD_NAME)));
+    if names.is_empty() {
+        warn(if skipped.is_empty() { none.to_string() } else { note(skipped.len(), &why) });
+        return None;
+    }
+    Some((names, skipped.len(), why))
+}
+
 // Ctrl+M, +: the clipboard's list read now, asked about when it names 2 or more, made on a worker thread.
 pub(crate) unsafe fn make_from_list(i: usize) {
     let (dir, main) = app(|a| (a.s.paths[i].clone(), a.main));
     if stale(i) || !is_fs(&dir) {
         return fail(Fail::NewFolder, "");
     }
-    let ko = KO.load(Ordering::Relaxed);
-    let text = match clip_list(main) {
-        Ok(Some(ClipList::Text(t))) => t,
-        Err(ClipBusy(who)) => return warn(clip_busy_note(ko, &who)),
-        _ => String::new(), // copied files are no list of new names
-    };
-    let (names, skipped) = folder_list(&text);
-    let why = skipped.first().map_or(String::new(), |s| format!("{}: {}", cut40(s), tr("not a usable name", "쓸 수 없는 이름")));
-    if names.is_empty() {
-        return warn(match skipped.len() {
-            0 => tr("No list of names on the clipboard · copy the folder names first", "클립보드에 이름 목록 없음 · 폴더 이름을 먼저 복사하세요").to_string(),
-            n => made_note(ko, 0, 0, n, &why),
-        });
-    }
+    let none = tr("No list of names on the clipboard · copy the folder names first", "클립보드에 이름 목록 없음 · 폴더 이름을 먼저 복사하세요");
+    let Some((names, skipped, why)) = list_names(main, none, |n, why| made_note(KO.load(Ordering::Relaxed), 0, 0, n, why)) else { return };
     if names.len() > 1 {
         let eg: Vec<String> = names.iter().take(3).map(|n| cut40(n)).collect();
         let more = if names.len() > 3 { " …" } else { "" };
@@ -548,7 +565,7 @@ pub(crate) unsafe fn make_from_list(i: usize) {
             return;
         }
     }
-    make_folders(i, dir, names, skipped.len(), why, None);
+    make_folders(i, dir, names, skipped, why, None);
 }
 
 // Worker thread: the folders of each name, outermost first, counted in `r`.
@@ -633,10 +650,13 @@ pub(crate) unsafe fn made_msg() {
         return warn(note);
     }
     set_note(note);
-    if !r.tops.is_empty() && rename_ok(r.pane, &r.dir) && view_id(r.pane) == r.view {
-        let mut tops = r.tops;
+    select_made(r.pane, r.dir, r.view, r.tops);
+}
+
+unsafe fn select_made(pane: usize, dir: String, view: usize, mut tops: Vec<String>) {
+    if !tops.is_empty() && rename_ok(pane, &dir) && view_id(pane) == view {
         tops.truncate(MADE_SEL_MAX);
-        MADE_SEL.with(|m| *m.borrow_mut() = Some((r.pane, r.dir, r.view, tops, 30, false)));
+        MADE_SEL.with(|m| *m.borrow_mut() = Some((pane, dir, view, tops, 30, false)));
         SetTimer(None, 0, 100, Some(made_sel_tick));
     }
 }
@@ -810,7 +830,7 @@ pub(crate) fn stamp_free(name: &str, is_dir: bool, t: &SYSTEMTIME, taken: impl F
     (1..1000).map(|k| stamp_name(name, is_dir, t, k)).find(|n| !taken(n))
 }
 
-// a dated copy is under way: a second Shift+F5 meanwhile only beeps (both would pick the same free names)
+// dated copies, or copies_from_list's, are under way: another run meanwhile only says so (both would pick the same names)
 static STAMPING: AtomicBool = AtomicBool::new(false);
 
 struct StampingDone;
@@ -902,8 +922,15 @@ unsafe fn stamp_work(srcs: &[String], dir: &str) -> Result<(String, bool)> {
 // WM_STAMPED on the main window: said on the status line; the selection stays on the originals, so the next
 // Enter opens the original to work on, with the dated copy kept aside.
 pub(crate) unsafe fn stamped_msg() {
+    let copied = COPIED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(r) = copied {
+        return copied_msg(r);
+    }
     let Some((n, first, aborted)) = STAMPED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    let note = stamped_note(KO.load(Ordering::Relaxed), n, &first, aborted);
+    note_in_front(stamped_note(KO.load(Ordering::Relaxed), n, &first, aborted));
+}
+
+unsafe fn note_in_front(note: String) {
     // a big folder may end with Grids behind or minimized: said once it is back, as a finished copy is
     let main = app(|a| a.main);
     if !app_in_front() || IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool() {
@@ -922,6 +949,189 @@ pub(crate) fn stamped_note(ko: bool, n: usize, first: &str, aborted: bool) -> St
         (true, false, _) => format!("날짜 붙인 사본 {n}개 만듦"),
         (false, false, _) => format!("Made {n} dated copies"),
     }
+}
+
+// ---------- ⇄ menu _: a copy of one form for each name in a copied list ----------
+// (Word's Mail Merge and XYplorer's "New Items from list", for a file or a folder as it is)
+
+pub(crate) const ID_COPIES: usize = 1208; // ⇄ menu (1207 is ID_DOC_PICS)
+const COPIES_MAX: usize = 1000; // copies per run
+
+#[derive(Default)]
+pub(crate) struct CopyNames {
+    new: Vec<String>,
+    there: usize,
+    skipped: usize,
+    why: String, // the first one skipped
+}
+
+// "Form.xlsx" and "Kim" → "Form_Kim.xlsx", cut where stamp_ext does; a folder takes it at the end. A name already
+// there is only counted, so a list with a few more people makes just theirs. `names`: as folder_list writes them;
+// one with a '\' (a folder in a folder) or giving more than `max` UTF-16 units is skipped.
+pub(crate) fn copy_names(name: &str, is_dir: bool, names: &[String], max: usize, taken: impl Fn(&str) -> bool) -> CopyNames {
+    let (stem, ext) = if is_dir { (name, "") } else { stamp_ext(name) };
+    let mut r = CopyNames::default();
+    for n in names {
+        let new = format!("{stem}_{n}{ext}");
+        let long = new.encode_utf16().count() > max;
+        if long || n.contains('\\') {
+            r.skipped += 1;
+            if r.why.is_empty() {
+                r.why = format!("{}: {}", cut40(n), if long { tr("the name gets too long", "이름이 너무 길어짐") } else { tr2(BAD_NAME) });
+            }
+        } else if taken(&new) {
+            r.there += 1;
+        } else {
+            r.new.push(new);
+        }
+    }
+    r
+}
+
+// The longest name that still fits in `dir`: paths up to 259 (a folder's 247), or Windows asks about each one.
+pub(crate) fn name_room(dir: &str, is_dir: bool) -> usize {
+    let path: usize = if is_dir { 247 } else { 259 };
+    path.saturating_sub(dir.trim_end_matches('\\').encode_utf16().count() + 1).min(255)
+}
+
+// "Made 32 copies · 2 already there · 1 skipped (CON: not a usable name)"; no count of them when it was cut short
+pub(crate) fn copied_note(ko: bool, made: usize, there: usize, skipped: usize, why: &str, aborted: bool) -> String {
+    let what = match (ko, aborted, made) {
+        (true, true, _) => "사본 만들기 끝 (일부 건너뜀 또는 취소)".to_string(),
+        (false, true, _) => "Copying ended (some skipped or cancelled)".to_string(),
+        (true, false, n) => format!("사본 {n}개 만듦"),
+        (false, false, 1) => "Made 1 copy".to_string(),
+        (false, false, n) => format!("Made {n} copies"),
+    };
+    what + &made_rest(ko, there, skipped, why)
+}
+
+// a finished run, for the UI thread (WM_STAMPED)
+#[derive(Default)]
+struct Copied {
+    pane: usize,
+    dir: String,
+    view: usize,
+    made: usize,
+    there: usize,
+    skipped: usize,
+    why: String,
+    tops: Vec<String>, // the new copies, selected once listed
+    aborted: bool,
+}
+
+static COPIED: Mutex<Option<Copied>> = Mutex::new(None);
+
+// The one selected file or folder copied beside itself for each name in the clipboard's list, asked about when it
+// names 2 or more: one undoable shell copy on a worker thread that never replaces anything.
+pub(crate) unsafe fn copies_from_list(i: usize, picked: std::result::Result<Vec<String>, Pick>) {
+    let (dir, main) = app(|a| (a.s.paths[i].clone(), a.main));
+    let src = match picked {
+        Ok(mut p) if !stale(i) && p.len() == 1 && group_ok(&p, &dir) => p.remove(0),
+        _ => return warn(tr("Copies can't be made of this here", "여기서는 이 항목의 사본을 만들 수 없음").into()),
+    };
+    let ko = KO.load(Ordering::Relaxed);
+    let none = tr("No list of names on the clipboard · copy the names first, then just select the file", "클립보드에 이름 목록 없음 · 이름을 먼저 복사하고, 파일은 선택만 하세요");
+    let Some((names, skipped, why)) = list_names(main, none, |n, why| copied_note(ko, 0, 0, n, why, false)) else { return };
+    if names.len() > COPIES_MAX {
+        let max = group_digits(COPIES_MAX as u64);
+        return warn(if ko { format!("복사한 목록의 이름이 {max}개를 넘음 · 한 번에 {max}개까지") } else { format!("Over {max} names in the copied list · up to {max} copies at a time") });
+    }
+    if STAMPING.swap(true, Ordering::SeqCst) {
+        return fail(Fail::StampBusy, "");
+    }
+    let done = StampingDone;
+    // a network drive isn't asked on the UI thread: the names as listed, and no size
+    let look = if on_local_drive(&dir) { std::fs::metadata(&src).ok() } else { None };
+    let eg = match &look {
+        Some(m) => copy_names(base_of(&src), m.is_dir(), &names, name_room(&dir, m.is_dir()), |_| false).new,
+        None => names.clone(),
+    };
+    if eg.len() > 1 {
+        let n = eg.len();
+        let more = if n > 3 { " …" } else { "" };
+        let eg = eg.iter().take(3).map(|e| mid_cut(e, 60)).collect::<Vec<_>>().join(", ");
+        let size = look.filter(|m| m.is_file()).map(|m| human(m.len().saturating_mul(n as u64)));
+        let ask = if ko {
+            let size = size.map_or(String::new(), |s| format!("\n모두 합쳐 최대 {s}"));
+            format!("사본 {n}개를 만들까요?\n\n{dir}\n예: {eg}{more}{size}\n이미 있는 이름은 그대로 둡니다.")
+        } else {
+            let size = size.map_or(String::new(), |s| format!("\nUp to {s} in all"));
+            format!("Make {n} copies?\n\n{dir}\nFor example: {eg}{more}{size}\nNames already there are left as they are.")
+        };
+        if !ask_do(Some(main), "Grids", &ask, tr("&Yes, make copies", "사본 만들기(&Y)"), tr2(NO_CANCEL), false, true) {
+            return;
+        }
+    }
+    let mut r = Copied { pane: i, view: view_id(i), dir, skipped, why, ..Default::default() };
+    let (busy, main) = (Busy::new(), main.0 as usize);
+    let job = std::thread::Builder::new().spawn(move || {
+        let (_busy, _done) = (busy, done);
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = copies_work(&mut r, &src, &names, Default::default());
+        if res.is_err() || r.aborted || r.skipped > 0 {
+            off_drop();
+        }
+        match res {
+            Ok(()) => {
+                *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                _ = PostMessageW(Some(HWND(main as _)), WM_STAMPED, WPARAM(0), LPARAM(0));
+            }
+            Err(e) => {
+                let text = HSTRING::from(format!("{}{}", tr("Copying failed: ", "복사하지 못했습니다: "), e.message()));
+                MessageBoxW(None, &text, w!("Grids"), MB_ICONWARNING);
+            }
+        }
+        if com {
+            CoUninitialize();
+        }
+    });
+    match job {
+        Ok(job) => keep_job(job),
+        Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
+// Worker thread: the copies of `src` not there yet, counted in `r`. `extra`: more flags (the test's: no windows).
+unsafe fn copies_work(r: &mut Copied, src: &str, names: &[String], extra: FILEOPERATION_FLAGS) -> Result<()> {
+    let is_dir = std::fs::metadata(src).or_else(|_| std::fs::symlink_metadata(src)).is_ok_and(|m| m.is_dir());
+    let dir = PathBuf::from(&r.dir);
+    // symlink_metadata: a broken link still holds its name
+    let plan = copy_names(base_of(src), is_dir, names, name_room(&r.dir, is_dir), |n| std::fs::symlink_metadata(dir.join(n)).is_ok());
+    r.there = plan.there;
+    r.skipped += plan.skipped;
+    if r.why.is_empty() {
+        r.why = plan.why;
+    }
+    if plan.new.is_empty() {
+        return Ok(());
+    }
+    let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+    // FOF_RENAMEONCOLLISION: as in stamp_work, never replaced
+    op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD | FOF_RENAMEONCOLLISION | extra)?;
+    let to: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(r.dir.as_str()), None)?;
+    for n in &plan.new {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(src), None)?;
+        op.CopyItem(&item, &to, &HSTRING::from(n.as_str()), None)?;
+    }
+    r.aborted = match op.PerformOperations() {
+        Err(e) if !is_cancel(e.code()) => return Err(e),
+        Err(_) => true, // some may be made already
+        Ok(()) => op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()),
+    };
+    r.tops = plan.new.iter().map(|n| dir.join(n)).filter(|p| !r.aborted || std::fs::symlink_metadata(p).is_ok()).map(|p| p.to_string_lossy().into_owned()).collect();
+    r.made = r.tops.len();
+    Ok(())
+}
+
+// Said on the status line (a warning when none was made), then the copies selected, as made_msg does.
+unsafe fn copied_msg(r: Copied) {
+    let note = copied_note(KO.load(Ordering::Relaxed), r.made, r.there, r.skipped, &r.why, r.aborted);
+    if r.made == 0 && !r.aborted {
+        return warn(note);
+    }
+    note_in_front(note);
+    select_made(r.pane, r.dir, r.view, r.tops);
 }
 
 // ---------- Ctrl+E: the chosen files in an editor, never run ----------
@@ -2168,6 +2378,8 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
         _ => (MF_STRING | MF_GRAYED, tr2(M_STAMP).to_string()),
     };
     _ = AppendMenuW(menu, label.0, ID_STAMP, &HSTRING::from(label.1));
+    let one = picked.as_ref().is_ok_and(|p| p.len() == 1 && group_ok(p, &here));
+    _ = AppendMenuW(menu, if one { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_COPIES, &HSTRING::from(tr2(M_COPIES)));
     menu_group(menu, G_FOLDER, starts);
     empty_menu(menu, is_fs(&here)); // whatever is selected
     undelete_menu(menu, &here); // whatever is selected too
@@ -2452,7 +2664,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -2470,6 +2682,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_GROUP, picked, _) => group_into_folder(src, picked),
         (ID_UNGROUP, picked, _) => ungroup_folders(src, picked),
         (ID_STAMP, picked, _) => start_stamp_copy(src, picked),
+        (ID_COPIES, picked, _) => copies_from_list(src, picked), // checked again there; the clipboard read now
         (p, picked, _) if is_org_pick(p) => organize(src, org_level(p), picked),
         (p, picked, _) if is_photo_pick(p) => shrink_photos(src, p - ID_PHOTO, picked),
         (ID_PHOTO_PDF, picked, _) => photos_to_pdf(src, picked), // checked again there
@@ -2786,6 +2999,69 @@ mod tests {
         assert_eq!(stamped_note(true, 3, "x", false), "날짜 붙인 사본 3개 만듦");
         assert!(!stamped_note(false, 3, "x", true).contains('3') && !stamped_note(true, 3, "x", true).contains('3'));
         assert!(is_shell_pick(ID_STAMP) && open_in_pick(ID_STAMP) == OpenPick::Shell);
+    }
+
+    // Ctrl+M, _: what each copy is called, what is left out, and what the status line says
+    #[test]
+    fn copy_names_from_a_list() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for (name, dir, want) in [
+            ("평가표.xlsx", false, "평가표_홍길동.xlsx"),
+            ("archive.tar.gz", false, "archive.tar_홍길동.gz"),
+            ("README", false, "README_홍길동"),
+            (".gitignore", false, ".gitignore_홍길동"),
+            ("새 거래처", true, "새 거래처_홍길동"),
+            ("v1.2", true, "v1.2_홍길동"), // a folder's '.' is no extension
+        ] {
+            assert_eq!(copy_names(name, dir, &v(&["홍길동"]), 255, |_| false).new, [want]);
+        }
+        // there already in another case: counted, never made again; a folder in a folder is no name here
+        let r = copy_names("Form.docx", false, &v(&["Kim", "Lee", r"2026\01"]), 255, |n| n.eq_ignore_ascii_case("FORM_KIM.DOCX"));
+        assert_eq!((r.new, r.there, r.skipped), (v(&["Form_Lee.docx"]), 1, 1));
+        assert!(r.why.starts_with(r"2026\01: "), "{}", r.why);
+        // "a_" + name + ".b" up to 255 units, an emoji counting as two
+        let long = [format!("{}😀", "x".repeat(249)), format!("{}😀", "x".repeat(250))];
+        let r = copy_names("a.b", false, &long, 255, |_| false);
+        assert_eq!((r.new.len(), r.skipped), (1, 1));
+        assert_eq!((name_room(r"C:\", false), name_room(r"C:\ab", false), name_room(r"C:\ab", true), name_room(&"x".repeat(300), false)), (255, 253, 241, 0));
+        assert_eq!(copied_note(false, 32, 2, 1, "CON: not a usable name", false), "Made 32 copies · 2 already there · 1 skipped (CON: not a usable name)");
+        assert_eq!(copied_note(true, 32, 2, 1, "CON: 쓸 수 없는 이름", false), "사본 32개 만듦 · 2개는 이미 있음 · 1개 건너뜀 (CON: 쓸 수 없는 이름)");
+        assert_eq!(copied_note(false, 1, 0, 0, "", false), "Made 1 copy");
+        assert!(!copied_note(false, 3, 0, 0, "", true).contains('3') && !copied_note(true, 3, 0, 0, "", true).contains('3'));
+        assert!(is_shell_pick(ID_COPIES) && open_in_pick(ID_COPIES) == OpenPick::Shell);
+    }
+
+    // one file, then one folder, really copied under three names in one shell operation; one name there already
+    #[test]
+    fn copies_really_made() {
+        let root = std::env::temp_dir().join(format!("grids-copies-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(r"틀 v1.2\안")).unwrap();
+        std::fs::write(root.join(r"틀 v1.2\안\a.txt"), "inside").unwrap();
+        std::fs::write(root.join("평가표.xlsx"), "form").unwrap();
+        std::fs::write(root.join("평가표_박.xlsx"), "filled in").unwrap();
+        let names = ["홍길동", "김영희", "Lee", "박"].map(String::from);
+        let run = |src: &str, names: &[String]| {
+            let mut r = Copied { dir: root.to_string_lossy().into_owned(), ..Default::default() };
+            unsafe {
+                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                copies_work(&mut r, &root.join(src).to_string_lossy(), names, FOF_NO_UI).unwrap();
+                if com {
+                    CoUninitialize();
+                }
+            }
+            (r.made, r.there, r.skipped, r.aborted)
+        };
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(run("평가표.xlsx", &names), (3, 1, 0, false));
+        assert_eq!(run("틀 v1.2", &names[..3]), (3, 0, 0, false));
+        for n in &names[..3] {
+            assert_eq!((read(&format!("평가표_{n}.xlsx")), read(&format!(r"틀 v1.2_{n}\안\a.txt"))), ("form".into(), "inside".into()));
+        }
+        assert_eq!((read("평가표.xlsx"), read("평가표_박.xlsx")), ("form".into(), "filled in".into()));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 9); // 2 forms, 6 copies, the one there before
+        assert_eq!(run("평가표.xlsx", &names), (0, 4, 0, false)); // again: nothing more
+        _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

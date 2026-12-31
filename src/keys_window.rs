@@ -95,7 +95,7 @@ const SEND_GROUP: (&str, &str) = ("⇄ menu", "⇄ 메뉴");
 
 // (item, a number open_in_help knows it by, whether that asks for its submenu's heading). Not among them: what has a
 // keyboard row of its own, "Again" and WinMerge (send_rows_cover in main.rs names them).
-pub(crate) const SEND_ROWS: [((&str, &str), usize, bool); 36] = [
+pub(crate) const SEND_ROWS: [((&str, &str), usize, bool); 37] = [
     (M_COPY_ANY, ID_COPY_TO, true),
     (M_MOVE_ANY, ID_MOVE_TO, true),
     (M_INUSE, ID_INUSE, false),
@@ -113,6 +113,7 @@ pub(crate) const SEND_ROWS: [((&str, &str), usize, bool); 36] = [
     (M_TOUCH, ID_TOUCH, true),
     (M_PRINT, ID_PRINT, false),
     (M_SPLIT, ID_SPLIT, true),
+    (M_COPIES, ID_COPIES, false),
     (M_EMPTY, ID_EMPTY, false),
     (M_JUNK, ID_JUNK, false),
     (M_COMPOSE, ID_COMPOSE, false),

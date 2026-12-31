@@ -2186,6 +2186,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_GROUP => ("Puts the selected items in a new folder to name; Ctrl+Z undoes it", "선택한 항목을 새 폴더에 넣고 이름을 정합니다 (Ctrl+Z로 되돌림)"),
             ID_UNGROUP => ("Moves what's inside up into this folder, then removes the empty folder", "폴더 안의 항목을 이 폴더로 꺼내고 빈 폴더를 지웁니다"),
             ID_STAMP => ("Copies with the date and time in the name; Ctrl+Z removes them", "이름에 날짜·시각을 붙인 사본을 만듭니다 (Ctrl+Z로 지움)"),
+            ID_COPIES => ("One copy per name copied from Excel or Notepad: Form_Kim.xlsx; asks first", "엑셀·메모장에서 복사한 이름마다 양식_홍길동처럼 사본을 만듭니다 (먼저 물어봄)"),
             ID_EMPTY => ("Empty subfolders here go to the Recycle Bin after asking; Ctrl+Z", "하위의 빈 폴더를 물어본 뒤 휴지통으로 보냅니다 (Ctrl+Z로 되돌림)"),
             ID_JUNK => ("Mac, Windows, Office leftovers to the Recycle Bin (or for good); asks first", "맥·Thumbs.db·오피스 ~$ 찌꺼기를 물어본 뒤 휴지통(없으면 영구 삭제)으로"),
             ID_COMPOSE => ("Names whose letters came apart on a Mac, joined in subfolders too; asks first", "맥에서 풀려 온 한글·é 이름을 하위 폴더까지 합칩니다 (먼저 물어봄)"),
@@ -2291,6 +2292,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
                 .or(when(!s.no_dirs, ("A folder is selected too: select only files", "폴더가 섞여 있음: 파일만 고르세요")))
                 .or(when(!s.docs, ("No document is selected: select Word, PowerPoint, Excel, ODF or HWP files", "고른 문서가 없음: 워드·파워포인트·엑셀·ODF·한글 문서를 고르세요"))),
             ID_UNBLOCK | ID_RECODE | ID_GROUP | ID_UNGROUP | ID_STAMP => when(!s.on_disk, off_disk).or(unpicked),
+            ID_COPIES => when(!s.on_disk, off_disk).or(unpicked).or(when(n != 1, ("Select just one file or folder to copy", "사본을 만들 파일이나 폴더를 하나만 고르세요"))),
             p if is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || is_touch_pick(p) => when(!s.on_disk, off_disk).or(unpicked),
             _ => None,
         },
