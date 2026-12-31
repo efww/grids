@@ -547,9 +547,159 @@ fn stamp(path: &str) -> Option<(u64, u64, Option<(u32, u64)>)> {
     Some((m.len(), m.last_write_time(), any_id(&f).map(|i| (i.0, i.1))))
 }
 
+// The disk a drive letter is on: device type and number, the same for all of a disk's partitions. None: not known
+// (a volume across several disks, a drive that isn't one).
+fn disk_of(letter: char) -> Option<(u32, u32)> {
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows::Win32::System::IO::DeviceIoControl;
+    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x2D1080;
+    let mut n = [0u32; 3]; // STORAGE_DEVICE_NUMBER: DeviceType, DeviceNumber, PartitionNumber
+    let (size, mut got) = (size_of_val(&n) as u32, 0);
+    unsafe {
+        // access 0: enough to ask, and needs no administrator
+        let f = CreateFileW(&HSTRING::from(format!(r"\\.\{letter}:")), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+        let asked = DeviceIoControl(f, IOCTL_STORAGE_GET_DEVICE_NUMBER, None, 0, Some(n.as_mut_ptr() as _), size, Some(&mut got), None);
+        _ = CloseHandle(f);
+        asked.ok()?;
+    }
+    (got == size).then_some((n[0], n[1]))
+}
+
+// Whether two canonicalized folders (`\\?\C:\…`, `\\?\UNC\server\share\…`) are on different disks; in doubt they aren't.
+// shortcut: this PC's own share, a VHD or a disk mounted in a folder may be taken for another disk than the one it is
+// on, which only reads slower; ask for the volume's own disks if that ever matters.
+fn apart(a: &str, b: &str, disk: &dyn Fn(char) -> Option<(u32, u32)>) -> bool {
+    // Some(None): a network share; None: neither that nor a drive letter
+    let place = |p: &str| {
+        let p = p.strip_prefix(r"\\?\")?;
+        if p.starts_with(r"UNC\") {
+            return Some(None);
+        }
+        let c = p.chars().next().filter(char::is_ascii_alphabetic)?;
+        p[1..].starts_with(r":\").then_some(Some(c.to_ascii_uppercase()))
+    };
+    match (place(a), place(b)) {
+        (Some(Some(a)), Some(Some(b))) => a != b && disk(a).zip(disk(b)).is_some_and(|(x, y)| x != y),
+        (Some(a), Some(b)) => a.is_some() != b.is_some(),
+        _ => false,
+    }
+}
+
+// Reads one file: its sum and what else is kept of it, Some(None) when it couldn't be read, None when stopped.
+// It is given the stop to go by, and says how many of the file's bytes are read so far.
+type ReadOne<'a, T> = dyn Fn(&Side, &dyn Fn() -> bool, &mut dyn FnMut(u64)) -> Option<Option<(String, T)>> + Sync + 'a;
+// The files read, their `sum` filled in, and (row, size) of those that couldn't be.
+type SidesRead<T> = (Vec<(Side, T)>, Vec<(Option<usize>, u64)>);
+
+// One file after another. `note`: the file being read, bytes done. A file that trips the reader couldn't be read.
+fn read_run<T>(files: Vec<Side>, one: &ReadOne<T>, stop: &dyn Fn() -> bool, note: &mut dyn FnMut(&str, u64)) -> Option<SidesRead<T>> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let (mut read, mut lost, mut done) = (Vec::new(), Vec::new(), 0);
+    for mut s in files {
+        if stop() {
+            return None;
+        }
+        let name = base_name(&s.path);
+        note(name, done);
+        let mut at = 0; // of this file: `one` tells its total so far, not what was added
+        let mut each = |b| {
+            at = b;
+            note(name, done + b)
+        };
+        match catch_unwind(AssertUnwindSafe(|| one(&s, stop, &mut each))).unwrap_or(Some(None))? {
+            Some((sum, t)) => {
+                done += at;
+                s.sum = sum;
+                read.push((s, t));
+            }
+            None => {
+                done += s.size;
+                lost.push((s.row, s.size));
+            }
+        }
+    }
+    Some((read, lost))
+}
+
+// Both sides' files, `together`: each side by a thread of its own, still one file after another on each disk (as
+// FreeFileSync reads two devices). This thread then only listens for the stop and tells how far the two are.
+fn read_sides<T: Send>(files: Vec<Side>, together: bool, one: &ReadOne<T>, stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64)) -> Option<SidesRead<T>> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    if !together {
+        return read_run(files, one, stop, tell);
+    }
+    let (mine, theirs): (Vec<Side>, Vec<Side>) = files.into_iter().partition(|s| s.row.is_some());
+    // a side's files wait here until its thread takes them: one that can't start leaves them to this thread
+    let sides = [mine, theirs].map(|v| (v.iter().map(|s| (s.row, s.size)).collect::<Vec<_>>(), Mutex::new(v)));
+    let halt = AtomicBool::new(false);
+    let now = Mutex::new((String::new(), [0u64; 2])); // the file last begun or read on, bytes done of each side
+    let read = |side: usize, stop: &dyn Fn() -> bool, then: &mut dyn FnMut()| {
+        let (keys, files) = &sides[side];
+        let run = || {
+            crate::status::low_mem_priority();
+            let files = std::mem::take(&mut *files.lock().unwrap_or_else(|e| e.into_inner()));
+            read_run(files, one, stop, &mut |name, b| {
+                let mut n = now.lock().unwrap_or_else(|e| e.into_inner());
+                name.clone_into(&mut n.0);
+                n.1[side] = b;
+                drop(n);
+                then()
+            })
+        };
+        // a panic past the scope would leave the job busy for ever: the whole side couldn't be read then
+        catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Some((Vec::new(), keys.clone())))
+    };
+    let mut show = || {
+        let n = now.lock().unwrap_or_else(|e| e.into_inner());
+        tell(&n.0, n.1[0] + n.1[1])
+    };
+    let halted = || {
+        if stop() {
+            halt.store(true, Ordering::Relaxed);
+        }
+        halt.load(Ordering::Relaxed)
+    };
+    std::thread::scope(|sc| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (read, halt) = (&read, &halt);
+        let mut left = Vec::new();
+        for side in 0..2 {
+            let tx = tx.clone();
+            let work = move || _ = tx.send(read(side, &|| halt.load(Ordering::Relaxed), &mut || {}));
+            if std::thread::Builder::new().name("grids-have-read".into()).spawn_scoped(sc, work).is_err() {
+                left.push(side);
+            }
+        }
+        let mut got = Vec::new();
+        for side in left {
+            got.push(read(side, &halted, &mut show)?);
+        }
+        while got.len() < 2 {
+            if halted() {
+                return None;
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(r) => got.push(r?),
+                Err(_) => show(),
+            }
+        }
+        let (mut all, mut lost) = (Vec::new(), Vec::new());
+        for (r, l) in got {
+            all.extend(r);
+            lost.extend(l);
+        }
+        Some((all, lost))
+    })
+}
+
 // Which of the files `names` in `here` are in `there` or a subfolder of it. None: stopped. `tell`: what is being
 // read, bytes done, of (0: still going through the folders).
 fn have_there(here: &Path, names: &[String], there: &Path, cap: usize, stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<Found> {
+    have_by(here, names, there, cap, &|a, b| apart(&a.to_string_lossy(), &b.to_string_lossy(), &disk_of), stop, tell)
+}
+
+// `together`: whether the two real folders are read at the same time.
+fn have_by(here: &Path, names: &[String], there: &Path, cap: usize, together: &dyn Fn(&Path, &Path) -> bool, stop: &dyn Fn() -> bool, tell: &mut dyn FnMut(&str, u64, u64)) -> Option<Found> {
     // the real places: through a junction, a subst or a mapped drive two paths can be one folder
     let (Ok(here), Ok(there)) = (here.canonicalize(), there.canonicalize()) else { return Some(Found::Unreachable) };
     let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
@@ -618,46 +768,35 @@ fn have_there(here: &Path, names: &[String], there: &Path, cap: usize, stop: &dy
             }
         }
     }
-    let mut lost = |s: &Side| match s.row {
+    let mut lost = |(row, size): (Option<usize>, u64)| match row {
         Some(k) => have[k] = Have::Unsure,
-        None => _ = dim.insert(s.size),
+        None => _ = dim.insert(size),
     };
     let all = on_both(all, &mut 0);
+    let together = !all.is_empty() && together(&here, &there);
     let (mut done, total) = (0, all.iter().map(|s| s.size).sum::<u64>());
-    let mut heads = Vec::new();
-    for mut s in all {
-        if stop() {
-            return None;
-        }
-        tell(base_name(&s.path), done, total);
-        if s.size > HEAD {
-            let Some(h) = head_sum(&s.path) else {
-                done += s.size;
-                lost(&s);
-                continue;
-            };
-            s.sum = h;
-        }
-        heads.push(s);
+    let head = |s: &Side, _: &dyn Fn() -> bool, _: &mut dyn FnMut(u64)| {
+        let sum = if s.size > HEAD { head_sum(&s.path) } else { Some(String::new()) };
+        Some(sum.map(|h| (h, ())))
+    };
+    let (heads, unread) = read_sides(all, together, &head, stop, &mut |name, b| tell(name, b, total))?;
+    for u in unread {
+        done += u.1;
+        lost(u);
     }
-    let mut read = Vec::new();
-    for mut s in on_both(heads, &mut done) {
+    let heads = on_both(heads.into_iter().map(|h| h.0).collect(), &mut done);
+    let whole = |s: &Side, stop: &dyn Fn() -> bool, each: &mut dyn FnMut(u64)| {
         let was = stamp(&s.path).filter(|w| w.0 == s.size);
-        let got = hash_file(&s.path, stop, &mut |b| tell(base_name(&s.path), done + b.min(s.size), total))?;
-        done += s.size;
-        match (got, was) {
-            (Got::Sum(h), Some(w)) => {
-                s.sum = h;
-                read.push((s, w));
-            }
-            _ => lost(&s),
-        }
-    }
+        let got = hash_file(&s.path, stop, &mut |b| each(b.min(s.size)))?;
+        Some(if let (Got::Sum(h), Some(w)) = (got, was) { Some((h, w)) } else { None })
+    };
+    let (mut read, unread) = read_sides(heads, together, &whole, stop, &mut |name, b| tell(name, done + b, total))?;
+    unread.into_iter().for_each(&mut lost);
     // looked at once more just before it is handed over, both sides
     read.retain(|(s, w)| {
         let same = !stop() && stamp(&s.path) == Some(*w);
         if !same {
-            lost(s);
+            lost((s.row, s.size));
         }
         same
     });
@@ -863,16 +1002,115 @@ mod tests {
         let run = |there: &Path, cap: usize, stop: bool| have_there(&here, &names, there, cap, &|| stop, &mut |_, _, _| {});
         let full = run(&there, HAVE_CAP, false);
         let stopped = run(&there, HAVE_CAP, true);
+        // one side after the other, and both at once (the temp folder is one disk): the same answer
+        let ways = [false, true].map(|both| have_by(&here, &names, &there, HAVE_CAP, &|_, _| both, &|| false, &mut |_, _, _| {}));
         let capped = run(&there, 1, false);
         let overlaps = [&here, &sub, &root].map(|d| run(d, HAVE_CAP, false));
         let gone = run(&root.join("none"), HAVE_CAP, false);
         _ = std::fs::remove_dir_all(&root);
         let want = [Have::Yes(6), Have::No, Have::No, Have::No, Have::Unsure, Have::No, if linked { Have::Unsure } else { Have::No }];
         assert_eq!(full, Some(Found::Rows { rows: names.iter().cloned().zip(want).collect(), partial: false }));
+        assert!(ways.iter().all(|w| *w == full), "{ways:?}");
         assert_eq!(stopped, None);
         assert!(matches!(capped, Some(Found::Rows { partial: true, .. })), "{capped:?}");
         assert!(overlaps.iter().all(|o| *o == Some(Found::Overlap)), "{overlaps:?}");
         assert_eq!(gone, Some(Found::Unreachable));
+    }
+
+    fn side(row: Option<usize>, path: &str) -> Side {
+        Side { row, path: path.into(), size: 5, sum: String::new() }
+    }
+
+    // Each side's file is read only once the other side's is being read too.
+    #[test]
+    fn two_disks_are_read_at_once() {
+        let ((tx0, rx0), (tx1, rx1)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let (tx, rx) = ([tx0, tx1].map(Mutex::new), [rx0, rx1].map(Mutex::new));
+        let meet = |s: &Side, _: &dyn Fn() -> bool, _: &mut dyn FnMut(u64)| {
+            let me = s.row.is_none() as usize;
+            tx[me].lock().unwrap().send(()).unwrap();
+            Some(rx[1 - me].lock().unwrap().recv_timeout(Duration::from_secs(20)).ok().map(|_| (s.path.clone(), ())))
+        };
+        let (read, lost) = read_sides(vec![side(Some(0), "here"), side(None, "there")], true, &meet, &|| false, &mut |_, _| {}).unwrap();
+        assert_eq!(lost, []);
+        let mut got: Vec<_> = read.iter().map(|(s, _)| (s.path.as_str(), s.sum.as_str())).collect();
+        got.sort_unstable();
+        assert_eq!(got, [("here", "here"), ("there", "there")]);
+    }
+
+    // The caller's stop reaches the files being read on both sides.
+    #[test]
+    fn reading_two_disks_stops_midway() {
+        let begun = AtomicUsize::new(0);
+        let slow = |_: &Side, stop: &dyn Fn() -> bool, _: &mut dyn FnMut(u64)| {
+            begun.fetch_add(1, Ordering::Relaxed);
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(20) {
+                if stop() {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("not stopped");
+        };
+        let (stop, t) = (|| begun.load(Ordering::Relaxed) == 2, Instant::now());
+        assert!(read_sides::<()>(vec![side(Some(0), "a"), side(None, "b")], true, &slow, &stop, &mut |_, _| {}).is_none());
+        assert!(t.elapsed() < Duration::from_secs(15));
+    }
+
+    // A file that fails or trips the reader is the only one lost, and no byte is counted twice.
+    #[test]
+    fn one_unread_file_loses_no_other() {
+        let one = |s: &Side, _: &dyn Fn() -> bool, each: &mut dyn FnMut(u64)| {
+            each(3);
+            match s.path.as_str() {
+                "bad" => return Some(None),
+                "trips" => panic!("on purpose"),
+                _ => each(5),
+            }
+            Some(Some((format!("sum of {}", s.path), ())))
+        };
+        for together in [false, true] {
+            let files = vec![side(Some(0), "a"), side(Some(1), "bad"), side(Some(2), "c"), side(None, "trips"), side(None, "e")];
+            let mut told = Vec::new();
+            let (read, mut lost) = read_sides(files, together, &one, &|| false, &mut |_, b| told.push(b)).unwrap();
+            lost.sort_unstable();
+            assert_eq!(lost, [(None, 5), (Some(1), 5)], "{together}");
+            let mut got: Vec<_> = read.iter().map(|(s, _)| (s.row, s.sum.as_str())).collect();
+            got.sort_unstable();
+            assert_eq!(got, [(None, "sum of e"), (Some(0), "sum of a"), (Some(2), "sum of c")], "{together}");
+            if !together {
+                assert_eq!(told, [0, 3, 5, 5, 8, 10, 13, 15, 15, 18, 20, 23, 25]);
+            }
+        }
+    }
+
+    // As canonicalize gives them: C: and D: are partitions of one disk, E: a card, F: a DVD with the card's number.
+    #[test]
+    fn which_folders_are_on_different_disks() {
+        let disk = |c: char| match c {
+            'C' | 'D' => Some((7, 0)),
+            'E' => Some((7, 1)),
+            'F' => Some((2, 1)),
+            _ => None,
+        };
+        let cases = [
+            (r"\\?\C:\Photos", r"\\?\E:\DCIM", true),
+            (r"\\?\c:\Photos", r"\\?\e:\", true),
+            (r"\\?\E:\", r"\\?\F:\", true),
+            (r"\\?\C:\a", r"\\?\C:\b", false),
+            (r"\\?\C:\a", r"\\?\D:\b", false),
+            (r"\\?\C:\a", r"\\?\X:\b", false), // no number to be had
+            (r"\\?\X:\a", r"\\?\Y:\b", false),
+            (r"\\?\E:\DCIM", r"\\?\UNC\nas\photos", true),
+            (r"\\?\UNC\nas\a", r"\\?\UNC\other\b", false),
+            (r"\\?\Volume{0a1b}\a", r"\\?\E:\DCIM", false),
+            (r"\\?\Volume{0a1b}\a", r"\\?\UNC\nas\photos", false),
+            (r"C:\a", r"\\?\E:\", false),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!((apart(a, b, &disk), apart(b, a, &disk)), (want, want), "{a} {b}");
+        }
     }
 
     #[test]
