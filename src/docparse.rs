@@ -244,6 +244,8 @@ pub(crate) struct ZipEntry {
     pub(crate) csize: u64,
     method: u16,
     offset: u64,
+    flags_at: u64, // where its flags are in the central directory
+    bare: Vec<u8>, // the name as stored, when it is neither ASCII nor marked UTF-8
 }
 
 impl ZipEntry {
@@ -322,10 +324,32 @@ pub(crate) fn zip_entries<R: Read + Seek>(f: &mut R) -> Option<Vec<ZipEntry>> {
             }
             q += 4 + l;
         }
-        out.push(ZipEntry { name: name.replace('\\', "/"), size: usize_, csize, method, offset });
+        let bare = if flags & 0x800 == 0 && !raw.is_ascii() { raw.to_vec() } else { Vec::new() };
+        out.push(ZipEntry { name: name.replace('\\', "/"), size: usize_, csize, method, offset, flags_at: start + p as u64 + 8, bare });
         p += 46 + n + x + c;
     }
     Some(out)
+}
+
+/// A ZIP whose names are UTF-8 but not marked so (flag bit 11), as Macs and some web services write them: one such name,
+/// and where the flags to mark are (central and local header of each). None unless every unmarked name is UTF-8, one
+/// has a character from U+0800 up (Hangul, kana, hanja: two CP949 bytes can pass for a 2-byte one, é or ü), and each
+/// local header holds the same name.
+pub(crate) fn unmarked_utf8<R: Read + Seek>(f: &mut R, es: &[ZipEntry]) -> Option<(String, Vec<u64>)> {
+    let bare: Vec<&ZipEntry> = es.iter().filter(|e| !e.bare.is_empty()).collect();
+    let names = bare.iter().map(|e| std::str::from_utf8(&e.bare).ok()).collect::<Option<Vec<_>>>()?;
+    let sure = names.iter().position(|n| n.chars().any(|c| c >= '\u{800}'))?;
+    let mut at = Vec::new();
+    for e in &bare {
+        let mut h = vec![0u8; 30 + e.bare.len()];
+        f.seek(SeekFrom::Start(e.offset)).ok()?;
+        f.read_exact(&mut h).ok()?;
+        if le32(&h, 0) != 0x0403_4b50 || le16(&h, 26) as usize != e.bare.len() || h[30..] != e.bare[..] {
+            return None;
+        }
+        at.extend([e.flags_at, e.offset + 6]);
+    }
+    Some((bare[sure].name.clone(), at))
 }
 
 /// One entry's bytes, at most `max` of them uncompressed. Stored and deflated only.

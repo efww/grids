@@ -719,6 +719,7 @@ fn main() -> Result<()> {
         SetTimer(Some(main), TIMER_STATUS, TICK_FAST, None); // a minimized start slows it on its first tick
         watch_folders(main); // folders renamed / removed elsewhere (shell_change)
         _ = std::fs::remove_file(std::env::temp_dir().join(COMPARE_FILE)); // the last comparison's page: documents' text
+        sweep_unzip(); // ZIP copies an unpack couldn't delete
         recover_at_start(main); // a batch rename cut off last time (power gone, drive pulled): finished on a worker
         find_cut_copies(); // a copy cut off last time: asked about once the window is in front
         watch_bin(main); // the Recycle Bin button's icon follows the bin (bin_change)
@@ -5892,7 +5893,7 @@ mod tests {
         both.extend(update::OLD_EXES.iter().chain(&[update::NEW_EXE]).map(|n| format!("`{n}`")));
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
         both.extend([rename::JOURNAL_PREFIX, organize::COPY_JOURNAL].map(|p| format!("`{p}*.txt`")));
-        both.extend([format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{}`", keys_window::SHEET_FILE), format!("`%TEMP%\\{COMPARE_FILE}`"), format!("`%TEMP%\\{GUIDE_FILE}`")]);
+        both.extend([format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{UNZIP_DIR}`"),format!("`%TEMP%\\{}`", keys_window::SHEET_FILE), format!("`%TEMP%\\{COMPARE_FILE}`"), format!("`%TEMP%\\{GUIDE_FILE}`")]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
         both.extend([USER_KEYS_FILE, INI_BAK, DESK_FILE].map(|f| format!("`{f}`")));
         both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));

@@ -1,4 +1,5 @@
 use crate::*;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 // ---------- Alt+F9 / ⇄ menu: unpack the selected archives into a folder named after each ----------
 // Explorer's "Extract All…" asks for a path, takes one archive at a time and opens a window after. This is 7-Zip's
@@ -13,6 +14,12 @@ const UNPACK_EXT: [&str; 13] = ["zip", "cab", "7z", "rar", "tar", "gz", "tgz", "
 
 // a finished unpack for copy_done_msg: (text, time taken, said as a warning)
 pub(crate) static UNPACK_DONE: Mutex<Option<(String, Duration, bool)>> = Mutex::new(None);
+
+// Copies of ZIPs whose UTF-8 names are not marked so, each in a folder of its own under %TEMP% (README's "Removing
+// Grids" names it): the shell may read such names in the old code page. Up to 1 GB each, 2 GB in one go.
+pub(crate) const UNZIP_DIR: &str = "grids-unzip";
+const FIX_ONE: u64 = 1 << 30;
+const FIX_ALL: u64 = 2 << 30;
 
 pub(crate) fn is_unpack_pick(p: usize) -> bool {
     (ID_UNPACK_TO..ID_UNPACK_TO + MAXP).contains(&p)
@@ -46,6 +53,11 @@ pub(crate) fn unpack_target(archive: &str, tops: &[(String, bool)], fallback: &s
     (1..=999).map(|k| group_name(&base, k)).find(|n| !taken(n)).map(|n| (whole, n))
 }
 
+// The __MACOSX folder a Mac puts on top beside the real items (resource forks, tags); not when it is all there is.
+fn mac_extra(tops: &[(String, bool)]) -> Option<usize> {
+    tops.iter().position(|t| t.0 == "__MACOSX" && t.1).filter(|_| tops.len() > 1)
+}
+
 #[derive(Default)]
 pub(crate) struct Unpacked {
     names: Vec<String>, // the folders made or copied, in order
@@ -53,6 +65,20 @@ pub(crate) struct Unpacked {
     empty: usize,       // nothing inside
     failed: usize,      // couldn't be opened
     aborted: bool,      // something skipped or cancelled in the copy
+    // of each in `names`, its ZIP: unpacked from a copy with the names marked UTF-8; needed one and couldn't have it;
+    // its __MACOSX folder left out; names inside whose letters are stored apart
+    notes: Vec<[bool; 4]>,
+}
+
+impl Unpacked {
+    // The new folder `name` stayed empty: not unpacked, and nothing more to say of its ZIP.
+    fn take_back(&mut self, name: &str) {
+        self.failed += 1;
+        if let Some(k) = self.names.iter().position(|n| n == name) {
+            self.names.remove(k);
+            self.notes.remove(k);
+        }
+    }
 }
 
 // The status line's words when it is over; (text, warn).
@@ -68,17 +94,22 @@ pub(crate) fn unpack_text(ko: bool, c: &Unpacked) -> (String, bool) {
         (true, _, true) => format!("압축 풀기 끝 → {shown} (일부 건너뜀 또는 취소)"),
         (false, _, true) => format!("Unpacking ended → {shown} (some skipped or cancelled)"),
     };
+    let [fixed, garbled, mac, loose] = [0, 1, 2, 3].map(|k| c.notes.iter().filter(|z| z[k]).count());
     for (k, en, kr) in [
         (c.skipped, "{k} not archives, skipped", "압축 파일이 아닌 {k}개는 건너뜀"),
         (c.empty, "{k} empty", "빈 압축 파일 {k}개"),
         (c.failed, "{k} couldn't be opened", "열 수 없는 압축 파일 {k}개"),
+        (fixed, "ZIPs with names fixed: {k}", "이름을 바로잡은 ZIP {k}개"),
+        (garbled, "ZIPs whose names may be garbled: {k}", "이름이 깨졌을 수 있는 ZIP {k}개"),
+        (mac, "Mac-only __MACOSX folder left out", "맥 전용 __MACOSX 폴더는 뺌"),
+        (loose, "split-up names: Ctrl+M, 0 in the unpacked folder", "풀어진 이름은 푼 폴더에서 Ctrl+M, 0으로 고치기"),
     ] {
         if k > 0 {
             s += " · ";
             s += &if ko { kr } else { en }.replace("{k}", &k.to_string());
         }
     }
-    (s, n == 0 || c.failed > 0 || c.empty > 0 || c.aborted)
+    (s, n == 0 || c.failed > 0 || c.empty > 0 || garbled > 0 || c.aborted)
 }
 
 // Alt+F9 in a file list: the pane's whole selection into its own folder.
@@ -185,10 +216,92 @@ unsafe fn unpack_start(i: usize, dst: String, picked: std::result::Result<Vec<St
     }
 }
 
+// What the shell lists in a folder or archive: the items, and each one's (name, real folder). None: it can't be opened.
+#[allow(clippy::type_complexity)]
+unsafe fn listed(item: &IShellItem) -> Option<(Vec<IShellItem>, Vec<(String, bool)>)> {
+    let list: IEnumShellItems = item.BindToHandler(None, &BHID_EnumItems).ok()?;
+    let (mut kids, mut tops) = (Vec::new(), Vec::new());
+    loop {
+        let (mut one, mut n) = ([None], 0u32);
+        if list.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+            break;
+        }
+        let Some(it) = one[0].take() else { break };
+        let name = it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).map(|p| pwstr(p)).unwrap_or_default();
+        let folder = real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).map_or(0, |f| f.0));
+        kids.push(it);
+        tops.push((name, folder));
+    }
+    Some((kids, tops))
+}
+
+// Whether the shell itself lists `path` (a/b.txt) in the archive under that very name: then nothing needs fixing.
+unsafe fn shell_lists(archive: &IShellItem, path: &str) -> bool {
+    let mut at = archive.clone();
+    path.trim_end_matches('/').split('/').all(|part| {
+        let Some((mut kids, names)) = listed(&at) else { return false };
+        names.iter().position(|n| n.0 == part).map(|k| at = kids.swap_remove(k)).is_some()
+    })
+}
+
+// A ZIP's copy under %TEMP%, named as the ZIP (the progress and password windows show it); gone when dropped.
+struct Marked {
+    zip: PathBuf,
+    dir: PathBuf,
+}
+
+impl Drop for Marked {
+    fn drop(&mut self) {
+        _ = std::fs::remove_dir_all(&self.dir); // still held by the shell: sweep_unzip, once a day old
+    }
+}
+
+// `zip` copied and the flags at `at` (unmarked_utf8) marked "UTF-8 name"; the ZIP itself is only read.
+fn marked_copy(zip: &str, at: &[u64]) -> std::io::Result<Marked> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(UNZIP_DIR).join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    _ = std::fs::remove_dir_all(&dir); // left by an earlier process of the same number
+    std::fs::create_dir_all(&dir)?;
+    let m = Marked { zip: dir.join(short_name(zip)), dir };
+    std::fs::copy(zip, &m.zip)?;
+    // "From the internet" must reach the unpacked files: a %TEMP% on FAT or a RAM disk drops the mark
+    if !matches!(read_zone(zip), Ok(None)) && !matches!(read_zone(&m.zip.to_string_lossy()), Ok(Some(_))) {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    let mut perm = std::fs::metadata(&m.zip)?.permissions();
+    if perm.readonly() {
+        perm.set_readonly(false);
+        std::fs::set_permissions(&m.zip, perm)?;
+    }
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&m.zip)?;
+    for &p in at {
+        let mut b = [0u8];
+        f.seek(SeekFrom::Start(p + 1))?; // bit 11: bit 3 of the second byte
+        f.read_exact(&mut b)?;
+        f.seek(SeekFrom::Start(p + 1))?;
+        f.write_all(&[b[0] | 8])?;
+    }
+    Ok(m)
+}
+
+// At start and before each unpack: copies left behind (Grids killed, or the shell still held one), once a day old:
+// another Grids may be using a newer one. By the folder's creation, as a copied file keeps the original's date modified.
+pub(crate) fn sweep_unzip() {
+    let old = Duration::from_secs(24 * 3600);
+    for e in until_err(std::fs::read_dir(std::env::temp_dir().join(UNZIP_DIR)).into_iter().flatten(), &mut false) {
+        if e.metadata().and_then(|m| m.created()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > old) {
+            _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 // Worker thread: every archive's items queued on one undoable shell copy (FOF_RENAMEONCOLLISION: nothing in `dst`
 // is ever replaced or merged), the new folders made first; one left empty (failed, cancelled, a password not
 // given) is removed again (remove_dir only takes an empty folder).
-unsafe fn unpack_work(archives: &[String], dst: &str, fallback: &str) -> Result<Unpacked> {
+pub(crate) unsafe fn unpack_work(archives: &[String], dst: &str, fallback: &str) -> Result<Unpacked> {
+    sweep_unzip();
+    let mut copies: Vec<Marked> = Vec::new(); // before `op`: deleted once it has let go of them, however this ends
+    let mut room = FIX_ALL;
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
     op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD | FOF_RENAMEONCOLLISION)?;
     let to: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dst), None)?;
@@ -206,21 +319,42 @@ unsafe fn unpack_work(archives: &[String], dst: &str, fallback: &str) -> Result<
             c.skipped += 1; // a kind this Windows doesn't open (7z / RAR before Windows 11 23H2)
             continue;
         }
-        let Ok(list) = item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
+        let Some((mut kids, mut tops)) = listed(&item) else {
             c.failed += 1;
             continue;
         };
-        let (mut kids, mut tops) = (Vec::new(), Vec::new());
-        loop {
-            let (mut one, mut n) = ([None], 0u32);
-            if list.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
-                break;
+        let (mut fixed, mut garbled, mut mac, mut es) = (false, false, false, Vec::new());
+        if a.rsplit_once('.').is_some_and(|(_, x)| x.eq_ignore_ascii_case("zip")) {
+            let mut unmarked = None;
+            if let Ok(mut f) = std::fs::File::open(a) {
+                es = zip_entries(&mut f).unwrap_or_default();
+                unmarked = unmarked_utf8(&mut f, &es);
             }
-            let Some(it) = one[0].take() else { break };
-            let name = it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).map(|p| pwstr(p)).unwrap_or_default();
-            let folder = real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).map_or(0, |f| f.0));
-            kids.push(it);
-            tops.push((name, folder));
+            if let Some((_, at)) = unmarked.filter(|(name, _)| !shell_lists(&item, name)) {
+                let size = std::fs::metadata(a).map_or(u64::MAX, |m| m.len());
+                let copy = (size <= FIX_ONE.min(room)).then(|| marked_copy(a, &at).ok()).flatten();
+                let open = |m: &Marked| listed(&SHCreateItemFromParsingName(&HSTRING::from(m.zip.as_os_str()), None).ok()?);
+                match copy.and_then(|m| Some((open(&m).filter(|l| !l.0.is_empty())?, m))) {
+                    Some((list, m)) => {
+                        (kids, tops) = list;
+                        copies.push(m);
+                        room -= size;
+                        fixed = true;
+                    }
+                    None => garbled = true,
+                }
+            }
+            if let Some(k) = mac_extra(&tops) {
+                kids.remove(k);
+                tops.remove(k);
+                mac = true;
+            }
+            // a folder copied in whole gets its name joined (한 stored as ㅎ+ㅏ+ㄴ); names further in stay as stored
+            for t in &mut tops {
+                if let Some(joined) = composed(&t.0) {
+                    t.0 = joined;
+                }
+            }
         }
         // names made or planned in this run count as taken: two archives never share a folder
         let taken = |n: &str| c.names.iter().any(|m| m.eq_ignore_ascii_case(n)) || std::fs::symlink_metadata(Path::new(dst).join(n)).is_ok();
@@ -250,6 +384,9 @@ unsafe fn unpack_work(archives: &[String], dst: &str, fallback: &str) -> Result<
             }
         }
         c.names.push(name);
+        let inner = es.iter().filter(|e| !mac || !e.name.starts_with("__MACOSX/"));
+        let mut inner = inner.map(|e| if whole { e.name.split_once('/').map_or("", |p| p.1) } else { e.name.as_str() });
+        c.notes.push([fixed, garbled, mac, inner.any(|n| composed(n).is_some())]);
     }
     // nothing queued: no copy at all (nothing to undo either); nor after a queueing failure
     let res = res.and_then(|_| if c.names.is_empty() { Ok(()) } else { op.PerformOperations() });
@@ -257,9 +394,7 @@ unsafe fn unpack_work(archives: &[String], dst: &str, fallback: &str) -> Result<
         if std::fs::remove_dir(d).is_ok() {
             let wide = HSTRING::from(d.as_str());
             SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, Some(wide.as_ptr() as _), None);
-            let name = short_name(d);
-            c.names.retain(|n| *n != name);
-            c.failed += 1;
+            c.take_back(&short_name(d));
         }
     }
     res?;
@@ -317,11 +452,101 @@ mod tests {
 
     #[test]
     fn unpack_texts() {
-        let c = |names: &[&str], skipped, empty, failed, aborted| Unpacked { names: names.iter().map(|s| s.to_string()).collect(), skipped, empty, failed, aborted };
+        let c = |names: &[&str], skipped, empty, failed, aborted| Unpacked { names: names.iter().map(|s| s.to_string()).collect(), skipped, empty, failed, aborted, ..Default::default() };
         assert_eq!(unpack_text(true, &c(&["사진 모음", "문서"], 0, 0, 0, false)), ("압축 파일 2개를 풀었습니다 → 사진 모음, 문서".into(), false));
         assert_eq!(unpack_text(false, &c(&["a"], 2, 0, 0, false)), ("Unpacked 1 archive → a · 2 not archives, skipped".into(), false));
         assert_eq!(unpack_text(false, &c(&["a", "b", "c", "d"], 0, 0, 0, false)).0, "Unpacked 4 archives → a, b, c, …");
         assert_eq!(unpack_text(true, &c(&[], 0, 1, 1, false)), ("압축을 풀지 않았습니다 · 빈 압축 파일 1개 · 열 수 없는 압축 파일 1개".into(), true));
         assert!(unpack_text(false, &c(&["a"], 0, 0, 0, true)).1);
+        let mut mac = Unpacked { names: vec!["자료".into()], notes: vec![[true, false, true, true]], ..Default::default() };
+        let said = "압축 파일 1개를 풀었습니다 → 자료 · 이름을 바로잡은 ZIP 1개 · 맥 전용 __MACOSX 폴더는 뺌 · 풀어진 이름은 푼 폴더에서 Ctrl+M, 0으로 고치기";
+        assert_eq!(unpack_text(true, &mac), (said.into(), false));
+        // a ZIP whose folder stayed empty (its password not given) takes its own notes along, no other's
+        mac.names.insert(0, "b".into());
+        mac.notes.insert(0, [true, true, false, false]);
+        mac.take_back("b");
+        assert_eq!(unpack_text(true, &mac), (said.replace(" · 이름을", " · 열 수 없는 압축 파일 1개 · 이름을"), true));
+        mac.take_back("자료");
+        assert_eq!(unpack_text(true, &mac), ("압축을 풀지 않았습니다 · 열 수 없는 압축 파일 2개".into(), true));
+        let bad = Unpacked { names: vec!["a".into()], notes: vec![[false, true, false, false]], ..Default::default() };
+        assert_eq!(unpack_text(false, &bad), ("Unpacked 1 archive → a · ZIPs whose names may be garbled: 1".into(), true));
+    }
+
+    #[test]
+    fn mac_folder_left_out() {
+        let f = |n: &str, d: bool| (n.to_string(), d);
+        let go = |mut tops: Vec<(String, bool)>| {
+            if let Some(k) = mac_extra(&tops) {
+                tops.remove(k);
+            }
+            unpack_target("x.zip", &tops, "X", |_| false).unwrap()
+        };
+        assert_eq!(go(vec![f("자료", true), f("__MACOSX", true)]), (true, "자료".into()));
+        assert_eq!(go(vec![f("__MACOSX", true), f("a.txt", false)]), (false, "x".into()));
+        // all there is, a file of that name, another case: kept
+        assert_eq!(go(vec![f("__MACOSX", true)]), (true, "__MACOSX".into()));
+        assert_eq!(go(vec![f("a", true), f("__MACOSX", false)]), (false, "x".into()));
+        assert_eq!(go(vec![f("a", true), f("__macosx", true)]), (false, "x".into()));
+    }
+
+    // Which ZIPs get their names marked, and that only the flags change, in the copy alone.
+    #[test]
+    fn unmarked_names() {
+        let (ko, cp949, two) = ("보고서.txt".as_bytes(), &[0xC7, 0xD1, b'.', b't'][..], "café.txt".as_bytes());
+        let zip = |names: &[(&[u8], u16)]| crate::tests::zip_bytes(&names.iter().map(|&(n, flags)| (n, &b"hello"[..], false, flags)).collect::<Vec<_>>());
+        let find = |z: &[u8]| {
+            let mut c = std::io::Cursor::new(z);
+            let es = zip_entries(&mut c).unwrap();
+            unmarked_utf8(&mut c, &es)
+        };
+        let cases: [(&str, &[(&[u8], u16)], Option<usize>); 8] = [
+            ("UTF-8, not marked", &[(ko, 0)], Some(1)),
+            ("with a 2-byte one and ASCII", &[(b"a.txt", 0), (two, 0), (ko, 0)], Some(2)),
+            ("one of two marked", &[(ko, 0x800), (ko, 0)], Some(1)),
+            ("CP949", &[(cp949, 0)], None),
+            ("CP949 and UTF-8", &[(ko, 0), (cp949, 0)], None),
+            ("marked", &[(ko, 0x800)], None),
+            ("ASCII", &[(b"a.txt", 0)], None),
+            ("2-byte characters only", &[(two, 0)], None),
+        ];
+        for (what, names, want) in cases {
+            assert_eq!(find(&zip(names)).map(|f| f.1.len()), want.map(|n| n * 2), "{what}");
+        }
+        let z = zip(&[(b"a.txt", 0), (ko, 0)]);
+        let (name, at) = find(&z).unwrap();
+        assert_eq!(name, "보고서.txt");
+        // a local header that isn't one, or holds another name or length
+        let local = at[1] as usize - 6;
+        for p in [local, local + 30, local + 26] {
+            let mut bad = z.clone();
+            bad[p] ^= 1;
+            assert_eq!(find(&bad), None, "byte {p}");
+        }
+
+        let root = std::env::temp_dir().join(format!("grids_unmarked_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("맥.zip");
+        std::fs::write(&path, &z).unwrap();
+        let read_only = |on: bool| {
+            let mut p = std::fs::metadata(&path).unwrap().permissions();
+            p.set_readonly(on);
+            std::fs::set_permissions(&path, p).unwrap();
+        };
+        read_only(true);
+        let m = marked_copy(&path.to_string_lossy(), &at).unwrap();
+        let (dir, named, got) = (m.dir.clone(), m.zip.ends_with("맥.zip"), std::fs::read(&m.zip).unwrap());
+        drop(m);
+        let (gone, kept) = (!dir.exists(), std::fs::read(&path).unwrap());
+        read_only(false);
+        _ = std::fs::remove_dir_all(&root);
+        assert!(named && gone && kept == z);
+        let mut want = z.clone();
+        at.iter().for_each(|&p| want[p as usize + 1] |= 8);
+        assert_eq!(got, want);
+        let mut c = std::io::Cursor::new(&got);
+        let es = zip_entries(&mut c).unwrap();
+        assert_eq!(es.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.txt", "보고서.txt"]);
+        assert!(es.iter().all(|e| zip_read(&mut c, e, 100).as_deref() == Some(&b"hello"[..])));
+        assert_eq!(find(&got), None);
     }
 }

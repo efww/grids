@@ -754,6 +754,56 @@ mod tests {
         assert!(got_big == big, "{} of {} bytes", got_big.len(), big.len());
     }
 
+    // Alt+F9 (unpack.rs) on a ZIP as a Mac makes it, through the real shell: a folder named in split-up letters, __MACOSX
+    // beside it, UTF-8 names not marked. (Here for pack_job as well: its ZIP with the marks taken off.)
+    #[test]
+    fn mac_zip_unpacked() {
+        let root = std::env::temp_dir().join(format!("grids_mac_zip_{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let (split, memo) = ("\u{110C}\u{1161}\u{1105}\u{116D}", "\u{1106}\u{1166}\u{1106}\u{1169}.txt"); // 자료, 메모
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        for (d, n, b) in [(split, "보고서.txt", "report"), (split, memo, "memo"), ("__MACOSX", "._a", "mac")] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join(n), b).unwrap();
+        }
+        let zip = root.join(pack_job(&[s(&root.join(split)), s(&root.join("__MACOSX"))], &s(&root), "Archive").ok().unwrap().name);
+        let mut z = std::fs::read(&zip).unwrap();
+        let u32_at = |z: &[u8], at: usize| u32::from_le_bytes(z[at..at + 4].try_into().unwrap()) as usize;
+        let mut p = u32_at(&z, z.len() - 6); // the central directory
+        while z[p..].starts_with(b"PK\x01\x02") {
+            let local = u32_at(&z, p + 42);
+            z[p + 9] &= !8;
+            z[local + 7] &= !8;
+            p += 46 + u16::from_le_bytes([z[p + 28], z[p + 29]]) as usize;
+        }
+        std::fs::write(&zip, &z).unwrap();
+        let mut r = std::io::Cursor::new(&z);
+        let es = zip_entries(&mut r).unwrap();
+        let unmarked = unmarked_utf8(&mut r, &es).is_some();
+        let said = unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            unpack_work(&[s(&zip)], &s(&out), "X").map(|c| unpack_text(false, &c))
+        };
+        let tops: Vec<String> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let read = |n: &str| std::fs::read_to_string(out.join("자료").join(n)).ok();
+        let (report, inner, same) = (read("보고서.txt"), read(memo), std::fs::read(&zip).unwrap() == z);
+        // the shell let go of the copy, so it is deleted (looked for by name: unpack.rs' test makes one of its own meanwhile)
+        let ours = format!("{}-", std::process::id());
+        let copies = std::fs::read_dir(std::env::temp_dir().join(UNZIP_DIR)).into_iter().flatten().flatten();
+        let copies = copies.filter(|e| e.file_name().to_string_lossy().starts_with(&ours)).map(|e| e.path().join(zip.file_name().unwrap()));
+        let left: Vec<PathBuf> = copies.filter(|p| p.exists()).collect();
+        _ = std::fs::remove_dir_all(&root);
+        assert!(unmarked && same);
+        assert!(left.is_empty(), "{left:?}");
+        let (said, warn) = said.unwrap();
+        assert_eq!((tops, report.as_deref(), inner.as_deref()), (vec!["자료".to_string()], Some("report"), Some("memo")), "{said}");
+        // "ZIPs with names fixed" is up to the shell: not said where it reads such names itself
+        let tail = " · Mac-only __MACOSX folder left out · split-up names: Ctrl+M, 0 in the unpacked folder";
+        assert!(said.starts_with("Unpacked 1 archive → 자료 · ") && said.ends_with(tail) && !warn, "{said}");
+    }
+
     // Real files through pack_job: a ZIP name already there is kept, locked files are left out (all of them locked: no
     // ZIP), a ZIP made inside the picked folder doesn't hold itself, a junction alone packs nothing. Everything is read
     // before the folder goes, then asserted. PACK_STOP is never set here: it is global and would stop zip_round_trip too.
