@@ -1821,6 +1821,16 @@ mod tests {
         assert!(read_as("nosheet", "xlsx", &none).is_none());
     }
 
+    // Line breaks a program wrote as CR LF: no "_x000D_" left in a cell, shared, inline or a formula's.
+    #[test]
+    fn office_sheet_escapes() {
+        let strings = "<sst><si><t>서울_x000D_\n중구</t></si><si><t>_x005F_x000D_</t></si></sst>";
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="inlineStr"><is><t>a_x000D_b</t></is></c><c r="D1" t="str"><v>c_x000D_d</v></c><c r="E1" t="str"><v>1234567.5000000</v></c></row></sheetData></worksheet>"#;
+        let z = zip_bytes(&[(b"xl/sharedStrings.xml", strings.as_bytes(), true, 0x800), (b"xl/worksheets/sheet1.xml", sheet.as_bytes(), true, 0x800)]);
+        let Some(Body::Table { rows, cut: false, .. }) = read_as("escapes", "xlsx", &z) else { panic!("no table") };
+        assert_eq!(rows, [["서울\n중구", "_x000D_", "a\nb", "c\nd", "1234567.5000000"]]);
+    }
+
     // Dates are numbers in the sheet: only styles.xml (and workbook.xml, for days from 1904) says what they are.
     #[test]
     fn office_sheet_dates() {

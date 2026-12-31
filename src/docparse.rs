@@ -996,6 +996,36 @@ fn el_text(xml: &str, name: &str) -> String {
     out
 }
 
+/// A workbook string as Excel shows it. What XML can't hold is written _xHHHH_ in it ("_x000D_": a line break's CR),
+/// and a "_x000D_" that was typed is "_x005F_x000D_". Read once, left to right; anything not exactly that shape, or
+/// no character (half a surrogate pair), stays as it is. CR LF and CR become LF, other escaped control characters go.
+fn xstring(s: String) -> String {
+    if !s.contains("_x") {
+        return s;
+    }
+    let s = s.replace("\r\n", "\n"); // the file's own line ends: a _x000D_ before one is not a second line
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find("_x") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        // bytes, not a str slice: a Hangul letter may lie across its end
+        let hex = rest.as_bytes().get(2..7).and_then(|b| b.strip_suffix(b"_")).filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+        let c = hex.and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32);
+        if let Some(c) = c {
+            if !c.is_control() || matches!(c, '\t' | '\n' | '\r') {
+                out.push(c);
+            }
+            rest = &rest[7..];
+        } else {
+            out.push_str("_x");
+            rest = &rest[2..];
+        }
+    }
+    out.push_str(rest);
+    out.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// sharedStrings.xml: each <si>'s text, runs joined; an empty <si/> keeps its place.
 pub(crate) fn xlsx_strings(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1006,14 +1036,14 @@ pub(crate) fn xlsx_strings(xml: &str) -> Vec<String> {
             continue;
         }
         if let Some(from) = open.take() {
-            out.push(el_text(&xml[from..i], "t"));
+            out.push(xstring(el_text(&xml[from..i], "t")));
         }
         if !close {
             if empty { out.push(String::new()) } else { open = Some(after) }
         }
     }
     if let Some(from) = open {
-        out.push(el_text(&xml[from..], "t"));
+        out.push(xstring(el_text(&xml[from..], "t")));
     }
     out
 }
@@ -1428,7 +1458,8 @@ pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], formats: &XlsxFormats, 
         let text = match attr(tag, "t") {
             // a cell shows a line at most: one huge shared string used by every cell must not be copied whole each time
             Some("s") => v.and_then(|v| v.trim().parse::<usize>().ok()).and_then(|k| strings.get(k)).map(|t| t.chars().take(CELL_MAX).collect()).unwrap_or_default(),
-            Some("inlineStr") => el_text(body, "t"),
+            Some("inlineStr") => xstring(el_text(body, "t")),
+            Some("str") => v.map(xstring).unwrap_or_default(), // a formula's text, not a number to tidy
             Some("b") => match v.as_deref() {
                 Some("1") => "TRUE".into(),
                 _ => "FALSE".into(),
@@ -1863,6 +1894,54 @@ mod xlsx_reading_tests {
                 let _ = (xlsx_strings(&x[..i]), read(&x[..i]));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod xlsx_xstring_tests {
+    use super::*;
+
+    #[test]
+    fn escapes() {
+        for (s, want) in [
+            ("", ""),
+            ("그냥 글", "그냥 글"),
+            ("첫 줄_x000D_\n둘째 줄", "첫 줄\n둘째 줄"),
+            ("첫 줄_x000D_\r\n둘째 줄", "첫 줄\n둘째 줄"),
+            ("첫 줄_x000D__x000A_둘째 줄", "첫 줄\n둘째 줄"),
+            ("첫 줄_x000d_둘째 줄_x000D_", "첫 줄\n둘째 줄\n"),
+            ("a_x000D__x000D_b", "a\n\nb"),
+            ("a_x0009_b", "a\tb"),
+            ("a_x0007_b_x0000_", "ab"),
+            // read once
+            ("_x005F_x000D_", "_x000D_"),
+            ("_x005f_x005F_", "_x005F_"),
+            ("_xAC00_나_xac01_", "가나각"),
+            // not that shape, or no character
+            ("_xD83D_", "_xD83D_"),
+            ("_x12_", "_x12_"),
+            ("_x00G0_", "_x00G0_"),
+            ("_x+00D_", "_x+00D_"),
+            ("_X000D_", "_X000D_"),
+            ("a_x000D", "a_x000D"),
+            ("a_x", "a_x"),
+            ("my_x_file", "my_x_file"),
+            ("_x가나다_", "_x가나다_"),
+            ("_x000가_", "_x000가_"),
+            ("_x_x_x0041_", "_x_xA"),
+        ] {
+            assert_eq!(xstring(s.into()), want, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn cells() {
+        let shared = "<si><t>가_x000D_\n나</t></si><si><r><t>A_x000D_</t></r><r><t>B</t></r></si><si><t>끝_x000D_</t>"; // the last one never closed
+        assert_eq!(xlsx_strings(shared), ["가\n나", "A\nB", "끝\n"]);
+        // a number and an error as before; a formula's text keeps its zeros
+        let sheet = r#"<row><c t="inlineStr"><is><t>가_x000D_나</t></is></c><c t="str"><v>다_x000D_라</v></c><c t="str"><v>1234567.5000000</v></c><c><v>1234567.5000000</v></c><c t="e"><v>#N/A</v></c><c t="str"><f>A1</f></c></row>"#;
+        let rows = xlsx_rows(sheet, &[], &XlsxFormats::default(), 10, 10).0;
+        assert_eq!(rows, [["가\n나", "다\n라", "1234567.5000000", "1234567.5", "#N/A"]]);
     }
 }
 
