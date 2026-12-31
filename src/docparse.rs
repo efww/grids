@@ -1028,23 +1028,54 @@ fn xstring(s: String) -> String {
 
 /// sharedStrings.xml: each <si>'s text, runs joined; an empty <si/> keeps its place.
 pub(crate) fn xlsx_strings(xml: &str) -> Vec<String> {
+    el_strings(xml, "si", "t")
+}
+
+// The text of each `item` element: what its `text` elements hold, joined.
+fn el_strings(xml: &str, item: &str, text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut open = None;
     for (i, tag, after) in tags(xml) {
         let (name, close, empty) = tag_name(tag);
-        if name != "si" {
+        if name != item {
             continue;
         }
         if let Some(from) = open.take() {
-            out.push(xstring(el_text(&xml[from..i], "t")));
+            out.push(xstring(el_text(&xml[from..i], text)));
         }
         if !close {
             if empty { out.push(String::new()) } else { open = Some(after) }
         }
     }
     if let Some(from) = open {
-        out.push(xstring(el_text(&xml[from..], "t")));
+        out.push(xstring(el_text(&xml[from..], text)));
     }
+    out
+}
+
+/// The words a workbook keeps outside its cells, from the part `name`: notes, threaded comments, and what was typed
+/// into text boxes, charts and SmartArt. Any other part gives nothing and isn't read.
+pub(crate) fn xlsx_extra(name: &str, read: impl FnOnce() -> String) -> Vec<String> {
+    let name = name.to_ascii_lowercase();
+    let within = |dirs: &[&str]| dirs.iter().any(|d| name.starts_with(d));
+    let mut out = if !name.ends_with(".xml") {
+        return Vec::new(); // .rels, and the .vml that only draws the notes' boxes
+    } else if within(&["xl/comments"]) {
+        // A threaded comment is saved as a note too, for older Excel, under a notice in the writer's language: known by
+        // the notice's link. shortcut: not checked against real Excel files; a notice without the link is found as a note
+        let mut notes = el_strings(&read(), "comment", "t");
+        notes.retain(|t| !t.contains("linkid=870924"));
+        notes
+    } else if within(&["xl/threadedcomments/"]) {
+        el_strings(&read(), "threadedComment", "text")
+    } else if within(&["xl/drawings/", "xl/charts/", "xl/diagrams/data"]) {
+        // not xl/diagrams/drawing*.xml, a copy of the SmartArt's words
+        let text = xml_text(&read(), &["a:t"], &["a:p"], &[], &["a:br"], &["mc:Fallback", "a:tabLst"]);
+        text.lines().map(String::from).collect()
+    } else {
+        return Vec::new();
+    };
+    out.retain(|t| !t.trim().is_empty());
     out
 }
 
@@ -1892,6 +1923,50 @@ mod xlsx_reading_tests {
         for x in [&xml, &prefixed, &sheet] {
             for i in (0..x.len()).filter(|&i| x.is_char_boundary(i)) {
                 let _ = (xlsx_strings(&x[..i]), read(&x[..i]));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod xlsx_extra_tests {
+    use super::*;
+
+    #[test]
+    fn words_outside_cells() {
+        let notes = concat!(
+            r#"<comments><authors><author>김대리</author></authors><commentList><comment ref="A1" authorId="0"><text><r><rPr><b/></rPr><t>단가 </t></r><r><t>재확인_x000D_&lt;급함&gt;</t></r></text><commentPr/></comment>"#,
+            r#"<comment ref="A2" authorId="0"><text><t>[스레드 댓글] 안내문 https://go.microsoft.com/fwlink/?linkid=870924 댓글: 확인 요청</t></text></comment>"#,
+            r#"<comment ref="A3" authorId="0"><text><t> </t></text></comment><comment ref="A4" authorId="0"><text><t>둘째</t></text></comment></commentList></comments>"#
+        );
+        let threaded = r#"<ThreadedComments><threadedComment ref="A2" id="{1}"><text>확인 요청</text><mentions><mention mentionId="{2}"/></mentions></threadedComment><threadedComment ref="A2" id="{3}" parentId="{1}"><text>완료</text></threadedComment></ThreadedComments>"#;
+        let p = |t: &str| format!(r#"<a:p><a:pPr><a:tabLst><a:tab pos="1"/></a:tabLst></a:pPr>{t}</a:p>"#);
+        let r = |t: &str| format!("<a:r><a:t>{t}</a:t></a:r>");
+        let words = [p(&(r("글상") + &r("자"))), p(""), p(&(r("위") + "<a:br/>" + &r("아래")))].concat();
+        let shape = format!(r#"<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="TextBox 1"/></xdr:nvSpPr><xdr:txBody>{words}</xdr:txBody></xdr:sp>"#);
+        let drawing = format!("<xdr:wsDr><mc:AlternateContent><mc:Choice>{shape}</mc:Choice><mc:Fallback>{shape}</mc:Fallback></mc:AlternateContent></xdr:wsDr>");
+        // a series name comes from a cell, found with its sheet
+        let series = r#"<c:ser><c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>계열</c:v></c:pt></c:strCache></c:strRef></c:tx></c:ser>"#;
+        let chart = format!("<c:chart><c:title><c:tx><c:rich>{}</c:rich></c:tx></c:title>{series}</c:chart>", p(&r("월별 매출")));
+        let art = format!("<dgm:dataModel><dgm:pt><dgm:t>{}</dgm:t></dgm:pt></dgm:dataModel>", p(&r("승인 단계")));
+        let cases: [(&str, &str, &[&str]); 11] = [
+            ("xl/comments1.xml", notes, &["단가 재확인\n<급함>", "둘째"]),
+            ("xl/comments/comment1.xml", notes, &["단가 재확인\n<급함>", "둘째"]),
+            ("xl/threadedComments/threadedComment1.xml", threaded, &["확인 요청", "완료"]),
+            ("XL/Drawings/Drawing1.XML", &drawing, &["글상자", "위", "아래"]),
+            ("xl/charts/chart1.xml", &chart, &["월별 매출"]),
+            ("xl/diagrams/data1.xml", &art, &["승인 단계"]),
+            ("xl/diagrams/drawing1.xml", &art, &[]),
+            ("xl/drawings/vmlDrawing1.vml", &drawing, &[]),
+            ("xl/drawings/_rels/drawing1.xml.rels", &drawing, &[]),
+            ("xl/worksheets/sheet1.xml", notes, &[]),
+            ("docProps/app.xml", &drawing, &[]),
+        ];
+        for (name, xml, want) in cases {
+            assert_eq!(xlsx_extra(name, || xml.to_string()), want, "{name}");
+            // cut anywhere: no panic
+            for i in (0..xml.len()).filter(|&i| xml.is_char_boundary(i)) {
+                let _ = xlsx_extra(name, || xml[..i].to_string());
             }
         }
     }

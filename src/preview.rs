@@ -1041,6 +1041,7 @@ const WORDS_MAX: usize = 64 << 20; // past this much text of one workbook no fur
 
 // The shared strings whole, a line each (xlsx_rows cuts them at CELL_MAX), then every sheet's other cells, hidden
 // sheets too, a line for each row: given no strings, xlsx_rows leaves their cells empty, so no text counts twice.
+// Last the words outside the cells (xlsx_extra), which F3 doesn't show.
 fn xlsx_words(path: &str) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let es = zip_entries(&mut f)?;
@@ -1062,6 +1063,15 @@ fn xlsx_words(path: &str) -> Option<String> {
                 out.push('\n');
                 out += &row.join("\t");
             }
+        }
+    }
+    for e in &es {
+        if out.len() > WORDS_MAX {
+            break;
+        }
+        for line in xlsx_extra(&e.name, || read(e)) {
+            out.push('\n');
+            out += &line;
         }
     }
     Some(out)
@@ -2428,7 +2438,7 @@ mod tests {
         let one = sheet(r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="3"><c r="A3" t="s"><v>0</v></c><c r="C3" s="1"><v>1234567</v></c><c r="D3" s="2"><v>46354</v></c></row>"#);
         let two = sheet(r#"<row r="1"><c r="B1" t="str"><f>A1</f><v>수식 글</v></c><c r="C1" t="inlineStr"><is><t>둘째 시트</t></is></c></row>"#);
         let hidden = sheet(r#"<row r="1"><c r="A1" t="s"><v>2</v></c><c r="B1"><v>777</v></c></row>"#);
-        let z = zip_bytes(&[
+        let parts: [(&[u8], &[u8], bool, u16); 7] = [
             (b"xl/workbook.xml", book.as_bytes(), true, 0x800),
             (b"xl/sharedStrings.xml", strings.as_bytes(), true, 0x800),
             (b"xl/styles.xml", styles.as_bytes(), true, 0x800),
@@ -2436,11 +2446,30 @@ mod tests {
             (b"xl/worksheets/_rels/sheet1.xml.rels", b"<Relationships/>", true, 0x800),
             (b"xl/worksheets/Sheet2.xml", two.as_bytes(), true, 0x800),
             (b"xl/worksheets/sheet3.xml", hidden.as_bytes(), true, 0x800),
-        ]);
+        ];
+        let z = zip_bytes(&parts);
         let want = format!("한빛상사\n{long}\n숨은 글\n1,234,567\t2026-11-28\n수식 글\t둘째 시트\n777");
         for name in ["a.xlsx", "a.XLSM", "a.xltx"] {
             assert_eq!(words(name, &z).as_deref(), Some(want.as_str()), "{name}");
         }
+
+        // notes, comments, text boxes, charts and SmartArt come after the sheets, wherever they are in the ZIP
+        let para = |t: &str| format!("<a:p><a:r><a:t>{t}</a:t></a:r></a:p>");
+        let (shape, title, art) = (para("글상자 글"), para("차트 제목"), para("조직도"));
+        let shape = format!("<mc:Choice>{shape}</mc:Choice><mc:Fallback>{shape}</mc:Fallback>");
+        let notes = r#"<comments><commentList><comment ref="A1"><text><r><t>단가 </t></r><r><t>재확인</t></r></text></comment><comment ref="B1"><text><t>notice ?linkid=870924 확인 요청</t></text></comment></commentList></comments>"#;
+        let threaded = r#"<ThreadedComments><threadedComment ref="B1"><text>확인 요청</text></threadedComment></ThreadedComments>"#;
+        let extra: [(&[u8], &[u8], bool, u16); 6] = [
+            (b"xl/comments1.xml", notes.as_bytes(), true, 0x800),
+            (b"xl/threadedComments/threadedComment1.xml", threaded.as_bytes(), true, 0x800),
+            (b"xl/drawings/drawing1.xml", shape.as_bytes(), true, 0x800),
+            (b"xl/charts/chart1.xml", title.as_bytes(), true, 0x800),
+            (b"xl/diagrams/data1.xml", art.as_bytes(), true, 0x800),
+            (b"xl/diagrams/drawing1.xml", art.as_bytes(), true, 0x800),
+        ];
+        let z = zip_bytes(&[&extra[..], &parts[..]].concat());
+        let want = want + "\n단가 재확인\n확인 요청\n글상자 글\n차트 제목\n조직도";
+        assert_eq!(words("d.xlsx", &z).as_deref(), Some(want.as_str()));
 
         let ods = concat!(
             "<office:spreadsheet><table:tracked-changes><table:change-track-table-cell><text:p>지운 글</text:p></table:change-track-table-cell></table:tracked-changes>",
