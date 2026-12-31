@@ -831,6 +831,8 @@ mod tests {
         assert_eq!(open_in_pick(ID_AGAIN), OpenPick::Again);
         assert_eq!(send_pick(ID_AGAIN), None);
         menu.push(ID_AGAIN);
+        assert_eq!((open_in_pick(ID_COPY_ALL), send_pick(ID_COPY_ALL)), (OpenPick::SendAll, None));
+        menu.push(ID_COPY_ALL);
         distinct("⇄ menu", &menu);
         // every row but the pane rows (a colour chip there) has its icon, a submenu heading by its rows' numbers
         for &p in &menu {
@@ -2541,6 +2543,9 @@ mod tests {
         assert_eq!(folder_label(r"D:\"), "D:\\\t");
         assert_eq!(mnemonic(M_CHOOSE.0), Some('O'));
         assert!(M_CHOOSE.1.contains("(&O)"));
+        // the copy submenu's other letter: not O, a pane's digit, nor the P of "Pane 10"
+        assert_eq!((mnemonic(M_COPY_ALL.0), mnemonic(M_COPY_ALL.1)), (Some('A'), Some('A')));
+        assert!(M_COPY_ALL.1.ends_with("(&A)"));
         // the ⇄ menu's "Again" row: hidden with nothing sent yet, to a shell place, or to the folder shown here;
         // grey for a folder into itself or a move where the items already are. Strings only, no disk.
         let again = |last: Option<(bool, &str)>, here: &str| again_row(last.map(|(m, d)| (m, d.to_string())).as_ref(), here, &sel, &keys);
@@ -4767,7 +4772,7 @@ mod tests {
             open.extend([(ID_SEND_COPY + n, M_COPY, true), (ID_SEND_MOVE + n, M_MOVE, true)]);
         }
         open.extend([(ID_CHOOSE_COPY, M_CHOOSE, true), (ID_CHOOSE_MOVE, M_CHOOSE, true)]);
-        open.extend([(ID_AGAIN, M_AGAIN_COPY, false), (ID_AGAIN, M_AGAIN_MOVE, false)]);
+        open.extend([(ID_AGAIN, M_AGAIN_COPY, false), (ID_AGAIN, M_AGAIN_MOVE, false), (ID_COPY_ALL, M_COPY_ALL, false)]);
         let shell = [
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
@@ -5089,7 +5094,7 @@ mod tests {
 
         let (md, md_ko) = (include_str!("../README.md"), include_str!("../README.ko.md"));
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
-        let mut open_in = vec![M_CHOOSE, M_SAME];
+        let mut open_in = vec![M_CHOOSE, M_SAME, M_COPY_ALL];
         for slot in menu_slots() {
             let stops = [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_PRINT_STOP, M_CHANGED_STOP];
             let plain: Vec<_> = slot.iter().filter(|t| !stops.contains(t) && !t.0.contains("{n}")).copied().collect();

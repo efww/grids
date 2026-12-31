@@ -1161,7 +1161,7 @@ pub(crate) enum Srcs {
 // since they were picked (a clipboard list from earlier) are skipped and named there, not a failure of the rest.
 // One waiting behind another copy to the same disk says so on the status line.
 pub(crate) unsafe fn start_copy(srcs: Vec<String>, dst: String, rename: bool, mv: bool) -> bool {
-    match queue_copy(Srcs::Paths(srcs), dst, rename, mv) {
+    match queue_copy(Srcs::Paths(srcs), dst, rename, mv, None) {
         None => false,
         Some(0) => true,
         Some(n) => {
@@ -1173,7 +1173,8 @@ pub(crate) unsafe fn start_copy(srcs: Vec<String>, dst: String, rename: bool, mv
 }
 
 // start_copy without a word: Some(jobs waiting, this one too; 0 = it starts now), None = the thread didn't start.
-pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool) -> Option<usize> {
+// `batch`: one of send_all's copies and its place there; how it ended goes only to the batch, which says it for all.
+pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool, batch: Option<(Arc<Batch>, usize)>) -> Option<usize> {
     let busy = Busy::new();
     // the worker can't use app(): the main window is taken here, on the UI thread
     let main = app(|x| x.main.0 as isize);
@@ -1185,11 +1186,23 @@ pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool)
         let _busy = busy;
         // before CopyRun and the wait: an unanswered question holds no sleep off; Cancel or nothing left lets the
         // turn go at once (dropped with the closure)
+        let mut fewer = false; // picked files too big for the drive left out there
         let srcs = match srcs {
-            Srcs::Paths(p) => match fat_check(p, &dst, mv) {
-                Some(p) => Srcs::Paths(p),
-                None => return,
-            },
+            Srcs::Paths(p) => {
+                let n = p.len();
+                match (fat_check(p, &dst, mv), &batch) {
+                    (Ok(p), _) => {
+                        fewer = p.len() < n;
+                        Srcs::Paths(p)
+                    }
+                    (Err(why), Some((b, k))) => return b.tell(*k, why.map_or(Landed::Cancelled, |_| Landed::Not(too_big(b.ko)))),
+                    (Err(None), None) => return,
+                    (Err(Some(text)), None) => {
+                        _ = MessageBeep(MB_ICONWARNING);
+                        return save_note(text, true);
+                    }
+                }
+            }
             // shortcut: no FAT32 size check without paths (Windows' own error box comes instead), read the items' sizes if it matters
             items => items,
         };
@@ -1220,12 +1233,19 @@ pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool)
                 let (why, cancelled) = (fail.map(|f| f.1), seen.cancelled);
                 let (to, dir, arrived) = (short_name(&dst), seen.dst, seen.arrived.into_iter().collect());
                 let done = CopyDone { mv, n, to, aborted, missing: missing.len(), first_missing, took: start.elapsed(), left, first_left, why, cancelled, picked, marked: false, dir, arrived };
-                COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(done);
-                // Grids already closing: the post just fails (JOBS are joined after the message loop)
-                _ = PostMessageW(Some(HWND(main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0));
+                if let Some((b, k)) = &batch {
+                    b.tell(*k, done.landed(b.ko, fewer));
+                } else {
+                    COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(done);
+                    // Grids already closing: the post just fails (JOBS are joined after the message loop)
+                    _ = PostMessageW(Some(HWND(main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0));
+                }
             }
             Err(e) => {
-                if !is_cancel(e.code()) {
+                if let Some((b, k)) = &batch {
+                    // no box: it would hold the batch's one notice up, once per folder
+                    b.tell(*k, if is_cancel(e.code()) { Landed::Cancelled } else { Landed::Not(why_text(b.ko, e.code(), false)) });
+                } else if !is_cancel(e.code()) {
                     let what = if mv { tr("Moving failed: ", "이동하지 못했습니다: ") } else { tr("Copying failed: ", "복사하지 못했습니다: ") };
                     let text = HSTRING::from(format!("{what}{}", e.message()));
                     MessageBoxW(None, &text, w!("Grids"), MB_ICONWARNING);
@@ -1583,23 +1603,19 @@ fn fat_scan(srcs: &[&String], cap: u64) -> (Vec<TooBig>, bool) {
 }
 
 // On the copy's worker, before it waits its turn: to a FAT32 drive, files it can't hold are named first.
-// Some(sources to copy): as given, or without the picked files over the cap; None = nothing to do
-// (cancelled, or every item picked is such a file: said in the status line's warning chip). Anything unsure goes as before.
-unsafe fn fat_check(srcs: Vec<String>, dst: &str, mv: bool) -> Option<Vec<String>> {
-    let Some((root, fs, cap)) = fat_volume(dst) else { return Some(srcs) };
+// Ok(sources to copy): as given, or without the picked files over the cap; Err = nothing to do: None = cancelled,
+// Some(why) = every item picked is such a file. Anything unsure goes as before.
+unsafe fn fat_check(srcs: Vec<String>, dst: &str, mv: bool) -> std::result::Result<Vec<String>, Option<String>> {
+    let Some((root, fs, cap)) = fat_volume(dst) else { return Ok(srcs) };
     let look = fat_look(&srcs, dst, &root);
     if look.is_empty() {
-        return Some(srcs);
+        return Ok(srcs);
     }
     let (big, partial) = fat_scan(&look, cap);
     let drive = root.trim_end_matches('\\');
     match fat_plan(KO.load(Ordering::Relaxed), mv, &srcs, &big, partial, drive, &fs) {
-        FatPlan::Go => Some(srcs),
-        FatPlan::NoneLeft(text) => {
-            _ = MessageBeep(MB_ICONWARNING);
-            save_note(text, true);
-            None
-        }
+        FatPlan::Go => Ok(srcs),
+        FatPlan::NoneLeft(text) => Err(Some(text)),
         FatPlan::Ask(text, rest) => {
             // "copy" alone would read as all of them when some are left out
             let yes = match (rest.len() < srcs.len(), mv) {
@@ -1608,7 +1624,7 @@ unsafe fn fat_check(srcs: Vec<String>, dst: &str, mv: bool) -> Option<Vec<String
                 (false, false) => tr("&Yes, copy anyway", "그래도 복사(&Y)"),
                 (false, true) => tr("&Yes, move anyway", "그래도 이동(&Y)"),
             };
-            ask_do(None, "Grids", &text, yes, tr2(NO_CANCEL), true, false).then_some(rest)
+            ask_do(None, "Grids", &text, yes, tr2(NO_CANCEL), true, false).then_some(rest).ok_or(None)
         }
     }
 }
@@ -1652,6 +1668,109 @@ impl CopyDone {
     // sources not found were skipped, or some were left behind
     fn warn(&self) -> bool {
         self.missing > 0 || (!self.left.is_empty() && !self.plain_cancel())
+    }
+
+    // As one of a batch's copies. `fewer`: files too big for the drive were left out before it started.
+    fn landed(&self, ko: bool, fewer: bool) -> Landed {
+        if self.plain_cancel() {
+            Landed::Cancelled
+        } else if self.aborted {
+            Landed::Not(left_why(ko, self).unwrap_or_else(|| if ko { "일부 건너뜀 또는 취소" } else { "some skipped or cancelled" }.into()))
+        } else if self.missing > 0 {
+            Landed::Not(if ko { "찾을 수 없는 항목 있음" } else { "some items not found" }.into())
+        } else if fewer {
+            Landed::Not(too_big(ko))
+        } else {
+            Landed::All
+        }
+    }
+}
+
+// ---------- one selection to several folders at once: one notice for all of them ----------
+
+// How one of the copies ended.
+#[derive(Clone, Debug, PartialEq)]
+enum Landed {
+    All,
+    Cancelled,   // before anything arrived
+    Not(String), // not everything arrived: why
+}
+
+// Shared by the copies send_all starts. A copy lets go of it however it ends (done, failed, cancelled, a panic, the
+// thread not starting), so the last one's Drop says it once for all. Dropped on any thread: no app() there.
+pub(crate) struct Batch {
+    main: isize,
+    ko: bool,
+    n: usize, // items sent to each folder
+    start: Instant,
+    got: Mutex<Vec<(String, Landed)>>, // each folder's name; "not copied" until its copy says otherwise
+}
+
+impl Batch {
+    fn new(main: isize, ko: bool, n: usize, dsts: &[String]) -> Batch {
+        let names: Vec<String> = dsts.iter().map(|d| short_name(d)).collect();
+        // two folders of one name on different drives: by their whole paths
+        let twin = |k: usize| names.iter().filter(|o| same_dir(o, &names[k])).count() > 1;
+        let not = if ko { "복사 안 됨" } else { "not copied" };
+        let got = (0..dsts.len()).map(|k| (mid_cut(if twin(k) { &dsts[k] } else { &names[k] }, 40), Landed::Not(not.into()))).collect();
+        Batch { main, ko, n, start: Instant::now(), got: Mutex::new(got) }
+    }
+
+    fn tell(&self, k: usize, how: Landed) {
+        self.got.lock().unwrap_or_else(|e| e.into_inner())[k].1 = how;
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let (text, warn) = batch_text(self.ko, self.n, self.got.get_mut().unwrap_or_else(|e| e.into_inner()));
+        // said as an unpack's is (copy_done_msg)
+        *UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, self.start.elapsed(), warn));
+        _ = unsafe { PostMessageW(Some(HWND(self.main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+fn too_big(ko: bool) -> String {
+    if ko { "FAT32에 너무 큰 파일 빠짐" } else { "files too big for FAT32 left out" }.into()
+}
+
+fn items_en(n: usize) -> String {
+    if n == 1 { "1 item".into() } else { format!("{n} items") }
+}
+
+// (the notice, whether it is a warning): the folders that didn't get everything by name, the first with why.
+fn batch_text(ko: bool, n: usize, got: &[(String, Landed)]) -> (String, bool) {
+    let k = got.len();
+    if got.iter().all(|g| g.1 == Landed::Cancelled) {
+        return (if ko { format!("복사 취소됨 → {k}곳 모두") } else { format!("Copy to all {k} folders cancelled") }, false);
+    }
+    let mut short: Vec<String> = Vec::new();
+    for (name, how) in got {
+        let why = match how {
+            Landed::All => continue,
+            Landed::Cancelled if ko => "취소됨",
+            Landed::Cancelled => "cancelled",
+            Landed::Not(why) => why,
+        };
+        short.push(if short.is_empty() { format!("{name} ({why})") } else { name.clone() });
+    }
+    let (ok, names) = (k - short.len(), short.join(", "));
+    let text = match (ko, short.is_empty()) {
+        (true, true) => format!("복사 끝: {n}개 → {k}곳 모두"),
+        (false, true) => format!("Copied {} to all {k} folders", items_en(n)),
+        (true, false) => format!("복사 끝: {n}개 → {k}곳 중 {ok}곳 · 다 못 받은 곳: {names}"),
+        (false, false) => format!("Copied {} to {ok} of {k} folders · incomplete: {names}", items_en(n)),
+    };
+    (text, !short.is_empty())
+}
+
+// Said when they are on their way: `late` of the `k` folders wait behind another copy to their disk.
+fn batch_start_text(ko: bool, n: usize, k: usize, late: usize) -> String {
+    match (ko, late) {
+        (true, 0) => format!("{n}개를 {k}곳에 복사 시작"),
+        (true, _) => format!("{n}개를 {k}곳에 복사 시작 · {late}곳은 앞 복사 뒤에 시작"),
+        (false, 0) => format!("Copying {} to {k} folders", items_en(n)),
+        (false, _) => format!("Copying {} to {k} folders · {late} start after the copy before", items_en(n)),
     }
 }
 
@@ -1764,16 +1883,17 @@ fn done_head(ko: bool, d: &CopyDone) -> String {
     }
 }
 
+// Why the first one left behind was, when that is known.
+fn left_why(ko: bool, d: &CopyDone) -> Option<String> {
+    d.why.or(d.cancelled.then_some(ERROR_CANCELLED.to_hresult())).map(|hr| why_text(ko, hr, d.cancelled))
+}
+
 // Some handed over didn't arrive whole: how many did, how many not, whether they are selected in the source pane,
 // and the first by name with why (the name last, as done_text).
 fn left_head(ko: bool, d: &CopyDone) -> String {
     let (n, k, to) = (d.n, d.left.len(), &d.to);
     let got = n - k;
-    let why = match (d.why, d.cancelled) {
-        (Some(hr), c) => format!(" ({})", why_text(ko, hr, c)),
-        (None, true) => format!(" ({})", if ko { "취소됨" } else { "cancelled" }),
-        (None, false) => String::new(),
-    };
+    let why = left_why(ko, d).map_or(String::new(), |w| format!(" ({w})"));
     let name = if d.first_left.is_empty() { String::new() } else { format!(": {}{why}", d.first_left) };
     let marked = match (ko, d.marked) {
         (_, false) => "",
@@ -2061,6 +2181,41 @@ pub(crate) fn folder_label(p: &str) -> String {
     format!("{leaf}\t{parent}").replace('&', "&&")
 }
 
+// The copy submenu's row under the panes: the selection to every other pane's folder at once (as Excel's Ctrl+Enter
+// fills every selected cell). Up only with two or more to go to; not under Move: the originals go to one place.
+pub(crate) const ID_COPY_ALL: usize = 561;
+pub(crate) const M_COPY_ALL: (&str, &str) = ("&All other panes — {n} folders", "다른 패널 모두 — {n}곳(&A)");
+
+// The (pane, folder) of `panes` that row sends to: on disk, not `here`, not into a selected folder, nothing of the
+// selection there already, a folder two panes show only once. `keys` = src_keys(srcs). Strings only, as send_targets.
+pub(crate) fn all_targets<'a>(srcs: &[String], keys: &[String], here: &str, panes: impl Iterator<Item = (usize, &'a str)>) -> Vec<(usize, String)> {
+    let mut seen = vec![dir_key(here)];
+    let mut out = Vec::new();
+    for (k, p) in panes {
+        let key = dir_key(p);
+        if !seen.contains(&key) && send_check(srcs, keys, p, false) == Some(false) {
+            seen.push(key);
+            out.push((k, p.to_string()));
+        }
+    }
+    out
+}
+
+// Copies `srcs` to each of `dsts` (all_targets'), every one a copy of its own: its place in its disk's line, its
+// conflict window, its Ctrl+Z step. "Again" stays with the last single folder.
+pub(crate) unsafe fn send_all(srcs: Vec<String>, dsts: Vec<String>) {
+    let (ko, n) = (KO.load(Ordering::Relaxed), srcs.len());
+    let batch = Arc::new(Batch::new(app(|a| a.main.0 as isize), ko, n, &dsts));
+    let start = |(k, dst)| queue_copy(Srcs::Paths(srcs.clone()), dst, false, false, Some((batch.clone(), k)));
+    let waits: Vec<usize> = dsts.into_iter().enumerate().filter_map(start).collect();
+    if waits.is_empty() {
+        return; // no thread started: the batch says so as it goes
+    }
+    let text = batch_start_text(ko, n, waits.len(), waits.iter().filter(|&&w| w > 0).count());
+    app(|a| a.note = Some((text, Instant::now() + Duration::from_secs(3))));
+    update_status();
+}
+
 // ⇄ menu's top row "Again: Copy / Move N selected items → folder" (Office's F4, vim's '.'): the selection to the
 // folder the menu last sent one to, this run only. Clear of 401–440, 450, 501–540, 550 and 601–616.
 pub(crate) const ID_AGAIN: usize = 560;
@@ -2125,7 +2280,7 @@ pub(crate) unsafe fn send_items(arr: Option<&IShellItemArray>, here: &str, dst: 
 
 // The checked `srcs` (`n` of them) on their way, said in the status line.
 unsafe fn send_now(srcs: Srcs, n: usize, dst: &str, rename: bool, mv: bool) -> bool {
-    let Some(waits) = queue_copy(srcs, dst.to_string(), rename, mv) else { return false };
+    let Some(waits) = queue_copy(srcs, dst.to_string(), rename, mv, None) else { return false };
     app(|a| a.last_send = Some((mv, dst.to_string()))); // the ⇄ menu's "Again" row
     let text = if mv { tr("Moving {n} items to {to}", "{n}개 이동 시작 → {to}") } else { tr("Copying {n} items to {to}", "{n}개 복사 시작 → {to}") };
     // not "started" while it waits behind another copy to that disk
@@ -2552,6 +2707,85 @@ mod tests {
         assert_eq!(t, "Copy to Backup ended (some skipped or cancelled)");
         assert_eq!(why_text(true, COPYENGINE_E_USER_CANCELLED, false), "건너뜀");
         assert_eq!(why_text(false, ERROR_CANCELLED.to_hresult(), true), "cancelled");
+    }
+
+    // The ⇄ menu's "All other panes" row: which panes' folders it sends to.
+    #[test]
+    fn all_targets_table() {
+        let pick = |sel: &[&str], here: &str, panes: &[&str]| -> Vec<usize> {
+            let sel: Vec<String> = sel.iter().map(|s| s.to_string()).collect();
+            all_targets(&sel, &src_keys(&sel), here, panes.iter().copied().enumerate()).into_iter().map(|t| t.0).collect()
+        };
+        let sel = [r"C:\x\Docs", r"C:\x\a.txt"];
+        let cases: [(&[&str], &[usize]); 6] = [
+            (&[r"E:\", r"F:\Backup", r"\\nas\share"], &[0, 1, 2]),
+            (&["::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"E:\"], &[1]), // This PC
+            (&[r"E:\Backup", r"e:\backup\", r"E:\Backup2"], &[0, 2]),      // one folder in two panes
+            (&[r"c:\X\", r"E:\"], &[1]),                                   // the folder they are in
+            (&[r"C:\x\docs", r"C:\x\Docs\sub", r"C:\x\Docs2"], &[2]),      // into itself
+            (&[], &[]),
+        ];
+        for (panes, want) in cases {
+            assert_eq!(pick(&sel, r"C:\x", panes), want, "{panes:?}");
+        }
+        // search results: a folder that holds some or all of them already is left out
+        assert_eq!(pick(&[r"C:\x\a.txt", r"D:\y\b.txt"], "search-ms:q", &[r"C:\x", r"D:\Y\", r"E:\"]), [2]);
+        assert_eq!(pick(&[r"C:\x\a.txt"], "search-ms:q", &[r"C:\x", r"E:\"]), [1]);
+    }
+
+    #[test]
+    fn batch_texts() {
+        let (all, off) = (Landed::All, Landed::Cancelled);
+        let not = |why: &str| Landed::Not(why.into());
+        let t = |ko, n, got: &[&Landed]| batch_text(ko, n, &["E:", "USB2", "NAS", "Docs"].iter().zip(got).map(|(s, g)| (s.to_string(), (*g).clone())).collect::<Vec<_>>());
+        assert_eq!(t(true, 12, &[&all; 4]), ("복사 끝: 12개 → 4곳 모두".into(), false));
+        assert_eq!(t(false, 12, &[&all; 4]), ("Copied 12 items to all 4 folders".into(), false));
+        assert_eq!(t(false, 1, &[&all; 2]).0, "Copied 1 item to all 2 folders");
+        assert_eq!(t(true, 12, &[&all, &not("공간 부족"), &all, &all]), ("복사 끝: 12개 → 4곳 중 3곳 · 다 못 받은 곳: USB2 (공간 부족)".into(), true));
+        assert_eq!(t(false, 12, &[&all, &off, &not("no space"), &all]), ("Copied 12 items to 2 of 4 folders · incomplete: USB2 (cancelled), NAS".into(), true));
+        // all of them cancelled: the user's own act, no warning
+        assert_eq!(t(true, 12, &[&off; 4]), ("복사 취소됨 → 4곳 모두".into(), false));
+        assert_eq!(t(false, 12, &[&off; 4]), ("Copy to all 4 folders cancelled".into(), false));
+        assert_eq!(batch_start_text(true, 12, 4, 0), "12개를 4곳에 복사 시작");
+        assert_eq!(batch_start_text(true, 12, 4, 1), "12개를 4곳에 복사 시작 · 1곳은 앞 복사 뒤에 시작");
+        assert_eq!(batch_start_text(false, 1, 4, 0), "Copying 1 item to 4 folders");
+        assert_eq!(batch_start_text(false, 12, 4, 2), "Copying 12 items to 4 folders · 2 start after the copy before");
+        // what one copy tells the batch
+        let d = |missing, left: usize, cancelled, aborted| CopyDone { n: 3, missing, left: vec![String::new(); left], cancelled, aborted, ..Default::default() };
+        assert_eq!(d(0, 0, false, false).landed(true, false), all);
+        assert_eq!(d(0, 0, false, false).landed(true, true), not("FAT32에 너무 큰 파일 빠짐"));
+        assert_eq!(d(0, 3, true, true).landed(true, false), off);
+        assert_eq!(d(0, 1, true, true).landed(true, false), not("취소됨"));
+        assert_eq!(d(0, 0, false, true).landed(false, false), not("some skipped or cancelled"));
+        assert_eq!(d(1, 0, false, false).landed(false, false), not("some items not found"));
+        assert_eq!(CopyDone { why: Some(COPYENGINE_S_USER_IGNORED), ..d(0, 1, false, true) }.landed(true, false), not("건너뜀"));
+    }
+
+    // However the copies end, the batch says it once, when the last one lets go; one that told nothing (a panic, a
+    // thread that didn't start) counts as not copied. With no window the post goes to this thread's own queue.
+    #[test]
+    fn batch_said_once() {
+        let said = || unsafe {
+            let (mut m, mut n) = (MSG::default(), 0);
+            while PeekMessageW(&mut m, None, WM_COPY_DONE, WM_COPY_DONE, PM_REMOVE).as_bool() {
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(said(), 0); // makes the queue too
+        let dsts = [r"E:\Backup", r"F:\backup", r"G:\Docs"].map(String::from);
+        let batch = Arc::new(Batch::new(0, true, 12, &dsts));
+        for k in [0, 1] {
+            let b = batch.clone();
+            _ = std::thread::spawn(move || if k == 0 { b.tell(k, Landed::All) }).join(); // the other tells nothing
+        }
+        batch.tell(2, Landed::All);
+        assert_eq!(said(), 0);
+        // two folders of one name go by their whole paths
+        assert_eq!(batch_text(true, 12, &batch.got.lock().unwrap()), (r"복사 끝: 12개 → 3곳 중 2곳 · 다 못 받은 곳: F:\backup (복사 안 됨)".into(), true));
+        drop(batch);
+        assert_eq!(said(), 1);
+        assert_eq!(said(), 0);
     }
 
     #[test]
