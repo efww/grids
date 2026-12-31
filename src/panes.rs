@@ -2078,7 +2078,7 @@ pub(crate) unsafe fn retheme() {
 // set again for the new theme or contrast; the tour's speech bubble keeps its own shape.
 pub(crate) unsafe fn redraw_popups() {
     let popups = app(|a| [a.fav_popup, a.load, a.grid, a.keys_popup, a.peek, a.matcher.as_ref().map_or(HWND::default(), |m| m.h)]);
-    let others = [ev_hwnd(), usage_hwnd(), switcher_hwnd(), grep_hwnd(), quickfind_hwnd()];
+    let others = [ev_hwnd(), usage_hwnd(), switcher_hwnd(), grep_hwnd(), subfolder_hwnd(), quickfind_hwnd()];
     for h in popups.into_iter().chain(others).filter(|h| IsWindow(Some(*h)).as_bool()) {
         popup_chrome(h);
         _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);

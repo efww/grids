@@ -89,6 +89,7 @@ mod listing;
 mod clipadd;
 mod switcher;
 mod grep;
+mod subfolder;
 mod photos;
 mod recode;
 mod print;
@@ -148,6 +149,7 @@ use listing::*;
 use clipadd::*;
 use switcher::*;
 use grep::*;
+use subfolder::*;
 use photos::*;
 use recode::*;
 use print::*;
@@ -515,6 +517,14 @@ fn main() -> Result<()> {
             hInstance: hinst,
             hCursor: arrow,
             lpszClassName: w!("GridsGrep"),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(sf_proc),
+            hInstance: hinst,
+            hCursor: arrow,
+            lpszClassName: w!("GridsSubfolder"),
             ..Default::default()
         });
         KO.store(s.ko, Ordering::Relaxed);
@@ -5611,7 +5621,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 60] = [
+    const SOURCES: [(&str, &str); 61] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5650,6 +5660,7 @@ mod tests {
         ("sessions_ui.rs", include_str!("sessions_ui.rs")),
         ("shellx.rs", include_str!("shellx.rs")),
         ("star.rs", include_str!("star.rs")),
+        ("subfolder.rs", include_str!("subfolder.rs")),
         ("switcher.rs", include_str!("switcher.rs")),
         ("state.rs", include_str!("state.rs")),
         ("status.rs", include_str!("status.rs")),
@@ -9565,6 +9576,10 @@ mod tests { tr("in", "안") }
         // Ctrl+P: from the list and both boxes; Ctrl+Shift+P stays the view's / the box's
         assert_eq!((l("Ctrl+P"), route("addr", "Ctrl+P"), route("filter", "Ctrl+P")), (Switch, Switch, Switch));
         assert_eq!((l("Ctrl+Shift+P"), route("addr", "Ctrl+Shift+P")), (Shell, BoxKey));
+        // Ctrl+Shift+G: a subfolder by name, from the list, both boxes and a rename box; Ctrl+G stays the Windows
+        // folders', AltGr+Shift+G types
+        assert_eq!((l("Ctrl+Shift+G"), route("addr", "Ctrl+Shift+G"), route("filter", "Ctrl+Shift+G"), route("rename", "Ctrl+Shift+G")), (SubFolder, SubFolder, SubFolder, SubFolder));
+        assert_eq!((l("Ctrl+G"), l("Ctrl+Alt+Shift+G")), (GoMenu, Typing));
         // Alt+F7: find in files, from the list and both boxes; F7's other forms stay as they were
         assert_eq!((l("Alt+F7"), route("addr", "Alt+F7"), route("filter", "Alt+F7"), l("F7"), l("Shift+F7"), l("Ctrl+F7"), l("Ctrl+Alt+F7")), (Grep, Grep, Grep, NewFolder, NewText, Group, Shell));
         assert_eq!((l("Ctrl+Shift+F7"), route("addr", "Ctrl+Shift+F7"), l("Ctrl+Alt+Shift+F7")), (Ungroup, BoxKey, Shell));

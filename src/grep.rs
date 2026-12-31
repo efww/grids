@@ -15,7 +15,7 @@ use windows::Win32::UI::Controls::{EM_SETCUEBANNER, MEASUREITEMSTRUCT};
 pub(crate) const ID_GREP: usize = 1161; // ⇄ menu (1160 is TIMER_SHELL)
 const GR_EDIT: i32 = 1;
 const GR_LIST: i32 = 2;
-const GR_ROWS: usize = 12;
+pub(crate) const GR_ROWS: usize = 12;
 const TIMER_TYPE: usize = 1; // on the popup: typing stopped (0.3 s), or a wait for a stuck worker
 const TIMER_POLL: usize = 2; // on the popup: the worker's rows and counts
 pub(crate) const GR_FILE_MAX: u64 = 16 << 20;
@@ -321,7 +321,7 @@ fn gr_back(root: &str, at: &str, gen: u64, here: &str, job_gen: u64, ended: bool
     ended && job_gen == gen && (same_dir(here, root) || same_dir(here, at))
 }
 
-fn gr_geo(fh: i32, dpi: i32, w: i32) -> (SwGeo, RECT) {
+pub(crate) fn gr_geo(fh: i32, dpi: i32, w: i32) -> (SwGeo, RECT) {
     let g = sw_geo(fh, dpi, w, GR_ROWS);
     let s = |v: i32| v * dpi / 96;
     let status = RECT { left: s(12), top: g.list.bottom + s(2), right: w - s(12), bottom: g.list.bottom + s(2) + fh + s(10) };
