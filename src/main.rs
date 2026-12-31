@@ -907,7 +907,7 @@ mod tests {
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
         let mut log: Vec<usize> = (0..NOTE_LOG_MAX).map(|k| ID_LOG_ITEM + k).collect();
-        log.extend([ID_LOG_CLEAR, ID_LOG_CANCEL_ALL]);
+        log.extend([ID_LOG_CLEAR, ID_LOG_OFF, ID_LOG_CANCEL_ALL]);
         log.extend((0..LOG_CANCEL_MAX).map(|k| ID_LOG_CANCEL + k));
         distinct("recent notes menu", &log);
         assert!(!log.contains(&0) && ID_LOG_CLEAR >= ID_LOG_ITEM + NOTE_LOG_MAX);
@@ -2523,7 +2523,7 @@ mod tests {
         assert_eq!(items[LOG_CANCEL_MAX], (ID_LOG_CANCEL_ALL, "기다리는 작업 모두 취소 (12개)(&A)".to_string()));
         assert_eq!(cancel_picked(ID_LOG_CANCEL + 3, &many), &many[3..4]);
         assert_eq!(cancel_picked(ID_LOG_CANCEL_ALL, &many), &many[..]);
-        assert!([0, ID_LOG_ITEM, ID_LOG_CLEAR].iter().all(|&k| cancel_picked(k, &many).is_empty()));
+        assert!([0, ID_LOG_ITEM, ID_LOG_CLEAR, ID_LOG_OFF].iter().all(|&k| cancel_picked(k, &many).is_empty()));
         assert_eq!(cancelled_text(false, &one, 1), "Cancelled while waiting: Copy 0 → R&D");
         assert_eq!(cancelled_text(true, &one, 1), "대기 취소함: Copy 0 → R&D");
         assert_eq!(cancelled_text(false, &one, 0), "Already started · cancel it in its progress window");

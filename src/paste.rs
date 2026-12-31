@@ -4,11 +4,18 @@ use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows::Win32::System::DataExchange::{GetOpenClipboardWindow, IsClipboardFormatAvailable};
 use windows::Win32::System::Memory::GlobalSize;
 use windows::Win32::System::Power::{PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest};
-use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows::Win32::Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY};
+use windows::Win32::System::Shutdown::{
+    ExitWindowsEx, ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy, EWX_HYBRID_SHUTDOWN, EWX_POWEROFF, EWX_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::SFGAO_CANCOPY;
-use windows::Win32::System::Threading::{GetCurrentProcessId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
-use std::sync::atomic::{AtomicI32, AtomicIsize};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
+use windows::Win32::UI::Controls::{
+    TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TDE_MAIN_INSTRUCTION, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_SIZE_TO_CONTENT,
+    TDM_CLICK_BUTTON, TDM_UPDATE_ELEMENT_TEXT, TDN_CREATED, TDN_TIMER, TD_WARNING_ICON,
+};
+use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU8};
 use std::time::SystemTime;
 
 // ---------- background paste ----------
@@ -27,6 +34,9 @@ impl Busy {
 
 impl Drop for Busy {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            off_drop(); // it broke off half-way
+        }
         COPYING.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -206,14 +216,242 @@ pub(crate) unsafe fn stay_awake(on: bool) {
     }
 }
 
-// TIMER_STATUS (also the slow tick while minimized): a copy of ours, or the shell's progress window, holds sleep
-// off. After WM_DESTROY the timer is gone and the last state stays until the process ends, which drops it.
+// TIMER_STATUS (also the slow tick while minimized): a copy of ours, the shell's progress window, or the PC to be
+// turned off afterwards holds sleep off. After WM_DESTROY the timer is gone and the last state stays until the process ends, which drops it.
 pub(crate) unsafe fn awake_tick() {
     let runs = COPY_RUNS.load(Ordering::Relaxed);
     let shell = runs == 0
         && shell_op_maybe(SHELL_REFS.load(Ordering::Acquire), SHELL_BASE.load(Ordering::Relaxed))
         && own_windows().1;
-    stay_awake(block_shutdown(runs, shell));
+    stay_awake(block_shutdown(runs, shell) || off_set());
+}
+
+// ---------- turn the PC off once everything is over (TeraCopy, FastCopy, FreeFileSync) ----------
+// Asked for in the recent notes menu while something runs, for that once: never kept in grids.ini.
+
+const OFF_NO: u8 = 0;
+const OFF_ARMED: u8 = 1; // the countdown comes once nothing has run for OFF_QUIET
+const OFF_COUNTING: u8 = 2; // the countdown is up, on a thread of its own
+static POWER_OFF: AtomicU8 = AtomicU8::new(OFF_NO);
+// Why the PC stays on after all, said by the next off_tick (set by any thread).
+static OFF_WHY: Mutex<Option<String>> = Mutex::new(None);
+const OFF_QUIET: Duration = Duration::from_secs(5);
+const OFF_COUNT: Duration = Duration::from_secs(60);
+// The countdown looks about every 0.2 s: a gap this long means the PC slept meanwhile.
+const OFF_GAP: Duration = Duration::from_secs(5);
+// The same between two off_ticks, which come only every TICK_SLOW while minimized.
+const OFF_TICK_GAP: Duration = Duration::from_millis(3 * TICK_SLOW as u64);
+
+thread_local! {
+    // since when nothing has run, and the last look (off_tick)
+    static OFF_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static OFF_LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+// Asked for, or counting down.
+pub(crate) fn off_set() -> bool {
+    POWER_OFF.load(Ordering::SeqCst) != OFF_NO
+}
+
+// The status line's part while it is set.
+pub(crate) fn off_note(ko: bool) -> &'static str {
+    if ko { "끝나면 PC 끄기" } else { "PC turns off when done" }
+}
+
+fn off_say(text: String) {
+    *OFF_WHY.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+}
+
+// Some work of Grids' was skipped, failed or was cancelled: the PC stays on (a countdown closes itself).
+pub(crate) fn off_drop() {
+    if POWER_OFF.swap(OFF_NO, Ordering::SeqCst) != OFF_NO {
+        off_say(tr("Not everything was finished · the PC stays on", "일부가 끝나지 않아 PC를 끄지 않음").into());
+    }
+}
+
+// Grids closes: nothing would watch the work any more.
+pub(crate) fn off_end() {
+    POWER_OFF.store(OFF_NO, Ordering::SeqCst);
+}
+
+// A job of ours, or the shell's progress window.
+pub(crate) unsafe fn off_busy() -> bool {
+    block_shutdown(COPYING.load(Ordering::Relaxed), own_windows().1)
+}
+
+// Its line picked in the recent notes menu; `was`: set when the menu opened, so the line then meant clearing it.
+pub(crate) unsafe fn off_pick(was: bool) {
+    if was {
+        off_end();
+        set_note(tr("The PC won't be turned off", "PC 끄기 예약을 해제함").into());
+    } else if off_busy() {
+        POWER_OFF.store(OFF_ARMED, Ordering::SeqCst);
+        set_note(tr("The PC turns off once all copies and moves are done · undo: Ctrl+Shift+I", "복사·이동이 모두 끝나면 PC를 끕니다 · 해제: Ctrl+Shift+I").into());
+    } else {
+        // over while the menu was up: how it ended was never watched
+        warn(tr("Everything is already done · the PC stays on", "이미 모두 끝나 PC 끄기를 예약하지 않음").into());
+    }
+}
+
+// Armed and nothing has run for long enough: time to count down.
+fn off_due(armed: bool, busy: bool, quiet: Duration) -> bool {
+    armed && !busy && quiet >= OFF_QUIET
+}
+
+// Since when nothing has run, looked at now: time asleep doesn't count, the wait starts over on waking.
+fn off_since(calm: bool, since: Option<Instant>, last: Option<Instant>, now: Instant) -> Option<Instant> {
+    let slept = last.is_some_and(|t| now - t >= OFF_TICK_GAP);
+    calm.then(|| since.filter(|_| !slept).unwrap_or(now))
+}
+
+// TIMER_STATUS, minimized too. The countdown goes on its own thread: a menu or question left open here would
+// otherwise hold its answer back and turn the PC off much later.
+pub(crate) unsafe fn off_tick(main: HWND) {
+    let why = OFF_WHY.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(text) = why {
+        // as a finished job's (copy_done_msg): kept until the main window is seen
+        keep_later(&mut COPY_LATER.lock().unwrap_or_else(|e| e.into_inner()), text, SystemTime::now(), true);
+        if app_in_front() && !IsIconic(main).as_bool() && IsWindowVisible(main).as_bool() {
+            copy_done_back();
+            update_status();
+        }
+    }
+    let armed = POWER_OFF.load(Ordering::SeqCst) == OFF_ARMED;
+    let busy = armed && off_busy();
+    let now = Instant::now();
+    let since = off_since(armed && !busy, OFF_SINCE.get(), OFF_LAST.replace(Some(now)), now);
+    OFF_SINCE.set(since);
+    if off_due(armed, busy, since.map_or(Duration::ZERO, |t| now - t))
+        && POWER_OFF.compare_exchange(OFF_ARMED, OFF_COUNTING, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        // not in JOBS: closing Grids doesn't wait for it
+        && std::thread::Builder::new().spawn(|| unsafe { off_count() }).is_err()
+    {
+        off_end();
+        off_say(off_unasked().into());
+    }
+}
+
+fn off_unasked() -> &'static str {
+    tr("Couldn't show the countdown · the PC stays on", "카운트다운 창을 띄우지 못해 PC를 끄지 않음")
+}
+
+#[derive(Debug, PartialEq)]
+enum OffStep {
+    Left(u64), // seconds
+    Over,
+    Slept,
+}
+
+// `total`: since the countdown began, `gap`: since the last look. Slept comes first: opening the lid the next
+// morning must not turn the PC off at once.
+fn off_step(total: Duration, gap: Duration) -> OffStep {
+    match OFF_COUNT.saturating_sub(total) {
+        _ if gap >= OFF_GAP => OffStep::Slept,
+        Duration::ZERO => OffStep::Over,
+        left => OffStep::Left(left.as_millis().div_ceil(1000) as u64),
+    }
+}
+
+fn off_head(ko: bool, secs: u64) -> String {
+    match (ko, secs) {
+        (true, _) => format!("복사·이동이 끝났습니다. {secs}초 뒤 PC를 끕니다"),
+        (false, 1) => "Copying and moving is done. The PC turns off in 1 second".into(),
+        (false, _) => format!("Copying and moving is done. The PC turns off in {secs} seconds"),
+    }
+}
+
+struct OffCount {
+    start: Instant,
+    last: Cell<Instant>,
+    shown: Cell<u64>,
+    slept: Cell<bool>,
+}
+
+unsafe extern "system" fn off_count_proc(h: HWND, msg: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
+    let c = &*(data as *const OffCount);
+    if msg == TDN_CREATED {
+        _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        _ = SetForegroundWindow(h);
+    } else if msg == TDN_TIMER {
+        let click = |id: MESSAGEBOX_RESULT| _ = SendMessageW(h, TDM_CLICK_BUTTON.0 as u32, Some(WPARAM(id.0 as usize)), None);
+        let gap = c.last.replace(Instant::now()).elapsed();
+        match off_step(c.start.elapsed(), gap) {
+            // called off meanwhile: a failure, the menu, Grids closed
+            _ if POWER_OFF.load(Ordering::SeqCst) != OFF_COUNTING => click(IDCANCEL),
+            OffStep::Slept => {
+                c.slept.set(true);
+                click(IDCANCEL);
+            }
+            OffStep::Over => click(IDOK),
+            OffStep::Left(s) if c.shown.replace(s) != s => {
+                let head = HSTRING::from(off_head(KO.load(Ordering::Relaxed), s));
+                SendMessageW(h, TDM_UPDATE_ELEMENT_TEXT.0 as u32, Some(WPARAM(TDE_MAIN_INSTRUCTION.0 as usize)), Some(LPARAM(head.as_ptr() as isize)));
+            }
+            OffStep::Left(_) => {}
+        }
+    }
+    S_OK
+}
+
+// Its own thread: the countdown, then off. No owner window, on top: seen with Grids minimized or in the notification area.
+unsafe fn off_count() {
+    let secs = OFF_COUNT.as_secs();
+    let now = Instant::now();
+    let c = OffCount { start: now, last: Cell::new(now), shown: Cell::new(secs), slept: Cell::new(false) };
+    let [title, head, body, yes, no] = [
+        "Grids",
+        &off_head(KO.load(Ordering::Relaxed), secs),
+        tr("If another app has unsaved work, Windows asks about it before turning off.", "다른 앱에 저장하지 않은 작업이 있으면 끄기 전에 Windows가 묻습니다."),
+        tr("Turn off now", "지금 끄기"), // no letter: the box comes up while someone may be typing
+        tr("&Cancel", "취소(&C)"),
+    ]
+    .map(HSTRING::from);
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: IDOK.0, pszButtonText: PCWSTR(yes.as_ptr()) },
+        TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(no.as_ptr()) },
+    ];
+    let mut cfg = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT | TDF_CALLBACK_TIMER,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszMainInstruction: PCWSTR(head.as_ptr()),
+        pszContent: PCWSTR(body.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL.0,
+        pfCallback: Some(off_count_proc),
+        lpCallbackData: &c as *const OffCount as isize,
+        ..Default::default()
+    };
+    cfg.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+    let got = task_dialog(&cfg).map(|r| r.0);
+    let go = got == Some(IDOK.0);
+    // new work since: back to waiting for its end
+    let again = go && off_busy();
+    if POWER_OFF.compare_exchange(OFF_COUNTING, if again { OFF_ARMED } else { OFF_NO }, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return; // called off meanwhile, and said by whoever did
+    }
+    if got.is_none() {
+        off_say(off_unasked().into());
+    } else if c.slept.get() {
+        off_say(tr("The PC slept during the countdown · it stays on", "카운트다운 중 PC가 잠들어 PC 끄기를 취소함").into());
+    } else if go && !again {
+        if let Err(e) = turn_off() {
+            off_say(format!("{}{}", tr("Couldn't turn the PC off: ", "PC를 끄지 못함: "), e.message()));
+        }
+    }
+}
+
+// Windows' ordinary shutdown, nothing forced: an app with unsaved work holds it up and asks.
+unsafe fn turn_off() -> Result<()> {
+    let mut token = HANDLE::default();
+    OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)?;
+    let mut tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    let on = LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut tp.Privileges[0].Luid).and_then(|_| AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None));
+    _ = CloseHandle(token);
+    on?; // Ok even when the right wasn't given: then ExitWindowsEx fails and says why
+    ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED)
 }
 
 thread_local! {
@@ -988,6 +1226,9 @@ pub(crate) static SAVED_WARN: AtomicBool = AtomicBool::new(false);
 
 // A worker's note for the status line, in the warning chip when `warn`; set under SAVED's lock so the two go together.
 pub(crate) fn save_note(text: String, warn: bool) {
+    if warn {
+        off_drop();
+    }
     let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
     SAVED_WARN.store(warn, Ordering::SeqCst);
     *saved = Some(text);
@@ -1231,7 +1472,7 @@ pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool,
                         Srcs::Paths(p)
                     }
                     (Err(why), Some((b, k))) => return b.tell(*k, why.map_or(Landed::Cancelled, |_| Landed::Not(too_big(b.ko)))),
-                    (Err(None), None) => return,
+                    (Err(None), None) => return off_drop(),
                     (Err(Some(text)), None) => {
                         _ = MessageBeep(MB_ICONWARNING);
                         return save_note(text, true);
@@ -1280,6 +1521,7 @@ pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool,
                 }
             }
             Err(e) => {
+                off_drop(); // before the box below: it may stand unanswered
                 if let Some((b, k)) = &batch {
                     // no box: it would hold the batch's one notice up, once per folder
                     b.tell(*k, if is_cancel(e.code()) { Landed::Cancelled } else { Landed::Not(why_text(b.ko, e.code(), false)) });
@@ -1761,7 +2003,11 @@ impl Batch {
 
 impl Drop for Batch {
     fn drop(&mut self) {
-        let (text, warn) = batch_text(self.ko, self.n, self.got.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let got = self.got.get_mut().unwrap_or_else(|e| e.into_inner());
+        if got.iter().any(|g| g.1 != Landed::All) {
+            off_drop();
+        }
+        let (text, warn) = batch_text(self.ko, self.n, got);
         // said as an unpack's is (copy_done_msg)
         *UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, self.start.elapsed(), warn));
         _ = unsafe { PostMessageW(Some(HWND(self.main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0)) };
@@ -1959,6 +2205,9 @@ pub(crate) fn utf16_cut(s: &str, cap: usize) -> Vec<u16> {
 pub(crate) unsafe fn copy_done_msg(main: HWND) {
     let mut done: Vec<CopyDone> = std::mem::take(&mut *COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()));
     let unpacked = UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()).take(); // its own words (unpack.rs, pack.rs)
+    if done.iter().any(|d| d.aborted || d.cancelled || d.missing > 0) || unpacked.as_ref().is_some_and(|u| u.2) {
+        off_drop();
+    }
     if let Some((i, dir, name)) = PACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         pick_later(main, i, dir, name, Duration::from_secs(5)); // the new ZIP selected once the list has it
     }
@@ -2627,6 +2876,55 @@ mod tests {
         assert!(l.len() == NOTE_LOG_MAX && l.iter().all(|n| n.2) && l[0].0 == "bad 0");
     }
 
+    // POWER_OFF is one for all tests: held by the two that set it or call it off.
+    static OFF_TEST: Mutex<()> = Mutex::new(());
+
+    // When the countdown comes, what it does at each look, and what calls it off. Never turn_off itself.
+    #[test]
+    fn power_off_when_done() {
+        let _one = OFF_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = Duration::from_millis;
+        for (armed, busy, quiet, due) in [
+            (false, false, 60_000, false), // not asked for
+            (true, true, 60_000, false),
+            (true, false, 0, false), // new work in between starts the wait over
+            (true, false, 4_999, false),
+            (true, false, 5_000, true),
+        ] {
+            assert_eq!(off_due(armed, busy, ms(quiet)), due, "{armed} {busy} {quiet}");
+        }
+        let t = Instant::now();
+        let at = |n| t + ms(n);
+        assert_eq!(off_since(true, None, None, t), Some(t));
+        assert_eq!(off_since(false, Some(t), Some(t), at(300)), None);
+        assert_eq!(off_since(true, Some(t), Some(at(300)), at(600)), Some(t));
+        assert_eq!(off_since(true, Some(t), Some(t), at(5_100)), Some(t)); // minimized: a late slow tick isn't sleep
+        assert_eq!(off_since(true, Some(t), Some(at(300)), at(40_000_000)), Some(at(40_000_000))); // the lid opened
+        for (total, gap, step) in [
+            (0, 0, OffStep::Left(60)),
+            (200, 200, OffStep::Left(60)),
+            (1_000, 200, OffStep::Left(59)),
+            (59_999, 200, OffStep::Left(1)),
+            (60_000, 200, OffStep::Over),
+            (30_000, 5_000, OffStep::Slept),
+            (40_000_000, 39_990_000, OffStep::Slept), // the lid opened the next day: not Over
+        ] {
+            assert_eq!(off_step(ms(total), ms(gap)), step, "{total} {gap}");
+        }
+        assert_eq!(off_head(true, 60), "복사·이동이 끝났습니다. 60초 뒤 PC를 끕니다");
+        assert_eq!(off_head(false, 60), "Copying and moving is done. The PC turns off in 60 seconds");
+        assert!(off_head(false, 1).ends_with("in 1 second"));
+        // a warning calls it off, waiting or counting down, and it is said why
+        for state in [OFF_ARMED, OFF_COUNTING] {
+            POWER_OFF.store(state, Ordering::SeqCst);
+            assert!(off_set());
+            save_note("failed".into(), true);
+            assert!(!off_set() && OFF_WHY.lock().unwrap().take().is_some());
+        }
+        off_drop(); // not asked for: nothing said
+        assert!(!off_set() && OFF_WHY.lock().unwrap().is_none());
+    }
+
     // What counts as a warning: sources not found or left behind, not a plain cancel nor a clean end.
     #[test]
     fn copy_warnings() {
@@ -2823,6 +3121,7 @@ mod tests {
     // thread that didn't start) counts as not copied. With no window the post goes to this thread's own queue.
     #[test]
     fn batch_said_once() {
+        let _one = OFF_TEST.lock().unwrap_or_else(|e| e.into_inner()); // dropping the batch runs off_drop
         let said = || unsafe {
             let (mut m, mut n) = (MSG::default(), 0);
             while PeekMessageW(&mut m, None, WM_COPY_DONE, WM_COPY_DONE, PM_REMOVE).as_bool() {

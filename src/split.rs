@@ -430,7 +430,10 @@ pub(crate) unsafe fn split_pick(src: usize, p: usize, picked: std::result::Resul
                 *PACK_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((src, dir, pick));
                 (text, false)
             }
-            Err(f) => (fail_text(ko, &f), !matches!(f, SplitFail::Stop | SplitFail::Cancel)),
+            Err(f) => {
+                off_drop();
+                (fail_text(ko, &f), !matches!(f, SplitFail::Stop | SplitFail::Cancel))
+            }
         };
         // said as a ZIP's is (paste.rs copy_done_msg), the new file selected once the pane lists it
         *UNPACK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, took, warn));

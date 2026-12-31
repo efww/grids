@@ -195,6 +195,8 @@ pub(crate) unsafe fn group_into_folder(i: usize, picked: std::result::Result<Vec
         if let Some(new) = group_work(&srcs, &dir, &base) {
             GROUPED.lock().unwrap_or_else(|e| e.into_inner()).push(Grouped { pane: i, dir, new, n: srcs.len(), view });
             _ = PostMessageW(Some(HWND(main as _)), WM_GROUPED, WPARAM(0), LPARAM(0));
+        } else {
+            off_drop();
         }
         if com {
             CoUninitialize();
@@ -344,6 +346,9 @@ pub(crate) unsafe fn ungroup_folders(i: usize, picked: std::result::Result<Vec<S
                     left += 1;
                 }
             }
+        }
+        if left > 0 {
+            off_drop();
         }
         *UNGROUPED.lock().unwrap_or_else(|e| e.into_inner()) = Some((srcs.len(), out, left, base_of(&srcs[0]).to_string()));
         _ = PostMessageW(Some(HWND(main as _)), WM_UNGROUPED, WPARAM(0), LPARAM(0));
@@ -595,6 +600,9 @@ unsafe fn make_folders(i: usize, dir: String, names: Vec<String>, skipped: usize
         let (_busy, _done) = (busy, done);
         let mut r = Made { pane: i, view, made: 0, there: 0, skipped, why, tops: Vec::new(), dir, go };
         make_work(&mut r, &names);
+        if r.skipped > 0 {
+            off_drop();
+        }
         *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         _ = PostMessageW(Some(HWND(main as _)), WM_MADE, WPARAM(0), LPARAM(0));
     });
@@ -842,7 +850,11 @@ pub(crate) unsafe fn start_stamp_copy(i: usize, picked: std::result::Result<Vec<
         let _busy = busy;
         let _done = done;
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        match stamp_work(&srcs, &dir) {
+        let res = stamp_work(&srcs, &dir);
+        if !matches!(res, Ok((_, false))) {
+            off_drop();
+        }
+        match res {
             Ok((first, aborted)) => {
                 *STAMPED.lock().unwrap_or_else(|e| e.into_inner()) = Some((srcs.len(), first, aborted));
                 _ = PostMessageW(Some(HWND(main as _)), WM_STAMPED, WPARAM(0), LPARAM(0));

@@ -292,6 +292,7 @@ pub(crate) unsafe fn fastdel_key(i: usize) {
         let text = done_text(ko, all.len(), left.len(), &bad, stop(), FILES.load(Ordering::Relaxed), start.elapsed().as_secs());
         let warn = !left.is_empty() && bad.is_some();
         if !left.is_empty() {
+            off_drop();
             *FASTDEL_LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some((all, left));
         }
         // said as an unpack's is (paste.rs copy_done_msg)

@@ -196,6 +196,9 @@ pub(crate) unsafe fn shrink_photos(src: usize, k: usize, picked: std::result::Re
     let (n, ko) = (photos.len(), KO.load(Ordering::Relaxed));
     photo_job(n, progress_text(ko, 0, n), move || {
         let c = shrink_all(&photos, edge, ko, photo_workers());
+        if c.bad + c.unsaved > 0 {
+            off_drop();
+        }
         *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(done_text(ko, &c));
     });
 }

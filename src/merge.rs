@@ -314,6 +314,9 @@ pub(crate) unsafe fn merge_pick(src: usize, picked: std::result::Result<Vec<Stri
         let start = Instant::now();
         let ask = |first: &str, others: &[&str]| unsafe { ask_do(None, "Grids", &differ_text(ko, first, others), tr("&Yes, combine them", "모두 이어 붙이기(&Y)"), tr2(NO_CANCEL), true, false) };
         let res = merge_work(&files, ko, cp, &|| RECODE_STOP.load(Ordering::Relaxed), &ask);
+        if res.is_err() {
+            off_drop();
+        }
         let (text, warn) = merge_text(ko, &res, cp);
         // the user's own no, however long the question stood: no "it's over" notification
         let took = if matches!(res, Err(MergeFail::Cancel)) { Duration::ZERO } else { start.elapsed() };

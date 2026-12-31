@@ -1897,6 +1897,9 @@ unsafe fn start(h: HWND, job: Job, total: usize, back: Vec<Undone>) {
         let taken = w2.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((job, items, wdirs)) = taken {
             let out = run_job(job, &items, &wdirs, &p2);
+            if !matches!(&out, Outcome::Done { skipped, .. } if skipped.is_empty()) {
+                off_drop();
+            }
             *DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, out));
         }
     });

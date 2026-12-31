@@ -985,7 +985,7 @@ pub(crate) unsafe fn update_status() {
         let del = fastdel_note(KO.load(Ordering::Relaxed)); // Ctrl+Shift+Del's progress
         let zoom = app(|a| a.zoom);
         let rev = SEL_REV[i].load(Ordering::Relaxed);
-        let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{only}|{busy}|{del:?}|{awake}|{waiting}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1));
+        let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{only}|{busy}|{del:?}|{awake}|{waiting}|{}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1), off_set());
         // a big selection still changing isn't settled: no key is kept (not the last settled one either:
         // the selection may go back to it), so the next look runs this again
         if app(|a| a.status_key != key) {
@@ -1410,12 +1410,14 @@ pub(crate) const NOTE_LOG_MAX: usize = 15;
 // the log menu's own numbers (TPM_RETURNCMD, 0: closed with nothing picked): the entries newest first, then Clear
 pub(crate) const ID_LOG_ITEM: usize = 1;
 pub(crate) const ID_LOG_CLEAR: usize = 100;
+pub(crate) const ID_LOG_OFF: usize = 101; // the PC off once everything is over (paste.rs off_pick)
 // the jobs waiting for their disk (paste.rs waiting_jobs), a line for each to cancel it: + its place; then all of them
 pub(crate) const ID_LOG_CANCEL: usize = 200;
 pub(crate) const LOG_CANCEL_MAX: usize = 10;
 pub(crate) const ID_LOG_CANCEL_ALL: usize = 250;
 pub(crate) const NOTE_LOG_EMPTY: (&str, &str) = ("No notifications yet", "아직 알림 없음");
 pub(crate) const NOTE_LOG_CLEAR: (&str, &str) = ("&Clear history", "기록 지우기(&C)");
+pub(crate) const NOTE_LOG_OFF: (&str, &str) = ("Turn off the &PC when all are done", "모두 끝나면 PC 끄기(&P)");
 
 thread_local! {
     // when the log menu last closed (GetTickCount): the click on the status line that closed it doesn't reopen it
@@ -1552,6 +1554,7 @@ pub(crate) unsafe fn open_note_log(keys: bool) {
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         _ = AppendMenuW(menu, MF_STRING, ID_LOG_CLEAR, &HSTRING::from(pick(NOTE_LOG_CLEAR)));
     }
+    let off_was = off_item(menu, pick(NOTE_LOG_OFF));
     let mut at = POINT { x: rc.left, y: rc.top };
     _ = ClientToScreen(main, &mut at);
     if keys {
@@ -1564,6 +1567,8 @@ pub(crate) unsafe fn open_note_log(keys: bool) {
     if !off.is_empty() {
         let ids: Vec<u64> = off.iter().map(|j| j.0).collect();
         set_note(cancelled_text(ko, off, cancel_waiting(&ids)));
+    } else if k == ID_LOG_OFF {
+        off_pick(off_was);
     } else if k == ID_LOG_CLEAR {
         app(|a| a.note_log.clear());
     } else if let Some((text, ..)) = k.checked_sub(ID_LOG_ITEM).filter(|&n| n < log.len()).map(|n| &log[log.len() - 1 - n]) {
@@ -1571,6 +1576,16 @@ pub(crate) unsafe fn open_note_log(keys: bool) {
             clip_failed(e);
         }
     }
+}
+
+// The PC-off switch at the menu's end, while something runs or it is set; true = set now, so picking it clears it.
+unsafe fn off_item(menu: HMENU, label: &str) -> bool {
+    let on = off_set();
+    if on || off_busy() {
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        _ = AppendMenuW(menu, if on { MF_STRING | MF_CHECKED } else { MF_STRING }, ID_LOG_OFF, &HSTRING::from(label));
+    }
+    on
 }
 
 // ---------- the status line for screen readers ----------
@@ -1863,6 +1878,9 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderV
         // asked off the UI thread (a dead share would stall it); the last answer for this drive stays meanwhile
         disk = known_disk(path);
         ask_disk(path);
+    }
+    if off_set() {
+        parts.push(off_note(ko).into());
     }
     if let Some(z) = zoom {
         let z = z + 1;

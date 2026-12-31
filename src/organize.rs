@@ -324,7 +324,10 @@ pub(crate) const YES_GONE: (&str, &str) = ("&Yes, delete for good", "영구 삭�
 
 // Worker thread: dates (or kinds, or names), one question, the folders, then the move.
 unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
-    let warn = |text: String| _ = MessageBoxW(None, &HSTRING::from(text), w!("Grids"), MB_ICONWARNING | MB_SETFOREGROUND);
+    let warn = |text: String| {
+        off_drop();
+        _ = MessageBoxW(None, &HSTRING::from(text), w!("Grids"), MB_ICONWARNING | MB_SETFOREGROUND);
+    };
     let mut items = Vec::with_capacity(srcs.len());
     // kind name → its folder, asked of the disk once per kind (a slow NAS, thousands of files)
     let mut folders = BTreeMap::<String, String>::new();
@@ -449,6 +452,9 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
         planned += was.iter().filter(|w| **w).count();
         moved += gone;
         into += usize::from(gone > 0);
+    }
+    if moved < planned {
+        off_drop();
     }
     // nothing moved after the failure box: no second word of it in the status bar
     if moved > 0 || !failed {
@@ -712,6 +718,9 @@ unsafe fn empty_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool)
     }
     let op = delete_all(tops.iter().map(|(p, _)| p.as_path()));
     let aborted = op.as_ref().map_or(true, |op| op.GetAnyOperationsAborted().map_or(true, |b| b.as_bool()));
+    if aborted {
+        off_drop(); // before the box below: it may stand unanswered
+    }
     if let Err(e) = &op {
         if !is_cancel(e.code()) {
             let warn = format!("{}{}", tr("Removing failed: ", "지우지 못했습니다: "), e.message());
@@ -938,6 +947,7 @@ unsafe fn junk_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) 
     let mut failed = false;
     if !files.is_empty() {
         if let Err(e) = delete_all(files.iter().map(|f| f.path.as_path())) {
+            off_drop();
             if !is_cancel(e.code()) {
                 failed = true;
                 let warn = format!("{}{}", tr("Removing failed: ", "지우지 못했습니다: "), e.message());
@@ -952,6 +962,9 @@ unsafe fn junk_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) 
     // counted whether or not something was skipped or cancelled: the rest is gone all the same
     let is_gone = |f: &&JunkFile| matches!(std::fs::symlink_metadata(&f.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     let gone: Vec<&JunkFile> = files.iter().filter(is_gone).collect();
+    if gone.len() < found {
+        off_drop();
+    }
     if !gone.is_empty() || !failed {
         save_note(junk_done_text(ko, gone.len(), gone.iter().map(|f| f.size).sum(), found - gone.len()), gone.is_empty());
     }
@@ -1627,7 +1640,10 @@ unsafe fn copy_job(key: Option<String>, label: String, note: &str, work: impl Fn
         };
         let said = match res {
             Ok(said) => said,
-            Err(e) if is_cancel(e.code()) => (String::new(), false),
+            Err(e) if is_cancel(e.code()) => {
+                off_drop();
+                (String::new(), false)
+            }
             Err(e) => (format!("{}{}", tr("Copying failed: ", "복사하지 못했습니다: "), e.message()), true),
         };
         if !said.0.is_empty() {

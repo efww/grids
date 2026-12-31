@@ -156,6 +156,9 @@ unsafe fn unpack_start(i: usize, dst: String, picked: std::result::Result<Vec<St
             let start = Instant::now();
             (if go { unpack_work(&archives, &dst, &fallback) } else { Err(ERROR_CANCELLED.to_hresult().into()) }, start)
         };
+        if res.is_err() {
+            off_drop();
+        }
         match res {
             Ok(mut c) => {
                 c.skipped += skipped;

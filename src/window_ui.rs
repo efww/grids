@@ -578,6 +578,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if app(|a| a.nudge.is_some()) && (up(VK_CONTROL) || up(VK_MENU)) {
                     end_nudge();
                 }
+                off_tick(h); // the PC off once everything is over, when asked for
                 cut_copies_tick(h); // last: its question holds this tick up
             }
             WM_SETCURSOR if wp.0 == h.0 as usize && (lp.0 & 0xffff) as u32 == HTCLIENT => {
@@ -983,6 +984,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_HOTKEY if wp.0 == dialog_jump::DLG_HOTKEY_ID as usize => dialog_jump::on_hotkey(),
             WM_TIMER if wp.0 == dialog_jump::TIMER_DLG_RETRY || wp.0 == dialog_jump::TIMER_DLG_RESTORE => dialog_jump::on_timer(wp.0),
             WM_DESTROY => {
+                off_end(); // no tick watches the copies still finishing
                 start_mark_clear(); // closed normally: the next start opens the saved folders as ever
                 _ = KillTimer(Some(h), TIMER_STATUS);
                 taskbar_release();
@@ -1923,8 +1925,8 @@ pub(crate) fn help_text(area: HelpArea, ko: bool) -> &'static str {
             "폴더 트리: 폴더를 누르면 지금 패널에서 열기 · 오른쪽 가장자리를 끌어 너비 조절 · Ctrl+Shift+E: 숨기기·보이기",
         ),
         Status => (
-            "Status line: what just happened · click it for the recent notifications, or to cancel a waiting copy (Ctrl+Shift+I)",
-            "상태줄: 방금 일어난 일 · 누르면 최근 알림, 기다리는 복사 취소 (Ctrl+Shift+I)",
+            "Status line: what just happened · click it for the recent notifications, to cancel a waiting copy, or to turn the PC off when all are done (Ctrl+Shift+I)",
+            "상태줄: 방금 일어난 일 · 누르면 최근 알림, 기다리는 복사 취소, 모두 끝나면 PC 끄기 (Ctrl+Shift+I)",
         ),
         Border => (
             "Border between panes: drag to resize (it snaps in line with other panes, hold Shift to move it freely) · double-click: back to even sizes · Ctrl+Alt+← / → / ↑ / ↓: move it from the keys",

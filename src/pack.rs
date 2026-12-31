@@ -572,7 +572,7 @@ unsafe fn pack_start(i: usize, dst: String, picked: std::result::Result<Vec<Stri
             (if go { pack_job(&all, &dst, &fallback) } else { Err(PackFail::Stop) }, start)
         };
         let (text, warn) = match res {
-            Err(PackFail::Stop) => return,
+            Err(PackFail::Stop) => return off_drop(),
             Err(f) => (pack_fail_text(ko, &f), true),
             Ok(c) => {
                 if here && !c.name.is_empty() {
