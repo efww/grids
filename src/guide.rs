@@ -19,8 +19,8 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 14] = [
                 "위쪽 도구줄 맨 왼쪽의 레이아웃 버튼을 누르고 칸을 누릅니다. 아래로 2칸, 옆으로 3칸이면 패널 6개가 됩니다.",
             ),
             (
-                "For a different number of panes in each column, press and drag across the cells, or pick a ready-made layout below them.",
-                "열마다 패널 수를 다르게 하려면 칸 위를 누른 채 끌거나, 칸 아래의 준비된 배치를 고릅니다.",
+                "For a different number of panes in each column, press and drag across the cells, or pick a ready-made layout below them. With the keyboard, hold Shift and press the arrow keys, or press 1–6 for a ready-made layout, then Enter.",
+                "열마다 패널 수를 다르게 하려면 칸 위를 누른 채 끌거나, 칸 아래의 준비된 배치를 고릅니다. 키보드로는 Shift를 누른 채 방향키를 누르거나 1~6으로 준비된 배치를 고른 뒤 Enter를 누릅니다.",
             ),
             ("Drag the border between two panes to resize them. Double-click it to make them even.", "패널 사이 경계선을 끌면 크기가 바뀌고, 더블클릭하면 고르게 나뉩니다."),
             (

@@ -2737,8 +2737,8 @@ mod tests {
         assert_eq!((grid_label(&[2, 1], false), grid_label(&[2, 1], true)), ("Per column  2 | 1".into(), "열마다  2 | 1".into()));
         assert_eq!((grid_speech(&[2, 2, 2], false), grid_speech(&[2, 2, 2], true)), ("2 × 3, 6 panes".into(), "2행 × 3열, 패널 6개".into()));
         assert_eq!((grid_speech(&[1], false), grid_speech(&[1], true)), ("1 × 1, 1 pane".into(), "1행 × 1열, 패널 1개".into()));
-        assert_eq!(grid_intro(&[2, 1], false), "Layout, now Per column  2 | 1, 3 panes · arrow keys pick, Enter applies");
-        assert_eq!(grid_intro(&[2, 2], true), "레이아웃, 지금 2행 × 2열, 패널 4개 · 방향키로 고르고 Enter로 적용");
+        assert_eq!(grid_intro(&[2, 1], false), "Layout, now Per column  2 | 1, 3 panes · arrow keys pick, Enter applies · 1–6 for ready-made layouts, Shift+arrows per column");
+        assert_eq!(grid_intro(&[2, 2], true), "레이아웃, 지금 2행 × 2열, 패널 4개 · 방향키로 고르고 Enter로 적용 · 1~6은 준비된 배치, Shift+방향키는 열마다");
         assert_eq!(grid_label(&[], false), "");
 
         // green dot: layout, ratios and view modes count; folders and unknown (0) baseline views don't

@@ -53,6 +53,28 @@ pub(crate) fn drag_heights(mut h: Vec<usize>, r: usize, c: usize) -> Vec<usize> 
     h
 }
 
+/// A key in the picker: the layout it makes of the one shown and the preset it picked. None: not one of its keys (Shift
+/// alone, Tab, Ctrl+1), the layout shown stays. 1–6 = PRESETS, arrows = even grid, with Shift the last column only.
+pub(crate) fn grid_key(h: &[usize], vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<(Vec<usize>, Option<usize>)> {
+    if let Some(i) = fav_digit(vk, PRESETS.len(), ctrl, false, shift) {
+        return Some((PRESETS[i].to_vec(), Some(i)));
+    }
+    let (r, c) = (h[h.len() - 1] - 1, h.len() - 1);
+    let (r, c) = match vk {
+        VK_LEFT => (r, c.saturating_sub(1)),
+        VK_RIGHT => (r, (c + 1).min(3)),
+        VK_UP => (r.saturating_sub(1), c),
+        VK_DOWN => ((r + 1).min(3), c),
+        _ => return None,
+    };
+    let v = match shift {
+        false => vec![r + 1; c + 1],
+        true if vk == VK_LEFT => h[..=c].to_vec(), // drag_heights would give the column before it this one's rows
+        true => drag_heights(h.to_vec(), r, c),
+    };
+    Some((v, None))
+}
+
 // The picker's label under the cells: "2 × 3" (Korean "2행 × 3열") for an even grid, "Per column  1 | 2" otherwise.
 pub(crate) fn grid_label(h: &[usize], ko: bool) -> String {
     let Some(&first) = h.first() else { return String::new() };
@@ -76,8 +98,8 @@ pub(crate) fn grid_speech(h: &[usize], ko: bool) -> String {
 // The popup's name on opening: the layout now and the keys.
 pub(crate) fn grid_intro(h: &[usize], ko: bool) -> String {
     match ko {
-        true => format!("레이아웃, 지금 {} · 방향키로 고르고 Enter로 적용", grid_speech(h, ko)),
-        false => format!("Layout, now {} · arrow keys pick, Enter applies", grid_speech(h, ko)),
+        true => format!("레이아웃, 지금 {} · 방향키로 고르고 Enter로 적용 · 1~6은 준비된 배치, Shift+방향키는 열마다", grid_speech(h, ko)),
+        false => format!("Layout, now {} · arrow keys pick, Enter applies · 1–6 for ready-made layouts, Shift+arrows per column", grid_speech(h, ko)),
     }
 }
 
@@ -126,8 +148,8 @@ pub(crate) unsafe fn open_grid() {
 }
 
 pub(crate) unsafe fn paint_grid(h: HWND) {
-    let (preview, cur, hot, dpi, font, accent) =
-        app(|a| (a.grid_preview.clone(), a.s.heights.clone(), a.grid_preset, a.dpi, a.font, a.s.accent_now()));
+    let (preview, cur, hot, dpi, fh, font, small, accent) =
+        app(|a| (a.grid_preview.clone(), a.s.heights.clone(), a.grid_preset, a.dpi, a.fh, a.font, a.small_font, a.s.accent_now()));
     let (after, gone) = app(|a| preview_session(&a.s, &a.home, &preview));
     let ko = KO.load(Ordering::Relaxed);
     let soft = blend(accent, pal().card, 0.8);
@@ -151,7 +173,7 @@ pub(crate) unsafe fn paint_grid(h: HWND) {
         text(dc, g.label, &grid_label(&preview, ko), font, pal().text, DT_CENTER);
         draw_thumb(dc, g.preview, &after, font, dpi, accent);
         text(dc, g.note, &hidden_note(&gone, ko), font, pal().text, DT_LEFT);
-        // preset thumbnails: the panes of each layout on a tile
+        // preset thumbnails: the panes of each layout on a tile, its key (1–6) in the middle
         for (i, (p, t)) in PRESETS.iter().zip(g.presets).enumerate() {
             let (tile, pane) = if hot == Some(i) { (soft, accent) } else { (pal().pill, blend(pal().card, pal().text, 0.25)) };
             fill(dc, t, tile);
@@ -161,6 +183,13 @@ pub(crate) unsafe fn paint_grid(h: HWND) {
                     fill(dc, RECT { left: x0, top: y0, right: x1, bottom: y1 }, pane);
                 }
             }
+            // on a chip of the panes' colour: the gap between two columns would run through the digit. Sized by the digit
+            // (small_font is 85 % of the UI font, which follows Windows' Text size), never past the tile
+            let key = (i + 1).to_string();
+            let (x, y) = ((t.left + t.right) / 2, (t.top + t.bottom) / 2);
+            let (dx, dy) = ((text_w(dc, &key, small) + 1) / 2 + 2 * dpi / 96, ((fh * 85 / 100 + 1) / 2).min((t.bottom - t.top) / 2));
+            fill(dc, RECT { left: x - dx, top: y - dy, right: x + dx, bottom: y + dy }, pane);
+            text(dc, t, &key, small, if hot == Some(i) { on_color(accent) } else { pal().text }, DT_CENTER);
         }
     });
 }
@@ -226,25 +255,15 @@ pub(crate) extern "system" fn grid_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             WM_KEYDOWN => {
-                // keyboard picks even grids: arrows move the corner, Enter applies
                 let v = app(|a| a.grid_preview.clone());
-                let (r, c) = (v[v.len() - 1] - 1, v.len() - 1);
-                let (r, c) = match VIRTUAL_KEY(wp.0 as u16) {
-                    VK_LEFT => (r, c.saturating_sub(1)),
-                    VK_RIGHT => (r, (c + 1).min(3)),
-                    VK_UP => (r.saturating_sub(1), c),
-                    VK_DOWN => ((r + 1).min(3), c),
-                    VK_RETURN => {
-                        apply(v);
-                        return LRESULT(0);
-                    }
-                    VK_ESCAPE => {
-                        _ = DestroyWindow(h);
-                        return LRESULT(0);
-                    }
-                    _ => (r, c),
-                };
-                show(vec![r + 1; c + 1], None, true);
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_RETURN => apply(v),
+                    VK_ESCAPE => _ = DestroyWindow(h),
+                    vk => match grid_key(&v, vk, GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) {
+                        Some((v, preset)) => show(v, preset, true),
+                        None => return DefWindowProcW(h, msg, wp, lp),
+                    },
+                }
             }
             WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             WM_DESTROY => {
@@ -312,6 +331,42 @@ mod tests {
         s.set_heights(vec![1, 1]);
         let (p, gone) = preview_session(&s, &home, &[2, 2]);
         assert_eq!((p.paths[..4].to_vec(), gone.len()), (dirs(&["A", "B", "C", "D"]), 0));
+    }
+
+    #[test]
+    fn picker_keys() {
+        for (i, p) in PRESETS.iter().enumerate() {
+            for vk in [VK_1.0 + i as u16, VK_NUMPAD1.0 + i as u16] {
+                assert_eq!(grid_key(&[2, 2], VIRTUAL_KEY(vk), false, false), Some((p.to_vec(), Some(i))));
+                assert_eq!(grid_key(&[2, 2], VIRTUAL_KEY(vk), true, false), None); // with Ctrl it is not the picker's
+            }
+        }
+        let go = |h: &[usize], keys: &[VIRTUAL_KEY], shift: bool| {
+            keys.iter().fold(h.to_vec(), |h, &k| {
+                let (v, preset) = grid_key(&h, k, false, shift).unwrap();
+                assert_eq!(preset, None);
+                v
+            })
+        };
+        // Shift: the last column only
+        assert_eq!(go(&[1], &[VK_RIGHT, VK_DOWN, VK_DOWN], true), [1, 3]);
+        assert_eq!(go(&[1], &[VK_RIGHT, VK_RIGHT, VK_DOWN], true), [1, 1, 2]);
+        assert_eq!(go(&[1, 3], &[VK_UP], true), [1, 2]);
+        assert_eq!(go(&[1, 3], &[VK_LEFT], true), [1]); // the columns left keep their rows
+        assert_eq!(go(&[2, 1, 3], &[VK_LEFT], true), [2, 1]);
+        // the ends
+        assert_eq!(go(&[3], &[VK_LEFT], true), [3]);
+        assert_eq!(go(&[2, 1], &[VK_UP], true), [2, 1]);
+        assert_eq!(go(&[1, 4], &[VK_DOWN], true), [1, 4]);
+        assert_eq!(go(&[1, 2, 3, 4], &[VK_RIGHT], true), [1, 2, 3, 4]);
+        // no Shift: even grids, as before
+        assert_eq!(go(&[1, 3], &[VK_LEFT], false), [3]);
+        assert_eq!(go(&[1, 2], &[VK_DOWN], false), [3, 3]);
+        assert_eq!(go(&[4, 4, 4, 4], &[VK_RIGHT, VK_DOWN], false), [4, 4, 4, 4]);
+        // not its keys: the layout shown stays (Shift's own keydown comes before every Shift+arrow)
+        for (vk, shift) in [(VK_SHIFT, true), (VK_SHIFT, false), (VK_TAB, false), (VK_TAB, true), (VK_7, false), (VK_0, false)] {
+            assert_eq!(grid_key(&[1, 3], vk, false, shift), None, "{vk:?}");
+        }
     }
 
     #[test]
