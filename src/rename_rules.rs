@@ -20,11 +20,12 @@ pub(crate) enum Kind {
     List,    // f0 names, one per line ('|' between them in the field: no name can hold one); see list_names
     Subs,    // no fields: a subtitle takes its video's new name, wherever the rule is in the stack; see sub_pairs
     Pad,     // f0 digits (empty: as many as the longest number has); mode every number / first / last; see pad_numbers
+    Unique,  // no fields: a number only where names clash, wherever the rule is in the stack; mode " (2)" / "_2" / "-2"; see number_clashes
 }
 
-pub(crate) const KINDS: [Kind; 10] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad];
+pub(crate) const KINDS: [Kind; 11] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad, Kind::Unique];
 
-const WORDS: [&str; 10] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad"];
+const WORDS: [&str; 11] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad", "unique"];
 
 // One rule. The fields are kept as typed, so the editor shows what the user wrote; numbers are read when applied.
 #[derive(Clone, PartialEq, Debug)]
@@ -559,6 +560,81 @@ pub(crate) fn sub_counts(items: &[Src]) -> [usize; 3] {
     [count(true), count(false), sub_pairs(items).iter().flatten().count()]
 }
 
+/// "Number the clashes", after the renamers that number on a clash and Explorer's copies: a new name that is taken
+/// gets the smallest free number from 2, before the extension. An item that keeps its name has it first, then the
+/// first item (as the pane shows them) to get each name; only then are numbers given, so none takes a name another
+/// item gets without one. Files of one folder with the same old stem and the same new one (RAW + JPG + XMP) get one
+/// number. `taken` as in new_names; a name an item of the batch has now counts as free, as in check. `skip`: named
+/// later (paired subtitles). Names that can't be used stay as they are, for check to mark.
+fn number_clashes(mode: u8, names: &mut [String], items: &[Src], skip: &dyn Fn(usize) -> bool, taken: &dyn Fn(usize, &str) -> bool) {
+    let (open, close) = [(" (", ")"), ("_", ""), ("-", "")][mode.min(2) as usize];
+    let dirs = dir_ids(items);
+    let split = |i: usize, n: &str| {
+        let (stem, ext) = split_ext(n, items[i].is_dir);
+        (stem.to_string(), ext.to_string())
+    };
+    let sources: HashSet<(usize, String)> = items.iter().zip(&dirs).map(|(it, d)| key(*d, &it.name)).collect();
+    let mut held: HashSet<(usize, String)> = HashSet::new();
+    let (mut units, mut unit_at, mut times) = (Vec::<Vec<usize>>::new(), HashMap::new(), HashMap::new());
+    for (i, n) in names.iter().enumerate().filter(|(i, _)| !skip(*i)) {
+        let (old, k) = (&items[i].name, key(dirs[i], n));
+        if k == key(dirs[i], old) {
+            held.insert(k);
+            continue;
+        }
+        let (stem, ext) = split(i, &k.1);
+        // "a.jpg" -> ".jpg": nothing left of the name, and a number would go after the extension
+        let emptied = ext.is_empty() && n.starts_with('.') && !old.starts_with('.');
+        if emptied || invalid(n).is_some() {
+            continue;
+        }
+        let unit = (dirs[i], split(i, &old.to_lowercase()).0, stem);
+        // two files of a unit that get one name (a.jpeg and a.jpg -> a.jpg) can't share a number: the second starts another
+        let nth = times.entry((unit.clone(), ext)).or_insert(0usize);
+        *nth += 1;
+        let at = *unit_at.entry((unit, *nth)).or_insert(units.len());
+        if at == units.len() {
+            units.push(Vec::new());
+        }
+        units[at].push(i);
+    }
+    let free = |held: &HashSet<(usize, String)>, i: usize, n: &str| {
+        let k = key(dirs[i], n);
+        !held.contains(&k) && (sources.contains(&k) || !taken(i, &k.1))
+    };
+    units.retain(|u| {
+        let ok = u.iter().all(|&i| free(&held, i, &names[i]));
+        if ok {
+            held.extend(u.iter().map(|&i| key(dirs[i], &names[i])));
+        }
+        !ok
+    });
+    // those that have a number of this name already go first, by it: the same rules again change nothing, whatever
+    // order the pane is in
+    units.sort_by_cached_key(|u| {
+        let (old, new) = (split(u[0], &items[u[0]].name.to_lowercase()).0, split(u[0], &names[u[0]].to_lowercase()).0);
+        let own = old.strip_prefix(&new).and_then(|t| t.strip_prefix(open)?.strip_suffix(close)?.parse::<u64>().ok());
+        own.unwrap_or(u64::MAX)
+    });
+    // where to go on looking, per name and extensions: thousands of one name don't each start at 2
+    let mut next: HashMap<(usize, Vec<(String, String)>), usize> = HashMap::new();
+    for u in units {
+        let parts: Vec<(String, String)> = u.iter().map(|&i| split(i, &names[i])).collect();
+        let no = next.entry((dirs[u[0]], u.iter().map(|&i| split(i, &names[i].to_lowercase())).collect())).or_insert(2);
+        let numbered = loop {
+            let v: Vec<String> = parts.iter().map(|(stem, ext)| format!("{stem}{open}{no}{close}{ext}")).collect();
+            *no += 1;
+            if u.iter().zip(&v).all(|(&i, n)| free(&held, i, n)) {
+                break v;
+            }
+        };
+        for (i, n) in u.into_iter().zip(numbered) {
+            held.insert(key(dirs[i], &n));
+            names[i] = n;
+        }
+    }
+}
+
 // What a rule needs worked out once per batch, not per item.
 enum Pre<'a> {
     None,
@@ -613,13 +689,14 @@ fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ex
             _ => title_case(s),
         },
         Kind::Trim => s.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "),
-        Kind::Subs | Kind::Pad => s.to_string(), // not name by name: see new_names
+        Kind::Subs | Kind::Pad | Kind::Unique => s.to_string(), // not name by name: see new_names
     }
 }
 
 /// New names for every item, in order. Err: a regular expression that doesn't compile (its message).
 /// The rules get a Mac's split-up letters joined, as they are shown; a name they leave alone stays as it is stored.
-pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<Vec<String>, String> {
+/// taken(item, lowercased name): a file of that name is in the item's folder now (asked by Kind::Unique only).
+pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src], taken: &dyn Fn(usize, &str) -> bool) -> Result<Vec<String>, String> {
     let mut res = Vec::new();
     for r in rules {
         res.push(match (r.on, r.kind, r.y) {
@@ -660,11 +737,15 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src]) -> Result<
             s.push_str(parts[k].1);
         }
     }
-    if rules.iter().any(|r| r.on && r.kind == Kind::Subs) {
-        for (i, p) in sub_pairs(items).into_iter().enumerate() {
-            if let Some((v, tail)) = p {
-                names[i] = format!("{}{tail}{}", split_ext(&names[v], false).0, split_ext(&items[i].name, false).1);
-            }
+    let on = |kind: Kind| rules.iter().find(|r| r.on && r.kind == kind);
+    let pairs = if on(Kind::Subs).is_some() { sub_pairs(items) } else { vec![None; n] };
+    // before the subtitles: they take their video's name with its number
+    if let Some(r) = on(Kind::Unique) {
+        number_clashes(r.mode, &mut names, items, &|i| pairs[i].is_some(), taken);
+    }
+    for (i, p) in pairs.into_iter().enumerate() {
+        if let Some((v, tail)) = p {
+            names[i] = format!("{}{tail}{}", split_ext(&names[v], false).0, split_ext(&items[i].name, false).1);
         }
     }
     Ok(names)
@@ -1041,6 +1122,10 @@ mod tests {
     fn rule(kind: Kind, f: [&str; 4], mode: u8) -> Rule {
         Rule { kind, on: true, f: f.map(String::from), mode, x: false, y: false }
     }
+    // no other file in the folders
+    fn new_names(rules: &[Rule], ext: bool, items: &[Src]) -> Result<Vec<String>, String> {
+        super::new_names(rules, ext, items, &|_, _| false)
+    }
     fn run(rules: &[Rule], ext: bool, names: &[&str]) -> Vec<String> {
         new_names(rules, ext, &names.iter().map(|n| src(n)).collect::<Vec<_>>()).unwrap()
     }
@@ -1387,6 +1472,79 @@ mod tests {
         let t = preset_text("p", false, &[pad("3", 2)]);
         assert_eq!(t, "p|0|pad,1,2,0,0,3,,,");
         assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![pad("3", 2)])));
+    }
+
+    #[test]
+    fn numbering_clashes() {
+        let uni = |mode| rule(Kind::Unique, [""; 4], mode);
+        let shot = rule(Kind::Date, ["yyyy-MM-dd", "", "", ""], 2); // every file of src(): 2024-03-07
+        let to = |f: &str, t: &str| rule(Kind::Replace, [f, t, "", ""], 0);
+        let list = |t: &str| rule(Kind::List, [t, "", "", ""], 0);
+        // the new names with these files in the folder besides the batch, and what check says of them
+        let on_disk = |rules: &[Rule], ext: bool, names: &[&str], others: &[&str]| {
+            let items: Vec<Src> = names.iter().map(|n| src(n)).collect();
+            let there: HashSet<String> = names.iter().chain(others).map(|n| n.to_lowercase()).collect();
+            let new = super::new_names(rules, ext, &items, &|_, n| there.contains(n)).unwrap();
+            let moves: Vec<Move> = names.iter().zip(&new).map(|(o, n)| (0, o.to_string(), n.clone())).collect();
+            (new, check(&moves, &|_, n| there.contains(n), false))
+        };
+        let ok = |rules: &[Rule], ext: bool, names: &[&str], others: &[&str], want: &[&str]| {
+            let (new, st) = on_disk(rules, ext, names, others);
+            assert_eq!(new, want);
+            assert!(!st.iter().any(|s| s.blocks()), "{new:?} {st:?}");
+        };
+        // a burst: the first keeps the plain name; the three styles; the rule's place in the stack doesn't matter
+        let burst = ["a.jpg", "b.jpg", "c.jpg"];
+        ok(&[shot.clone(), uni(0)], false, &burst, &[], &["2024-03-07.jpg", "2024-03-07 (2).jpg", "2024-03-07 (3).jpg"]);
+        ok(&[uni(1), shot.clone()], false, &burst, &[], &["2024-03-07.jpg", "2024-03-07_2.jpg", "2024-03-07_3.jpg"]);
+        ok(&[uni(2), shot.clone()], true, &burst[..2], &[], &["2024-03-07", "2024-03-07-2"]);
+        // without the rule, or with it off: marked as before
+        for rules in [vec![shot.clone()], vec![shot.clone(), Rule { on: false, ..uni(0) }]] {
+            assert_eq!(on_disk(&rules, false, &burst, &[]).1, [Status::Duplicate; 3]);
+        }
+        // names in the folder already, a (2) among them, any case
+        ok(&[list("X"), uni(0)], false, &["a.jpg"], &["x.JPG", "x (2).jpg"], &["X (3).jpg"]);
+        ok(&[list("x | X | y"), uni(0)], false, &burst, &[], &["x.jpg", "X (2).jpg", "y.jpg"]);
+        // a name another item gets without a number is never given as one
+        ok(&[list("x | x | x (2)"), uni(0)], false, &burst, &[], &["x.jpg", "x (3).jpg", "x (2).jpg"]);
+        // an item that keeps its name has it first; one that moves away leaves its name free
+        ok(&[list("c | b"), uni(0)], false, &burst, &[], &["c (2).jpg", "b.jpg", "c.jpg"]);
+        ok(&[list("b | c"), uni(0)], false, &burst[..2], &[], &["b.jpg", "c.jpg"]);
+        ok(&[list("x | x | z"), uni(0)], false, &["a.jpg", "b.jpg", "x (2).jpg"], &[], &["x.jpg", "x (2).jpg", "z.jpg"]);
+        // the same rules again change nothing, in whatever order the pane shows them
+        for names in [["2024-03-07.jpg", "2024-03-07 (2).jpg", "2024-03-07 (3).jpg"], ["2024-03-07 (3).jpg", "2024-03-07 (2).jpg", "2024-03-07.jpg"]] {
+            ok(&[shot.clone(), uni(0)], false, &names, &[], &names);
+        }
+        // RAW + JPG share a number (the case of their stems aside), which has to be free for both
+        let pairs = ["1.CR2", "1.jpg", "IMG_2.CR2", "img_2.jpg"];
+        ok(&[shot.clone(), uni(0)], false, &pairs, &["2024-03-07 (2).jpg"], &["2024-03-07.CR2", "2024-03-07.jpg", "2024-03-07 (3).CR2", "2024-03-07 (3).jpg"]);
+        // known limit: a shot with only a RAW and one with only a JPG can get one number, and look like a pair
+        let lone = ["1.CR2", "1.jpg", "2.CR2", "3.jpg", "4.CR2", "4.jpg"];
+        let want = [".CR2", ".jpg", " (2).CR2", " (2).jpg", " (3).CR2", " (3).jpg"].map(|t| format!("2024-03-07{t}"));
+        ok(&[shot, uni(0)], false, &lone, &[], &want.each_ref().map(|s| s.as_str()));
+        // extension included: before the new one; two of one stem that become one name are told apart
+        ok(&[to("jpeg", "jpg"), uni(0)], true, &["a.jpg", "a.jpeg"], &[], &["a.jpg", "a (2).jpg"]);
+        ok(&[to("jpeg", "png"), to("jpg", "png"), uni(0)], true, &["a.jpg", "a.jpeg"], &[], &["a.png", "a (2).png"]);
+        // each folder by itself; a folder's number goes at the end
+        let at = |p: &str| Src { path: p.into(), ..src(p.rsplit('\\').next().unwrap()) };
+        let items = [at(r"D:\a\1.x"), at(r"D:\b\1.x"), at(r"d:\A\2.x")];
+        assert_eq!(new_names(&[list("n | n | n"), uni(0)], false, &items).unwrap(), ["n.x", "n.x", "n (2).x"]);
+        let dirs = ["p", "q"].map(|n| Src { is_dir: true, ..src(n) });
+        assert_eq!(new_names(&[list("v1.2 | v1.2"), uni(0)], false, &dirs).unwrap(), ["v1.2", "v1.2 (2)"]);
+        // a subtitle goes with its video's number
+        let media = ["A.E01.mkv", "B.E02.mkv", "b 2화.ko.smi"];
+        ok(&[Rule::new(Kind::Subs), list("V | V"), uni(0)], false, &media, &[], &["V.mkv", "V (2).mkv", "V (2).ko.smi"]);
+        // names that can't be used, or with nothing left before the extension, get no number: still a problem
+        let cut = rule(Kind::Remove, ["9", "0", "", ""], 0);
+        assert_eq!(on_disk(&[list("a? | a?"), uni(0)], false, &burst[..2], &[]).1, [Status::BadChar; 2]);
+        assert_eq!(on_disk(&[cut.clone(), uni(0)], true, &burst[..2], &[]).1, [Status::Empty; 2]);
+        assert_eq!(on_disk(&[cut, uni(0)], false, &burst[..2], &[]).1, [Status::Duplicate; 2]);
+        // through a preset and back
+        for mode in 0..3 {
+            let t = preset_text("p", false, &[uni(mode)]);
+            assert_eq!(t, format!("p|0|unique,1,{mode},0,0,,,,"));
+            assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![uni(mode)])));
+        }
     }
 
     #[test]

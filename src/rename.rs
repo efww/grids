@@ -35,7 +35,8 @@ const ID_CLOSE: i32 = 3027;
 const ID_LIVE: i32 = 3028; // zero size, a polite live region: the counts once typing stops, a batch's start and outcome
 // popup menu picks (TrackPopupMenu returns them, nothing is sent)
 const MENU_ADD: usize = 1120; // + kind
-const MENU_MODE: usize = 1130; // + mode (after MENU_ADD's ten kinds: no room for an eleventh)
+const MENU_MODE: usize = 1150; // + mode
+const _: () = assert!(MENU_ADD + KINDS.len() <= MENU_MODE);
 const MENU_LOAD: usize = 3050; // + preset
 const MENU_FORGET: usize = 3075; // + preset
 const PRESETS_MAX: usize = 25;
@@ -116,6 +117,7 @@ fn kind_name_in(kd: Kind, ko: bool) -> &'static str {
         Kind::List => tr("From a list", "목록에서"),
         Kind::Subs => tr("Match subtitles to videos", "자막을 영상에 맞추기"),
         Kind::Pad => tr("Pad numbers", "번호 자릿수 맞추기"),
+        Kind::Unique => tr("Number the clashes", "겹치면 번호 붙이기"),
     }
 }
 
@@ -183,6 +185,12 @@ fn spec_in(k: Kind, ko: bool) -> Spec {
             hint: tr("Digits empty: as many as the longest number (1 → 01)", "자릿수를 비우면 가장 긴 번호에 맞춤 (1 → 01)"),
             ..none
         },
+        Kind::Unique => Spec {
+            mode: tr("Style", "모양"),
+            modes: vec![tr("name (2)", "이름 (2)"), tr("name_2", "이름_2"), tr("name-2", "이름-2")],
+            hint: tr("Only names that clash get a number; the first keeps its name", "겹치는 이름에만 번호를 붙이고 첫 파일은 그대로 둡니다"),
+            ..none
+        },
     }
 }
 
@@ -243,7 +251,7 @@ fn summary_in(r: &Rule, ko: bool) -> String {
         Kind::Date if r.x => format!("{} · {mode} · {}", r.f[0], lang(ko, "date taken", "찍은 날짜")),
         Kind::Date => format!("{} · {mode}", r.f[0]),
         Kind::Pad if !r.f[0].trim().is_empty() => format!("{} {} · {mode}", sp.fields[0], r.f[0].trim()),
-        Kind::Case | Kind::Pad => mode.to_string(),
+        Kind::Case | Kind::Pad | Kind::Unique => mode.to_string(),
         Kind::Trim | Kind::Subs => String::new(),
         Kind::List => {
             let n = list_count(&r.f[0]);
@@ -931,10 +939,10 @@ unsafe fn update_preview() {
     start_taken();
     let (h, n, go, undo) = rn(|r| {
         let srcs: Vec<Src> = r.items.iter().map(|(_, s)| s.clone()).collect();
-        match new_names(&r.rules, r.ext, &srcs) {
+        let ex = &r.existing;
+        match new_names(&r.rules, r.ext, &srcs, &|i, name| ex.get(r.items[i].0).is_some_and(|set| set.contains(name))) {
             Ok(names) => {
                 let moves: Vec<Move> = r.items.iter().zip(&names).map(|((d, s), n)| (*d, s.name.clone(), n.clone())).collect();
-                let ex = &r.existing;
                 let st = check(&moves, &|d, name| ex.get(d).is_some_and(|set| set.contains(name)), false);
                 r.rows = names.into_iter().zip(st).collect();
                 r.err = None;
@@ -2819,8 +2827,7 @@ mod tests {
         let pad = Rule::new(Kind::Pad);
         assert_eq!(summary_in(&pad, true), "번호 자릿수 맞추기: 모든 번호");
         assert_eq!(summary_in(&Rule { f: ["3".into(), String::new(), String::new(), String::new()], mode: 1, ..pad }, false), "Pad numbers: Digits 3 · First number only");
-        // the add menu's picks never reach the mode menu's
-        assert!(MENU_ADD + KINDS.len() <= MENU_MODE);
+        assert_eq!(summary_in(&Rule::new(Kind::Unique), true), "겹치면 번호 붙이기: 이름 (2)");
     }
 
     #[test]
