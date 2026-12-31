@@ -473,7 +473,8 @@ pub(crate) fn xml_text(xml: &str, text: &[&str], para: &[&str], tab: &[&str], br
             out.push('\n');
         }
         // Word's Ctrl+Shift+- is an element, not a character; w:softHyphen shows only at a line's end, so it stays out
-        if !close && name == "w:noBreakHyphen" {
+        // (with only the w:rt read, just those in it)
+        if !close && name == "w:noBreakHyphen" && (depth > 0 || text.contains(&"w:t")) {
             out.push('-');
         }
         if ROW.contains(&name) && !empty {
@@ -973,18 +974,22 @@ fn has_el(xml: &str, name: &str) -> bool {
     tags(xml).any(|(_, tag, _)| matches!(tag_name(tag), (n, false, false) if n == name))
 }
 
-/// The text inside every `name` element of some XML (prefix ignored), joined: a string's runs.
+/// The text inside every `name` element of some XML (prefix ignored), joined: a string's runs. Not what is in an
+/// rPh: how a Japanese word was typed, which Excel keeps beside it and doesn't show.
 fn el_text(xml: &str, name: &str) -> String {
     let mut out = String::new();
     let mut depth = 0usize;
+    let mut reading = 0usize;
     let mut from = 0;
     for (i, tag, after) in tags(xml) {
-        if depth > 0 {
+        if depth > 0 && reading == 0 {
             out.push_str(&unescape(&xml[from..i]));
         }
         from = after;
         let (n, close, empty) = tag_name(tag);
-        if n == name && !empty {
+        if n == "rPh" && !empty {
+            reading = if close { reading.saturating_sub(1) } else { reading + 1 };
+        } else if n == name && !empty && reading == 0 {
             depth = if close { depth.saturating_sub(1) } else { depth + 1 };
         }
     }
@@ -1782,6 +1787,42 @@ mod xlsx_number_tests {
         }
         for id in [0, 11, 12, 13, 14, 22, 27, 36, 45, 48, 49, 164] {
             assert_eq!(builtin_num(id), None, "{id}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod xlsx_reading_tests {
+    use super::*;
+
+    #[test]
+    fn readings_left_out() {
+        let rph = r#"<rPh sb="0" eb="2"><t>トウキョウ</t></rPh><phoneticPr fontId="1"/>"#;
+        let xml = [
+            format!("<sst><si><t>東京</t>{rph}</si>"),
+            format!("<si><r><t>東京</t></r><r><rPr><b/></rPr><t>都</t></r>{rph}</si>"),
+            r#"<si><t>한글</t><phoneticPr fontId="1" type="noConversion"/></si>"#.into(),
+            "<si><t>가</t><rPh/><r><t>나</t></r></si><si/>".into(),
+            r#"<si><rPh sb="0" eb="1"><t>ア</t></rPh><t>亜</t><rPh sb="1" eb="2"><t>イ</t></rPh></si></sst>"#.into(),
+        ]
+        .concat();
+        let want = ["東京", "東京都", "한글", "가나", "", "亜"];
+        assert_eq!(xlsx_strings(&xml), want);
+        let prefixed = xml.replace("</", "</x:").replace('<', "<x:").replace("<x:/x:", "</x:");
+        assert!(prefixed.contains("<x:rPh ") && prefixed.contains("</x:rPh>"));
+        assert_eq!(xlsx_strings(&prefixed), want);
+        // one never closed ends with its string
+        assert_eq!(xlsx_strings("<si><t>東</t><rPh><t>ヒガシ</t></si><si><t>西</t></si>"), ["東", "西"]);
+        assert_eq!(xlsx_strings("<si></rPh><t>東</t></si>"), ["東"]);
+
+        let sheet = format!(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>東京</t>{rph}</is></c><c r="B1"><v>5</v></c></row>"#);
+        let read = |x: &str| xlsx_rows(x, &[], &XlsxFormats::default(), 10, 10).0;
+        assert_eq!(read(&sheet), [["東京", "5"]]);
+        // cut anywhere: no panic
+        for x in [&xml, &prefixed, &sheet] {
+            for i in (0..x.len()).filter(|&i| x.is_char_boundary(i)) {
+                let _ = (xlsx_strings(&x[..i]), read(&x[..i]));
+            }
         }
     }
 }

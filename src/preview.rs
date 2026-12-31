@@ -965,10 +965,18 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
     };
     // tab-stop lists are settings, not tabs; a text box's Fallback repeats its Choice; OpenDocument keeps deleted
     // text (tracked changes) and comments among the body's own; Word keeps deleted runs, and moved ones in their old
-    // place too
+    // place too. w:rt, first for `guides` to leave off: the reading over a word, stored before it, would split the text
+    let skip = ["w:rt", "w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "office:annotation"];
     let text = |xml: String, t: &[&str], p: &[&str]| {
-        let skip = ["w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "office:annotation"];
         xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &skip)
+    };
+    // those readings, a line for each paragraph with a space between them
+    let guides = |xml: &str| -> String {
+        if !xml.contains("<w:rt") {
+            return String::new(); // most files: no second pass
+        }
+        let all = xml_text(xml, &["w:rt"], &["w:p"], &["w:rt"], &[], &skip[1..]);
+        all.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") + "\n").collect()
     };
     // The words of the SmartArt in the part `name`, which itself holds only links to them. unread: some couldn't be
     // read; it joins `lost` at the end, as `part` holds that until then.
@@ -999,11 +1007,16 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
         "docx" | "docm" | "dotx" => {
             let xml = part("word/document.xml")?;
             let art = smart_art(&mut part, "word/document.xml", &xml);
+            let mut ruby = guides(&xml);
             let mut out = text(xml, &["w:t"], &["w:p"]);
-            let mut notes = |name: &str| text(part(name).unwrap_or_default(), &["w:t"], &["w:p"]);
+            let mut notes = |name: &str| {
+                let xml = part(name).unwrap_or_default();
+                ruby += &guides(&xml);
+                text(xml, &["w:t"], &["w:p"])
+            };
             let (foot, end) = (notes("word/footnotes.xml"), notes("word/endnotes.xml"));
             // files of their own; the separator lines among the notes have no text and leave blank lines only
-            for (more, label) in [(art, "SmartArt"), (foot, tr("Footnotes", "각주")), (end, tr("Endnotes", "미주"))] {
+            for (more, label) in [(art, "SmartArt"), (foot, tr("Footnotes", "각주")), (end, tr("Endnotes", "미주")), (ruby, tr("Phonetic guides", "윗주"))] {
                 let mut lines = more.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
                 if lines.peek().is_none() {
                     continue;
@@ -1937,6 +1950,56 @@ mod tests {
         both[at] = 0;
         assert_eq!(read("damaged", &both).1, Ok(("본문\n끝\n출처".to_string(), true)));
         assert!(read_as("notesonly", "docx", &zip(&[("word/footnotes.xml", &one)])).is_none());
+    }
+
+    // The readings over words (phonetic guides) come last, a line for each paragraph, so the words under them stay whole.
+    #[test]
+    fn office_phonetic_guides() {
+        let r = |t: &str| format!("<w:r><w:t>{t}</w:t></w:r>");
+        let ruby = |rt: &str, base: &str| format!(r#"<w:r><w:ruby><w:rubyPr><w:lid w:val="ja-JP"/></w:rubyPr><w:rt>{}</w:rt><w:rubyBase>{}</w:rubyBase></w:ruby></w:r>"#, r(rt), r(base));
+        let p = |x: &str| format!("<w:p>{x}</w:p>");
+        let doc = |x: &str| format!("<w:document><w:body>{x}</w:body></w:document>");
+        let zip = |parts: &[(&str, &str)]| zip_bytes(&parts.iter().map(|(n, x)| (n.as_bytes(), x.as_bytes(), false, 0x800)).collect::<Vec<_>>());
+        // for find in files, and for the comparison: the same words
+        let read = |name: &str, parts: &[(&str, &str)]| {
+            let path = std::env::temp_dir().join(format!("grids_ruby_{}_{name}.docx", std::process::id()));
+            std::fs::write(&path, zip(parts)).unwrap();
+            let got = (office_words(path.to_str().unwrap()), unsafe { doc_text(path.to_str().unwrap()) });
+            let _ = std::fs::remove_file(&path);
+            let text = got.0.unwrap();
+            assert_eq!(got.1, Ok((text.clone(), false)), "{name}");
+            text
+        };
+        let body = |name: &str, x: &str| read(name, &[("word/document.xml", &doc(x))]);
+
+        let word = p(&(ruby("とうきょう", "東京") + &r("都")));
+        assert_eq!(body("word", &word), "東京都\nとうきょう");
+        let each = p(&(ruby("とう", "東") + &ruby("きょう", "京") + &r("都"))) + &p(&r("끝"));
+        assert_eq!(body("each", &each), "東京都\n끝\nとう きょう");
+        let cell = |x: &str| format!("<w:tc>{}</w:tc>", p(x));
+        let table = format!("<w:tbl><w:tr>{}{}{}</w:tr></w:tbl>", cell(&ruby("とう", "東")), cell(&r("가")), cell(&ruby("きょう", "京")));
+        assert_eq!(body("table", &table), "東\t가\t京\nとう きょう");
+        // only the reading differs: not the same text
+        assert_ne!(body("other", &p(&(ruby("とうけい", "東京") + &r("都")))), body("word", &word));
+        // none: as before; the hyphen that is an element is no reading
+        let hyphen = p("<w:r><w:t>1</w:t><w:noBreakHyphen/><w:t>2</w:t></w:r>");
+        assert_eq!(body("none", &hyphen), "1-2");
+        assert_eq!(body("hyphen", &(hyphen + &word)), "1-2\n東京都\nとうきょう");
+        // a text box is stored twice, moved and deleted text stays in its old place: each reading once
+        let copies = p(&format!("<mc:AlternateContent><mc:Choice>{word}</mc:Choice><mc:Fallback>{word}</mc:Fallback></mc:AlternateContent>"));
+        let old = p(&format!("<w:moveFrom>{0}</w:moveFrom><w:del>{0}</w:del>{1}", ruby("ふる", "古"), r("끝")));
+        assert_eq!(body("copies", &(copies + &old)), "東京都\n\n끝\nとうきょう");
+
+        let (main, foot) = (doc(&word), format!("<w:footnotes><w:footnote>{}</w:footnote></w:footnotes>", p(&(ruby("ちゅう", "注") + &r("記")))));
+        let parts = [("word/document.xml", main.as_str()), ("word/footnotes.xml", foot.as_str())];
+        assert_eq!(read("notes", &parts), "東京都\n注記\nとうきょう\nちゅう");
+        let (f, g) = (tr("Footnotes", "각주"), tr("Phonetic guides", "윗주"));
+        assert_eq!(text_of("ruby", "docx", &zip(&parts)), format!("東京都\n\n── {f} ──\n注記\n\n── {g} ──\nとうきょう\nちゅう"));
+        // cut anywhere: no panic
+        for i in (0..main.len()).filter(|&i| main.is_char_boundary(i)) {
+            let _ = xml_text(&main[..i], &["w:t"], &["w:p"], &[], &[], &["w:rt"]);
+            let _ = xml_text(&main[..i], &["w:rt"], &["w:p"], &["w:rt"], &[], &[]);
+        }
     }
 
     // SmartArt's words are in files of their own: after their slide's text, and after a Word body before its notes.
