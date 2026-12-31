@@ -5867,6 +5867,9 @@ mod tests { tr("in", "안") }
         let (mut pairs, mut bad) = (0, Vec::new());
         for (file, src) in SOURCES {
             for (line, en, ko) in ui_pairs(src) {
+                if KEY_WORDS.contains(&(en.as_str(), ko.as_str())) {
+                    continue; // a row's keys and its search words, not two languages
+                }
                 pairs += 1;
                 let unlisted = advertised(&en).into_iter().filter(|k| !listed.contains(k)).map(|k| format!("{k} is not in the shortcut list (Ctrl+/)"));
                 bad.extend(pair_diff(&en, &ko).into_iter().chain(unlisted).map(|why| format!("src/{file}:{line}: {why}\n    en: {en:?}\n    ko: {ko:?}")));
@@ -6462,6 +6465,20 @@ mod tests { tr("in", "안") }
         // Korean initials narrow the list too
         let hit = keys_filter("ㅇㄱ ㅇㄹ", &ko, &en);
         assert!(hit[0].contains(&ren) && hit[0].len() < ko[0].len(), "{} rows", hit[0].len());
+        // other apps' words: each KEY_WORDS line is exactly one row's (a changed key must be changed there too), in
+        // lower case, as the words typed are compared
+        for (keys, words) in KEY_WORDS {
+            assert_eq!(en.iter().flatten().filter(|r| r.keys.join(", ") == *keys).count(), 1, "KEY_WORDS {keys:?}");
+            assert_eq!(*words, words.to_lowercase());
+        }
+        let finds = [
+            ("북마크", "Ctrl+B"), ("bookmark", "Ctrl+B"), ("새로 고침", "F2"), ("새로고침", "F2"), ("refresh", "F2"), ("삭제", "F2"), ("잘라내기", "F2"), ("잘라 내기", "F2"),
+            ("분할", "Alt+Shift+-"), ("화면 분할", "Alt+Shift+="), ("unzip", "Alt+F9"), ("압축 풀기", "Alt+F9"), ("환경설정", "Alt"), ("환경 설정", "Alt"),
+        ];
+        for (q, key) in finds {
+            let at = en[0].iter().position(|r| r.keys[0] == key).unwrap(); // F2: Explorer's row, above the rename box's
+            assert!(keys_filter(q, &en, &ko)[0].contains(&at) && keys_filter(q, &ko, &en)[0].contains(&at), "{q:?} doesn't find {key}");
+        }
 
         // A filtered list: the key column as for the whole list, an empty section without its title or gap.
         let dpi = 144;

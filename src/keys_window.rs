@@ -542,9 +542,11 @@ pub(crate) fn keys_bands(g: &KeysGeo, dpi: i32) -> Vec<(i32, i32)> {
 pub(crate) const KEYS_ITEM_MAX: i32 = 255;
 
 // The find box: every word typed (any case) is somewhere in the row's keys or description, in English or
-// Korean, so "zip" finds the compress row on a Korean screen too. An empty box keeps every row.
+// Korean, so "zip" finds the compress row on a Korean screen too, or in its KEY_WORDS. An empty box keeps every row.
 pub(crate) fn keys_match(query: &str, en: &KeyRow, ko: &KeyRow) -> bool {
-    let hay = [en, ko].iter().flat_map(|r| r.keys.iter().chain([&r.desc])).map(|t| t.to_lowercase()).collect::<Vec<_>>().join("\n");
+    let caps = [en, ko].map(|r| r.keys.join(", "));
+    let others = KEY_WORDS.iter().filter(|(k, _)| caps.iter().any(|c| c == k)).map(|(_, words)| words.to_string());
+    let hay = [en, ko].iter().flat_map(|r| r.keys.iter().chain([&r.desc])).map(|t| t.to_lowercase()).chain(others).collect::<Vec<_>>().join("\n");
     query.split_whitespace().all(|w| name_has(&hay, &w.to_lowercase()))
 }
 

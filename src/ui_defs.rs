@@ -628,7 +628,7 @@ Alt+F9\tUnpack the selected archives (ZIP, 7z, RAR …) here, each into a folder
 Alt+F5\tPack the selected files and folders into one ZIP here, named after them: Photos.zip (never over an existing file)\n\
 Ctrl+H\tShow hidden files\n\
 Ctrl+V\tWith a copied picture (screenshot, browser image): save it here as a PNG file; with copied text: save it as a text file named after its first line, ready to rename\n\
-F2, Del, Ctrl+C/X/V, F5\tSame as Explorer\n\
+F2, Del, Ctrl+C/X/V, F5\tSame as Explorer: rename, delete (to the Recycle Bin), copy / cut / paste, refresh\n\
 F2\tWhile renaming in a pane: select the name without its extension → the whole name → only the extension, in turn (a folder, or a name whose extension isn't shown, keeps the whole name)\n\
 # Find and preview\n\
 Ctrl+F\tFilter (*.pdf;*.txt or part of a name; Korean initial consonants also match; folders always show)\n\
@@ -742,7 +742,7 @@ Alt+F9\t선택한 압축 파일(ZIP·7z·RAR …)을 여기에 각각 이름이 
 Alt+F5\t선택한 파일·폴더를 여기에 그 이름을 딴 ZIP 하나로 묶기: 사진.zip (있는 파일은 덮지 않음)\n\
 Ctrl+H\t숨김 파일 표시\n\
 Ctrl+V\t복사한 그림(스크린샷, 브라우저 이미지)이 있으면 이 폴더에 PNG 파일로 저장, 복사한 글은 텍스트 파일로 저장(첫 줄이 이름, 바로 이름 바꾸기)\n\
-F2, Del, Ctrl+C/X/V, F5\t탐색기와 동일\n\
+F2, Del, Ctrl+C/X/V, F5\t탐색기와 동일: 이름 바꾸기, 삭제(휴지통으로), 복사 / 잘라내기 / 붙여넣기, 새로 고침\n\
 F2\t패널에서 이름 바꾸는 중: 누를 때마다 확장명 뺀 이름 → 이름 전체 → 확장명만 차례로 선택 (폴더나 확장명이 안 보이는 이름은 전체 선택 그대로)\n\
 # 찾기·미리보기\n\
 Ctrl+F\t필터 (*.pdf;*.txt 또는 이름 일부, 초성도 됨: ㅂㄱㅅ → 보고서, 폴더는 항상 표시)\n\
@@ -784,3 +784,37 @@ Ctrl+Alt+G\t다른 앱의 열기·저장 대화 상자에서: Grids에 열린 �
 탭: 클릭 = 전환, × 또는 가운데 클릭 = 닫기, + 또는 탭 줄 빈 곳 더블클릭 = 새 탭, 오른쪽 클릭 = 복제·왼쪽/오른쪽으로 옮기기·닫기·닫은 탭 다시 열기, 파일을 다른 탭에 끌어다 놓으면 탐색기처럼 그 탭 폴더로 복사·이동(Ctrl 복사·Shift 이동)\n\
 실행 인자: grids.exe C:\\a D:\\b ... 또는 grids.exe 작업.grids, 파일(grids.exe C:\\a\\b.txt 또는 탐색기 형식 grids.exe /select,C:\\a\\b.txt)을 주면 그 폴더를 열고 파일을 선택\n\
 이미 실행 중이면 그 창에서 엽니다.";
+
+// Other apps' names for what a row does, for the shortcut window's find box (keys_match); not shown. Left: the row's
+// KeyRow.keys joined with ", ". Right: only words the row lacks that name the very thing it does. A Korean term goes in
+// unspaced: each typed word is looked for on its own, so 새로고침 is found by "새로 고침" too.
+pub(crate) const KEY_WORDS: &[(&str, &str)] = &[
+    ("Alt+Shift+-", "화면분할"),
+    ("Alt+Shift+=", "화면분할"),
+    ("Ctrl+Shift+M", "최대화"),
+    ("F11", "fullscreen 전체화면"),
+    ("Ctrl+Shift+E", "sidebar navigation 사이드바 탐색창"),
+    ("Alt+↑", "위로"),
+    ("Alt+↓", "history 방문기록"),
+    ("Ctrl+L, Alt+D, F4", "location 주소표시줄"),
+    ("Ctrl+B", "bookmark favorite 북마크"),
+    ("Ctrl+Shift+B", "bookmark favorite 북마크"),
+    ("Ctrl+Shift+C", "경로복사"),
+    ("Ctrl+Shift+R", "bulk multi-rename 이름변경 이름바꾸기"),
+    ("Num+, Ctrl+Shift+A", "wildcard 와일드카드"),
+    ("Shift+F2", "diff 폴더비교"),
+    ("Ctrl+Shift+Del", "permanently 완전삭제"),
+    ("F7", "create mkdir directory 새폴더 폴더만들기"),
+    ("Shift+F7", "create 새파일 파일만들기"),
+    ("Alt+F9", "extract unzip decompress 압축풀기 압축해제"),
+    ("Alt+F5", "compress archive 압축하기"),
+    ("Ctrl+H", "숨긴항목 숨김파일"),
+    ("Ctrl+V", "paste 붙여넣기"),
+    ("F2, Del, Ctrl+C/X/V, F5", "reload trash 새로고침 이름변경 이름바꾸기 지우기"),
+    ("Alt+F7", "grep 내용검색"),
+    ("Ctrl+Shift+U", "disk size 디스크 폴더크기"),
+    ("F3, Space", "quicklook 훑어보기"),
+    ("Ctrl+O", "workspace 작업공간"),
+    ("Alt, F10", "preferences options 환경설정 옵션 다크모드"),
+    ("F1", "manual 설명서"),
+];
