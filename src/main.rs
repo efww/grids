@@ -4590,7 +4590,9 @@ mod tests {
         assert_eq!(at("https://co.sharepoint.com/sites/Team/Shared Documents/deep/a/b.xlsx"), [r"D:\Deep\a\b.xlsx"]); // the longest
         assert_eq!(at("https://co.sharepoint.com/sites/Team/Shared%20Documents/Deeper/b.xlsx"), [r"C:\Co\Team\Deeper\b.xlsx"]); // not "Deep"
         assert_eq!(at("https://co-my.sharepoint.com/personal/me/Documents2/a.docx"), none);
-        assert_eq!(at("https://co-my.sharepoint.com/personal/me/Documents"), none); // the folder itself
+        assert_eq!(at("https://co-my.sharepoint.com/personal/me/Documents"), [r"C:\Users\me\OneDrive - Co"]); // the folder itself
+        assert_eq!(at("https://co.sharepoint.com/sites/Team/Shared%20Documents/"), [r"C:\Co\Team"]); // no '\' left at its end
+        assert_eq!(at("https://d.docs.live.net/12ab34cd"), [r"C:\Users\me\OneDrive\12ab34cd", r"C:\Users\me\OneDrive"]);
         // only a personal OneDrive drops the account number
         assert_eq!(at("https://d.docs.live.net/12ab34cd/Docs/a.docx"), [r"C:\Users\me\OneDrive\12ab34cd\Docs\a.docx", r"C:\Users\me\OneDrive\Docs\a.docx"]);
         assert_eq!(at("https://co-my.sharepoint.com/personal/me/Documents/12ab/a.docx"), [r"C:\Users\me\OneDrive - Co\12ab\a.docx"]);
@@ -4598,6 +4600,62 @@ mod tests {
             assert_eq!(at(&format!("https://co-my.sharepoint.com/personal/me/Documents/{bad}")), none, "{bad}");
         }
         assert_eq!(cloud_local("https://co.sharepoint.com/a.docx", &[]), none);
+    }
+
+    // Ctrl+Shift+V with a SharePoint / OneDrive link: each kind of link to its place on this PC, or the reason.
+    #[test]
+    fn cloud_links_to_local() {
+        let r = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let roots = [
+            r("https://co.sharepoint.com/sites/Team/Shared Documents/", r"C:\Co\Team"),
+            r("https://co-my.sharepoint.com/personal/me_co_com/Documents/", r"C:\Users\me\OneDrive - Co"),
+            r("https://gov.sharepoint.us/sites/T/Docs", r"C:\Gov"),
+            r("https://d.docs.live.net", r"C:\Users\me\OneDrive"),
+        ];
+        let at = |u: &str| cloud_link_local(clip_line(u), || roots.to_vec());
+        for (url, want) in [
+            // sharing links with the path in them
+            ("https://co.sharepoint.com/:w:/r/sites/Team/Shared%20Documents/a.docx?d=w12ab&csf=1&web=1&e=x", r"C:\Co\Team\a.docx"),
+            ("<https://co.sharepoint.com/:fl:/r/sites/Team/Shared%20Documents/b.loop>", r"C:\Co\Team\b.loop"),
+            ("\"https://co.sharepoint.com/%3Af%3A/r/sites/Team/Shared%20Documents/%EB%B3%B4%EA%B3%A0?e=x\"", r"C:\Co\Team\보고"),
+            ("https://co.sharepoint.com/:f:/r/sites/Team/Shared%20Documents", r"C:\Co\Team"),
+            // pages in the browser
+            ("https://co.sharepoint.com/sites/Team/Shared%20Documents/Forms/AllItems.aspx?id=%2Fsites%2FTeam%2FShared%20Documents%2F%EA%B2%AC%EC%A0%81%2Fx&viewid=1", r"C:\Co\Team\견적\x"),
+            ("https://co.sharepoint.com/sites/Team/Shared%20Documents/Forms/AllItems.aspx?viewid=%2Fx", r"C:\Co\Team"),
+            ("https://co.sharepoint.com/sites/Team/Shared%20Documents/Forms/AllItems.aspx?id=x", r"C:\Co\Team"), // no path: dropped
+            ("https://co.sharepoint.com/sites/Team/Shared%20Documents/Forms/AllItems.aspx?RootFolder=%2Fsites%2FTeam%2FShared%20Documents%2Fx&FolderCTID=0x0120", r"C:\Co\Team\x"),
+            ("https://co-my.sharepoint.com/my?ID=%2fpersonal%2fme_co_com%2fDocuments%2fa#top", r"C:\Users\me\OneDrive - Co\a"),
+            ("https://co-my.sharepoint.com/personal/me_co_com/_layouts/15/onedrive.aspx?ga=1&id=%2Fpersonal%2Fme_co_com%2FDocuments%2Fa", r"C:\Users\me\OneDrive - Co\a"),
+            // a name with % and # in it, decoded once
+            ("https://co-my.sharepoint.com/my?id=%2Fpersonal%2Fme_co_com%2FDocuments%2F50%2525%20%2520%231.txt", r"C:\Users\me\OneDrive - Co\50%25 %20#1.txt"),
+            // direct addresses, any tenant that is synced
+            ("HTTPS://co.sharepoint.com/sites/team/Shared Documents/a.docx?web=1", r"C:\Co\Team\a.docx"),
+            ("https://gov.sharepoint.us/:x:/r/sites/T/Docs/a.xlsx", r"C:\Gov\a.xlsx"),
+        ] {
+            assert_eq!(at(url), Ok(vec![want.to_string()]), "{url}");
+        }
+        assert_eq!(at("https://d.docs.live.net/12ab/a.docx").map(|p| p.len()), Ok(2));
+        // text that is no web address never asks for the synced folders
+        assert_eq!(cloud_link_local("Note: see the log", || panic!("registry read")), Err(Fail::ClipNoPath));
+        for (url, why) in [
+            ("https://co.sharepoint.com/:w:/s/Team/EaBcD?e=x", Fail::CloudNoPlace),
+            ("https://co-my.sharepoint.com/:w:/g/personal/me_co_com/EaBcD", Fail::CloudNoPlace),
+            ("https://co.sharepoint.com/:w:/r/sites/Team/_layouts/15/Doc.aspx?sourcedoc=%7B1%7D&file=a.docx", Fail::CloudNoPlace),
+            ("https://co-my.sharepoint.com/my", Fail::CloudNoPlace),
+            ("https://co.sharepoint.com/:w:", Fail::CloudNoPlace),
+            ("https://co.sharepoint.com/sites/Other/Shared%20Documents/a.docx", Fail::CloudNotSynced),
+            ("https://co.sharepoint.com/", Fail::CloudNotSynced),
+            ("https://co.sharepoint.com/my?id=%2Fsites%2FTeam%2FShared%20Documents%2F..%2F..%2Fa", Fail::CloudNotSynced),
+            ("https://co.sharepoint.com/my?id=%2Fsites%2FTeam%2FShared%20Documents%2F..%5Ca", Fail::CloudNotSynced),
+            ("https://co.sharepoint.com.evil.example/sites/Team/Shared%20Documents/a.docx", Fail::ClipNoPath),
+            ("https://evil.example/:w:/s/x", Fail::ClipNoPath),
+            ("https://example.com/a.txt", Fail::ClipNoPath),
+            ("https://", Fail::ClipNoPath),
+            ("Note: see the log", Fail::ClipNoPath),
+            ("", Fail::ClipNoPath),
+        ] {
+            assert_eq!(at(url), Err(why), "{url}");
+        }
     }
 
     // Ctrl+G, N: folders, hidden and system files and downloads still coming in left out; the row says how long ago.

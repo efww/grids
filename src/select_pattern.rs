@@ -156,6 +156,8 @@ pub(crate) enum Fail {
     EditOnline,
     DragCant,
     ClipNoPath,
+    CloudNotSynced,
+    CloudNoPlace,
     NoClosedTab,
     NoClosedPane,
     DlgBusy,
@@ -179,14 +181,14 @@ pub(crate) enum Fail {
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 54] = {
+pub(crate) const FAILS: [Fail; 56] = {
     use Fail::*;
     [
         AddrNotFound, AddrMake, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, DriveLocked, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, UngroupEmpty, UngroupCant, UngroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, NoClosedPane, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
-        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing, TabSamePane,
+        RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing, TabSamePane, CloudNotSynced, CloudNoPlace,
     ]
 };
 
@@ -229,6 +231,8 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::EditOnline => ("Online-only files are skipped · keep them on this device first", "온라인 전용 파일은 건너뜀 · 먼저 이 장치에 내려받으세요"),
         Fail::DragCant => ("This place can't be dragged out · drag a folder from the file list instead", "이 위치는 끌어 낼 수 없음 · 파일 목록에서 폴더를 끌어 보세요"),
         Fail::ClipNoPath => ("No folder or file path on the clipboard · copy a path, then Ctrl+Shift+V", "클립보드에 폴더·파일 경로가 없음 · 경로를 복사한 뒤 Ctrl+Shift+V"),
+        Fail::CloudNotSynced => ("This link's folder isn't in a folder OneDrive syncs to this PC · works only for a library synced whole", "이 링크의 폴더를 이 PC의 OneDrive 동기화 폴더에서 찾지 못함 · 라이브러리 전체를 동기화한 경우만 됨"),
+        Fail::CloudNoPlace => ("This sharing link doesn't say where the file is · open its folder in the browser and copy that address", "이 공유 링크에는 파일 위치가 없음 · 브라우저에서 연 폴더의 주소를 복사해 보세요"),
         Fail::DlgBusy => ("The dialog isn't responding · try again in a moment", "대화 상자가 응답하지 않음 · 잠시 뒤 다시 해 보세요"),
         Fail::ExplorerCant => ("Couldn't open {name} in Explorer · it may be gone or not connected", "{name}을(를) 탐색기에서 열지 못함 · 없어졌거나 연결되지 않았을 수 있음"),
         Fail::SessionCantSave => ("Couldn't save the session '{name}'", "세션 '{name}'을(를) 저장하지 못함"),

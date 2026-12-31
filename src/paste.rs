@@ -810,18 +810,24 @@ pub(crate) unsafe fn try_paste(a: usize) -> bool {
 // Only the start of the text is read: the path is its first line.
 const CLIP_PATH_MAX: usize = 8192;
 
-// The clipboard's path candidates, best first: its first non-blank line, unwrapped from "…", '…' or <…>, a file://
-// URL turned into its path, %NAME% expanded by `var`, / made \, a bare "C:" made "C:\". The second, if any, also
-// drops a trailing ":line" / ":line:col" (a compiler's or a log's) and a closing . , ; : tried only when the first
-// isn't there. Empty: not a path (another URL scheme, a sentence with a ':' or with characters no path holds).
-// Relative ones stay relative: the caller puts them under the pane's folder and takes them only when there.
-pub(crate) fn clip_paths(text: &str, var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+// The clipboard text's first non-blank line, unwrapped from "…", '…' or <…>.
+pub(crate) fn clip_line(text: &str) -> &str {
     let mut s = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     for (open, close) in [('"', '"'), ('\'', '\''), ('<', '>')] {
         if s.len() >= 2 && s.starts_with(open) && s.ends_with(close) {
             s = s[1..s.len() - 1].trim();
         }
     }
+    s
+}
+
+// The clipboard's path candidates, best first: its first non-blank line, unwrapped from "…", '…' or <…>, a file://
+// URL turned into its path, %NAME% expanded by `var`, / made \, a bare "C:" made "C:\". The second, if any, also
+// drops a trailing ":line" / ":line:col" (a compiler's or a log's) and a closing . , ; : tried only when the first
+// isn't there. Empty: not a path (another URL scheme, a sentence with a ':' or with characters no path holds).
+// Relative ones stay relative: the caller puts them under the pane's folder and takes them only when there.
+pub(crate) fn clip_paths(text: &str, var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let s = clip_line(text);
     let s = match s.get(..5) {
         Some(p) if p.eq_ignore_ascii_case("file:") => match file_url(&s[5..]) {
             Some(p) => p,
@@ -934,12 +940,18 @@ pub(crate) fn full_paths(cands: &[String], cur: Option<&str>) -> Vec<String> {
 // Ctrl+Shift+V in a file list: the pane goes to the clipboard's path, a file shown selected in its folder and never
 // opened (a browser's "Paste and go", Explorer's "Open file location"). A path that isn't there on a local drive
 // opens its nearest folder that is; on a share, "can't open". A share is looked at first (looked), so the window
-// doesn't wait for a NAS that is off.
+// doesn't wait for a NAS that is off. A SharePoint / OneDrive link goes to its synced file (cloud_link_local).
 pub(crate) unsafe fn paste_go(a: usize) {
     // a copied file's path is real already: no %NAME%, quotes or ":line" to undo in it
     let cands = match clip_first() {
         Ok(Some(Ok(file))) => vec![file],
-        Ok(Some(Err(text))) => clip_paths(&text, |v| std::env::var(v).ok()),
+        Ok(Some(Err(text))) => match clip_paths(&text, |v| std::env::var(v).ok()) {
+            none if none.is_empty() => match cloud_link_local(clip_line(&text), || cloud_roots()) {
+                Ok(found) => found,
+                Err(why) => return fail(why, ""),
+            },
+            paths => paths,
+        },
         Ok(None) => Vec::new(),
         Err(ClipBusy(who)) => return warn(clip_busy_note(KO.load(Ordering::Relaxed), &who)),
     };

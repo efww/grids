@@ -3070,12 +3070,12 @@ pub(crate) fn open_doc_ok(path: &str, appdata: &str) -> bool {
 }
 
 // Where a OneDrive / SharePoint address may be on this PC, by the synced folders `roots` (address, local folder):
-// the longest address it is under, compared by whole parts in any case. The caller checks which one is there.
+// the longest address it is or is under, compared by whole parts in any case. The caller checks which one is there.
 pub(crate) fn cloud_local(url: &str, roots: &[(String, String)]) -> Vec<String> {
     // each part decoded on its own, so a %2F can't pass for a separator
     let parts = |u: &str| u.trim_end_matches('/').split('/').map(percent_decode).collect::<Option<Vec<String>>>();
     let Some(u) = parts(url.split(['?', '#']).next().unwrap_or("")) else { return Vec::new() };
-    let under = |r: &[String]| r.len() < u.len() && r.iter().zip(&u).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+    let under = |r: &[String]| r.len() <= u.len() && r.iter().zip(&u).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
     let found = roots
         .iter()
         .filter(|(ns, dir)| !ns.is_empty() && !dir.is_empty())
@@ -3087,19 +3087,69 @@ pub(crate) fn cloud_local(url: &str, roots: &[(String, String)]) -> Vec<String> 
     if rest.iter().any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['\\', '/', ':'])) {
         return Vec::new();
     }
-    let at = |p: &[String]| format!("{}\\{}", dir.trim_end_matches(['\\', '/']), p.join("\\"));
+    let at = |p: &[String]| p.iter().fold(dir.trim_end_matches(['\\', '/']).to_string(), |d, n| d + "\\" + n);
     let mut out = vec![at(rest)];
     // a personal OneDrive registered by its host alone: its addresses have the account number first, its folder doesn't
     let personal = ns.len() == 3 && ns[2].eq_ignore_ascii_case("d.docs.live.net");
-    if personal && rest.len() > 1 && rest[0].bytes().all(|b| b.is_ascii_hexdigit()) {
+    if personal && !rest.is_empty() && rest[0].bytes().all(|b| b.is_ascii_hexdigit()) {
         out.push(at(&rest[1..]));
     }
     out
 }
 
+// A copied SharePoint / OneDrive link as the plain address cloud_local reads; None: the link doesn't say where its
+// file is (/:w:/s/…, /_layouts/15/Doc.aspx?sourcedoc=…). Nothing is asked of the network.
+pub(crate) fn cloud_link(url: &str) -> Option<String> {
+    let url = url.split('#').next()?;
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut parts: Vec<&str> = path.trim_end_matches('/').split('/').collect(); // "https:", "", host, …
+    // a library or OneDrive page in the browser: …?id=%2Fsites%2F… (RootFolder= in the classic view); the other %XX
+    // stay for cloud_local to decode, once
+    let ids = query.split('&').filter_map(|kv| kv.split_once('='));
+    let ids = ids.filter(|(k, _)| k.eq_ignore_ascii_case("id") || k.eq_ignore_ascii_case("RootFolder"));
+    if let Some(id) = ids.map(|(_, v)| v.replace("%2F", "/").replace("%2f", "/")).find(|v| v.starts_with('/')) {
+        return Some(parts.get(..3)?.join("/") + &id);
+    }
+    // a sharing link with the path in it: /:w:/r/sites/…
+    let kind = parts.get(3).and_then(|p| percent_decode(p)).unwrap_or_default();
+    if kind.len() > 2 && kind.starts_with(':') && kind.ends_with(':') {
+        if !parts.get(4)?.eq_ignore_ascii_case("r") {
+            return None;
+        }
+        parts.drain(3..5);
+    }
+    let n = parts.len();
+    if parts.iter().any(|p| p.eq_ignore_ascii_case("_layouts")) || (n == 4 && parts[3].eq_ignore_ascii_case("my")) {
+        return None;
+    }
+    // a library's page without an id is its top folder
+    if n > 5 && parts[n - 2].eq_ignore_ascii_case("Forms") && parts[n - 1].to_ascii_lowercase().ends_with(".aspx") {
+        parts.truncate(n - 2);
+    }
+    Some(parts.join("/"))
+}
+
+// Where a copied link's file may be on this PC (cloud_local), else why that can't be told. The synced folders decide,
+// whatever the host (sharepoint.us, .cn …); the host only picks the reason. `roots` is
+// called only for a link that says where its file is, so other text reads no registry.
+pub(crate) fn cloud_link_local(url: &str, roots: impl FnOnce() -> Vec<(String, String)>) -> std::result::Result<Vec<String>, Fail> {
+    if !url.get(..8).is_some_and(|h| h.eq_ignore_ascii_case("https://")) {
+        return Err(Fail::ClipNoPath);
+    }
+    let host = url[8..].split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let cloud = host == "d.docs.live.net" || host.rsplit('.').nth(1) == Some("sharepoint");
+    let link = cloud_link(url);
+    let why = if link.is_none() { Fail::CloudNoPlace } else { Fail::CloudNotSynced };
+    let found = link.map(|u| cloud_local(&u, &roots())).unwrap_or_default();
+    if found.is_empty() {
+        return Err(if cloud { why } else { Fail::ClipNoPath });
+    }
+    Ok(found)
+}
+
 // The folders OneDrive syncs, as cloud_local takes them. One synced from inside a library (IsFolderScope) is left
 // out: its address is the library's, so a file of the same name elsewhere in it could be taken for the open one.
-unsafe fn cloud_roots() -> Vec<(String, String)> {
+pub(crate) unsafe fn cloud_roots() -> Vec<(String, String)> {
     const KEY: &str = r"Software\SyncEngines\Providers\OneDrive";
     hkcu_subkeys(KEY)
         .iter()
