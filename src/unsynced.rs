@@ -187,8 +187,8 @@ pub(crate) fn up_later_text(n: usize, dir: &str, ko: bool) -> String {
 }
 
 // The cloud folder `dir` is in, from the toolbar's cloud buttons: no disk access.
-pub(crate) unsafe fn cloud_root(dir: &str) -> Option<String> {
-    app(|a| cloud_mark(dir, a.clouds.iter().map(|c| c.reg.path.as_str())).map(|k| a.clouds[k].reg.path.clone()))
+pub(crate) unsafe fn cloud_root(dir: &str) -> Option<CloudReg> {
+    app(|a| cloud_mark(dir, a.clouds.iter().map(|c| c.reg.path.as_str())).map(|k| a.clouds[k].reg.clone()))
 }
 
 pub(crate) unsafe fn unsynced_menu(menu: HMENU, here: &str) {
@@ -212,7 +212,7 @@ pub(crate) unsafe fn unsynced_pick(src: usize) {
     set_note(tr("Looking for files not uploaded yet…", "아직 안 올라간 파일을 찾는 중…").into());
     // left detached, as undelete_pick's: it only reads
     let job = std::thread::Builder::new().spawn(move || {
-        let got = up_scan(&dir, &root, UNSYNCED_CAP);
+        let got = up_scan(&dir, &root.path, UNSYNCED_CAP);
         let mut j = unsync_job();
         if j.id == id {
             j.got = Some((id, got));
@@ -242,15 +242,17 @@ pub(crate) unsafe fn up_api() -> Option<(RootInfoFn, StateFn)> {
     Some((std::mem::transmute::<_, RootInfoFn>(info), std::mem::transmute::<_, StateFn>(state)))
 }
 
+// Whether Windows' cloud files know the folder.
+pub(crate) unsafe fn synced(info: RootInfoFn, p: &str) -> bool {
+    // CF_SYNC_ROOT_INFO_BASIC: one 8-byte file id
+    let (p, mut id, mut n) = (HSTRING::from(long_path(p)), 0i64, 0u32);
+    info(PCWSTR(p.as_ptr()), 0, &mut id, 8, &mut n).is_ok()
+}
+
 unsafe fn up_scan(dir: &str, root: &str, cap: usize) -> std::result::Result<UpScan, UpFail> {
     let (info, state) = up_api().ok_or(UpFail::Blind)?;
-    // CF_SYNC_ROOT_INFO_BASIC: one 8-byte file id. The cloud folder itself is asked too: a folder just made in it
-    // may not answer yet.
-    let synced = |p: &str| {
-        let (p, mut id, mut n) = (HSTRING::from(long_path(p)), 0i64, 0u32);
-        info(PCWSTR(p.as_ptr()), 0, &mut id, 8, &mut n).is_ok()
-    };
-    if !synced(dir) && !synced(root) {
+    // the cloud folder itself is asked too: a folder just made in it may not answer yet
+    if !synced(info, dir) && !synced(info, root) {
         return Err(UpFail::Unsupported);
     }
     Ok(up_walk(dir, cap, state))
@@ -280,6 +282,14 @@ pub(crate) struct Listed {
     pub(crate) state: u32,
     pub(crate) size: u64,
     pub(crate) when: u64, // last written, a UTC FILETIME
+    pub(crate) made: u64,
+    pub(crate) opened: u64, // Windows may not keep this one up to date (freeup.rs opened_kept)
+}
+
+pub(crate) fn listed(d: &WIN32_FIND_DATAW, name: String, state: u32) -> Listed {
+    let size = (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64;
+    let [when, made, opened] = [d.ftLastWriteTime, d.ftCreationTime, d.ftLastAccessTime].map(ft_u64);
+    Listed { name, attr: d.dwFileAttributes, state, size, when, made, opened }
 }
 
 #[derive(Debug, Default)]
@@ -289,8 +299,8 @@ pub(crate) struct CloudWalk {
     pub(crate) partial: bool,   // stopped at the cap
 }
 
-// `top` and its subfolders by their listings alone, by up_dir's rules (also conflicts.rs, recent_changes.rs). `each`
-// gets a folder and its files once it is read, also one cut short by the cap or an error. `state` comes from up_api, on
+// `top` and its subfolders by their listings alone, by up_dir's rules (also conflicts.rs, recent_changes.rs, freeup.rs).
+// `each` gets a folder and its files once it is read, also one cut short by the cap or an error. `state` comes from up_api, on
 // this thread. `enter` is asked right before a subfolder is read, not when it is found: a no to all ends the walk soon.
 pub(crate) unsafe fn cloud_walk(top: &str, cap: usize, state: StateFn, enter: impl Fn(&Path) -> bool, mut each: impl FnMut(&Path, &[Listed])) -> CloudWalk {
     let (mut w, mut seen, mut todo) = (CloudWalk::default(), 0, vec![PathBuf::from(top)]);
@@ -322,8 +332,7 @@ pub(crate) unsafe fn cloud_walk(top: &str, cap: usize, state: StateFn, enter: im
                         UpDir::Skip => {}
                     }
                 } else {
-                    let size = (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64;
-                    files.push(Listed { name, attr, state, size, when: ft_u64(d.ftLastWriteTime) });
+                    files.push(listed(&d, name, state));
                 }
             }
             if let Err(e) = FindNextFileW(find, &mut d) {
@@ -546,6 +555,10 @@ mod tests {
                 kind => assert_eq!(kind, Some(false), "{s:?}"),
             }
             assert!(up_scan(&top_s, &top_s, 1).unwrap().partial);
+            // freeup.rs takes the uploaded file, never the new one
+            let free = free_scan(&top_s, UNSYNCED_CAP, up_api().unwrap().1, Old { before: u64::MAX, opened: false });
+            let has = |f: &str| free.plan.iter().any(|p| p.path == top.join(f));
+            assert_eq!((has("synced.txt"), has(r"sub\new.txt")), (true, false), "{free:?}");
         }
     }
 }

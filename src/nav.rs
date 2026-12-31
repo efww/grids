@@ -1883,6 +1883,8 @@ pub(crate) const M_UNDELETE: (&str, &str) = ("Restore items deleted from this fo
 pub(crate) const M_UNSYNCED: (&str, &str) = ("Find files not uploaded to the cloud yet…  (&^)", "아직 클라우드에 올라가지 않은 파일 찾기…(&^)");
 // '~' in a tail: '^' is taken too
 pub(crate) const M_CONFLICTS: (&str, &str) = ("Find conflict copies in this cloud folder…  (&~)", "클라우드 충돌 사본 찾기…(&~)");
+// '%' in a tail: '~' is taken too. "Old": not used, or where Windows doesn't keep the date opened not changed, for FREE_DAYS
+pub(crate) const M_FREEUP: (&str, &str) = ("Make old cloud files online-only to free space…  (&%)", "오래된 클라우드 파일을 온라인 전용으로 바꿔 공간 비우기…(&%)");
 // '$' in a tail: '~' is taken too
 pub(crate) const M_CHANGED: (&str, &str) = ("Show recently changed files, subfolders too…  (&$)", "최근에 바뀐 파일 보기 (하위 폴더까지)…(&$)");
 pub(crate) const M_CHANGED_STOP: (&str, &str) = ("Stop looking for recently changed files  (&$)", "최근에 바뀐 파일 찾기 중지(&$)");
@@ -2012,6 +2014,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_UNDELETE => MI_UNDELETE,
             ID_UNSYNCED => MI_UNSYNCED,
             ID_CONFLICTS => MI_CONFLICTS,
+            ID_FREEUP => MI_FREEUP,
             ID_CHANGED => MI_STAMP, // Recent
             ID_DUPES => MI_DUPES,
             ID_OLDVER => MI_STAMP, // Recent

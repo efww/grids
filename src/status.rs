@@ -2118,6 +2118,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_UNDELETE => ("Lists what was deleted from here, newest first, to put back", "여기서 지운 항목을 최근 순으로 보여 주고 휴지통에서 제자리로 되살립니다"),
             ID_UNSYNCED => ("Files here and below not uploaded yet; only inside a cloud button's folder", "하위 폴더까지 안 올라간 파일을 찾습니다 (클라우드 폴더 버튼이 있는 폴더 안)"),
             ID_CONFLICTS => ("Second copies OneDrive or Dropbox kept when two PCs changed one file", "두 PC에서 따로 고쳐 둘로 갈라진 파일을 하위 폴더까지 이름으로 찾습니다"),
+            ID_FREEUP => ("Uploaded files over 30 days old go online-only to free disk space; asks first", "30일 넘은 파일(업로드 끝난 것만)을 온라인 전용으로 바꿉니다 (먼저 물어봄)"),
             ID_CHANGED => ("The 20 files changed last here and in subfolders, newest first; again stops", "하위 폴더까지 최근에 고친 파일 20개를 최신순으로 봅니다 (다시 누르면 중지)"),
             ID_DUPES => ("Selects all but one of each set of same-content files; again stops", "내용이 같은 파일을 하나씩만 남기고 선택합니다 (다시 누르면 중지)"),
             ID_OLDVER => ("Same names but for _v2, final or a copy's date; the newest of each stays", "이름 끝의 _v2·최종·사본 날짜만 다른 파일을 최신만 남기고 선택합니다"),
