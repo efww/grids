@@ -1,4 +1,5 @@
 use crate::*;
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::os::windows::fs::MetadataExt;
 use std::sync::atomic::AtomicU64;
@@ -30,6 +31,7 @@ const GR_BATCH: usize = 64; // files read together
 const GR_BATCH_ALL: usize = 1000; // with the ones only counted
 const GR_BATCH_WAIT: Duration = Duration::from_millis(150); // a file found on a slow share isn't held longer
 const GR_LIGHT_MAX: u64 = 1 << 20; // larger texts, and documents, are read one at a time (memory)
+const GR_WORDS_MAX: usize = 32 << 20; // the documents' words kept for the next search
 const OFFICE: [&str; 15] = ["docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "ppsx", "potx", "odt", "ods", "odp", "hwp", "hwpx"]; // each one office_words reads
 const BINARY: [&str; 27] = ["exe", "dll", "sys", "msi", "obj", "lib", "pdb", "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "ico", "mp3", "mp4", "mkv", "avi", "mov", "wav", "flac", "zip", "7z", "rar", "iso", "pdf"]; // never opened
 
@@ -209,6 +211,50 @@ fn gr_mail(path: &Path) -> Option<String> {
     mail_words(&b)
 }
 
+// A document's or mail's size, last write and the UI language (legacy_cp goes by it) when its words were read.
+type Stamp = (u64, u64, bool);
+
+/// The words of the documents and mails read under `root`, for the next search there: in memory only, `bytes` of them.
+struct Words { root: Option<PathBuf>, bytes: usize, map: BTreeMap<PathBuf, (Stamp, Arc<String>)> }
+
+impl Words {
+    const fn new() -> Words { Words { root: None, bytes: 0, map: BTreeMap::new() } }
+}
+
+static GR_WORDS: Mutex<Words> = Mutex::new(Words::new());
+
+fn words(w: &Mutex<Words>) -> std::sync::MutexGuard<'_, Words> { w.lock().unwrap_or_else(|e| e.into_inner()) }
+
+// The words of `path`: the kept ones while the file is as it was, else what `read` gives, kept if it read all of them
+// (it sets its flag when not), they fit in GR_WORDS_MAX and `live` still says so. Locked only to look and to put.
+fn gr_words(kept: &Mutex<Words>, path: &Path, live: impl Fn() -> bool, read: impl FnOnce(&mut bool) -> Option<String>) -> Option<Arc<String>> {
+    // asked of the file, before it is read: a folder's listing may lag behind
+    let stamp = std::fs::metadata(path).ok().map(|m| (m.file_size(), m.last_write_time(), KO.load(Ordering::Relaxed)));
+    {
+        let w = &mut *words(kept);
+        match w.map.get(path) {
+            Some((s, t)) if Some(*s) == stamp => return Some(t.clone()),
+            Some((_, t)) => {
+                w.bytes -= t.len();
+                w.map.remove(path);
+            }
+            None => {}
+        }
+    }
+    let mut lost = false;
+    let mut text = read(&mut lost)?;
+    if !lost && text.len() <= GR_WORDS_MAX { text.shrink_to_fit(); } // `bytes` counts lengths; a larger text is never copied
+    let text = Arc::new(text);
+    if let Some(stamp) = stamp.filter(|_| !lost) {
+        let mut w = words(kept);
+        if live() && w.bytes + text.len() <= GR_WORDS_MAX {
+            w.bytes += text.len();
+            if let Some((_, old)) = w.map.insert(path.to_path_buf(), (stamp, text.clone())) { w.bytes -= old.len(); }
+        }
+    }
+    Some(text)
+}
+
 // A large text, `size` bytes of it (one still being written may have more by now), read `piece` bytes at a time and
 // searched up to the last line end so far: what gr_lines finds in it whole. `go` hears how much is read before each
 // piece, false stops. None: stopped, or not all of it can be searched (a read error, a line over GR_FILE_MAX, a NUL
@@ -335,9 +381,15 @@ fn gr_late(it: Item, k: usize, of: usize, q: &str, gen: u64) -> bool {
 
 fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
     let plain = |it: &Item| gr_text(&it.path).and_then(|(t, numbered)| gr_lines(&t, &q, numbered));
+    // asked under GR_WORDS' lock: a stopped search neither empties the kept words nor adds to them
+    let live = || GR_GEN.load(Ordering::Relaxed) == gen;
+    {
+        let mut w = words(&GR_WORDS);
+        if live() && w.root.as_ref() != Some(&root) { *w = Words { root: Some(root.clone()), ..Words::new() }; }
+    }
     let read = |it: &Item| match it.kind {
-        GrKind::Office => office_words(&it.path.to_string_lossy()).and_then(|t| gr_lines(&t, &q, false)),
-        GrKind::Mail => gr_mail(&it.path).map_or_else(|| plain(it), |t| gr_lines(&t, &q, false)),
+        GrKind::Office => gr_words(&GR_WORDS, &it.path, live, |lost| office_words_lost(&it.path.to_string_lossy(), lost)).and_then(|t| gr_lines(&t, &q, false)),
+        GrKind::Mail => gr_words(&GR_WORDS, &it.path, live, |_| gr_mail(&it.path)).map_or_else(|| plain(it), |t| gr_lines(&t, &q, false)),
         _ => plain(it),
     };
     let flush = |batch: &mut Vec<Item>| gr_flush(std::mem::take(batch), workers, gen, &read);
@@ -839,6 +891,8 @@ pub(crate) extern "system" fn gr_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let row = went.unwrap_or_else(|| SendMessageW(list, LB_GETCURSEL, None, None).0.max(0) as usize);
                     KEPT.with(|k| *k.borrow_mut() = keep.then_some(Kept { root, at, q, gen, row }));
                 }
+                // no list to come back to: the documents' words go too
+                if KEPT.with(|k| k.borrow().is_none()) { *words(&GR_WORDS) = Words::new(); }
                 for c in gr(|s| [s.edit, s.list]) { a11y_name(c, None); }
                 gr(|s| *s = Gr::default());
             }
@@ -1051,6 +1105,39 @@ mod tests {
         assert!(there(r"C:\", 7, true) && !there(r"C:\Users", 7, true) && !there(r"C:\", 8, true) && !there(r"C:\", 7, false));
     }
 
+    // On its own Words, as GR_WORDS is the walk test's.
+    #[test]
+    fn grep_keeps_the_words_of_documents() {
+        let p = std::env::temp_dir().join(format!("grids-test-{}-words.docx", std::process::id()));
+        std::fs::write(&p, b"one").unwrap();
+        let kept = Mutex::new(Words::new());
+        let reads = Cell::new(0);
+        let ask = |live: bool, lost: bool, text: Option<&str>| {
+            gr_words(&kept, &p, || live, |l| { reads.set(reads.get() + 1); *l = lost; text.map(String::from) }).map(|t| t.to_string())
+        };
+        // locked once: a second words(&kept) in the same expression would wait for the first forever
+        let state = || { let w = words(&kept); (reads.get(), w.map.len(), w.bytes) };
+        // not read, only part of it read, or by a search that was stopped: read again the next time
+        assert_eq!((ask(true, false, None), ask(true, true, Some("par")), ask(false, false, Some("late"))), (None, Some("par".into()), Some("late".into())));
+        assert_eq!(state(), (3, 0, 0));
+        // the same file: read once
+        assert_eq!((ask(true, false, Some("first")), ask(true, false, Some("never read"))), (Some("first".into()), Some("first".into())));
+        assert_eq!(state(), (4, 1, 5));
+        // the same size, another time: read again, in the old words' place
+        let touch = |s: u64| std::fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(s)).unwrap();
+        touch(1_700_000_000);
+        assert_eq!((ask(true, false, Some("2nd")), state()), (Some("2nd".into()), (5, 1, 3)));
+        // changed, and not readable now: the old words don't stay
+        touch(1_700_000_100);
+        assert_eq!((ask(true, false, None), state()), (None, (6, 0, 0)));
+        // no room: found all the same, not kept
+        words(&kept).bytes = GR_WORDS_MAX - 2;
+        assert_eq!((ask(true, false, Some("abc")), ask(true, false, Some("abc"))), (Some("abc".into()), Some("abc".into())));
+        assert_eq!(state(), (8, 0, GR_WORDS_MAX - 2));
+        assert_eq!((ask(true, false, Some("ab")), state()), (Some("ab".into()), (9, 1, GR_WORDS_MAX)));
+        _ = std::fs::remove_file(&p);
+    }
+
     // The walk itself, on a real folder: one test, in order, as GR_GEN and GR_JOB are the process's own
     // (two tests walking at once would cancel each other). Each walk gets a new generation and a fresh job, as gr_start does.
     #[test]
@@ -1146,13 +1233,22 @@ mod tests {
         }
         assert!(gr_status(GrState::Done, n, hits.len(), false).contains("skipped: 1 large"));
 
+        // the documents' and the mail's words are kept (j.eml is no mail): the same search again finds the same
+        let kept = || words(&GR_WORDS).map.keys().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(kept(), ["d.hwpx", "e.odt", "f.ppsx", "g.xlsx", "h.ods", "i.eml"]);
+        assert_eq!(run(&root, false), (hits, n, end));
+        // a document saved since is found by its new words
+        put("d.hwpx", &crate::tests::zip_bytes(&[(b"Contents/section0.xml", sec.replace("바늘", "새로 고친").as_bytes(), true, 0x800)]));
+
         // hidden items shown: the hidden file and folder join in
         let (hits, n, end) = run(&root, true);
+        assert_eq!(hits.iter().find(|h| h.name == "d.hwpx").unwrap().cut[0], "새로 고친 ");
         assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
         assert_eq!((n, end), ([21, 1, 0, 0], Some(GrState::Done)));
 
         // a folder that can't be read is counted, and the search still ends; never in a newer search's job (below)
         assert_eq!(run(&root.join("gone"), false), (Vec::new(), [0, 0, 0, 1], Some(GrState::Done)));
+        assert!(kept().is_empty()); // another folder: the last one's words are let go
 
         // a newer search (or the popup closing) stops a walk at once, and an old walk's rows go nowhere
         let g = GR_GEN.fetch_add(1, Ordering::Relaxed) + 1;

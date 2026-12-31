@@ -1017,22 +1017,29 @@ fn zip_list(path: &str) -> Option<Body> {
 
 /// A Word, Excel, PowerPoint, OpenDocument (.odt, .ods, .odp) or HWP / HWPX file's words, for find in files (grep.rs),
 /// a workbook's from all its sheets; None when it can't be read, as with a password-protected Excel file or HWP, or a
-/// distribution-only HWP. HWP needs COM on the calling thread.
-pub(crate) fn office_words(path: &str) -> Option<String> {
+/// distribution-only HWP. HWP needs COM on the calling thread. lost: as office_body's.
+pub(crate) fn office_words_lost(path: &str, lost: &mut bool) -> Option<String> {
     let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
-        "hwp" => unsafe { hwp_read(path, COMPARE_MAX) }.filter(|h| h.flags.is_some_and(|f| f & 6 == 0)).map(|h| h.text),
+        "hwp" => {
+            let h = unsafe { hwp_read(path, COMPARE_MAX) }.filter(|h| h.flags.is_some_and(|f| f & 6 == 0))?;
+            *lost |= h.lost;
+            Some(h.text)
+        }
         "hwpx" => {
             let mut f = std::fs::File::open(path).ok()?;
             let es = zip_entries(&mut f)?;
-            Some(hwpx_text(&mut f, &es, COMPARE_MAX, &mut false).0)
+            Some(hwpx_text(&mut f, &es, COMPARE_MAX, lost).0)
         }
-        "xlsx" | "xlsm" | "xltx" => xlsx_words(path),
+        "xlsx" | "xlsm" | "xltx" => xlsx_words(path, lost),
         // no slide heads: searching "slide" would otherwise match every deck. An .ods is read as a text document: a line
         // for each row of every sheet, where its own arm makes a table of the first
-        _ => match office_body(path, if ext == "ods" { "odt" } else { &ext }, false, &mut false)? { Body::Text { text, .. } => Some(text), _ => None },
+        _ => match office_body(path, if ext == "ods" { "odt" } else { &ext }, false, lost)? { Body::Text { text, .. } => Some(text), _ => None },
     }
 }
+
+#[cfg(test)]
+pub(crate) fn office_words(path: &str) -> Option<String> { office_words_lost(path, &mut false) }
 
 /// How much of each Excel sheet find in files reads for numbers, dates and formula results.
 pub(crate) const WORDS_ROWS: usize = 20_000;
@@ -1041,11 +1048,15 @@ const WORDS_MAX: usize = 64 << 20; // past this much text of one workbook no fur
 
 // The shared strings whole, a line each (xlsx_rows cuts them at CELL_MAX), then every sheet's other cells, hidden
 // sheets too, a line for each row: given no strings, xlsx_rows leaves their cells empty, so no text counts twice.
-// Last the words outside the cells (xlsx_extra), which F3 doesn't show.
-fn xlsx_words(path: &str) -> Option<String> {
+// Last the words outside the cells (xlsx_extra), which F3 doesn't show. lost: as office_body's.
+fn xlsx_words(path: &str, lost: &mut bool) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let es = zip_entries(&mut f)?;
-    let mut read = |e: &ZipEntry| zip_read(&mut f, e, 32 << 20).map(|b| decode_text(&b)).unwrap_or_default();
+    let mut read = |e: &ZipEntry| {
+        let b = zip_read(&mut f, e, 32 << 20);
+        *lost |= short_of(&b, e);
+        b.map(|b| decode_text(&b)).unwrap_or_default()
+    };
     let mut part = |name: &str| zip_find(&es, name).map(&mut read).unwrap_or_default();
     let mut out = xlsx_strings(&part("xl/sharedStrings.xml")).join("\n");
     let formats = xlsx_formats(&part("xl/styles.xml"), &part("xl/workbook.xml"));
@@ -1472,6 +1483,8 @@ unsafe fn hwp_read(path: &str, max: usize) -> Option<Hwp> {
                 };
                 out.push_str(&hwp5_body(&data));
             }
+        } else {
+            lost.set(true);
         }
     }
     Some(Hwp { flags, pic, short, text: out, cut, lost: lost.get() })
@@ -2539,6 +2552,19 @@ mod tests {
         for name in ["a.xlsx", "a.XLSM", "a.xltx"] {
             assert_eq!(words(name, &z).as_deref(), Some(want.as_str()), "{name}");
         }
+        // a sheet that can't be unpacked is told, so find in files doesn't keep what is left; a part that isn't there is not
+        let lost = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("grids_words_{}_{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let mut lost = false;
+            let got = office_words_lost(path.to_str().unwrap(), &mut lost);
+            let _ = std::fs::remove_file(&path);
+            (got.is_some(), lost)
+        };
+        let mut bad = zip_bytes(&parts[3..4]);
+        assert_eq!(lost("whole.xlsx", &bad), (true, false));
+        bad[0] = 0; // its local header
+        assert_eq!(lost("bad.xlsx", &bad), (true, true));
 
         // notes, comments, text boxes, charts and SmartArt come after the sheets, wherever they are in the ZIP
         let para = |t: &str| format!("<a:p><a:r><a:t>{t}</a:t></a:r></a:p>");
