@@ -891,7 +891,7 @@ mod tests {
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
-        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL, TIMER_ENV]);
+        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL, TIMER_ENV, TIMER_DEL]);
         distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT, TIMER_FIRST]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
@@ -900,7 +900,7 @@ mod tests {
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
             WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE, WM_DBL_PRESS,
             WM_UNGROUPED, WM_MADE, WM_QUICK_PINS, WM_UNSYNCED, WM_CONFLICTS, WM_NET_MAPPED, WM_CHANGED,
-            WM_IMAGE, WM_IMAGE_DONE,
+            WM_IMAGE, WM_IMAGE_DONE, WM_DEL_SEEN,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry

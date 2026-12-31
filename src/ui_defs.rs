@@ -43,6 +43,7 @@ pub(crate) const TIMER_DBLUP: usize = 1610; // on main: that pair goes up a fold
 pub(crate) const TIMER_UNLOCK: usize = 1630; // on main: whether a drive locked by BitLocker has been unlocked yet (unlock_tick)
 pub(crate) const TIMER_UNDEL: usize = 1620; // on main: whether what was restored from the Recycle Bin is back yet (undel_tick)
 pub(crate) const TIMER_ENV: usize = 1640; // on main: environment variables changed, read once the notices settle (env_sync)
+pub(crate) const TIMER_DEL: usize = 1650; // on main: part of what Del deleted is in the Recycle Bin: looked at again (del_look)
 pub(crate) const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 // menu ids
 pub(crate) const ID_HIDDEN: usize = 1100;
@@ -632,7 +633,7 @@ Alt+F9\tUnpack the selected archives (ZIP, 7z, RAR …) here, each into a folder
 Alt+F5\tPack the selected files and folders into one ZIP here, named after them: Photos.zip (never over an existing file)\n\
 Ctrl+H\tShow hidden files\n\
 Ctrl+V\tWith a copied picture (screenshot, browser image): save it here as a PNG file; with copied text: save it as a text file named after its first line, ready to rename\n\
-F2, Del, Ctrl+C/X/V, F5\tSame as Explorer: rename, delete (to the Recycle Bin), copy / cut / paste, refresh\n\
+F2, Del, Ctrl+C/X/V, F5\tSame as Explorer: rename, delete (to the Recycle Bin; the status line then says what went there, Ctrl+Z undoes), copy / cut / paste, refresh\n\
 F2\tWhile renaming in a pane: select the name without its extension → the whole name → only the extension, in turn (a folder, or a name whose extension isn't shown, keeps the whole name)\n\
 # Find and preview\n\
 Ctrl+F\tFilter (*.pdf;*.txt or part of a name; Korean initial consonants also match; folders always show)\n\
@@ -748,7 +749,7 @@ Alt+F9\t선택한 압축 파일(ZIP·7z·RAR …)을 여기에 각각 이름이 
 Alt+F5\t선택한 파일·폴더를 여기에 그 이름을 딴 ZIP 하나로 묶기: 사진.zip (있는 파일은 덮지 않음)\n\
 Ctrl+H\t숨김 파일 표시\n\
 Ctrl+V\t복사한 그림(스크린샷, 브라우저 이미지)이 있으면 이 폴더에 PNG 파일로 저장, 복사한 글은 텍스트 파일로 저장(첫 줄이 이름, 바로 이름 바꾸기)\n\
-F2, Del, Ctrl+C/X/V, F5\t탐색기와 동일: 이름 바꾸기, 삭제(휴지통으로), 복사 / 잘라내기 / 붙여넣기, 새로 고침\n\
+F2, Del, Ctrl+C/X/V, F5\t탐색기와 동일: 이름 바꾸기, 삭제(휴지통으로, 지운 뒤 상태줄이 알려 주고 Ctrl+Z로 되돌림), 복사 / 잘라내기 / 붙여넣기, 새로 고침\n\
 F2\t패널에서 이름 바꾸는 중: 누를 때마다 확장명 뺀 이름 → 이름 전체 → 확장명만 차례로 선택 (폴더나 확장명이 안 보이는 이름은 전체 선택 그대로)\n\
 # 찾기·미리보기\n\
 Ctrl+F\t필터 (*.pdf;*.txt 또는 이름 일부, 초성도 됨: ㅂㄱㅅ → 보고서, 폴더는 항상 표시)\n\

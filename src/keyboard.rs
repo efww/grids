@@ -641,7 +641,13 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
                     open_subfolder(a);
                 }
             }
-            (None, _) => return shell(),
+            (None, _) => {
+                // before the view gets it: its question may still be up when the bin changes
+                if vk == VK_DELETE && !ctrl && !shift && !alt && !repeat && !run && list() && !in_edit() {
+                    del_mark(a);
+                }
+                return shell();
+            }
         },
     }
     true

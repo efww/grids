@@ -471,9 +471,197 @@ pub(crate) unsafe fn run_verb(cm: &IContextMenu, owner: HWND, verb: &str, mask: 
     ok
 }
 
+// ---------- Del in the list: what went to the Recycle Bin, and that Ctrl+Z undoes it ----------
+// Windows sends files to the bin without a word. The key stays the view's; this only remembers the folder, how many
+// items were selected and when, and once the bin changes looks there for what really arrived (Gmail's "moved to
+// Trash · Undo"). None found (cancelled, a USB stick or share without a bin): nothing said, Ctrl+Z not promised.
+
+pub(crate) const WM_DEL_SEEN: u32 = WM_APP + 92; // to main from the worker: its scan is in DEL_JOB
+const DEL_SLACK: u64 = 2 * 10_000_000; // the bin's time may be a little before the key's (FILETIME units)
+const DEL_QUIET: Duration = Duration::from_secs(3); // fewer than were selected: told once no more come for this long
+const DEL_KEEP: Duration = Duration::from_secs(120); // then forgotten: a later delete may be another program's
+
+struct DelWait {
+    id: usize, // DEL_JOB has its folder
+    want: usize, // selected when Del was pressed
+    at: u64,     // pressed at, a UTC FILETIME
+    start: Instant,
+    seen: usize,   // in the bin at the last look
+    grew: Instant, // when that last went up
+}
+
+thread_local! {
+    static DEL_WAIT: RefCell<Option<DelWait>> = const { RefCell::new(None) };
+}
+
+// One worker at a time; asked while it reads, it reads once more, for the newest Del.
+struct DelJob {
+    id: usize,
+    dir: String,
+    busy: bool,
+    again: bool,
+    got: Option<(usize, Vec<Gone>)>,
+}
+
+static DEL_JOB: Mutex<DelJob> = Mutex::new(DelJob { id: 0, dir: String::new(), busy: false, again: false, got: None });
+
+fn del_job() -> std::sync::MutexGuard<'static, DelJob> {
+    DEL_JOB.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// How many were deleted since `at`, and how many with DEL_SLACK before it too; an unknown time never counts.
+fn del_count(items: &[Gone], at: u64) -> (usize, usize) {
+    let since = |t: u64| items.iter().filter(|g| g.when != 0 && g.when >= t).count();
+    (since(at), since(at.saturating_sub(DEL_SLACK)))
+}
+
+// How many to tell of now; None: wait. Those only within the slack may be the previous Del's: they don't end the
+// wait at once.
+fn del_step((sure, near): (usize, usize), want: usize, quiet: Duration) -> Option<usize> {
+    if sure >= want {
+        Some(want)
+    } else {
+        (near > 0 && quiet >= DEL_QUIET).then_some(near.min(want))
+    }
+}
+
+fn del_text(name: &str, n: usize, ko: bool) -> String {
+    let name = mid_cut(name, 40);
+    match (ko, n) {
+        (true, 0 | 1) => format!("휴지통으로 보냄: {name} · Ctrl+Z로 되돌리기"),
+        (true, _) => format!("휴지통으로 보냄: {name} 외 {}개 · Ctrl+Z로 되돌리기", n - 1),
+        (false, 0 | 1) => format!("Moved to the Recycle Bin: {name} · Ctrl+Z undoes"),
+        (false, _) => format!("Moved to the Recycle Bin: {name} and {} more · Ctrl+Z undoes", n - 1),
+    }
+}
+
+// Del is about to go to pane i's view. Only the count is asked for, so a huge selection costs nothing.
+pub(crate) unsafe fn del_mark(i: usize) {
+    del_forget(); // the note is for the newest Del only
+    let dir = app(|a| a.s.paths[i].clone());
+    let want = view_of::<IFolderView2>(i).map_or(0, |fv| fv.ItemCount(SVGIO_SELECTION).unwrap_or(0)).max(0) as usize;
+    if want == 0 || !is_fs(&dir) {
+        return;
+    }
+    let id = {
+        let mut j = del_job();
+        j.id += 1;
+        j.dir = dir;
+        j.id
+    };
+    let now = Instant::now();
+    DEL_WAIT.set(Some(DelWait { id, want, at: now_ft(), start: now, seen: 0, grew: now }));
+}
+
+unsafe fn del_forget() {
+    _ = KillTimer(Some(app(|a| a.main)), TIMER_DEL);
+    DEL_WAIT.set(None);
+}
+
+// The bin changed (TIMER_BIN), or part of what was selected is in it (TIMER_DEL): read on the worker thread.
+pub(crate) unsafe fn del_look() {
+    let Some(age) = DEL_WAIT.with_borrow(|w| w.as_ref().map(|w| w.start.elapsed())) else { return };
+    if age > DEL_KEEP {
+        return del_forget();
+    }
+    {
+        let mut j = del_job();
+        if j.busy {
+            j.again = true;
+            return;
+        }
+        j.busy = true;
+    }
+    let main = app(|a| a.main).0 as usize;
+    if std::thread::Builder::new().spawn(move || del_worker(main)).is_err() {
+        del_job().busy = false;
+    }
+}
+
+fn del_worker(main: usize) {
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        loop {
+            let (id, dir) = {
+                let j = del_job();
+                (j.id, j.dir.clone())
+            };
+            let items = bin_scan(&dir, UNDELETE_SCAN).map(|s| s.items).unwrap_or_default();
+            del_job().got = Some((id, items));
+            _ = PostMessageW(Some(HWND(main as _)), WM_DEL_SEEN, WPARAM(0), LPARAM(0));
+            let mut j = del_job();
+            if !std::mem::take(&mut j.again) {
+                j.busy = false;
+                break;
+            }
+        }
+        if com {
+            CoUninitialize();
+        }
+    }
+}
+
+// WM_DEL_SEEN: told once, when all that was selected is in the bin or no more has come for DEL_QUIET.
+pub(crate) unsafe fn del_seen() {
+    let Some((id, items)) = del_job().got.take() else { return };
+    // taken out: nothing below runs with it borrowed
+    let Some(mut w) = DEL_WAIT.take() else { return };
+    if w.id != id {
+        DEL_WAIT.set(Some(w)); // an older Del's scan
+        return;
+    }
+    let main = app(|a| a.main);
+    let n = del_count(&items, w.at);
+    if n.1 > w.seen {
+        w.grew = Instant::now();
+        SetTimer(Some(main), TIMER_DEL, DEL_QUIET.as_millis() as u32, None);
+    } else if n.1 == 0 {
+        _ = KillTimer(Some(main), TIMER_DEL); // already taken back out (Ctrl+Z)
+    }
+    w.seen = n.1;
+    match (del_step(n, w.want, w.grew.elapsed()), items.first()) {
+        (Some(n), Some(g)) => {
+            _ = KillTimer(Some(main), TIMER_DEL);
+            set_note(del_text(&pick_name(&g.name, &g.path, g.folder), n, KO.load(Ordering::Relaxed)));
+        }
+        _ => DEL_WAIT.set(Some(w)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn del_counts_only_what_went_since_the_key() {
+        let at = 1_000 * 10_000_000;
+        // newest first; the third a little before the key, then an earlier delete and an unknown time
+        let v = [gone("c", at + 9), gone("b", at), gone("a", at - DEL_SLACK), gone("old", at - DEL_SLACK - 1), gone("?", 0)];
+        assert_eq!(del_count(&v, at), (2, 3));
+        assert_eq!(del_count(&v[3..], at), (0, 0));
+        assert_eq!(del_count(&v[4..], 0), (0, 0));
+    }
+
+    #[test]
+    fn del_tells_once_all_are_in_or_no_more_come() {
+        let ms = Duration::from_millis;
+        assert_eq!(del_step((3, 3), 3, ms(0)), Some(3)); // all in
+        assert_eq!(del_step((2, 2), 3, ms(2_999)), None); // more may come
+        assert_eq!(del_step((2, 2), 3, ms(3_000)), Some(2)); // some were skipped
+        assert_eq!(del_step((0, 1), 1, ms(0)), None); // maybe the previous Del's
+        assert_eq!(del_step((0, 1), 1, ms(3_000)), Some(1));
+        assert_eq!(del_step((4, 5), 3, ms(0)), Some(3)); // never more than were selected
+        assert_eq!(del_step((0, 0), 3, ms(60_000)), None); // cancelled, or no bin there: nothing said
+    }
+
+    #[test]
+    fn del_says_what_went_and_the_way_back() {
+        assert_eq!(del_text("보고서.docx", 1, true), "휴지통으로 보냄: 보고서.docx · Ctrl+Z로 되돌리기");
+        assert_eq!(del_text("보고서.docx", 3, true), "휴지통으로 보냄: 보고서.docx 외 2개 · Ctrl+Z로 되돌리기");
+        assert_eq!(del_text("Report.docx", 1, false), "Moved to the Recycle Bin: Report.docx · Ctrl+Z undoes");
+        assert_eq!(del_text("Report.docx", 3, false), "Moved to the Recycle Bin: Report.docx and 2 more · Ctrl+Z undoes");
+        assert!(del_text(&"a".repeat(200), 1, false).contains('…'));
+    }
 
     fn gone(name: &str, when: u64) -> Gone {
         Gone { name: name.into(), when, ..Default::default() }

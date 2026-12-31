@@ -230,7 +230,7 @@ The exe is not code-signed, so Windows SmartScreen may warn the first time: choo
 | Insert / Ctrl+Space (preview) | Select or deselect the file shown and go to the next / stay on it; the selection stays in the pane when the preview closes |
 | Ctrl+wheel, Ctrl+= / Ctrl+- / Ctrl+0 (preview) | Pictures, PDF: zoom in / out / fit. Text, code, tables, lists: bigger / smaller letters / 100% |
 | Tab (preview) | A caret in the text, code, table or list shown: select with Shift+arrows or by dragging, Ctrl+A all, Ctrl+C copy; screen readers read it line by line. Tab, Esc or F3: back to the preview |
-| F2, Del, Ctrl+C / X / V, F5 | Same as Explorer: rename, delete (to the Recycle Bin), copy / cut / paste, refresh (on F5 the pane's ↑ turns into a spinning ↻ for a moment) |
+| F2, Del, Ctrl+C / X / V, F5 | Same as Explorer: rename, delete (to the Recycle Bin; the status line then says what went there, `Moved to the Recycle Bin: Report.docx and 2 more · Ctrl+Z undoes`, and screen readers read it out; nothing is said when it didn't go to the bin), copy / cut / paste, refresh (on F5 the pane's ↑ turns into a spinning ↻ for a moment) |
 | F2 (while renaming) | Select the name without its extension → the whole name → only the extension, in turn, as in Directory Opus and XYplorer (a folder, or a name whose extension isn't shown, keeps the whole name) |
 
 Double-clicking empty space in a pane goes up a folder (View > Double-click empty space: parent folder turns it off).

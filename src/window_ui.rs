@@ -492,7 +492,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_TIMER if wp.0 == TIMER_BIN => {
                 _ = KillTimer(Some(h), TIMER_BIN);
                 bin_count();
+                del_look();
             }
+            WM_TIMER if wp.0 == TIMER_DEL => del_look(),
+            WM_DEL_SEEN => del_seen(),
             WM_BIN_COUNT => bin_counted(),
             WM_UPDATE => update_msg(h, wp.0),
             WM_STAR => star_msg(wp.0 != 0),
