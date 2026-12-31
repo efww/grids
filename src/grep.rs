@@ -26,12 +26,12 @@ const GR_BATCH: usize = 64; // files read together
 const GR_BATCH_ALL: usize = 1000; // with the ones only counted
 const GR_BATCH_WAIT: Duration = Duration::from_millis(150); // a file found on a slow share isn't held longer
 const GR_LIGHT_MAX: u64 = 1 << 20; // larger texts, and documents, are read one at a time (memory)
-const OFFICE: [&str; 6] = ["docx", "docm", "pptx", "pptm", "hwp", "hwpx"];
+const OFFICE: [&str; 11] = ["docx", "docm", "dotx", "pptx", "pptm", "ppsx", "potx", "odt", "odp", "hwp", "hwpx"]; // each one office_words reads
 const BINARY: [&str; 28] = ["exe", "dll", "sys", "msi", "obj", "lib", "pdb", "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "ico", "mp3", "mp4", "mkv", "avi", "mov", "wav", "flac", "zip", "7z", "rar", "iso", "pdf", "xlsx"]; // never opened
 
 /// A file found: its folder whole and under the searched one ("" for that folder), the first matching line's
-/// number (none for Word / PowerPoint / HWP: their lines mean nothing) and words round the match (before, match, after),
-/// and how many more lines match.
+/// number (none for Word / PowerPoint / OpenDocument / HWP: their lines mean nothing) and words round the match
+/// (before, match, after), and how many more lines match.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GrHit { pub(crate) name: String, pub(crate) dir: String, pub(crate) rel: String, pub(crate) line: Option<usize>, pub(crate) cut: [String; 3], pub(crate) more: usize }
 
@@ -775,6 +775,9 @@ mod tests {
         // a binary isn't counted as online-only; an online-only document is never opened
         assert_eq!((k("photo.JPG", 1, 0x20), k("tool.exe", 1, 0x40_0000), k("notes.txt", 1, 0x40_0000), k("notes.docx", 1, 0x1000)), (Skip, Skip, Online, Online));
         assert_eq!((k("a.HWP", 50 << 20, 0x20), k("b.hwpx", 1, 0x20), k("c.hwp", 1, 0x40_0000)), (Office, Office, Online));
+        for name in ["a.dotx", "a.ppsx", "a.potx", "a.odt", "a.odp", "A.ODT", "A.PPSX"] {
+            assert_eq!((k(name, 1, 0x20), k(name, 50 << 20, 0x20), k(name, 1, 0x40_0000)), (Office, Office, Online), "{name}");
+        }
         assert_eq!((k(".env", 1, 0x22), gr_kind(".env", 1, 0x22, true)), (Skip, Text));
         let text = "one\nTwo todo\nthree\nTODO again\nand todo";
         let (n, cut, more) = gr_lines(text, "todo", true).unwrap();
@@ -845,6 +848,10 @@ mod tests {
         put(r"sub\cut.log", &"한글 로그를 여러 줄 적어 둔 파일의 앞부분입니다\n바늘 needle".as_bytes()[1..]); // starts inside a character
         let sec = "<hs:sec><hp:p><hp:t>첫 줄</hp:t></hp:p><hp:p><hp:t>바늘 needle</hp:t></hp:p></hs:sec>";
         put("d.hwpx", &crate::tests::zip_bytes(&[(b"Contents/section0.xml", sec.as_bytes(), true, 0x800)]));
+        let odt = "<office:text><text:p>첫 줄</text:p><text:p>바늘 needle</text:p></office:text>";
+        put("e.odt", &crate::tests::zip_bytes(&[(b"content.xml", odt.as_bytes(), true, 0x800)]));
+        let slide = "<p:sld><a:p><a:r><a:t>바늘 needle</a:t></a:r></a:p></p:sld>";
+        put("f.ppsx", &crate::tests::zip_bytes(&[(b"ppt/slides/slide1.xml", slide.as_bytes(), true, 0x800)]));
         put("tool.exe", b"needle"); // known binaries: never opened
         put("x.pdf", b"needle");
         put("bin.dat", b"needle\0\0\0"); // a NUL: opened, then left out
@@ -868,8 +875,8 @@ mod tests {
         };
         let pair = |rel: &str, name: &str| (rel.to_string(), name.to_string());
         let (hits, n, end) = run(&root, false);
-        assert_eq!(names(&hits), [pair("", "a.txt"), pair("", "d.hwpx"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log")]);
-        assert_eq!((n, end), ([10, 1, 0, 0], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, d.hwpx, tool.exe, x.pdf, b.md, c.txt, cut.log
+        assert_eq!(names(&hits), [pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log")]);
+        assert_eq!((n, end), ([12, 1, 0, 0], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, d.hwpx, e.odt, f.ppsx, tool.exe, x.pdf, b.md, c.txt, cut.log
         let a = hits.iter().find(|h| h.name == "a.txt").unwrap();
         assert_eq!((a.line, a.cut[1].as_str(), a.more, a.dir.as_str()), (Some(2), "needle", 1, root.to_str().unwrap()));
         let b = hits.iter().find(|h| h.name == "b.md").unwrap();
@@ -878,14 +885,16 @@ mod tests {
         assert_eq!((c.cut[0].as_str(), c.cut[1].as_str()), (decode_text(b"\xB9\xD9\xB4\xC3 ").as_str(), "needle")); // in the system's code page
         let cut = hits.iter().find(|h| h.name == "cut.log").unwrap();
         assert_eq!((cut.line, cut.cut[0].as_str(), cut.cut[1].as_str()), (Some(2), "바늘 ", "needle")); // UTF-8 all the same
-        let d = hits.iter().find(|h| h.name == "d.hwpx").unwrap();
-        assert_eq!((d.line, d.cut[0].as_str(), d.cut[1].as_str()), (None, "바늘 ", "needle")); // a document: no line number
+        for name in ["d.hwpx", "e.odt", "f.ppsx"] {
+            let d = hits.iter().find(|h| h.name == name).unwrap();
+            assert_eq!((d.line, d.cut[0].as_str(), d.cut[1].as_str()), (None, "바늘 ", "needle"), "{name}"); // a document: no line number
+        }
         assert!(gr_status(GrState::Done, n, hits.len(), false).contains("skipped: 1 large"));
 
         // hidden items shown: the hidden file and folder join in
         let (hits, n, end) = run(&root, true);
-        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log")]);
-        assert_eq!((n, end), ([11, 1, 0, 0], Some(GrState::Done)));
+        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log")]);
+        assert_eq!((n, end), ([13, 1, 0, 0], Some(GrState::Done)));
 
         // a folder that can't be read is counted, and the search still ends; never in a newer search's job (below)
         assert_eq!(run(&root.join("gone"), false), (Vec::new(), [0, 0, 0, 1], Some(GrState::Done)));

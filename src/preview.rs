@@ -932,8 +932,8 @@ fn zip_list(path: &str) -> Option<Body> {
 
 // ---------- documents read without their programs ----------
 
-/// A Word, PowerPoint or HWP / HWPX file's words, for find in files (grep.rs); None when it can't be read, as with
-/// a password-protected or distribution-only HWP. HWP needs COM on the calling thread.
+/// A Word, PowerPoint, OpenDocument (.odt, .odp) or HWP / HWPX file's words, for find in files (grep.rs); None when
+/// it can't be read, as with a password-protected or distribution-only HWP. HWP needs COM on the calling thread.
 pub(crate) fn office_words(path: &str) -> Option<String> {
     let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
