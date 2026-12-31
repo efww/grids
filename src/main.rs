@@ -5138,29 +5138,6 @@ mod tests {
         assert!(row(md_ko, "| Ctrl+L, Alt+D, F4 |").contains("상태줄에 칠 수 있는 것"));
     }
 
-    // A menu item's name as the menu shows it: no key after a tab or in a "  (Ctrl+…)" tail, no Korean "(&X)"
-    // wherever it is, no '&' mark ("&&" is a plain '&'); a count {n} reads "N".
-    fn menu_shown(s: &str) -> String {
-        let s = s.split('\t').next().unwrap();
-        let (mut out, mut rest) = (String::new(), s.split("  (").next().unwrap());
-        while let Some(i) = rest.find("(&") {
-            let tail = &rest[i + 2..];
-            let mut cs = tail.chars();
-            match (cs.next(), cs.next()) {
-                (Some(c), Some(')')) if c != '&' => {
-                    out.push_str(&rest[..i]);
-                    rest = &tail[c.len_utf8() + 1..];
-                }
-                _ => {
-                    out.push_str(&rest[..i + 2]);
-                    rest = tail;
-                }
-            }
-        }
-        out.push_str(rest);
-        out.replace("&&", "\0").replace('&', "").replace('\0', "&").replace("{n}", "N")
-    }
-
     // Every ⇄ menu item, and every item of a tab's and a session card's right-click menu, is named in README.md /
     // README.ko.md word for word as the menu shows it, so a reader can find it there (and a renamed item can't
     // leave the docs behind). A ⇄ slot's "{n} selected" variant and the Stop items stand for the plain
@@ -6546,7 +6523,7 @@ mod tests { tr("in", "안") }
     // The shortcut window's find box: every word, any case, in either language's keys or description.
     #[test]
     fn shortcut_find() {
-        let row = |k: &str, d: &str| KeyRow { keys: vec![k.into()], desc: d.into(), group: String::new() };
+        let row = |k: &str, d: &str| KeyRow { keys: vec![k.into()], desc: d.into(), group: String::new(), cmd: 0 };
         let (en, ko) = (row("Ctrl+Shift+R", "Batch rename the selected items"), row("Ctrl+Shift+R", "선택한 항목 일괄 이름 바꾸기"));
         for q in ["", "  ", "RENAME", "rename  batch", "이름 바꾸기", "ctrl+shift+r 일괄", "Rename 이름"] {
             assert!(keys_match(q, &en, &ko) && keys_match(q, &ko, &en), "{q:?}");
@@ -6652,7 +6629,7 @@ mod tests { tr("in", "안") }
             assert!(h.contains(if ko { "<h2>마우스·버튼</h2>" } else { "<h2>Mouse &amp; buttons</h2>" }));
         }
         assert_eq!(n[0], n[1]);
-        let odd = [vec![KeyRow { keys: vec!["<b>".into()], desc: "a & \"b\"".into(), group: "x<y".into() }], vec![]];
+        let odd = [vec![KeyRow { keys: vec!["<b>".into()], desc: "a & \"b\"".into(), group: "x<y".into(), cmd: 0 }], vec![]];
         let h = keys_html(&odd, false, "1");
         assert!(h.contains("<h2>x&lt;y</h2>") && h.contains("<kbd>&lt;b&gt;</kbd>") && h.contains("a &amp; &quot;b&quot;") && !h.contains("<b>"));
     }
@@ -6730,12 +6707,11 @@ mod tests { tr("in", "안") }
         assert_eq!(g.rows[2].row.top, g.rows[2].group.bottom + s(4));
         // and read out the same way, the section's name before the group's
         let texts = key_texts(KEYS_EN);
-        let groups: Vec<String> = secs[0].iter().map(|r| r.group.clone()).collect();
-        let items = named_items([picked.iter().map(|&j| texts[0][j].clone()).collect(), vec![texts[1][0].clone()]], &groups, ["Keyboard", "Mouse"]);
+        let items = named_items([picked.iter().map(|&j| texts[0][j].clone()).collect(), vec![texts[1][0].clone()]], &secs,["Keyboard", "Mouse"]);
         assert!(items[0].starts_with("Keyboard. Tabs. Ctrl+T / Ctrl+W: ") && items[1].starts_with("Ctrl+K: "), "{items:?}");
         assert!(items[2].starts_with("Files and selection. Ctrl+Shift+C: ") && items[3].starts_with("Ctrl+E: ") && items[4].starts_with("Mouse. "), "{items:?}");
         // a row too long for an item with its group's title above it goes without that one title; the rest keep theirs
-        let row = |g: &str, d: String| KeyRow { keys: vec!["K".into()], desc: d, group: g.into() };
+        let row = |g: &str, d: String| KeyRow { keys: vec!["K".into()], desc: d, group: g.into(), cmd: 0 };
         let secs = [vec![row("A", "short".into()), row("B", "word ".repeat(400)), row("B", "short".into()), row("C", "short".into())], vec![]];
         let g = keys_layout_in(&secs, &secs[0], width, dpi, false, &measure);
         let titled: Vec<bool> = g.rows.iter().map(|r| r.group != RECT::default()).collect();

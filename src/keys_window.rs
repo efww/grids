@@ -9,7 +9,8 @@ use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 pub(crate) struct KeyRow {
     pub(crate) keys: Vec<String>, // keycaps; in the mouse section, one plain name
     pub(crate) desc: String,
-    pub(crate) group: String, // the keyboard row's topic ("Tabs"), from the "# " line above it; "" in the mouse section
+    pub(crate) group: String, // the keyboard row's topic ("Tabs"), from the "# " line above it, or VIEW_GROUP; "" on a mouse row
+    pub(crate) cmd: usize,    // a View menu setting's command; 0 on the others
 }
 
 // KEYS_EN / KEYS_KO split into [keyboard, mouse & buttons]. Keys break only at ", " and " / ",
@@ -23,13 +24,13 @@ pub(crate) fn key_rows(text: &str) -> [Vec<KeyRow>; 2] {
         if let Some(g) = l.strip_prefix("# ") {
             group = g;
         } else if let Some((k, d)) = l.split_once('\t') {
-            kb.push(KeyRow { keys: k.split(", ").flat_map(|p| p.split(" / ")).map(String::from).collect(), desc: d.into(), group: group.into() });
+            kb.push(KeyRow { keys: k.split(", ").flat_map(|p| p.split(" / ")).map(String::from).collect(), desc: d.into(), group: group.into(), cmd: 0 });
         }
     }
     let mut ms: Vec<KeyRow> = Vec::new();
     for l in mouse.lines() {
         match (l.split_once(": "), ms.last_mut()) {
-            (Some((k, d)), _) => ms.push(KeyRow { keys: vec![k.into()], desc: d.into(), group: String::new() }),
+            (Some((k, d)), _) => ms.push(KeyRow { keys: vec![k.into()], desc: d.into(), group: String::new(), cmd: 0 }),
             (None, Some(last)) => {
                 last.desc.push('\n');
                 last.desc.push_str(l);
@@ -65,6 +66,72 @@ pub(crate) fn keys_text(base: &str, users: &[UserKey], ko: bool) -> String {
 
 pub(crate) const USER_KEYS_GROUP: (&str, &str) = ("Your shortcuts", "내 단축키");
 
+// A menu item's name as the menu shows it: no key after a tab or in a "  (Ctrl+…)" tail, no Korean "(&X)"
+// wherever it is, no '&' mark ("&&" is a plain '&'); a count {n} reads "N".
+pub(crate) fn menu_shown(s: &str) -> String {
+    let s = s.split('\t').next().unwrap();
+    let (mut out, mut rest) = (String::new(), s.split("  (").next().unwrap());
+    while let Some(i) = rest.find("(&") {
+        let tail = &rest[i + 2..];
+        let mut cs = tail.chars();
+        match (cs.next(), cs.next()) {
+            (Some(c), Some(')')) if c != '&' => {
+                out.push_str(&rest[..i]);
+                rest = &tail[c.len_utf8() + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..i + 2]);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("&&", "\0").replace('&', "").replace('\0', "&").replace("{n}", "N")
+}
+
+// ---------- the View menu's settings as rows, found and switched here ----------
+
+const VIEW_GROUP: (&str, &str) = ("View menu settings", "보기 메뉴 설정");
+
+// Not among them: what has a keyboard row of its own, and the star (no setting, and one Enter would send it to GitHub).
+const VIEW_SKIP: [usize; 9] = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
+
+// As KEY_WORDS, for these rows by command: lower case, only words the item's name and help lack.
+const VIEW_WORDS: [(usize, &str); 6] = [
+    (ID_EXT, "확장자"),
+    (ID_TB_THEME as usize, "mode 다크모드"),
+    (ID_AUTOSTART, "startup 자동실행"),
+    (ID_TRAY, "tray 트레이"),
+    (ID_DEFOPEN, "default 기본탐색기"),
+    (ID_LANG, "language 언어"),
+];
+
+// The rows in English and in Korean, one for one: the item's name, and its menu help after what a switch is now
+// (state, asked once an item; None: not a switch).
+fn view_rows(state: impl Fn(usize) -> Option<bool>) -> [Vec<KeyRow>; 2] {
+    let lang = (ID_LANG, VIEW_LANG, VIEW_LANG);
+    let mut out = [Vec::new(), Vec::new()];
+    for &(id, en, ko) in VIEW_BUTTONS.iter().chain(&VIEW_TOP).chain(&VIEW_WIN).chain([&lang]).chain(&VIEW_END).filter(|v| !VIEW_SKIP.contains(&v.0)) {
+        let on = state(id);
+        for (k, name, group, now) in [(0, en, VIEW_GROUP.0, ["Off now · ", "On now · "]), (1, ko, VIEW_GROUP.1, ["지금 끔 · ", "지금 켬 · "])] {
+            let desc = format!("{}{}", on.map_or("", |on| now[on as usize]), view_help(id, false, k == 1).unwrap_or_default());
+            out[k].push(KeyRow { keys: vec![menu_shown(name)], desc, group: group.into(), cmd: id });
+        }
+    }
+    out
+}
+
+// As the menu's ticks: the four that say how they went themselves aren't in toggle_state.
+unsafe fn view_state(id: usize) -> Option<bool> {
+    match id {
+        ID_CTXMENU => Some(ctx_menu_on()),
+        ID_DEFOPEN => Some(default_open_on()),
+        ID_WINE => Some(wine_on()),
+        ID_ASSOC => Some(assoc_on()),
+        _ => toggle_state(id),
+    }
+}
+
 // ---------- running a row (VS Code's command palette): Enter or a double-click ----------
 
 // What Enter on a row does.
@@ -74,9 +141,13 @@ pub(crate) enum RowRun {
     Edit,              // grids-keys.txt in an editor
     User,              // the user's own key of that cap
     Keys(Vec<String>), // this key; several that do different things: one of them, picked from a menu
+    Cmd(usize),        // a View menu setting's command
 }
 
 pub(crate) fn row_run(r: &KeyRow) -> RowRun {
+    if r.cmd != 0 {
+        return RowRun::Cmd(r.cmd);
+    }
     if r.group == USER_KEYS_GROUP.0 || r.group == USER_KEYS_GROUP.1 {
         return if r.keys == ["Ctrl+E"] { RowRun::Edit } else { RowRun::User };
     }
@@ -181,6 +252,12 @@ unsafe fn keys_run(h: HWND) {
             }
             return;
         }
+        // the menu's own way: the status line says what changed, and what asks first still asks
+        RowRun::Cmd(id) => {
+            to_pane();
+            _ = PostMessageW(Some(app(|a| a.main)), WM_COMMAND, WPARAM(id), LPARAM(0));
+            return;
+        }
         RowRun::No => {
             _ = MessageBeep(MB_ICONWARNING);
             // a mouse row has no group
@@ -240,7 +317,12 @@ unsafe fn keys_say(h: HWND, t: &str) {
 }
 
 fn keys_title() -> &'static str {
-    tr("Keyboard shortcuts · Enter runs one", "단축키 · Enter로 실행")
+    tr("Shortcuts & settings · Enter runs one", "단축키·설정 · Enter로 실행")
+}
+
+// The two sections' names, drawn and read out.
+fn keys_sections() -> [&'static str; 2] {
+    [tr("Keyboard", "키보드"), tr("Mouse, buttons & settings", "마우스·버튼·설정")]
 }
 
 // Ctrl+E, or Enter / a double-click on its row: the window closes and the file opens.
@@ -475,8 +557,7 @@ pub(crate) unsafe fn open_page(file: &str, html: &str, ko: bool) -> std::result:
 // it with a space. Same rows as key_rows.
 #[cfg(test)]
 pub(crate) fn key_items(text: &str, names: [&str; 2]) -> Vec<String> {
-    let groups: Vec<String> = key_rows(text)[0].iter().map(|r| r.group.clone()).collect();
-    named_items(key_texts(text), &groups, names)
+    named_items(key_texts(text), &key_rows(text), names)
 }
 
 // key_items before the section names: [keyboard, mouse & buttons], one string per row.
@@ -497,16 +578,16 @@ pub(crate) fn key_texts(text: &str) -> [Vec<String>; 2] {
     [kb, ms]
 }
 
-// The first item of each section that has any rows starts with the section's name; a keyboard item whose group
-// (groups: the keyboard rows', row for row) differs from the item before it, with the group's, after the section's:
+// The first item of each section that has any rows starts with the section's name; an item whose group (rows: the
+// same rows as secs, one for one) differs from the item before it, with the group's, after the section's:
 // "Keyboard. Tabs. Ctrl+T / Ctrl+W: …".
-pub(crate) fn named_items(secs: [Vec<String>; 2], groups: &[String], names: [&str; 2]) -> Vec<String> {
+pub(crate) fn named_items(secs: [Vec<String>; 2], rows: &[Vec<KeyRow>; 2], names: [&str; 2]) -> Vec<String> {
     let mut out = Vec::new();
     for (sec, (name, list)) in names.iter().zip(secs).enumerate() {
         for (i, t) in list.into_iter().enumerate() {
-            let group = if sec == 0 { groups.get(i).map_or("", |g| g.as_str()) } else { "" };
+            let group = rows[sec][i].group.as_str();
             let mut item = if i == 0 { format!("{name}. ") } else { String::new() };
-            if !group.is_empty() && (i == 0 || groups.get(i - 1).map(|g| g.as_str()) != Some(group)) {
+            if !group.is_empty() && (i == 0 || rows[sec][i - 1].group != group) {
                 item += group;
                 item += ". ";
             }
@@ -518,8 +599,8 @@ pub(crate) fn named_items(secs: [Vec<String>; 2], groups: &[String], names: [&st
 }
 
 // Ctrl+↓ / Ctrl+↑ in the list: the first row of the next group / of this group, or from its first row, of the one
-// before. marks: each shown row's (section, group), so the mouse & buttons section is one group after the last.
-// None: no such row (the list stays where it is).
+// before. marks: each shown row's (section, group), so the mouse rows are one group after the last, the View menu's
+// settings the next. None: no such row (the list stays where it is).
 pub(crate) fn keys_group_step(marks: &[(usize, &str)], cur: usize, down: bool) -> Option<usize> {
     let mut starts = (0..marks.len()).filter(|&i| i == 0 || marks[i] != marks[i - 1]);
     if down {
@@ -542,10 +623,11 @@ pub(crate) fn keys_bands(g: &KeysGeo, dpi: i32) -> Vec<(i32, i32)> {
 pub(crate) const KEYS_ITEM_MAX: i32 = 255;
 
 // The find box: every word typed (any case) is somewhere in the row's keys or description, in English or
-// Korean, so "zip" finds the compress row on a Korean screen too, or in its KEY_WORDS. An empty box keeps every row.
+// Korean, so "zip" finds the compress row on a Korean screen too, or in its KEY_WORDS / VIEW_WORDS. An empty box keeps every row.
 pub(crate) fn keys_match(query: &str, en: &KeyRow, ko: &KeyRow) -> bool {
     let caps = [en, ko].map(|r| r.keys.join(", "));
     let others = KEY_WORDS.iter().filter(|(k, _)| caps.iter().any(|c| c == k)).map(|(_, words)| words.to_string());
+    let others = others.chain(VIEW_WORDS.iter().filter(|(id, _)| *id == en.cmd).map(|(_, words)| words.to_string()));
     let hay = [en, ko].iter().flat_map(|r| r.keys.iter().chain([&r.desc])).map(|t| t.to_lowercase()).chain(others).collect::<Vec<_>>().join("\n");
     query.split_whitespace().all(|w| name_has(&hay, &w.to_lowercase()))
 }
@@ -619,7 +701,18 @@ pub(crate) unsafe fn open_keys() {
     let mut w = (760 * dpi / 96).min(max_w);
     let (users, ko) = (user_keys(), KO.load(Ordering::Relaxed));
     let (shown, other) = (keys_text(tr(KEYS_EN, KEYS_KO), &users, ko), keys_text(tr(KEYS_KO, KEYS_EN), &users, !ko));
-    let all = key_rows(&shown);
+    let (mut all, mut other, mut texts) = (key_rows(&shown), key_rows(&other), key_texts(&shown));
+    // a row that runs says so after its keys, as the drawn ▶ does
+    let runs = tr(" (Enter runs it)", " (Enter로 실행)");
+    for (t, _) in texts[0].iter_mut().zip(&all[0]).filter(|(_, r)| row_run(r) != RowRun::No) {
+        t.insert_str(t.find(": ").unwrap_or(0), runs);
+    }
+    // the View menu's settings last, not in the keyboard section: their long names would widen its key column
+    let [en, kr] = view_rows(|id| view_state(id));
+    let (view, view_other) = if ko { (kr, en) } else { (en, kr) };
+    texts[1].extend(view.iter().map(|r| format!("{}{runs}: {}", r.keys[0], r.desc)));
+    all[1].extend(view);
+    other[1].extend(view_other);
     let mut g = keys_geo(&all, &all[0], keys_list_w(w, dpi), dpi, false);
     // on a very high DPI the longest rows outgrow a list item: wider, they wrap into fewer lines
     while w < max_w && keys_tallest(&g, dpi) > KEYS_ITEM_MAX {
@@ -646,13 +739,7 @@ pub(crate) unsafe fn open_keys() {
     let title = keys_title();
     let (field, edit) = keys_find_rects(w, dpi, ui_text_size(title).cx, ui_text_size("Ag").cy);
     let rows: Vec<KeyRow> = all.iter().flatten().cloned().collect();
-    let (other, mut texts) = (key_rows(&other), key_texts(&shown));
-    // a row that runs says so after its keys, as the drawn ▶ does
-    for (t, _) in texts[0].iter_mut().zip(&all[0]).filter(|(_, r)| row_run(r) != RowRun::No) {
-        t.insert_str(t.find(": ").unwrap_or(0), tr(" (Enter runs it)", " (Enter로 실행)"));
-    }
-    let groups: Vec<String> = all[0].iter().map(|r| r.group.clone()).collect();
-    let items = named_items(texts.clone(), &groups, [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")]);
+    let items = named_items(texts.clone(), &all, keys_sections());
     let found = rows.len();
     let width = keys_list_w(w, dpi);
     KEYS_LIST.set(Some(KeysList { g, rows, bands, all, other, texts, width, stacked, field, none: None, found, note: None }));
@@ -670,7 +757,7 @@ pub(crate) unsafe fn open_keys() {
     if DARK_ON.load(Ordering::Relaxed) {
         _ = SetWindowTheme(lb, w!("DarkMode_Explorer"), PCWSTR::null()); // dark scrollbar
     }
-    a11y_name(lb, Some(tr("Shortcut list, Enter runs one", "단축키 목록, Enter로 실행")));
+    a11y_name(lb, Some(tr("Shortcuts and settings, Enter runs one", "단축키·설정 목록, Enter로 실행")));
     for t in items {
         let t = HSTRING::from(t);
         SendMessageW(lb, LB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
@@ -680,7 +767,7 @@ pub(crate) unsafe fn open_keys() {
     let find = child(p, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), ID_KEYS_FIND, font);
     _ = SetWindowSubclass(find, Some(filter_hint_proc), 4, HINT_KEYS);
     _ = MoveWindow(find, edit.left, edit.top, edit.right - edit.left, edit.bottom - edit.top, false);
-    a11y_name(find, Some(tr("Find shortcuts", "단축키 찾기")));
+    a11y_name(find, Some(tr("Find shortcuts and settings", "단축키·설정 찾기")));
     // zero size, a polite live region: how many rows a search left is read out by itself
     let live = child(p, w!("STATIC"), w!(""), 0, WINDOW_EX_STYLE(0), ID_KEYS_LIVE, HFONT::default());
     keys_live(live, true);
@@ -750,15 +837,12 @@ unsafe fn keys_refilter(h: HWND) {
     let count = secs[0].len() + secs[1].len();
     let q = q.trim();
     let none = (count == 0).then(|| {
-        let t = if KO.load(Ordering::Relaxed) { format!("'{q}'에 맞는 단축키가 없습니다") } else { format!("No shortcuts match '{q}'") };
+        let t = if KO.load(Ordering::Relaxed) { format!("'{q}'에 맞는 단축키·설정이 없습니다") } else { format!("No shortcuts or settings match '{q}'") };
         (t, ui_text_size("Ag").cy + 2 * (KEYS_PAD * dpi / 96))
     });
     let items = match &none {
         Some((t, _)) => vec![t.clone()],
-        None => {
-            let groups: Vec<String> = secs[0].iter().map(|r| r.group.clone()).collect();
-            named_items(texts, &groups, [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")])
-        }
+        None => named_items(texts, &secs, keys_sections()),
     };
     let lb = keys_list(h);
     SendMessageW(lb, WM_SETREDRAW, Some(WPARAM(0)), None);
@@ -952,8 +1036,7 @@ unsafe fn draw_key_item(d: &DRAWITEMSTRUCT) {
         let title_rc = kl.g.titles[gr.sec]; // empty when laid out without titles
         if (i == 0 || kl.g.rows[i - 1].sec != gr.sec) && title_rc.bottom > title_rc.top {
             // the section's name in the list's own font and colour, over the smaller group titles under it
-            let names = [tr("Keyboard", "키보드"), tr("Mouse & buttons", "마우스·버튼")];
-            text(dc, mv(kl.g.titles[gr.sec]), names[gr.sec], font, pal().text, DT_LEFT);
+            text(dc, mv(kl.g.titles[gr.sec]), keys_sections()[gr.sec], font, pal().text, DT_LEFT);
         }
         // a group's title: its name, muted and small, then a hairline across to the edge
         if gr.group.bottom > gr.group.top {
@@ -968,9 +1051,11 @@ unsafe fn draw_key_item(d: &DRAWITEMSTRUCT) {
                 fill(dc, RECT { left, top: mid, right: g.right, bottom: mid + 1 }, pal().line);
             }
         }
-        // a row Enter runs: ▶ in the margin before its first keycap
-        if gr.sec == 0 && row_run(r) != RowRun::No {
-            text(dc, RECT { left: rc.left + s(3), right: rc.left + s(KEYS_PAD - 2), ..mv(gr.keys[0]) }, "▶", small, if sel { pal().text } else { pal().sub }, DT_CENTER);
+        // a row Enter runs: ▶ in the margin before its first keycap, or the first line of a setting's name
+        if row_run(r) != RowRun::No {
+            let cap = mv(gr.keys[0]);
+            let bottom = if gr.sec == 0 { cap.bottom } else { cap.top + wrap_text(dc, cap, "Ag", font, 0, true).1 };
+            text(dc, RECT { left: rc.left + s(3), right: rc.left + s(KEYS_PAD - 2), top: cap.top, bottom }, "▶", small, if sel { pal().text } else { pal().sub }, DT_CENTER);
         }
         for (k, kr) in r.keys.iter().zip(&gr.keys) {
             let kr = mv(*kr);
@@ -1114,6 +1199,62 @@ mod tests {
             let rows = key_rows(&keys_text(if ko { KEYS_KO } else { KEYS_EN }, &users, ko));
             assert_eq!(runs(&rows[0][rows[0].len() - 2..]), [RowRun::User, RowRun::Edit]);
         }
+    }
+
+    // The View menu's settings as rows: every item but the ones left out on purpose, both languages one for one.
+    #[test]
+    fn view_setting_rows() {
+        let [en, ko] = view_rows(|id| match id {
+            ID_EXT => Some(true),
+            ID_DIM_IDLE => Some(false),
+            _ => None,
+        });
+        let skip = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
+        let mut want: Vec<usize> = VIEW_BUTTONS.iter().chain(&VIEW_TOP).chain(&VIEW_WIN).chain(&VIEW_END).map(|v| v.0).filter(|id| !skip.contains(id)).collect();
+        want.push(ID_LANG);
+        want.sort();
+        let ids = |rows: &[KeyRow]| rows.iter().map(|r| r.cmd).collect::<Vec<_>>();
+        let mut got = ids(&en);
+        got.sort();
+        assert_eq!(got, want);
+        assert_eq!(ids(&en), ids(&ko));
+        for r in en.iter().chain(&ko) {
+            assert_eq!(row_run(r), RowRun::Cmd(r.cmd));
+            assert!(!r.keys[0].contains(['&', '\t']) && !r.desc.is_empty(), "{:?}", r.keys);
+        }
+        let at = |id: usize| en.iter().position(|r| r.cmd == id).unwrap();
+        let name = |id: usize| (en[at(id)].keys[0].as_str(), ko[at(id)].keys[0].as_str());
+        assert_eq!(name(ID_TB_LAYOUT as usize), ("Change layout…", "레이아웃 바꾸기…"));
+        assert_eq!(name(ID_DBLUP), ("Double-click empty space: parent folder", "빈 곳 더블클릭: 위 폴더로"));
+        assert_eq!(name(ID_HOTKEY), ("Bring Grids to front from anywhere", "어디서나 Grids 불러오기"));
+        // what a switch is now, before its help; nothing on the rest
+        assert!(en[at(ID_EXT)].desc.starts_with("On now · Names end") && ko[at(ID_EXT)].desc.starts_with("지금 켬 · "));
+        assert!(en[at(ID_DIM_IDLE)].desc.starts_with("Off now · ") && ko[at(ID_DIM_IDLE)].desc.starts_with("지금 끔 · "));
+        assert_eq!(Some(en[at(ID_ABOUT)].desc.as_str()), view_help(ID_ABOUT, false, false));
+        // found on either language's list, by other names too
+        for (id, words) in VIEW_WORDS {
+            assert!(ids(&en).contains(&id) && words == words.to_lowercase(), "{words}");
+        }
+        let (mut all_en, mut all_ko) = (key_rows(KEYS_EN), key_rows(KEYS_KO));
+        let first = all_en[1].len();
+        assert_eq!(first, all_ko[1].len());
+        all_en[1].extend(en.clone());
+        all_ko[1].extend(ko.clone());
+        let theme = ID_TB_THEME as usize;
+        let finds = [
+            ("확장자", ID_EXT), ("다크모드", theme), ("다크 모드", theme), ("Dark mode", theme), ("startup", ID_AUTOSTART), ("시작 시 실행", ID_AUTOSTART), ("자동 실행", ID_AUTOSTART),
+            ("흐리게", ID_DIM_IDLE), ("dim", ID_DIM_IDLE), ("compact", ID_COMPACT), ("촘촘한", ID_COMPACT), ("tray", ID_TRAY), ("기본 탐색기", ID_DEFOPEN), ("language", ID_LANG), ("업데이트 확인", ID_UPDATES),
+        ];
+        for (q, id) in finds {
+            let hit = keys_filter(q, &all_en, &all_ko);
+            assert_eq!(hit, keys_filter(q, &all_ko, &all_en));
+            assert!(hit[1].contains(&(first + at(id))), "{q:?}");
+            // typed, then Enter, Enter: no keyboard row that can't run comes first
+            assert!(![theme, ID_EXT, ID_DIM_IDLE, ID_COMPACT].contains(&id) || hit[0].is_empty(), "{q:?}");
+        }
+        // read out with the group's name, after the section's when they are all that was found
+        let items = named_items([vec![], vec!["a".into(), "b".into()]], &[vec![], en[..2].to_vec()], ["K", "M"]);
+        assert_eq!(items, ["M. View menu settings. a", "b"]);
     }
 
     #[test]
