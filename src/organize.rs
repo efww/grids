@@ -7,11 +7,12 @@ use windows::Win32::Storage::EnhancedStorage::PKEY_Photo_DateTaken;
 use windows::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-// ---------- ⇄ menu: the selected files into year / month / day folders, kind folders, or one folder per name ----------
+// ---------- ⇄ menu: the selected files into year / month / day folders, kind folders, one folder per name, or numbered ones ----------
 // Photos go by the date they were taken, and so do the picked files named like one (a Live Photo's MOV, a raw file's
 // XMP: pair_dates); everything else (and photos without one) by the date modified.
 // By kind, the extension picks one of FILE_KINDS' folders (Pictures, Documents …); no date is read.
 // By name, each file goes to a folder of its own name, the files that belong together to one (name_buckets).
+// By count or size, new numbered folders are filled in name order, each up to one of PARTS' limits (part_buckets).
 // One undoable shell move; a name clash gets Windows' own conflict box. Only folders made here are ever
 // removed again, and only when empty (remove_dir).
 
@@ -25,16 +26,32 @@ pub(crate) const ORG_KIND: usize = ORG_LEVELS;
 // ⇄ menu command: by name (1194 is ID_UNSYNCED), and its level
 pub(crate) const ID_ORG_NAME: usize = 1195;
 pub(crate) const ORG_NAME: usize = ORG_KIND + 1;
+// ⇄ menu commands: ID_ORG_PART + k, PARTS[k] into each folder (1210 is ID_LOGIN), and the first one's level
+pub(crate) const ID_ORG_PART: usize = 1211;
+pub(crate) const ORG_PART: usize = ORG_NAME + 1;
+// (the most a folder gets, in bytes rather than files, the menu's words)
+pub(crate) const PARTS: [(u64, bool, (&str, &str)); 5] = [
+    (30, false, ("&30 files each", "30개씩(&3)")),
+    (100, false, ("&100 files each", "100개씩(&1)")),
+    (500, false, ("&500 files each", "500개씩(&5)")),
+    (20_000_000, true, ("&20 MB each", "20MB씩(&2)")),
+    (4_000_000_000, true, ("&4 GB each", "4GB씩(&4)")),
+];
 
 pub(crate) fn is_org_pick(p: usize) -> bool {
-    (ID_ORG..ID_ORG + ORG_LEVELS).contains(&p) || p == ID_ORG_KIND || p == ID_ORG_NAME
+    (ID_ORG..ID_ORG + ORG_LEVELS).contains(&p) || p == ID_ORG_KIND || p == ID_ORG_NAME || is_part_pick(p)
 }
 
-// The menu number to organize's level: 0 year, 1 month, 2 day, ORG_KIND by kind, ORG_NAME by name.
+pub(crate) fn is_part_pick(p: usize) -> bool {
+    (ID_ORG_PART..ID_ORG_PART + PARTS.len()).contains(&p)
+}
+
+// The menu number to organize's level: 0 year, 1 month, 2 day, ORG_KIND by kind, ORG_NAME by name, ORG_PART + k by PARTS[k].
 pub(crate) fn org_level(p: usize) -> usize {
     match p {
         ID_ORG_KIND => ORG_KIND,
         ID_ORG_NAME => ORG_NAME,
+        p if is_part_pick(p) => ORG_PART + p - ID_ORG_PART,
         p => p - ID_ORG,
     }
 }
@@ -141,6 +158,71 @@ pub(crate) fn name_buckets(paths: &[String]) -> Vec<(String, Option<String>)> {
     paths.iter().cloned().zip(dirs).collect()
 }
 
+// The number after the highest "Part 03" / "묶음 03" among a folder's items (files too: one would be in the folder's way).
+pub(crate) fn next_part(names: impl Iterator<Item = String>) -> usize {
+    let number = |n: String| {
+        let n = n.to_lowercase();
+        ["part ", "묶음 "].iter().find_map(|w| n.strip_prefix(w)?.parse::<u32>().ok())
+    };
+    names.filter_map(number).max().map_or(1, |n| n as usize + 1)
+}
+
+// The numbered folder ("Part 01") each (path, size) goes to, in name order: filled up to `cap` files (or bytes, by_size),
+// then the next one. Files that pair (pair_keys) go together, or one by one when all of them are over the cap.
+// None, the file stays: over the cap alone, or a path past MAX_PATH there.
+pub(crate) fn part_buckets(files: &[(String, u64)], cap: u64, by_size: bool, first: usize, ko: bool) -> Vec<(String, Option<String>)> {
+    let word = if ko { "묶음" } else { "Part" };
+    let mut files: Vec<(HSTRING, &String, u64)> =
+        files.iter().map(|(p, size)| (HSTRING::from(p.rsplit('\\').next().unwrap_or(p)), p, if by_size { *size } else { 1 })).collect();
+    files.sort_by(|a, b| unsafe { StrCmpLogicalW(&a.0, &b.0) }.cmp(&0)); // IMG_2 before IMG_10
+    let mut width = 2;
+    loop {
+        let dir = word.encode_utf16().count() + 1 + width;
+        let (mut units, mut unit_of) = (Vec::<Vec<usize>>::new(), HashMap::<String, usize>::new());
+        for (k, (_, p, w)) in files.iter().enumerate() {
+            if *w > cap || p.encode_utf16().count() + 1 + dir >= 260 {
+                continue;
+            }
+            let keys = pair_keys(p);
+            let u = keys.iter().find_map(|key| unit_of.get(key).copied()).unwrap_or(units.len());
+            if u == units.len() {
+                units.push(Vec::new());
+            }
+            units[u].push(k);
+            for key in keys {
+                unit_of.entry(key).or_insert(u);
+            }
+        }
+        let weight = |ks: &[usize]| ks.iter().map(|&k| files[k].2).sum::<u64>();
+        let (mut number, mut used, mut to) = (first, 0, vec![None; files.len()]);
+        for unit in &units {
+            for some in unit.chunks(if weight(unit) > cap { 1 } else { unit.len() }) {
+                if used + weight(some) > cap {
+                    (number, used) = (number + 1, 0);
+                }
+                used += weight(some);
+                some.iter().for_each(|&k| to[k] = Some(number));
+            }
+        }
+        // the last number's digits for all, so the folders sort in order; a longer name may leave more paths too long
+        let digits = number.to_string().len();
+        if digits <= width {
+            return files.iter().zip(to).map(|(f, n)| (f.1.clone(), n.map(|n| format!("{word} {n:0width$}")))).collect();
+        }
+        width = digits;
+    }
+}
+
+// Why part_buckets leaves a file where it is.
+fn part_left(ko: bool, by_size: bool) -> &'static str {
+    match (ko, by_size) {
+        (true, true) => "한도보다 크거나 경로가 너무 긴 파일 등",
+        (true, false) => "경로가 너무 긴 파일 등",
+        (false, true) => "over the limit, too long a path …",
+        (false, false) => "too long a path …",
+    }
+}
+
 // The date taken when there is one, else the date modified.
 pub(crate) fn pick_date(taken: Option<[u16; 6]>, modified: [u16; 6]) -> [u16; 6] {
     taken.filter(|t| t[0] != 0).unwrap_or(modified)
@@ -212,6 +294,23 @@ pub(crate) fn ask_text(ko: bool, files: usize, folders: &[String], undated: usiz
             format!("Move {k} {f} into {n} {d} ({list})?")
         }
     };
+    if let Some(&(_, by_size, _)) = level.checked_sub(ORG_PART).and_then(|k| PARTS.get(k)) {
+        text.push_str(match ko {
+            true => "\n\n이름순으로 담고, 짝 파일(영상과 자막, RAW와 JPG 등)은 같은 폴더에 넣습니다.",
+            false => "\n\nFilled in name order; files that go together (a video and its subtitles, RAW and JPG) share a folder.",
+        });
+        if by_size {
+            text.push_str(if ko { "\n용량은 파일 크기 합계 기준입니다." } else { "\nThe limit counts the files' own sizes added up." });
+        }
+        if undated > 0 {
+            let why = part_left(ko, by_size);
+            text.push_str(&match ko {
+                true => format!("\n{why} {undated}개는 그대로 둡니다."),
+                false => format!("\n{undated} file(s) stay where they are ({why})."),
+            });
+        }
+        return text;
+    }
     if level == ORG_NAME {
         text.push_str(match ko {
             true => "\n\n이름이 같은 파일은 한 폴더에 함께 넣습니다.",
@@ -256,8 +355,8 @@ pub(crate) fn org_ok(picked: &std::result::Result<Vec<String>, Pick>, no_dirs: b
     no_dirs && is_fs(here) && picked.as_ref().ok().and_then(|p| common_parent(p)).is_some_and(|d| is_fs(&d))
 }
 
-// "Sort the selected files into date, kind or name folders ▸ By year (2026) / By month (2026-11) / By day (2026-11-26)
-// / By kind (Pictures, Documents, …) / By name (one folder per file name)"
+// "Sort the selected files into date, kind, name, count or size folders ▸ By year (2026) / By month (2026-11)
+// / By day (2026-11-26) / By kind (Pictures, Documents, …) / By name (one folder per file name) / 30 files each / …"
 pub(crate) unsafe fn org_menu(menu: HMENU, ok: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let t = GetLocalTime();
@@ -277,13 +376,17 @@ pub(crate) unsafe fn org_menu(menu: HMENU, ok: bool) {
     _ = AppendMenuW(sub, MF_STRING, ID_ORG_KIND, &HSTRING::from(kind));
     let name = tr("By &name  (one folder per file name)", "이름별(&N)  (파일 이름마다 폴더 하나)");
     _ = AppendMenuW(sub, MF_STRING, ID_ORG_NAME, &HSTRING::from(name));
+    _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+    for (k, part) in PARTS.iter().enumerate() {
+        _ = AppendMenuW(sub, MF_STRING, ID_ORG_PART + k, &HSTRING::from(tr2(part.2)));
+    }
     let busy = ORGANIZING.load(Ordering::SeqCst);
     let flags = if ok && !busy { MF_POPUP } else { MF_POPUP | MF_GRAYED };
     _ = AppendMenuW(menu, flags, sub.0 as usize, &HSTRING::from(tr2(M_ORG)));
 }
 
 // Picked from the ⇄ menu: the selection it counted, checked again; the dates are read on a worker thread.
-// level: org_level's (0 year, 1 month, 2 day, ORG_KIND by kind, ORG_NAME by name).
+// level: org_level's.
 pub(crate) unsafe fn organize(src: usize, level: usize, picked: std::result::Result<Vec<String>, Pick>) {
     let here = app(|a| a.s.paths[src].clone());
     let parent = picked.as_ref().ok().and_then(|p| common_parent(p)).filter(|d| is_fs(d) && is_fs(&here));
@@ -299,6 +402,7 @@ pub(crate) unsafe fn organize(src: usize, level: usize, picked: std::result::Res
     set_note(match level {
         ORG_KIND => tr("Sorting by kind…", "종류 나누는 중…"),
         ORG_NAME => tr("Sorting by name…", "이름별로 나누는 중…"),
+        ORG_PART.. => tr("Splitting into folders…", "묶음으로 나누는 중…"),
         _ => tr("Reading dates…", "날짜 읽는 중…"),
     }
     .to_string());
@@ -322,7 +426,7 @@ pub(crate) unsafe fn organize(src: usize, level: usize, picked: std::result::Res
 const YES_BIN: (&str, &str) = ("&Yes, send to Recycle Bin", "휴지통으로 보내기(&Y)");
 pub(crate) const YES_GONE: (&str, &str) = ("&Yes, delete for good", "영구 삭제(&Y)");
 
-// Worker thread: dates (or kinds, or names), one question, the folders, then the move.
+// Worker thread: dates (or kinds, names, sizes), one question, the folders, then the move.
 unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     let warn = |text: String| {
         off_drop();
@@ -335,6 +439,9 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     let mut named = if level == ORG_NAME { name_buckets(srcs) } else { Vec::new() };
     // a file of the folder's name is in the way: that folder's files stay, the rest still move
     let mut blocked = HashMap::<String, bool>::new();
+    // by count or size: the files that are there, their sizes from the metadata alone (online-only ones stay online)
+    let part = level.checked_sub(ORG_PART).map(|k| PARTS[k]);
+    let mut sized = Vec::new();
     // by date: the readable files and their places in items, whose folders wait until every date taken is known
     let (mut dated, mut places) = (Vec::new(), Vec::new());
     for (k, s) in srcs.iter().enumerate() {
@@ -345,6 +452,10 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
         if m.is_dir() {
             _ = MessageBeep(MB_ICONWARNING); // became a folder since the menu: nothing is moved
             return;
+        }
+        if part.is_some() {
+            sized.push((s.clone(), m.len()));
+            continue;
         }
         if level == ORG_NAME {
             let dir = named[k].1.take().filter(|n| {
@@ -373,7 +484,15 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     for (k, date) in places.into_iter().zip(pair_dates(&dated)) {
         items[k].1 = bucket_name(date, level);
     }
+    if let Some((cap, by_size, _)) = part {
+        let there = std::fs::read_dir(parent).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+        items.extend(part_buckets(&sized, cap, by_size, next_part(there), ko));
+    }
     let (groups, undated) = group_plan(&items);
+    if part.is_some() && groups.len() == 1 && undated.is_empty() {
+        save_note(tr("They fit in one folder: no need to split", "이미 한 묶음에 들어감: 나눌 필요 없음").to_string(), true);
+        return;
+    }
     if groups.is_empty() {
         warn(match level {
             ORG_KIND => tr(
@@ -384,6 +503,10 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
                 "None of the selected files can go into a folder of its name (no extension, a file already has the folder's name, too long a path …).",
                 "선택한 파일 가운데 이름별 폴더로 옮길 수 있는 것이 없습니다 (확장명이 없거나, 같은 이름의 파일이 이미 있거나, 경로가 너무 긴 경우 등).",
             ),
+            ORG_PART.. => {
+                let text = tr("None of the selected files can go into a numbered folder ({why}).", "선택한 파일 가운데 나눠 담을 수 있는 것이 없습니다 ({why}).");
+                return warn(text.replace("{why}", part_left(ko, part.is_some_and(|p| p.1))));
+            }
             _ => tr("None of the selected files has a readable date.", "선택한 파일 가운데 날짜를 읽을 수 있는 것이 없습니다."),
         }
         .to_string());
@@ -395,7 +518,8 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     if !ask_do(None, "Grids", &ask, tr("&Yes, move", "옮기기(&Y)"), tr2(NO_CANCEL), false, false) {
         return;
     }
-    // only the folders that aren't there yet; any failure: nothing is moved, the ones just made go again
+    // only the folders that aren't there yet; any failure: nothing is moved, the ones just made go again.
+    // A numbered folder has to be new: one that turned up while the question was up is a failure too
     let mut made: Vec<PathBuf> = Vec::new();
     let remove_made = |made: &[PathBuf]| {
         for d in made {
@@ -407,7 +531,7 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     };
     for name in &names {
         let p = Path::new(parent).join(name);
-        if p.is_dir() {
+        if part.is_none() && p.is_dir() {
             continue;
         }
         match std::fs::create_dir(&p) {
@@ -416,7 +540,7 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
                 SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, Some(wide.as_ptr() as _), None);
                 made.push(p);
             }
-            Err(_) if p.is_dir() => {} // made meanwhile by someone else
+            Err(_) if part.is_none() && p.is_dir() => {} // made meanwhile by someone else
             Err(e) => {
                 remove_made(&made);
                 let what = tr("Couldn't make the folder “{name}” (nothing was moved): ", "‘{name}’ 폴더를 만들지 못했습니다 (아무것도 옮기지 않음): ");
@@ -474,9 +598,11 @@ pub(crate) fn org_done_text(ko: bool, moved: usize, planned: usize, folders: usi
     let what = match (ko, level) {
         (true, ORG_KIND) => "종류별",
         (true, ORG_NAME) => "이름별",
+        (true, ORG_PART..) => "묶음",
         (true, _) => "날짜별",
         (false, ORG_KIND) => "kind",
         (false, ORG_NAME) => "name",
+        (false, ORG_PART..) => "numbered",
         (false, _) => "date",
     };
     if ko {
@@ -2112,6 +2238,8 @@ mod tests {
         assert_eq!(org_level(ID_ORG_KIND), ORG_KIND);
         assert!(is_shell_pick(ID_ORG_NAME) && is_org_pick(ID_ORG_NAME) && org_level(ID_ORG_NAME) == ORG_NAME);
         assert!(!is_org_pick(ID_ORG_NAME - 1) && !is_org_pick(ID_ORG_NAME + 1) && !is_photo_pick(ID_ORG_NAME) && !is_touch_pick(ID_ORG_NAME));
+        assert_eq!((0..PARTS.len()).map(|k| org_level(ID_ORG_PART + k)).collect::<Vec<_>>(), [5, 6, 7, 8, 9]);
+        assert!((0..PARTS.len()).all(|k| is_shell_pick(ID_ORG_PART + k)) && !is_org_pick(ID_ORG_PART - 1) && !is_org_pick(ID_ORG_PART + PARTS.len()));
         // its own number: no timer, no other ⇄ command
         assert!(![TIMER_PANE_FX, TIMER_SHELL, ID_UNDELETE, ID_UNBLOCK, ID_EMPTY, 1138].contains(&ID_ORG_KIND));
         assert!(!is_photo_pick(ID_ORG_KIND) && !is_touch_pick(ID_ORG_KIND));
@@ -2470,6 +2598,13 @@ mod tests {
         assert_eq!(ask_text(false, 5, &names, 0, ORG_NAME), "Move 5 files into 2 folders (movie, talk)?\n\nFiles with the same name go into one folder together.");
         assert!(ask_text(true, 5, &names, 3, ORG_NAME).ends_with("경로가 너무 긴 파일 등 3개는 그대로 둡니다."));
         assert!(ask_text(false, 5, &names, 3, ORG_NAME).contains("\n3 file(s) stay where they are (no extension,"));
+        // by count or size: what is left behind and why, the size's meaning only by size
+        let parts = f(&["묶음 01", "묶음 02", "묶음 03", "묶음 04", "묶음 05"]);
+        let ko = "파일 437개를 폴더 5개(묶음 01, 묶음 02, 묶음 03, 묶음 04, …)로 옮길까요?\n\n이름순으로 담고, 짝 파일(영상과 자막, RAW와 JPG 등)은 같은 폴더에 넣습니다.";
+        assert_eq!(ask_text(true, 437, &parts, 0, ORG_PART + 1), ko);
+        assert_eq!(ask_text(true, 437, &parts, 2, ORG_PART + 3), format!("{ko}\n용량은 파일 크기 합계 기준입니다.\n한도보다 크거나 경로가 너무 긴 파일 등 2개는 그대로 둡니다."));
+        let en = ask_text(false, 5, &f(&["Part 01", "Part 02"]), 1, ORG_PART);
+        assert!(en.starts_with("Move 5 files into 2 folders (Part 01, Part 02)?\n\nFilled in name order;") && en.ends_with("\n1 file(s) stay where they are (too long a path …)."), "{en}");
     }
 
     #[test]
@@ -2481,6 +2616,8 @@ mod tests {
         assert_eq!(org_done_text(true, 5, 5, 2, ORG_KIND), "파일 5개를 종류별 폴더 2개로 옮김");
         assert_eq!(org_done_text(false, 12, 12, 5, ORG_NAME), "Moved 12 files into 5 name folders");
         assert_eq!(org_done_text(true, 12, 12, 5, ORG_NAME), "파일 12개를 이름별 폴더 5개로 옮김");
+        assert_eq!(org_done_text(false, 437, 437, 5, ORG_PART), "Moved 437 files into 5 numbered folders");
+        assert_eq!(org_done_text(true, 437, 437, 5, ORG_PART + 4), "파일 437개를 묶음 폴더 5개로 옮김");
         // one file, one folder: singular in English
         assert_eq!(org_done_text(false, 1, 1, 1, 0), "Moved 1 file into 1 date folder");
         assert_eq!(org_done_text(false, 3, 3, 1, ORG_KIND), "Moved 3 files into 1 kind folder");
@@ -2533,6 +2670,55 @@ mod tests {
             let p = format!(r"C:\dir\{}.txt", "가".repeat(n));
             assert_eq!(name_buckets(&[p])[0].1.is_some(), fits, "{n}");
         }
+    }
+
+    #[test]
+    fn part_folders() {
+        // the folder number of each file, in name order; 0: it stays
+        let run = |files: &[(&str, u64)], cap: u64, by_size: bool, first: usize| -> Vec<(String, usize)> {
+            let files: Vec<(String, u64)> = files.iter().map(|(n, s)| (format!(r"C:\p\{n}"), *s)).collect();
+            let number = |b: Option<String>| b.map_or(0, |b| b.strip_prefix("Part ").unwrap().parse().unwrap());
+            part_buckets(&files, cap, by_size, first, false).into_iter().map(|(p, b)| (p[5..].to_string(), number(b))).collect()
+        };
+        let numbers = |v: Vec<(String, usize)>| v.into_iter().map(|f| f.1).collect::<Vec<_>>();
+        // by count: exactly the limit, then one more; the sizes don't matter
+        assert_eq!(numbers(run(&[("a", 9), ("b", 9), ("c", 9)], 3, false, 1)), [1, 1, 1]);
+        assert_eq!(numbers(run(&[("a", 9), ("b", 9), ("c", 9), ("d", 9)], 3, false, 1)), [1, 1, 1, 2]);
+        // by size: exactly the limit, a byte more; over it alone stays and takes no room
+        assert_eq!(numbers(run(&[("a", 60), ("b", 40), ("c", 0), ("d", 1)], 100, true, 1)), [1, 1, 1, 2]);
+        assert_eq!(numbers(run(&[("a", 60), ("b", 101), ("c", 40), ("d", 100)], 100, true, 1)), [1, 0, 1, 2]);
+        assert_eq!(numbers(run(&[("a", 101)], 100, true, 1)), [0]);
+        // name order as the list shows it, whatever order they come in
+        let shots = run(&[("IMG_10.jpg", 1), ("IMG_2.jpg", 1), ("IMG_1.jpg", 1)], 2, false, 4);
+        assert_eq!(shots, [("IMG_1.jpg".to_string(), 4), ("IMG_2.jpg".into(), 4), ("IMG_10.jpg".into(), 5)]);
+        // a pair at the edge goes on together, the sidecar named either way
+        assert_eq!(numbers(run(&[("a.txt", 1), ("m.ko.srt", 1), ("m.mkv", 1), ("z.txt", 1)], 2, false, 1)), [1, 2, 2, 3]);
+        assert_eq!(numbers(run(&[("I.CR3", 1), ("I.CR3.xmp", 1), ("I.JPG", 1), ("J.JPG", 1)], 3, false, 1)), [1, 1, 1, 2]);
+        // a pair over the limit together: file by file
+        assert_eq!(numbers(run(&[("m.mkv", 80), ("m.srt", 30)], 100, true, 1)), [1, 2]);
+        let scans: Vec<String> = (1..=400).map(|k| format!("scan.{k:03}")).collect();
+        let scans = numbers(run(&scans.iter().map(|n| (n.as_str(), 1)).collect::<Vec<_>>(), 100, false, 1));
+        assert!(scans.iter().enumerate().all(|(k, n)| *n == k / 100 + 1), "{scans:?}");
+        // the names: two digits, more for all of them once the last number needs it
+        let dirs = |n: usize, first: usize, ko: bool| -> Vec<String> {
+            let files: Vec<(String, u64)> = (0..n).map(|k| (format!(r"C:\p\{k}.txt"), 1)).collect();
+            part_buckets(&files, 1, false, first, ko).into_iter().map(|f| f.1.unwrap()).collect()
+        };
+        assert_eq!(dirs(2, 1, true), ["묶음 01", "묶음 02"]);
+        assert_eq!(dirs(2, 98, false), ["Part 98", "Part 99"]);
+        assert_eq!(dirs(3, 98, false), ["Part 098", "Part 099", "Part 100"]);
+        // the path in the new folder: 259 characters go, 260 stay
+        let long = |n: usize| (format!(r"C:\{}", "x".repeat(n - 3)), 1);
+        let got = part_buckets(&[long(251), long(252)], 30, false, 1, false);
+        assert_eq!(got.iter().map(|g| g.1.is_some()).collect::<Vec<_>>(), [true, false]);
+        // after the highest number there, in either language, a file's too
+        let next = |v: &[&str]| next_part(v.iter().map(|n| n.to_string()));
+        assert_eq!(next(&[]), 1);
+        assert_eq!(next(&["묶음 03", "묶음 1", "Part.txt", "Part 9.zip", "part x"]), 4);
+        assert_eq!(next(&["묶음 03", "PART 12"]), 13);
+        // one key each in the submenu, the same in both languages
+        assert_eq!(PARTS.map(|p| mnemonic(p.2 .0).unwrap()), ['3', '1', '5', '2', '4']);
+        assert_eq!(PARTS.map(|p| mnemonic(p.2 .1).unwrap()), ['3', '1', '5', '2', '4']);
     }
 
     #[test]

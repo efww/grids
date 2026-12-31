@@ -1909,7 +1909,7 @@ pub(crate) const G_OPEN: (&str, &str) = ("— Open and compare —", "— 열기
 pub(crate) const M_INUSE: (&str, &str) = ("&Which program is using this?", "어떤 프로그램이 쓰고 있나요?(&W)");
 pub(crate) const M_HASH: (&str, &str) = ("Chec&ksum (SHA-256) of the selected files", "선택한 파일의 체크섬(SHA-256)(&K)");
 pub(crate) const M_HASH_STOP: (&str, &str) = ("Stop the chec&ksum ({p}%)", "체크섬 계산 중지(&K) ({p}%)");
-pub(crate) const M_ORG: (&str, &str) = ("Sort the selected files into &date, kind or name folders", "선택한 파일을 날짜·종류·이름별 폴더로 정리(&D)");
+pub(crate) const M_ORG: (&str, &str) = ("Sort the selected files into &date, kind, name, count or size folders", "선택한 파일을 날짜·종류·이름·개수·용량별 폴더로 정리(&D)");
 pub(crate) const M_PHOTO: (&str, &str) = ("P&hotos: smaller copies, one PDF, out of documents, find the same photo", "사진: 크기 줄인 사본 · PDF로 묶기 · 문서에서 꺼내기 · 같은 사진 찾기(&H)");
 // in its submenu, under S / M / L
 pub(crate) const M_PHOTO_PDF: (&str, &str) = ("Combine into one &PDF — one photo per page, by name", "PDF 하나로 묶기 — 한 장에 한 쪽, 이름순(&P)");
