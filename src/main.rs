@@ -3402,6 +3402,81 @@ mod tests {
     }
 
     #[test]
+    fn peek_checker_squares() {
+        for c in CHECKER {
+            assert!(contrast(c, 0x000000) >= 3.0 && contrast(c, 0xFFFFFF) >= 3.0, "{c:06X}");
+        }
+        for cell in [1, 8, 12] {
+            let p = checker_pix(cell);
+            assert_eq!((p.w, p.h, p.bgra.len()), (cell * 2, cell * 2, (cell * cell * 16) as usize));
+            for (i, q) in p.bgra.chunks_exact(4).enumerate() {
+                let (x, y) = (i as i32 % p.w, i as i32 / p.w);
+                let c = CHECKER[((x / cell + y / cell) % 2) as usize];
+                assert_eq!(q, [c as u8, (c >> 8) as u8, (c >> 16) as u8, 255], "{cell}: {x},{y}");
+            }
+        }
+    }
+
+    // A picture 16 px each of clear, half-clear white and solid colour: the squares show through the first two only,
+    // from the picture's corner wherever the buffer starts (all of the window, or just the stage for a GIF's frame).
+    #[test]
+    fn peek_checker_behind_clear_parts() {
+        let (cell, bg, solid) = (8, 0x1C1D20, 0x3050C0u32);
+        let row = |x: i32| match x / 16 {
+            0 => [0u8; 4],
+            1 => [128; 4],
+            _ => (solid | 0xFF00_0000).to_le_bytes(),
+        };
+        let pic = Pix { w: 48, h: 32, bgra: (0..48 * 32).flat_map(|i| row(i % 48)).collect() };
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bmp = pix_bitmap(&Pix { w: 128, h: 128, bgra: vec![0; 128 * 128 * 4] }).expect("DIB");
+            let old = SelectObject(dc, bmp.into());
+            let stage = RECT { left: 56, top: 40, right: 120, bottom: 100 };
+            for org in [(0, 0), (48, 32), (51, 37)] {
+                _ = SetWindowOrgEx(dc, org.0, org.1, None);
+                for (left, top) in [(60, 45), (41, 27)] {
+                    fill(dc, RECT { left: org.0, top: org.1, right: org.0 + 128, bottom: org.1 + 128 }, bg);
+                    let to = RECT { left, top, right: left + pic.w, bottom: top + pic.h };
+                    let (x0, y0) = (stage.left.max(left), stage.top.max(top));
+                    _ = SetBrushOrgEx(dc, 3, 5, None);
+                    checker(dc, to, stage, cell);
+                    let mut kept = POINT::default();
+                    _ = SetBrushOrgEx(dc, 0, 0, Some(&mut kept));
+                    assert_eq!((kept.x, kept.y), (3, 5)); // put back
+                    for (x, y) in [(x0 - 1, y0), (x0, y0 - 1), (to.right, y0), (x0, to.bottom)] {
+                        assert_eq!(GetPixel(dc, x, y), cref(bg), "{org:?} {x},{y}"); // nothing outside
+                    }
+                    draw_pix(dc, to, to, &pic);
+                    for y in y0..to.bottom {
+                        for x in x0..to.right {
+                            let (u, v) = (x - left, y - top);
+                            let square = CHECKER[((u / cell + v / cell) % 2) as usize];
+                            let got = GetPixel(dc, x, y);
+                            match u / 16 {
+                                0 => assert_eq!(got, cref(square), "{org:?} {u},{v}"),
+                                1 => {
+                                    let want = 128 + (square & 0xFF) * 127 / 255;
+                                    assert!((got.0 & 0xFF).abs_diff(want) <= 2, "{org:?} {u},{v}: {:06X}", got.0);
+                                }
+                                _ => assert_eq!(got, cref(solid), "{org:?} {u},{v}"),
+                            }
+                        }
+                    }
+                }
+            }
+            // no width, or wholly off the stage: nothing is painted
+            fill(dc, stage, bg);
+            checker(dc, RECT { left: 70, top: 50, right: 70, bottom: 60 }, stage, cell);
+            checker(dc, RECT { left: 51, top: 37, right: 56, bottom: 60 }, stage, cell);
+            assert_eq!((GetPixel(dc, 70, 55), GetPixel(dc, 56, 45)), (cref(bg), cref(bg)));
+            SelectObject(dc, old);
+            _ = DeleteObject(bmp.into());
+            _ = DeleteDC(dc);
+        }
+    }
+
+    #[test]
     fn human_unit_boundaries() {
         // just under the next unit shows as "1.0" of it, never "1024.0" of the one below
         let table: [(u64, &str); 12] = [

@@ -2461,7 +2461,7 @@ pub(crate) fn visible_part(to: RECT, clip: RECT, w: i32, h: i32) -> Option<([i32
     Some(([x0, y0, x1, y1], at))
 }
 
-unsafe fn draw_pix(dc: HDC, to: RECT, clip: RECT, p: &Pix) {
+pub(crate) unsafe fn draw_pix(dc: HDC, to: RECT, clip: RECT, p: &Pix) {
     let Some(([x0, y0, x1, y1], at)) = visible_part(to, clip, p.w, p.h) else { return };
     if (x0, y0, x1, y1) == (0, 0, p.w, p.h) {
         return blit_bgra(dc, to, p.w, p.h, &p.bgra);
@@ -2486,8 +2486,40 @@ fn canvas(c: Canvas, area: RECT, cw: i32, ch: i32) -> (i32, i32) {
     })
 }
 
+/// The squares behind a picture's transparent parts, in both themes: mid greys, so that black and white both
+/// read on them at 3:1 or better.
+pub(crate) const CHECKER: [u32; 2] = [0x7A7A7A, 0x8C8C8C];
+
+/// 2×2 squares, the piece checker() repeats.
+pub(crate) fn checker_pix(cell: i32) -> Pix {
+    let n = cell * 2;
+    let bgra = (0..n * n).flat_map(|i| (CHECKER[((i % n / cell + i / n / cell) % 2) as usize] | 0xFF00_0000).to_le_bytes()).collect();
+    Pix { w: n, h: n, bgra }
+}
+
+/// Squares over the part of `to` inside `clip`, counted from `to`'s top left corner, so they move with the picture.
+pub(crate) unsafe fn checker(dc: HDC, to: RECT, clip: RECT, cell: i32) {
+    let r = RECT { left: to.left.max(clip.left), top: to.top.max(clip.top), right: to.right.min(clip.right), bottom: to.bottom.min(clip.bottom) };
+    if r.left >= r.right || r.top >= r.bottom {
+        return;
+    }
+    let Some(bmp) = pix_bitmap(&checker_pix(cell)) else { return };
+    let brush = CreatePatternBrush(bmp);
+    if !brush.is_invalid() {
+        // brush origins are device points, and a buffer for part of the window (a GIF's next frame) starts elsewhere
+        let mut at = [POINT { x: to.left, y: to.top }];
+        _ = LPtoDP(dc, &mut at);
+        let mut old = POINT::default();
+        _ = SetBrushOrgEx(dc, at[0].x.rem_euclid(cell * 2), at[0].y.rem_euclid(cell * 2), Some(&mut old));
+        FillRect(dc, &r, brush);
+        _ = SetBrushOrgEx(dc, old.x, old.y, None);
+        _ = DeleteObject(brush.into());
+    }
+    _ = DeleteObject(bmp.into());
+}
+
 // A picture shrunk to fit if the shell handed back something bigger, never enlarged; then zoomed.
-unsafe fn paint_pic(dc: HDC, st: RECT, p: &Pix, sharp: Option<&Pix>, k: f32) -> Option<Sharp> {
+unsafe fn paint_pic(dc: HDC, st: RECT, p: &Pix, sharp: Option<&Pix>, k: f32, dpi: i32) -> Option<Sharp> {
     let (aw, ah) = (st.right - st.left, st.bottom - st.top);
     let fit = (aw as f32 / p.w as f32).min(ah as f32 / p.h as f32).min(1.0);
     let (dw, dh) = ((p.w as f32 * fit * k) as i32, (p.h as f32 * fit * k) as i32);
@@ -2495,6 +2527,7 @@ unsafe fn paint_pic(dc: HDC, st: RECT, p: &Pix, sharp: Option<&Pix>, k: f32) -> 
     let (x, y) = (origin(st.left, aw, dw, sx, true), origin(st.top, ah, dh, sy, true));
     let r = RECT { left: x, top: y, right: x + dw, bottom: y + dh };
     clip(dc, st, || {
+        checker(dc, r, st, (8 * dpi / 96).max(1));
         draw_pix(dc, r, st, sharp.unwrap_or(p));
         frame(dc, RECT { left: x - 1, top: y - 1, right: x + dw + 1, bottom: y + dh + 1 }, 1, pal().line);
     });
@@ -2633,7 +2666,7 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
         };
         match j.done.as_ref().map(|p| &p.body) {
             // zoomed in, the sharper pictures stand in for the fitted ones
-            Some(Body::Pic(p)) => want = paint_pic(dc, g.stage, p, j.sharp.first().filter(|_| steps > 0).map(|x| &x.1), k),
+            Some(Body::Pic(p)) => want = paint_pic(dc, g.stage, p, j.sharp.first().filter(|_| steps > 0).map(|x| &x.1), k, dpi),
             Some(Body::Pages { pages, total, all }) => {
                 want = paint_pages(dc, g.stage, pages, if steps > 0 { &j.sharp } else { &[] }, *total, *all, font, dpi, k);
             }
