@@ -3183,6 +3183,31 @@ pub(crate) fn cloud_local(url: &str, roots: &[(String, String)]) -> Vec<String> 
     out
 }
 
+// cloud_local the other way: the web address of `path` in a SharePoint library or work OneDrive synced to this PC.
+// The deepest synced folder decides; None in one of `scoped` (cloud_scoped: its address isn't known), in a personal
+// OneDrive (d.docs.live.net is no address for a browser) and in any other folder.
+pub(crate) fn cloud_url(path: &str, roots: &[(String, String)], scoped: &[String]) -> Option<String> {
+    // `scoped` last: of equals cloud_mark takes the last
+    let dirs: Vec<&str> = roots.iter().map(|r| &r.1).chain(scoped).map(|d| d.trim_end_matches('\\')).collect();
+    let k = cloud_mark(path, dirs.iter().copied())?;
+    let ns = &roots.get(k)?.0;
+    if !ns.get(..8)?.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let mut parts = ns[8..].trim_end_matches('/').split('/');
+    let host = parts.next().filter(|h| sharepoint_host(h))?;
+    // the registry has the address with spaces or with %20: decoded first, so nothing is encoded twice
+    let mut names = parts.map(percent_decode).collect::<Option<Vec<String>>>()?;
+    let rest: String = path.chars().skip(dirs[k].chars().count()).collect();
+    names.extend(rest.split('\\').filter(|n| !n.is_empty()).map(str::to_string));
+    Some(names.iter().fold(format!("https://{host}"), |u, n| u + "/" + &percent_encode(n)))
+}
+
+// co.sharepoint.com, co-my.sharepoint.com, gov.sharepoint.us …
+fn sharepoint_host(host: &str) -> bool {
+    host.rsplit('.').nth(1).is_some_and(|d| d.eq_ignore_ascii_case("sharepoint"))
+}
+
 // A copied SharePoint / OneDrive link as the plain address cloud_local reads; None: the link doesn't say where its
 // file is (/:w:/s/…, /_layouts/15/Doc.aspx?sourcedoc=…). Nothing is asked of the network.
 pub(crate) fn cloud_link(url: &str) -> Option<String> {
@@ -3223,7 +3248,7 @@ pub(crate) fn cloud_link_local(url: &str, roots: impl FnOnce() -> Vec<(String, S
         return Err(Fail::ClipNoPath);
     }
     let host = url[8..].split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
-    let cloud = host == "d.docs.live.net" || host.rsplit('.').nth(1) == Some("sharepoint");
+    let cloud = host == "d.docs.live.net" || sharepoint_host(&host);
     let link = cloud_link(url);
     let why = if link.is_none() { Fail::CloudNoPlace } else { Fail::CloudNotSynced };
     let found = link.map(|u| cloud_local(&u, &roots())).unwrap_or_default();
@@ -3233,15 +3258,26 @@ pub(crate) fn cloud_link_local(url: &str, roots: impl FnOnce() -> Vec<(String, S
     Ok(found)
 }
 
+const SYNCED: &str = r"Software\SyncEngines\Providers\OneDrive";
+
 // The folders OneDrive syncs, as cloud_local takes them. One synced from inside a library (IsFolderScope) is left
 // out: its address is the library's, so a file of the same name elsewhere in it could be taken for the open one.
 pub(crate) unsafe fn cloud_roots() -> Vec<(String, String)> {
-    const KEY: &str = r"Software\SyncEngines\Providers\OneDrive";
-    hkcu_subkeys(KEY)
+    hkcu_subkeys(SYNCED)
         .iter()
-        .map(|k| format!(r"{KEY}\{k}"))
+        .map(|k| format!(r"{SYNCED}\{k}"))
         .filter(|k| cloud_dword(k, "IsFolderScope") != Some(1))
         .filter_map(|k| Some((shellx::reg_text(&k, Some("UrlNamespace"))?, shellx::reg_text(&k, Some("MountPoint"))?)))
+        .collect()
+}
+
+// The local folders cloud_roots leaves out: each synced from inside a library.
+pub(crate) unsafe fn cloud_scoped() -> Vec<String> {
+    hkcu_subkeys(SYNCED)
+        .iter()
+        .map(|k| format!(r"{SYNCED}\{k}"))
+        .filter(|k| cloud_dword(k, "IsFolderScope") == Some(1))
+        .filter_map(|k| shellx::reg_text(&k, Some("MountPoint")))
         .collect()
 }
 

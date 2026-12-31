@@ -4661,6 +4661,55 @@ mod tests {
         assert_eq!(cloud_local("https://co.sharepoint.com/a.docx", &[]), none);
     }
 
+    // A path in a synced folder → its web address, and back to the same path by cloud_local.
+    #[test]
+    fn cloud_path_to_url() {
+        let r = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let roots = [
+            r("https://co.sharepoint.com/sites/Team/Shared Documents/", r"C:\Co\팀 - 문서\"),
+            r("https://co.sharepoint.com/sites/Deep/Shared%20Documents", r"C:\Co\팀 - 문서\Deep"),
+            r("https://co-my.sharepoint.com/personal/me_co_com/Documents", r"C:\Users\me\OneDrive - Co"),
+            r("https://d.docs.live.net/12ab34cd", r"C:\Users\me\OneDrive"),
+            r("https://co.sharepoint.com.evil.example/x", r"C:\Evil"),
+            r("http://co.sharepoint.com/x", r"C:\Http"),
+            r("https://co.sharepoint.com/sites/Same", r"C:\Same"),
+            r("", r"C:\None"),
+        ];
+        let scoped = [r"C:\Co\팀 - 문서\Part\".to_string(), r"C:\Same".to_string()];
+        let at = |p: &str| cloud_url(p, &roots, &scoped);
+        for (path, want) in [
+            (r"C:\Co\팀 - 문서\보고 #1 50%25.docx", "https://co.sharepoint.com/sites/Team/Shared%20Documents/%EB%B3%B4%EA%B3%A0%20%231%2050%2525.docx"),
+            (r"C:\Co\팀 - 문서", "https://co.sharepoint.com/sites/Team/Shared%20Documents"), // the library itself
+            (r"C:\Co\팀 - 문서\Deep\a+b&c.txt", "https://co.sharepoint.com/sites/Deep/Shared%20Documents/a%2Bb%26c.txt"), // the deepest
+            (r"C:\Co\팀 - 문서\Deeper\a.txt", "https://co.sharepoint.com/sites/Team/Shared%20Documents/Deeper/a.txt"), // not "Deep"
+            (r"C:\Co\팀 - 문서\Party", "https://co.sharepoint.com/sites/Team/Shared%20Documents/Party"), // not "Part"
+            (r"C:\Users\me\OneDrive - Co\x\y.txt", "https://co-my.sharepoint.com/personal/me_co_com/Documents/x/y.txt"),
+        ] {
+            assert_eq!(at(path).as_deref(), Some(want), "{path}");
+            assert_eq!(cloud_local(want, &roots), [path], "{want}");
+        }
+        // any case, a '\' at the end
+        assert_eq!(at(r"c:\co\팀 - 문서\A.txt").as_deref(), Some("https://co.sharepoint.com/sites/Team/Shared%20Documents/A.txt"));
+        assert_eq!(at(r"C:\Co\팀 - 문서\").as_deref(), Some("https://co.sharepoint.com/sites/Team/Shared%20Documents"));
+        for p in [
+            // synced from inside a library
+            r"C:\Co\팀 - 문서\Part",
+            r"C:\Co\팀 - 문서\part\a.txt",
+            r"C:\Same\a.txt",
+            // in no synced folder
+            r"C:\Co\팀 - 문서2\a.txt",
+            r"C:\Co",
+            r"C:\Work\a.txt",
+            // no SharePoint address
+            r"C:\Users\me\OneDrive\a.txt",
+            r"C:\Evil\a.txt",
+            r"C:\Http\a.txt",
+            r"C:\None\a.txt",
+        ] {
+            assert_eq!(at(p), None, "{p}");
+        }
+    }
+
     // Ctrl+Shift+V with a SharePoint / OneDrive link: each kind of link to its place on this PC, or the reason.
     #[test]
     fn cloud_links_to_local() {

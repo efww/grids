@@ -1538,6 +1538,12 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+// Everything but letters, digits and - _ . ~ as %XX, per UTF-8 byte.
+pub(crate) fn percent_encode(s: &str) -> String {
+    let keep = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
+    s.bytes().map(|b| if keep(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 /// The folder a search (its search-ms address) looked in; None when it isn't one single folder on a disk or share.
 pub(crate) fn search_folder(path: &str) -> Option<String> {
     let mut at = search_query(path)?.split('&').filter_map(|kv| {
@@ -1582,10 +1588,7 @@ pub(crate) fn search_ms_url(text: &str, folder: &str, ko: bool) -> Option<String
     if term.is_empty() {
         return None;
     }
-    let enc = |s: &str| {
-        let keep = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
-        s.bytes().map(|b| if keep(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()
-    };
+    let enc = percent_encode;
     let at = short_name(folder);
     let name = if ko { format!("“{term}” 검색 결과 · {at}") } else { format!("Search results for “{term}” · {at}") };
     Some(format!("search-ms:displayname={}&crumb=System.Generic.String%3A{}&crumb=location:{}", enc(&name), enc(&term), enc(folder)))

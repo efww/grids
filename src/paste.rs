@@ -620,7 +620,7 @@ pub(crate) unsafe fn clip_failed(e: ClipFail) {
 const COPY_AGAIN: Duration = Duration::from_secs(3);
 
 thread_local! {
-    // the last Ctrl+Shift+C: pane, paths, format (0 quoted path, 1 name, 2 path without quotes, 3 network address), when
+    // the last Ctrl+Shift+C: pane, paths, format (0 quoted path, 1 name, 2 path without quotes, 3 network or web address), when
     static LAST_COPY: RefCell<Option<(usize, Vec<String>, u8, Instant)>> = const { RefCell::new(None) };
 }
 
@@ -686,28 +686,53 @@ unsafe fn drive_share(c: u8) -> Option<String> {
     (share.starts_with(r"\\") && !wsl_share(&share)).then_some(share)
 }
 
-// The status note: what was copied and what pressing again gives (`net`: there is a fourth format, the network address).
-fn copy_note(ko: bool, fmt: u8, n: usize, net: bool) -> String {
+// `paths` as web addresses (cloud_url), only when every one has one. `synced` (cloud_roots, cloud_scoped) reads the
+// registry: called only when all are on drive letters.
+fn web_paths(paths: &[String], synced: impl FnOnce() -> (Vec<(String, String)>, Vec<String>)) -> Option<Vec<String>> {
+    if !paths.iter().all(|p| drive_letter(p).is_some()) {
+        return None;
+    }
+    let (roots, scoped) = synced();
+    paths.iter().map(|p| cloud_url(p, &roots, &scoped)).collect()
+}
+
+// What Ctrl+Shift+C gives after the three formats every path has.
+#[derive(Clone, Copy, PartialEq)]
+enum Fourth {
+    Nothing,
+    Net, // a network drive's \\server\share address
+    Web, // a synced SharePoint / work OneDrive folder's https:// address
+}
+
+// The status note: what was copied and what pressing again gives.
+fn copy_note(ko: bool, fmt: u8, n: usize, fourth: Fourth) -> String {
+    let more = fourth != Fourth::Nothing;
+    let addr = match (fourth == Fourth::Web, ko) {
+        (true, false) => "web address",
+        (true, true) => "웹 주소",
+        (false, false) => "network address",
+        (false, true) => "네트워크 주소",
+    };
     let (en, kr) = match (fmt, n == 1) {
         (1, true) => ("Copied name · again: path without quotes", "이름 복사함 · 다시 누르면 따옴표 없는 경로"),
         (1, false) => ("Copied {n} names · again: paths without quotes", "이름 {n}개 복사함 · 다시 누르면 따옴표 없는 경로"),
-        (2, true) if net => ("Copied path without quotes · again: network address", "따옴표 없는 경로 복사함 · 다시 누르면 네트워크 주소"),
-        (2, false) if net => ("Copied {n} paths without quotes · again: network addresses", "따옴표 없는 경로 {n}개 복사함 · 다시 누르면 네트워크 주소"),
+        (2, true) if more => ("Copied path without quotes · again: {addr}", "따옴표 없는 경로 복사함 · 다시 누르면 {addr}"),
+        (2, false) if more => ("Copied {n} paths without quotes · again: {addr}es", "따옴표 없는 경로 {n}개 복사함 · 다시 누르면 {addr}"),
         (2, true) => ("Copied path without quotes · again: quoted path", "따옴표 없는 경로 복사함 · 다시 누르면 따옴표 붙은 경로"),
         (2, false) => ("Copied {n} paths without quotes · again: quoted paths", "따옴표 없는 경로 {n}개 복사함 · 다시 누르면 따옴표 붙은 경로"),
-        (3, true) => ("Copied network address · again: quoted path", "네트워크 주소 복사함 · 다시 누르면 따옴표 붙은 경로"),
-        (3, false) => ("Copied {n} network addresses · again: quoted paths", "네트워크 주소 {n}개 복사함 · 다시 누르면 따옴표 붙은 경로"),
-        (_, true) if net => ("Copied path · again: name only · 4th: network address", "경로 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
-        (_, false) if net => ("Copied {n} paths · again: names only · 4th: network addresses", "경로 {n}개 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
+        (3, true) => ("Copied {addr} · again: quoted path", "{addr} 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        (3, false) => ("Copied {n} {addr}es · again: quoted paths", "{addr} {n}개 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        (_, true) if more => ("Copied path · again: name only · 4th: {addr}", "경로 복사함 · 다시 누르면 이름만 · 네 번째는 {addr}"),
+        (_, false) if more => ("Copied {n} paths · again: names only · 4th: {addr}es", "경로 {n}개 복사함 · 다시 누르면 이름만 · 네 번째는 {addr}"),
         (_, true) => ("Copied path · again: name only", "경로 복사함 · 다시 누르면 이름만"),
         (_, false) => ("Copied {n} paths · again: names only", "경로 {n}개 복사함 · 다시 누르면 이름만"),
     };
-    (if ko { kr } else { en }).replace("{n}", &n.to_string())
+    (if ko { kr } else { en }).replace("{n}", &n.to_string()).replace("{addr}", addr)
 }
 
 // Ctrl+Shift+C in a file list: the selected items' paths (or the folder's), quoted, one per line.
 // Pressed again while its note shows, on the same pane and items: names only, then paths without quotes,
-// then, on a network drive, the \\server\share addresses.
+// then, on a network drive, the \\server\share addresses, or in a synced SharePoint / work OneDrive folder the web ones.
 // Virtual items without a file path are skipped. The clipboard is only touched once the text is ready.
 // A held key's repeats try the clipboard once: no wait at every repeat while another program holds it.
 pub(crate) unsafe fn copy_paths(a: usize, repeat: bool) {
@@ -729,20 +754,26 @@ pub(crate) unsafe fn copy_paths(a: usize, repeat: bool) {
         Some((p, ps, f, t)) if *p == a && *ps == paths && t.elapsed() < COPY_AGAIN => if repeat { *f } else { f + 1 },
         _ => 0,
     });
-    let mut net = net_drives(&paths, |c| remote_path(&format!("{}:\\", c as char)));
-    if fmt > if net { 3 } else { 2 } {
-        fmt = 0; // past the last format, or the drive was disconnected meanwhile
+    let net = net_drives(&paths, |c| remote_path(&format!("{}:\\", c as char)));
+    let web = if net { None } else { web_paths(&paths, || (cloud_roots(), cloud_scoped())) };
+    let mut fourth = if net { Fourth::Net } else if web.is_some() { Fourth::Web } else { Fourth::Nothing };
+    if fmt > if fourth == Fourth::Nothing { 2 } else { 3 } {
+        fmt = 0; // past the last format, or the drive was disconnected (the folder's sync stopped) meanwhile
     }
     // the share is asked only for the format that needs it; a drive without one goes on to the quoted path
-    let shared = if fmt == 3 { net_paths(&paths, |c| drive_share(c)) } else { None };
+    let shared = match fmt {
+        3 if net => net_paths(&paths, |c| drive_share(c)),
+        3 => web,
+        _ => None,
+    };
     if fmt == 3 && shared.is_none() {
-        (fmt, net) = (0, false);
+        (fmt, fourth) = (0, Fourth::Nothing);
     }
     let text = shared.map_or_else(|| copy_text(fmt, &paths), |ps| copy_text(2, &ps));
     if let Err(e) = put_clip(&text, if repeat { 1 } else { CLIP_TRIES }) {
         return clip_failed(e);
     }
-    let note = copy_note(KO.load(Ordering::Relaxed), fmt, paths.len(), net);
+    let note = copy_note(KO.load(Ordering::Relaxed), fmt, paths.len(), fourth);
     // every copy restarts the window, repeats too, so it stays in step with the note's deadline
     LAST_COPY.set(Some((a, paths, fmt, Instant::now())));
     app(|x| {
@@ -2721,6 +2752,18 @@ mod tests {
         assert!(!net_drives(&v(&[r"\\srv\x"]), remote));
     }
 
+    // Web addresses only when every path has one; a \\server path never has the registry read.
+    #[test]
+    fn copy_path_web_address() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let synced = || (vec![("https://co.sharepoint.com/sites/T/Docs/".to_string(), r"C:\Co\T".to_string())], v(&[r"C:\Co\T\Part"]));
+        let both = v(&["https://co.sharepoint.com/sites/T/Docs/a%20b.txt", "https://co.sharepoint.com/sites/T/Docs"]);
+        assert_eq!(web_paths(&v(&[r"C:\Co\T\a b.txt", r"c:\co\t"]), synced), Some(both));
+        assert_eq!(web_paths(&v(&[r"C:\Co\T\a.txt", r"C:\Other\b.txt"]), synced), None);
+        assert_eq!(web_paths(&v(&[r"C:\Co\T\a.txt", r"C:\Co\T\Part\b.txt"]), synced), None);
+        assert_eq!(web_paths(&v(&[r"C:\Co\T\a.txt", r"\\srv\x"]), || panic!("registry read")), None);
+    }
+
     // A cancelled job's wait ends with false and the one behind it still gets its turn. Keys of its own: the line
     // is shared with the other tests.
     #[test]
@@ -2743,18 +2786,24 @@ mod tests {
 
     #[test]
     fn copy_path_notes() {
-        for (fmt, n, net, en, ko) in [
-            (0, 1, false, "Copied path · again: name only", "경로 복사함 · 다시 누르면 이름만"),
-            (0, 1, true, "Copied path · again: name only · 4th: network address", "경로 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
-            (0, 2, true, "Copied 2 paths · again: names only · 4th: network addresses", "경로 2개 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
-            (1, 1, true, "Copied name · again: path without quotes", "이름 복사함 · 다시 누르면 따옴표 없는 경로"),
-            (2, 1, false, "Copied path without quotes · again: quoted path", "따옴표 없는 경로 복사함 · 다시 누르면 따옴표 붙은 경로"),
-            (2, 1, true, "Copied path without quotes · again: network address", "따옴표 없는 경로 복사함 · 다시 누르면 네트워크 주소"),
-            (3, 1, true, "Copied network address · again: quoted path", "네트워크 주소 복사함 · 다시 누르면 따옴표 붙은 경로"),
-            (3, 2, true, "Copied 2 network addresses · again: quoted paths", "네트워크 주소 2개 복사함 · 다시 누르면 따옴표 붙은 경로"),
+        use Fourth::*;
+        for (fmt, n, fourth, en, ko) in [
+            (0, 1, Nothing, "Copied path · again: name only", "경로 복사함 · 다시 누르면 이름만"),
+            (0, 1, Net, "Copied path · again: name only · 4th: network address", "경로 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
+            (0, 2, Net, "Copied 2 paths · again: names only · 4th: network addresses", "경로 2개 복사함 · 다시 누르면 이름만 · 네 번째는 네트워크 주소"),
+            (1, 1, Net, "Copied name · again: path without quotes", "이름 복사함 · 다시 누르면 따옴표 없는 경로"),
+            (2, 1, Nothing, "Copied path without quotes · again: quoted path", "따옴표 없는 경로 복사함 · 다시 누르면 따옴표 붙은 경로"),
+            (2, 1, Net, "Copied path without quotes · again: network address", "따옴표 없는 경로 복사함 · 다시 누르면 네트워크 주소"),
+            (2, 2, Net, "Copied 2 paths without quotes · again: network addresses", "따옴표 없는 경로 2개 복사함 · 다시 누르면 네트워크 주소"),
+            (3, 1, Net, "Copied network address · again: quoted path", "네트워크 주소 복사함 · 다시 누르면 따옴표 붙은 경로"),
+            (3, 2, Net, "Copied 2 network addresses · again: quoted paths", "네트워크 주소 2개 복사함 · 다시 누르면 따옴표 붙은 경로"),
+            (0, 1, Web, "Copied path · again: name only · 4th: web address", "경로 복사함 · 다시 누르면 이름만 · 네 번째는 웹 주소"),
+            (2, 2, Web, "Copied 2 paths without quotes · again: web addresses", "따옴표 없는 경로 2개 복사함 · 다시 누르면 웹 주소"),
+            (3, 1, Web, "Copied web address · again: quoted path", "웹 주소 복사함 · 다시 누르면 따옴표 붙은 경로"),
+            (3, 2, Web, "Copied 2 web addresses · again: quoted paths", "웹 주소 2개 복사함 · 다시 누르면 따옴표 붙은 경로"),
         ] {
-            assert_eq!(copy_note(false, fmt, n, net), en);
-            assert_eq!(copy_note(true, fmt, n, net), ko);
+            assert_eq!(copy_note(false, fmt, n, fourth), en);
+            assert_eq!(copy_note(true, fmt, n, fourth), ko);
         }
     }
 
