@@ -112,6 +112,7 @@ mod doccmp;
 mod syntax;
 mod diskimage;
 mod guide;
+mod envsync;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -177,6 +178,7 @@ use fastdel::*;
 use doccmp::*;
 use diskimage::*;
 use guide::*;
+use envsync::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -733,6 +735,7 @@ fn main() -> Result<()> {
             app(|a| a.menu_burst = Some(Burst { at: Instant::now(), ..b }));
         }
         start.release(); // panes are up: the next start finds this window and hands it its folders
+        env_sync(); // what Windows gives new programs now: later changes are told from it
         register_restart(); // a Windows update reboot opens it again, quietly (--startup)
 
         // double-click on empty space: presses are seen by any loop that takes them (press_hook), judged once let go
@@ -888,7 +891,7 @@ mod tests {
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
-        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL]);
+        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL, TIMER_ENV]);
         distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT, TIMER_FIRST]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
@@ -5788,7 +5791,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 67] = [
+    const SOURCES: [(&str, &str); 68] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5796,6 +5799,7 @@ mod tests {
         ("dupes.rs", include_str!("dupes.rs")),
         ("docparse.rs", include_str!("docparse.rs")),
         ("draw.rs", include_str!("draw.rs")),
+        ("envsync.rs", include_str!("envsync.rs")),
         ("everything.rs", include_str!("everything.rs")),
         ("favourites.rs", include_str!("favourites.rs")),
         ("fonts.rs", include_str!("fonts.rs")),

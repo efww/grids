@@ -4578,7 +4578,7 @@ pub(crate) fn disk_parts(p: &str) -> Option<(String, Vec<&str>)> {
     Some((format!("{}:", c as char), rest.split('\\').filter(|n| !n.is_empty()).collect()))
 }
 
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 

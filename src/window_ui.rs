@@ -455,6 +455,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 // Windows' notification time (Accessibility > Visual effects) may have moved: read on every change,
                 // as which wParam the Settings app sends for it can't be counted on
                 msg_duration_sync(false);
+                // a program installed or PATH edited: installers send several in a row, read once they stop for 500 ms
+                if area.as_deref() == Some("Environment") {
+                    SetTimer(Some(h), TIMER_ENV, 500, None);
+                }
                 return DefWindowProcW(h, msg, wp, lp);
             }
             // refont only when the UI font itself changed (not for a scrollbar width), the same steps as a DPI
@@ -479,6 +483,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // a folder was renamed or removed somewhere: only queued (shell_change), looked at by TIMER_SHELL
             WM_SHELL_CHANGE => shell_change(h, wp, lp),
             WM_TIMER if wp.0 == TIMER_SHELL => shell_tick(h),
+            WM_TIMER if wp.0 == TIMER_ENV => {
+                _ = KillTimer(Some(h), TIMER_ENV);
+                env_sync();
+            }
             // the Recycle Bin changed: counted again once the changes stop for 500 ms
             WM_BIN_CHANGE => bin_change(wp, lp),
             WM_TIMER if wp.0 == TIMER_BIN => {
