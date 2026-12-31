@@ -1084,17 +1084,19 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
     };
     // tab-stop lists are settings, not tabs; a text box's Fallback repeats its Choice; OpenDocument keeps deleted
     // text (tracked changes) and comments among the body's own; Word keeps deleted runs, and moved ones in their old
-    // place too. w:rt, first for `guides` to leave off: the reading over a word, stored before it, would split the text
-    let skip = ["w:rt", "w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "table:tracked-changes", "office:annotation"];
-    let text = |xml: String, t: &[&str], p: &[&str]| {
-        xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &skip)
-    };
+    // place too. The first three would split the text and are read apart: an OpenDocument note, stored inside its
+    // sentence, and the reading over a word (text:ruby-text, w:rt), stored next to it. The notes' own pass leaves off
+    // the first, `guides` all three, as a note's words may have readings too
+    let skip = ["text:note", "text:ruby-text", "w:rt", "w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "table:tracked-changes", "office:annotation"];
+    let (tab, br) = (["w:tab", "a:tab", "text:tab"], ["w:br", "a:br", "text:line-break"]);
+    let text = |xml: String, t: &[&str], p: &[&str]| xml_text(&xml, t, p, &tab, &br, &skip);
     // those readings, a line for each paragraph with a space between them
     let guides = |xml: &str| -> String {
-        if !xml.contains("<w:rt") {
+        if !xml.contains("<w:rt") && !xml.contains("<text:ruby-text") {
             return String::new(); // most files: no second pass
         }
-        let all = xml_text(xml, &["w:rt"], &["w:p"], &["w:rt"], &[], &skip[1..]);
+        let rt = ["w:rt", "text:ruby-text"];
+        let all = xml_text(xml, &rt, &["w:p", "text:p", "text:h"], &rt, &[], &skip[3..]);
         all.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") + "\n").collect()
     };
     // The words of the SmartArt in the part `name`, which itself holds only links to them. unread: some couldn't be
@@ -1135,20 +1137,8 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
             };
             let (foot, end) = (notes("word/footnotes.xml"), notes("word/endnotes.xml"));
             // files of their own; the separator lines among the notes have no text and leave blank lines only
-            for (more, label) in [(art, "SmartArt"), (foot, tr("Footnotes", "각주")), (end, tr("Endnotes", "미주")), (ruby, tr("Phonetic guides", "윗주"))] {
-                let mut lines = more.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
-                if lines.peek().is_none() {
-                    continue;
-                }
-                out.truncate(out.trim_end().len());
-                if heads {
-                    out += &format!("\n\n── {label} ──");
-                }
-                for l in lines {
-                    out.push('\n');
-                    out += l;
-                }
-            }
+            let more = [(art, "SmartArt"), (foot, tr("Footnotes", "각주")), (end, tr("Endnotes", "미주")), (ruby, tr("Phonetic guides", "윗주"))];
+            add_parts(&mut out, &more, heads);
             out
         }
         "xlsx" | "xlsm" | "xltx" => {
@@ -1224,10 +1214,37 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
             *lost |= slides.len() > 300 || unread_notes;
             out
         }
-        _ => text(part("content.xml")?, &["text:p", "text:h"], &["text:p", "text:h"]),
+        _ => {
+            let xml = part("content.xml")?;
+            let p = ["text:p", "text:h"];
+            // most files: no second pass
+            let notes = if xml.contains("<text:note") { xml_text(&xml, &["text:note-body"], &p, &tab, &br, &skip[1..]) } else { String::new() };
+            let ruby = guides(&xml);
+            let mut out = text(xml, &p, &p);
+            add_parts(&mut out, &[(notes, tr("Footnotes and endnotes", "각주·미주")), (ruby, tr("Phonetic guides", "윗주"))], heads);
+            out
+        }
     };
     *lost |= unread;
     Some(Body::Text { text: trim(&body), kind: TextKind::Plain, cut: false })
+}
+
+// Puts what is read apart from a document's body after it, each (words, head) without its blank lines; no words, no head.
+fn add_parts(out: &mut String, parts: &[(String, &str)], heads: bool) {
+    for (more, label) in parts {
+        let mut lines = more.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+        if lines.peek().is_none() {
+            continue;
+        }
+        out.truncate(out.trim_end().len());
+        if heads {
+            *out += &format!("\n\n── {label} ──");
+        }
+        for l in lines {
+            out.push('\n');
+            *out += l;
+        }
+    }
 }
 
 // zip_read gave less than the archive says the entry holds: over the limit, or damaged.
@@ -2290,6 +2307,60 @@ mod tests {
         let odt = r#"<office:text><text:tracked-changes><text:changed-region><text:deletion><text:p>gone</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>one<office:annotation office:name="1"><dc:creator>me</dc:creator><text:p>note</text:p></office:annotation> two<office:annotation-end office:name="1"/> three</text:p></office:text>"#;
         let z = zip_bytes(&[(b"content.xml", odt.as_bytes(), true, 0x800)]);
         assert_eq!(text_of("odtnotes", "odt", &z), "one two three");
+    }
+
+    // An OpenDocument note is stored inside its sentence, a reading next to its word: both come after the body, so
+    // sentences, words and table rows stay whole. Heads in F3 only.
+    #[test]
+    fn office_open_document_notes() {
+        let p = |x: &str| format!("<text:p>{x}</text:p>");
+        let note = |class: &str, body: &str| {
+            format!(r#"<text:note text:id="n1" text:note-class="{class}"><text:note-citation>1</text:note-citation><text:note-body>{body}</text:note-body></text:note>"#)
+        };
+        let foot = |t: &str| note("footnote", &p(t));
+        let ruby = |base: &str, rt: &str| format!("<text:ruby><text:ruby-base>{base}</text:ruby-base><text:ruby-text>{rt}</text:ruby-text></text:ruby>");
+        let row = |a: &str, b: &str| {
+            let cell = |x: &str| format!("<table:table-cell>{}</table:table-cell>", p(x));
+            format!("<table:table><table:table-row>{}{}</table:table-row></table:table>", cell(a), cell(b))
+        };
+        let memo = "<office:annotation><dc:creator>me</dc:creator><text:p>메모</text:p></office:annotation>";
+        // name, the document's inside, then its body, notes and readings
+        let cases = [
+            ("foot", p(&format!("금액은 {}천만 원", foot("부가세 별도"))), "금액은 천만 원", "부가세 별도", ""),
+            ("end", p(&format!("본문{} 이어짐", note("endnote", &p("출처")))) + &p("끝"), "본문 이어짐\n끝", "출처", ""),
+            ("two", p(&format!("가{}나", note("footnote", &(p("하나") + &p("둘"))))), "가나", "하나\n둘", ""),
+            ("cell", row("볼펜", &format!("500{}원", foot("할인가"))) + &p("끝"), "볼펜\t500원\n끝", "할인가", ""),
+            ("cells", row(&format!("가{}", foot("하나")), &format!("나{}", foot("둘"))), "가\t나", "하나\t둘", ""),
+            // the body's own tabs, breaks and rows leave nothing among the notes
+            ("tabs", p(&format!("<text:tab/>가<text:tab/>{}나<text:line-break/>다", foot("단서"))) + &row("라", "마"), "\t가\t나\n다\n라\t마", "단서", ""),
+            ("ruby", p(&(ruby("漢字", "かんじ") + "を")) + &p(&(ruby("東", "とう") + &ruby("京", "きょう"))), "漢字を\n東京", "", "かんじ\nとう きょう"),
+            ("inside", p(&format!("가{}나", foot(&format!("{}記{memo}", ruby("注", "ちゅう"))))), "가나", "注記", "ちゅう"),
+            ("deleted", format!("<text:tracked-changes>{}</text:tracked-changes>", p(&(foot("지움") + &ruby("古", "ふる")))) + &p("가"), "가", "", ""),
+            ("none", p(&format!("하나{memo} 둘")) + &p("") + &p("셋"), "하나 둘\n\n셋", "", ""),
+        ];
+        for (name, inside, body, notes, readings) in cases {
+            let z = zip_bytes(&[(b"content.xml", format!("<office:text>{inside}</office:text>").as_bytes(), true, 0x800)]);
+            let (mut shown, mut words) = (body.to_string(), body.to_string());
+            for (part, head) in [(notes, tr("Footnotes and endnotes", "각주·미주")), (readings, tr("Phonetic guides", "윗주"))] {
+                if !part.is_empty() {
+                    shown += &format!("\n\n── {head} ──\n{part}");
+                    words += &format!("\n{part}");
+                }
+            }
+            for ext in ["odt", "odp"] {
+                assert_eq!(text_of(&format!("odnotes_{name}"), ext, &z), shown, "{name}.{ext}");
+                let path = std::env::temp_dir().join(format!("grids_odnotes_{}_{name}.{ext}", std::process::id()));
+                std::fs::write(&path, &z).unwrap();
+                let got = office_words(path.to_str().unwrap());
+                let _ = std::fs::remove_file(&path);
+                assert_eq!(got.as_deref(), Some(words.as_str()), "{name}.{ext}");
+            }
+        }
+        // cut anywhere: it ends, with no panic
+        let xml = p(&format!("{}{}字", ruby("漢", "かん"), foot(&ruby("注", "ちゅう"))));
+        for i in (0..xml.len()).filter(|&i| xml.is_char_boundary(i)) {
+            let _ = read_as("odcut", "odt", &zip_bytes(&[(b"content.xml", &xml.as_bytes()[..i], false, 0x800)]));
+        }
     }
 
     // A table's row is one line, also a first one whose first cell is empty.
