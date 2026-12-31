@@ -63,13 +63,14 @@ struct Rn {
     taken_read: [bool; 2],          // this batch's dates taken, song info: read, or being read (once per batch: start_taken)
     reading: Option<(usize, usize, bool)>, // being read: files done, of, songs (else dates taken); Rename and Undo stay off meanwhile
     list_why: Option<String>,       // why a copied list was not put in the "From a list" rule (the hint line says it)
+    icons: HashMap<(String, bool), i32>, // (lowercased extension, folder) -> its type's icon, -1 for none; emptied at each opening
 }
 
 thread_local! {
     static RN: RefCell<Rn> = RefCell::new(Rn {
         h: HWND::default(), pane: 0, rules: vec![Rule::new(Kind::Replace)], cur: 0, ext: false, dirs: Vec::new(), items: Vec::new(),
         existing: Vec::new(), rows: Vec::new(), err: None, note: String::new(), undo: Vec::new(), loading: false, focus: HWND::default(),
-        running: None, desc: String::new(), said: String::new(), taken_read: [false; 2], reading: None, list_why: None,
+        running: None, desc: String::new(), said: String::new(), taken_read: [false; 2], reading: None, list_why: None, icons: HashMap::new(),
     });
 }
 
@@ -663,6 +664,7 @@ pub(crate) unsafe fn open_rename(i: usize) {
         (r.pane, r.dirs, r.items, r.existing, r.note) = (i, dirs, items, existing, String::new());
         new_batch(r);
         clear_lists(r);
+        r.icons.clear();
         r.h
     });
     if !open.0.is_null() {
@@ -1240,8 +1242,35 @@ fn row_ground(accent: u32, p: &Palette, dark: bool, sel: bool, keys: bool, hot: 
     }
 }
 
-// The preview's custom draw (not in high contrast): the row's ground, then both names drawn here, the letters that
-// go or come on chips; the Problem column by the list, in the row's colours. Returns the CDRF_ answer.
+// The shell's icon for a name's type, asked once per type. By the last dot, as the shell does: ".gitignore" is a type of
+// its own there. Outside rn(): the shell may send messages back.
+unsafe fn row_icon(name: &str, is_dir: bool) -> i32 {
+    let key = (name.rfind('.').filter(|_| !is_dir).map(|k| name[k..].to_lowercase()).unwrap_or_default(), is_dir);
+    if let Some(icon) = rn(|r| r.icons.get(&key).copied()) {
+        return icon;
+    }
+    let icon = type_icon(name, is_dir);
+    rn(|r| r.icons.insert(key, icon));
+    icon
+}
+
+// A name cell split: its icon's square (None: the column is too narrow for it) and the name's part (left >= right: no room).
+fn name_cells(r: RECT, dpi: i32) -> (Option<RECT>, RECT) {
+    let s = |v: i32| v * dpi / 96;
+    let side = s(16).min(r.bottom - r.top);
+    let top = r.top + (r.bottom - r.top - side) / 2;
+    let icon = RECT { left: r.left, top, right: r.left + side, bottom: top + side };
+    ((icon.right <= r.right).then_some(icon), RECT { left: icon.right + s(6), ..r })
+}
+
+// Does the file become another type? Not for a folder, nor for .JPG -> .jpg.
+fn type_changes(old: &str, new: &str, is_dir: bool) -> bool {
+    split_ext(old, is_dir).1.to_lowercase() != split_ext(new, is_dir).1.to_lowercase()
+}
+
+// The preview's custom draw (not in high contrast): the row's ground, then both names drawn here (the current one after
+// its type's icon, the new one after its own where the type changes), the letters that go or come on chips; the Problem
+// column by the list, in the row's colours. Returns the CDRF_ answer.
 unsafe fn draw_row(cd: &mut NMLVCUSTOMDRAW) -> u32 {
     let stage = cd.nmcd.dwDrawStage.0;
     let cell = stage == CDDS_ITEMPREPAINT.0 | CDDS_SUBITEM.0;
@@ -1250,7 +1279,7 @@ unsafe fn draw_row(cd: &mut NMLVCUSTOMDRAW) -> u32 {
     }
     let (lv, k, dc) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.dwItemSpec, cd.nmcd.hdc);
     // copied out first: the list may ask for a row's text (rn() again) while it answers the messages below
-    let Some((old, new, st)) = rn(|r| r.items.get(k).zip(r.rows.get(k)).map(|((_, s), (n, st))| (s.name.clone(), n.clone(), *st))) else {
+    let Some((old, new, st, is_dir, ext)) = rn(|r| r.items.get(k).zip(r.rows.get(k)).map(|((_, s), (n, st))| (s.name.clone(), n.clone(), *st, s.is_dir, r.ext))) else {
         return 0;
     };
     let (p, dark) = (pal(), DARK_ON.load(Ordering::Relaxed));
@@ -1294,8 +1323,19 @@ unsafe fn draw_row(cd: &mut NMLVCUSTOMDRAW) -> u32 {
     let join = |s: String| if st == Status::Ok { composed(&s).unwrap_or(s) } else { s };
     let (old, new) = (join(old), join(new));
     let (gone, come) = if st == Status::Ok { name_diff(&old, &new) } else { Default::default() };
+    let with_icon = col == 0 || st == Status::Ok && type_changes(&old, &new, is_dir);
     let (name, spans, hue) = if col == 0 { (old, gone, red()) } else { (new, come, accent) };
     let font = HFONT(SendMessageW(lv, WM_GETFONT, None, None).0 as _);
+    // the new names all start at one line: with "Include extension" on, a row whose type stays keeps the slot empty
+    let (slot, r) = if col == 0 || ext { name_cells(r, dpi) } else { (None, r) };
+    if let Some(slot) = slot.filter(|_| with_icon) {
+        let icon = row_icon(&name, is_dir);
+        if icon >= 0 {
+            if let Some(l) = small_ilist() {
+                shell_icon(dc, &l, icon, slot);
+            }
+        }
+    }
     draw_name(dc, r, &name, font, ink, ground, diff_chip(hue, ground, p.text, dark), &spans, dpi);
     CDRF_SKIPDEFAULT
 }
@@ -2577,6 +2617,42 @@ mod tests {
                 _ = DeleteObject(bmp.into());
                 _ = DeleteDC(dc);
             }
+        }
+    }
+
+    // The icon and the name never overlap nor leave their cell, down to a column with no room for either.
+    #[test]
+    fn name_cells_fit() {
+        for dpi in [96, 120, 144, 192] {
+            let s = |v: i32| v * dpi / 96;
+            for h in [s(12), s(16), s(16) + 3, s(24)] {
+                for w in -s(14)..s(60) {
+                    let r = RECT { left: 7, top: 40, right: 7 + w, bottom: 40 + h };
+                    let (icon, name) = name_cells(r, dpi);
+                    let (side, tag) = (s(16).min(h), format!("dpi {dpi}: {w} x {h}"));
+                    assert_eq!(icon.is_some(), w >= side, "{tag}");
+                    if let Some(i) = icon {
+                        assert_eq!((i.left, i.right - i.left, i.bottom - i.top), (r.left, side, side), "{tag}");
+                        let (above, below) = (i.top - r.top, r.bottom - i.bottom);
+                        assert!(above >= 0 && below >= 0 && (above - below).abs() <= 1, "{tag}");
+                    }
+                    assert_eq!((name.left, name.top, name.right, name.bottom), (r.left + side + s(6), r.top, r.right, r.bottom), "{tag}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn type_changes_by_extension() {
+        for (old, new, is_dir, want) in [
+            ("a.jpeg", "a.jpg", false, true),
+            ("a", "a.txt", false, true),
+            ("a.txt", "a", false, true),
+            ("a.JPG", "b.jpg", false, false),
+            ("a.tar.gz", "a.zip.gz", false, false),
+            ("v1.2", "v1.3", true, false),
+        ] {
+            assert_eq!(type_changes(old, new, is_dir), want, "{old} -> {new}");
         }
     }
 
