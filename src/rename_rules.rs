@@ -2,6 +2,7 @@
 // No window or disk here, so all of it is covered by the tests at the bottom (run on Windows: joining a Mac's split-up
 // letters, organize::composed, asks Win32's NormalizeString). The window is rename.rs.
 
+use crate::docparse::{zip_find, ZipEntry};
 use crate::organize::composed;
 use crate::quickfind::find_key;
 use std::borrow::Cow;
@@ -22,11 +23,12 @@ pub(crate) enum Kind {
     Pad,     // f0 digits (empty: as many as the longest number has); mode every number / first / last; see pad_numbers
     Unique,  // no fields: a number only where names clash, wherever the rule is in the stack; mode " (2)" / "_2" / "-2"; see number_clashes
     Song,    // no fields: a music file's own number, artist and title instead of the name; mode the format; see song_name
+    RealExt, // no fields: a wrong or missing extension becomes that of what the file holds, wherever the rule is in the stack; see fix_ext
 }
 
-pub(crate) const KINDS: [Kind; 12] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad, Kind::Unique, Kind::Song];
+pub(crate) const KINDS: [Kind; 13] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad, Kind::Unique, Kind::Song, Kind::RealExt];
 
-const WORDS: [&str; 12] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad", "unique", "song"];
+const WORDS: [&str; 13] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad", "unique", "song", "realext"];
 
 // One rule. The fields are kept as typed, so the editor shows what the user wrote; numbers are read when applied.
 #[derive(Clone, PartialEq, Debug)]
@@ -70,6 +72,7 @@ pub(crate) struct Src {
     pub(crate) date: [u16; 6], // modified, local: year, month, day, hour, minute, second
     pub(crate) taken: Option<[u16; 6]>, // a photo's date taken, once read (only when a date rule asks for it)
     pub(crate) song: Option<Song>, // a music file's info, once read (only when a song rule asks for it)
+    pub(crate) real: Option<&'static str>, // the extension of what the file holds, once read and sure (only when a real-type rule asks for it)
     pub(crate) path: String, // full path ("" when not known): a "From a list" table is matched by it
 }
 
@@ -199,6 +202,99 @@ pub(crate) fn is_music(it: &Src) -> bool {
 pub(crate) fn song_counts(mode: u8, items: &[Src]) -> [usize; 2] {
     let music = || items.iter().filter(|it| is_music(it));
     [music().count(), music().filter(|it| it.song.as_ref().and_then(|s| song_name(mode, s)).is_none()).count()]
+}
+
+// ---------- "Match the real file type": the extension of what the file holds ----------
+// After Unix `file`, TrID and XnView's "wrong extension, rename?". Only marks that are sure: TIFF (camera raw starts the
+// same), old Office / HWP (one container for many types), programs and MP3 tags (AAC has them too) say nothing.
+
+// The extensions that may be replaced; any other stays, whatever the file holds (.apk and .cbz are ZIPs by design).
+const FIXABLE: [&str; 10] = ["jpg", "jpeg", "jfif", "png", "gif", "webp", "heic", "avif", "bmp", "pdf"];
+
+/// What a file is by its first bytes (64 are enough), as an extension. "zip": zip_kind tells which kind.
+pub(crate) fn real_kind(head: &[u8]) -> Option<&'static str> {
+    const MARKS: [(&[u8], &str); 8] = [
+        (b"\xFF\xD8\xFF", "jpg"),
+        (b"\x89PNG\r\n\x1A\n", "png"),
+        (b"GIF87a", "gif"),
+        (b"GIF89a", "gif"),
+        (b"%PDF-", "pdf"),
+        (b"7z\xBC\xAF\x27\x1C", "7z"),
+        (b"Rar!\x1A\x07", "rar"),
+        (b"PK\x03\x04", "zip"),
+    ];
+    if let Some((_, k)) = MARKS.iter().find(|(m, _)| head.starts_with(m)) {
+        return Some(k);
+    }
+    let brand = head.get(8..12)?;
+    if head.starts_with(b"RIFF") && brand == b"WEBP" {
+        return Some("webp");
+    }
+    if &head[4..8] != b"ftyp" {
+        return None;
+    }
+    match brand {
+        b"heic" | b"heix" => Some("heic"),
+        b"avif" => Some("avif"),
+        b"isom" | b"mp42" => Some("mp4"),
+        b"qt  " => Some("mov"),
+        // HEIC and AVIF both use these: the compatible brands, up to the box's end, say which
+        b"mif1" | b"msf1" => {
+            let end = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let brands = || head.get(16..end.min(head.len())).unwrap_or(&[]).chunks_exact(4);
+            match (brands().any(|b| b == b"avif"), brands().any(|b| b == b"heic" || b == b"heix")) {
+                (true, false) => Some("avif"),
+                (false, true) => Some("heic"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Which kind of ZIP: Office without macros, or a plain one. None for the other formats that are ZIPs inside (epub, odt,
+/// hwpx, jar, apk), macro documents, and one with nothing in it.
+pub(crate) fn zip_kind(es: &[ZipEntry]) -> Option<&'static str> {
+    let has = |n: &str| zip_find(es, n).is_some();
+    if es.is_empty() || has("mimetype") || has("AndroidManifest.xml") || es.iter().any(|e| e.name.starts_with("META-INF/") || e.name.ends_with("vbaProject.bin")) {
+        return None;
+    }
+    if !has("[Content_Types].xml") {
+        return Some("zip");
+    }
+    [("word/document.xml", "docx"), ("xl/workbook.xml", "xlsx"), ("ppt/presentation.xml", "pptx")].into_iter().find(|(n, _)| has(n)).map(|(_, k)| k)
+}
+
+// No extension, or one of FIXABLE. Not ".gitignore", nor a name Windows can't have ("NUL" would open the device).
+fn fixable(name: &str) -> bool {
+    let ext = split_ext(name, false).1.to_ascii_lowercase();
+    invalid(name).is_none() && if ext.is_empty() { !name.starts_with('.') } else { FIXABLE.contains(&&ext[1..]) }
+}
+
+/// The name with the extension of what the file holds; None when it stays (right already, or not to be touched).
+fn fix_ext(name: &str, real: &str) -> Option<String> {
+    let (stem, ext) = split_ext(name, false);
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    (fixable(name) && ext != real && (ext.as_str(), real) != ("jpeg", "jpg")).then(|| format!("{stem}.{real}"))
+}
+
+/// Files whose first bytes the rule needs.
+pub(crate) fn asks_real(it: &Src) -> bool {
+    !it.is_dir && fixable(&it.name)
+}
+
+/// Files with a wrong extension, those without one, and those without one not recognized, for the rule's hint.
+pub(crate) fn real_counts(items: &[Src]) -> [usize; 3] {
+    let mut n = [0; 3];
+    for it in items.iter().filter(|it| asks_real(it)) {
+        let bare = split_ext(&it.name, false).1.is_empty();
+        match it.real {
+            Some(real) if fix_ext(&it.name, real).is_some() => n[bare as usize] += 1,
+            None if bare => n[2] += 1,
+            _ => {}
+        }
+    }
+    n
 }
 
 fn chars_at(s: &str, k: usize) -> usize {
@@ -737,7 +833,7 @@ fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ex
             Some(n) => n,
             None => s.to_string(),
         },
-        Kind::Subs | Kind::Pad | Kind::Unique => s.to_string(), // not name by name: see new_names
+        Kind::Subs | Kind::Pad | Kind::Unique | Kind::RealExt => s.to_string(), // not name by name: see new_names
     }
 }
 
@@ -786,6 +882,14 @@ pub(crate) fn new_names(rules: &[Rule], ext_too: bool, items: &[Src], taken: &dy
         }
     }
     let on = |kind: Kind| rules.iter().find(|r| r.on && r.kind == kind);
+    // on the finished names, before the clashes: a.jpg that is a WebP may meet a.webp
+    if on(Kind::RealExt).is_some() {
+        for (s, it) in names.iter_mut().zip(items) {
+            if let Some(fixed) = it.real.and_then(|real| fix_ext(s, real)) {
+                *s = fixed;
+            }
+        }
+    }
     let pairs = if on(Kind::Subs).is_some() { sub_pairs(items) } else { vec![None; n] };
     // before the subtitles: they take their video's name with its number
     if let Some(r) = on(Kind::Unique) {
@@ -1165,7 +1269,7 @@ mod tests {
     use super::*;
 
     fn src(n: &str) -> Src {
-        Src { name: n.into(), is_dir: false, date: [2024, 3, 7, 9, 5, 2], taken: None, song: None, path: String::new() }
+        Src { name: n.into(), is_dir: false, date: [2024, 3, 7, 9, 5, 2], taken: None, song: None, real: None, path: String::new() }
     }
     fn rule(kind: Kind, f: [&str; 4], mode: u8) -> Rule {
         Rule { kind, on: true, f: f.map(String::from), mode, x: false, y: false }
@@ -1642,6 +1746,100 @@ mod tests {
             assert_eq!(t, format!("p|0|song,1,{mode},0,0,,,,"));
             assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![by(mode)])));
         }
+    }
+
+    #[test]
+    fn real_types() {
+        let ftyp = |brands: &[&[u8; 4]]| {
+            let mut v = (12 + 4 * brands.len() as u32).to_be_bytes().to_vec();
+            v.extend(b"ftyp");
+            v.extend(brands[0]);
+            v.extend([0; 4]);
+            brands[1..].iter().for_each(|b| v.extend(*b));
+            v
+        };
+        let sure: [(Vec<u8>, &str); 16] = [
+            (b"\xFF\xD8\xFF\xE0".to_vec(), "jpg"),
+            (b"\x89PNG\r\n\x1A\n".to_vec(), "png"),
+            (b"GIF87a".to_vec(), "gif"),
+            (b"GIF89a".to_vec(), "gif"),
+            (b"RIFF\x10\0\0\0WEBP".to_vec(), "webp"),
+            (b"%PDF-1.7".to_vec(), "pdf"),
+            (b"7z\xBC\xAF\x27\x1C".to_vec(), "7z"),
+            (b"Rar!\x1A\x07\x01\0".to_vec(), "rar"),
+            (b"PK\x03\x04".to_vec(), "zip"),
+            (ftyp(&[b"heic", b"mif1"]), "heic"),
+            (ftyp(&[b"heix"]), "heic"),
+            (ftyp(&[b"mif1", b"miaf", b"heic"]), "heic"),
+            (ftyp(&[b"mif1", b"miaf", b"avif"]), "avif"),
+            (ftyp(&[b"avif", b"mif1"]), "avif"),
+            (ftyp(&[b"isom"]), "mp4"),
+            (ftyp(&[b"qt  "]), "mov"),
+        ];
+        for (head, want) in &sure {
+            assert_eq!(real_kind(head), Some(*want), "{head:?}");
+            // cut short anywhere: no panic, and never another type
+            for n in 0..head.len() {
+                assert!(real_kind(&head[..n]).is_none_or(|k| k == *want), "{head:?} cut at {n}");
+            }
+        }
+        // a brand past the ftyp box's end is not one of its brands
+        let mut past = ftyp(&[b"mif1", b"miaf"]);
+        past.extend(b"heic");
+        let unsure: [&[u8]; 14] = [
+            b"", b"text", b"II*\0", b"MM\0*", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", b"MZ\x90\0", b"ID3\x04\0\0\0\0\0\0\0\0\0", b"RIFF\x10\0\0\0WAVE", b"BM\0\0",
+            b"PK\x05\x06", &past, &ftyp(&[b"mif1"]), &ftyp(&[b"mif1", b"avif", b"heic"]), &ftyp(&[b"crx "]),
+        ];
+        for head in unsure {
+            assert_eq!(real_kind(head), None, "{head:?}");
+        }
+        let zip = |names: &[&str]| {
+            let files: Vec<(&[u8], &[u8], bool, u16)> = names.iter().map(|n| (n.as_bytes(), &b"x"[..], false, 0x800)).collect();
+            zip_kind(&crate::docparse::zip_entries(&mut std::io::Cursor::new(crate::tests::zip_bytes(&files))).unwrap())
+        };
+        let ct = "[Content_Types].xml";
+        assert_eq!([zip(&[ct, "word/document.xml"]), zip(&[ct, "xl/workbook.xml"]), zip(&[ct, "ppt/presentation.xml"])], [Some("docx"), Some("xlsx"), Some("pptx")]);
+        assert_eq!([zip(&["a.txt"]), zip(&["word/document.xml"])], [Some("zip"); 2]);
+        let others: [&[&str]; 6] = [&[], &[ct], &[ct, "word/document.xml", "word/vbaProject.bin"], &["mimetype", "content.xml"], &["META-INF/MANIFEST.MF", "A.class"], &["AndroidManifest.xml", "classes.dex"]];
+        for other in others {
+            assert_eq!(zip(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn real_extensions() {
+        for (name, real, want) in [
+            ("a.jpg", "webp", Some("a.webp")),
+            ("a.b.PNG", "jpg", Some("a.b.jpg")),
+            ("a.jfif", "jpg", Some("a.jpg")),
+            ("a.pdf", "docx", Some("a.docx")),
+            ("scan", "pdf", Some("scan.pdf")),
+            // right already, in any spelling or case
+            ("a.JPG", "jpg", None),
+            ("a.jpeg", "jpg", None),
+        ] {
+            assert_eq!(fix_ext(name, real).as_deref(), want, "{name}");
+        }
+        for name in ["a.apk", "a.jar", "a.epub", "a.docm", "a.cbz", "a.nef", "a.tmp", "a.crdownload", "a.heif", "a.m4v", "v1.2", "photo.", ".gitignore", ".jpg", "", "scan ", "NUL"] {
+            assert_eq!(fix_ext(name, "zip"), None, "{name:?}");
+        }
+        let of = |n: &str, real: &'static str| Src { real: Some(real), ..src(n) };
+        let it = Rule::new(Kind::RealExt);
+        let items = [of("a.jpg", "webp"), of("a.webp", "webp"), of("b.PNG", "png"), src("c.jpg"), of("scan", "pdf")];
+        // "Include extension" on or off, first or last in the stack; a clash is left for check, or numbered
+        for ext in [false, true] {
+            assert_eq!(new_names(&[it.clone()], ext, &items).unwrap(), ["a.webp", "a.webp", "b.PNG", "c.jpg", "scan.pdf"]);
+        }
+        let rules = [rule(Kind::Unique, [""; 4], 0), it.clone(), rule(Kind::Insert, ["x", "", "", ""], 1)];
+        assert_eq!(new_names(&rules[..2], false, &items).unwrap(), ["a (2).webp", "a.webp", "b.PNG", "c.jpg", "scan.pdf"]);
+        assert_eq!(new_names(&rules[1..], false, &items).unwrap(), ["ax.webp", "ax.webp", "bx.PNG", "cx.jpg", "scanx.pdf"]);
+        assert_eq!(new_names(&[Rule { on: false, ..it.clone() }], false, &items).unwrap()[0], "a.jpg");
+        // the hint: only a file without an extension counts as not recognized, never a folder
+        assert_eq!(real_counts(&items), [1, 1, 0]);
+        assert_eq!(real_counts(&[src("README"), src("a.tif"), src("a.bmp"), Src { is_dir: true, ..src("dir") }]), [0, 0, 1]);
+        let t = preset_text("p", false, &[it.clone()]);
+        assert_eq!(t, "p|0|realext,1,0,0,0,,,,");
+        assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![it])));
     }
 
     #[test]
