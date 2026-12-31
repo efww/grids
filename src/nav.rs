@@ -1933,6 +1933,8 @@ pub(crate) const M_UNPACK: (&str, &str) = ("Unpack the selected archives  (&;)",
 pub(crate) const M_SKEL: (&str, &str) = ("Copy only the selected folders' structure (no files) to  (&[)", "선택한 폴더의 구조만 복사(&[) (파일 없이)");
 // '/' in a tail: every letter and '[' ']' ';' '-' '=' ',' '+' '.' ''' are taken. Its submenu: the pane digits, then O.
 pub(crate) const M_NEWER: (&str, &str) = ("Copy only new and changed files to  (&/)", "선택한 항목의 새 파일·바뀐 파일만 복사(&/)");
+// that submenu's first row while a comparison is under way: not in M_NEWER's place, so one more can still be started
+pub(crate) const M_NEWER_STOP: (&str, &str) = ("Stop comparing with the target  (&/)", "대상과 비교 중지(&/)");
 // ':' in a tail: every letter and most signs are taken. Its submenu: the pane digits, then O.
 pub(crate) const M_KEEP: (&str, &str) = ("Copy keeping the subfolders to  (&:)", "하위 폴더 구조째 복사(&:)");
 // ']' in a tail: every letter and '[' ';' '-' '=' ',' '+' are taken

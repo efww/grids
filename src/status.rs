@@ -2255,6 +2255,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_SKEL_CHOOSE => ("Makes the folder structure in a folder you pick (no files)", "직접 고른 폴더에 폴더 구조만 만듭니다 (파일 없이)"),
             p if is_skel_pick(p) => ("Makes the folder structure in that folder (grey: can't go there)", "그 폴더에 폴더 구조만 만듭니다 (회색: 만들 수 없는 곳)"),
             p if is_newer_pick(p) && head => ("Only what the target lacks or has older, through subfolders; never asks", "대상에 없거나 더 오래된 것만 하위 폴더까지 복사 (묻지 않음)"),
+            ID_NEWER_STOP => ("Stops every comparison under way; nothing is copied", "진행 중인 비교를 모두 멈춥니다 (복사는 하지 않음)"),
             ID_NEWER_CHOOSE => ("Copies the new and changed files to a folder you pick", "직접 고른 폴더에 새 파일·바뀐 파일만 복사합니다"),
             p if is_newer_pick(p) => ("Copies the new and changed files to that folder (grey: can't go there)", "그 폴더에 새 파일·바뀐 파일만 복사합니다 (회색: 갈 수 없는 곳)"),
             p if is_keep_pick(p) && head => ("Same subfolders made there, each item in its own; asks before replacing", "원래 있던 하위 폴더를 대상에도 만들어 제자리에 복사 (같은 파일은 물어봄)"),

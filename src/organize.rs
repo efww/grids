@@ -1520,10 +1520,11 @@ pub(crate) unsafe fn skel_pick(src: usize, p: usize, picked: std::result::Result
 
 pub(crate) const ID_NEWER_TO: usize = 971; // ⇄ menu: + pane index (971–986; 951–966 are ID_PACK_TO's)
 pub(crate) const ID_NEWER_CHOOSE: usize = 990; // ⇄ menu: "Choose another folder…" of the same submenu
+pub(crate) const ID_NEWER_STOP: usize = 988; // ⇄ menu: that submenu's first row while a comparison is under way
 pub(crate) const NEWER_CAP: usize = 100_000; // items looked at, at most: past it nothing is copied
 
 pub(crate) fn is_newer_pick(p: usize) -> bool {
-    (ID_NEWER_TO..ID_NEWER_TO + MAXP).contains(&p) || p == ID_NEWER_CHOOSE
+    (ID_NEWER_TO..ID_NEWER_TO + MAXP).contains(&p) || p == ID_NEWER_CHOOSE || p == ID_NEWER_STOP
 }
 
 // One item of a folder's listing; time = date modified (FILETIME). None: not read.
@@ -1548,18 +1549,36 @@ pub(crate) struct UpdPlan {
     pub(crate) size_only: usize, // the same date, another size: left
     pub(crate) odd: usize,       // links, a file on one side and a folder on the other: left
     pub(crate) unread: usize,    // a folder not listed (that whole branch), a date not read: left
-    pub(crate) seen: usize,
     pub(crate) over: bool, // past the cap: copy is empty
-    resume: bool,
     last: (Option<u64>, Option<(PathBuf, PathBuf)>), // resume: the newest made file met in the target, and its copy if it looks whole
 }
 
-pub(crate) type Lister<'a> = &'a dyn Fn(&Path) -> std::io::Result<Vec<UpdItem>>;
+pub(crate) type Lister<'a> = &'a (dyn Fn(&Path) -> std::io::Result<Vec<UpdItem>> + Sync);
+
+impl UpdPlan {
+    // Another folder's part. Of the newest made files that tie, the first one stays.
+    fn add(&mut self, mut p: UpdPlan) {
+        self.copy.append(&mut p.copy);
+        self.names.extend(p.names);
+        self.new += p.new;
+        self.newer += p.newer;
+        self.same += p.same;
+        self.kept += p.kept;
+        self.size_only += p.size_only;
+        self.odd += p.odd;
+        self.unread += p.unread;
+        if p.last.0 > self.last.0 {
+            self.last = p.last;
+        }
+    }
+}
 
 // `tops` (the selection, by path) against `dst`; `list` reads one folder. `resume`: for a copy cut off, any file whose
 // size or date differs goes again, whichever side is newer, and the last one made in the target even if it looks whole.
-pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize, resume: bool) -> UpdPlan {
-    let mut plan = UpdPlan { resume, ..Default::default() };
+// The subfolders are shared out to up to `workers` threads, this one among them (as usage_fill's); the plan is the same
+// for any number. `stop` is told how many items were looked at: once it is true, nothing is copied.
+pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize, resume: bool, workers: usize, stop: &(dyn Fn(usize) -> bool + Sync)) -> UpdPlan {
+    let mut plan = UpdPlan::default();
     let mut by_dir: BTreeMap<PathBuf, std::collections::HashSet<String>> = BTreeMap::new();
     let mut taken = std::collections::HashSet::new();
     for t in tops {
@@ -1571,20 +1590,44 @@ pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize,
             _ => plan.odd += 1, // a drive root
         }
     }
+    let walk = UpdWalk { list, cap, resume, stop, seen: AtomicUsize::new(0) };
+    let mut q = UpdQueue::default();
     for (dir, names) in by_dir {
+        if walk.ended() {
+            break;
+        }
         let Ok(all) = list(&dir) else {
             plan.unread += names.len();
             continue;
         };
         let here = all.iter().filter(|it| names.contains(&it.name.to_lowercase())).count();
         plan.unread += names.len().saturating_sub(here); // gone since they were picked
-        upd_walk(&dir, all, Some((&names, &mut taken)), dst, list, cap, &mut plan);
+        let (part, subs) = walk.folder(&dir, all, Some((&names, &mut taken)), dst);
+        q.parts.push((dst.to_path_buf(), dir, part));
+        q.todo.extend(subs);
+    }
+    let workers = if q.todo.is_empty() { 1 } else { workers };
+    let (q, wake) = (Mutex::new(q), Condvar::new());
+    let work = || walk.work(&q, &wake);
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            // one that can't start leaves its share to the others
+            _ = std::thread::Builder::new().name("grids-compare".into()).spawn_scoped(s, work);
+        }
+        work();
+    });
+    // by target folder, whoever read it first: the same plan each time, and upd_copy meets each folder once
+    let mut parts = q.into_inner().unwrap_or_else(|e| e.into_inner()).parts;
+    parts.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    for (_, _, part) in parts {
+        plan.add(part);
     }
     if let Some(last) = plan.last.1.take() {
         plan.same -= 1;
         plan.copy.push(last);
     }
-    if plan.over {
+    plan.over = walk.seen.load(Ordering::Relaxed) > cap;
+    if walk.ended() {
         plan.copy.clear();
     }
     plan
@@ -1593,84 +1636,192 @@ pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize,
 // For the selection's own folders: the names picked there, and the target names spoken for by any pick.
 type UpdTop<'a> = Option<(&'a std::collections::HashSet<String>, &'a mut std::collections::HashSet<String>)>;
 
-// `items`: all that `src` holds, so that a file not picked (`top`) keeps its own partner in the target.
-fn upd_walk(src: &Path, items: Vec<UpdItem>, mut top: UpdTop, dst: &Path, list: Lister, cap: usize, plan: &mut UpdPlan) {
-    // a target folder not read is never taken as empty: a whole-folder copy into it would replace unasked
-    let Ok(there) = list(dst) else {
-        plan.unread += 1;
-        return;
-    };
-    // a resumed copy ends as the first would have: by the names as Windows matches them only
-    fn kinds(v: &[UpdItem], resume: bool) -> Vec<(&str, Option<bool>)> {
-        v.iter().map(|t| (t.name.as_str(), (!t.link && !resume).then_some(t.dir))).collect()
+// The folders still to compare (source, target), how many are being read, what each came to (target, source, its part).
+#[derive(Default)]
+struct UpdQueue {
+    todo: Vec<(PathBuf, PathBuf)>,
+    busy: usize,
+    parts: Vec<(PathBuf, PathBuf, UpdPlan)>,
+}
+
+struct UpdWalk<'a> {
+    list: Lister<'a>,
+    cap: usize,
+    resume: bool,
+    stop: &'a (dyn Fn(usize) -> bool + Sync),
+    seen: AtomicUsize,
+}
+
+impl UpdWalk<'_> {
+    // Past the cap or stopped: nothing more is read.
+    fn ended(&self) -> bool {
+        let n = self.seen.load(Ordering::Relaxed);
+        n > self.cap || (self.stop)(n)
     }
-    let pairs = pair_names(&kinds(&items, plan.resume), &kinds(&there, plan.resume));
-    for (it, pair) in items.iter().zip(pairs) {
-        let low = it.name.to_lowercase();
-        if top.as_ref().is_some_and(|(picked, _)| !picked.contains(&low)) {
-            continue;
-        }
-        let mut pair = pair.map(|j| &there[j]);
-        let apart = pair.map(|t| t.name.to_lowercase()).filter(|n| *n != low); // stored another way
-        if let (Some(name), Some((_, taken))) = (&apart, &mut top) {
-            // another folder's pick goes there: this one lands beside it, as new
-            if !taken.insert(name.clone()) {
-                pair = None;
-            }
-        }
-        plan.seen += 1;
-        if plan.seen > cap {
-            plan.over = true;
-        }
-        if plan.over {
-            return;
-        }
-        let from = src.join(&it.name);
-        match pair {
-            _ if it.link => plan.odd += 1,
-            None => {
-                plan.new += 1;
-                plan.copy.push((from, dst.to_path_buf()));
-            }
-            Some(t) if t.link || t.dir != it.dir => plan.odd += 1,
-            Some(t) if it.dir => match list(&from) {
-                Ok(sub) => upd_walk(&from, sub, None, &dst.join(&t.name), list, cap, plan),
-                Err(_) => plan.unread += 1,
-            },
-            Some(t) if plan.resume => {
-                let near = matches!((it.time, t.time), (Some(a), Some(b)) if a.abs_diff(b) <= DIFF_SLACK);
-                let whole = near && it.size.is_some() && it.size == t.size;
-                let go = (from, dst.to_path_buf());
-                if t.made > plan.last.0 {
-                    plan.last = (t.made, whole.then(|| go.clone()));
+
+    // One thread's share: folders off the list until none is left and nobody can add one. Read without the lock.
+    fn work(&self, q: &Mutex<UpdQueue>, wake: &Condvar) {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some((src, dst)) = g.todo.pop() else {
+                if g.busy == 0 {
+                    return;
                 }
-                if whole {
-                    plan.same += 1;
-                } else {
-                    plan.copy.push(go);
+                g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            g.busy += 1;
+            drop(g);
+            // a folder that trips its reader is a branch not read
+            let (part, subs) = catch_unwind(AssertUnwindSafe(|| self.branch(&src, &dst))).unwrap_or_else(|_| (UpdPlan { unread: 1, ..Default::default() }, Vec::new()));
+            g = q.lock().unwrap_or_else(|e| e.into_inner());
+            g.busy -= 1;
+            g.parts.push((dst, src, part));
+            g.todo.extend(subs);
+            wake.notify_all();
+        }
+    }
+
+    fn branch(&self, src: &Path, dst: &Path) -> (UpdPlan, Vec<(PathBuf, PathBuf)>) {
+        if self.ended() {
+            return Default::default();
+        }
+        match (self.list)(src) {
+            Ok(items) => self.folder(src, items, None, dst),
+            Err(_) => (UpdPlan { unread: 1, ..Default::default() }, Vec::new()),
+        }
+    }
+
+    // One folder's part and the subfolders to compare next. `items`: all that `src` holds, so that a file not picked
+    // (`top`) keeps its own partner in the target.
+    fn folder(&self, src: &Path, items: Vec<UpdItem>, mut top: UpdTop, dst: &Path) -> (UpdPlan, Vec<(PathBuf, PathBuf)>) {
+        let (mut plan, mut subs) = (UpdPlan::default(), Vec::new());
+        // a target folder not read is never taken as empty: a whole-folder copy into it would replace unasked
+        let Ok(there) = (self.list)(dst) else {
+            plan.unread += 1;
+            return (plan, subs);
+        };
+        // a resumed copy ends as the first would have: by the names as Windows matches them only
+        fn kinds(v: &[UpdItem], resume: bool) -> Vec<(&str, Option<bool>)> {
+            v.iter().map(|t| (t.name.as_str(), (!t.link && !resume).then_some(t.dir))).collect()
+        }
+        let pairs = pair_names(&kinds(&items, self.resume), &kinds(&there, self.resume));
+        for (it, pair) in items.iter().zip(pairs) {
+            let low = it.name.to_lowercase();
+            if top.as_ref().is_some_and(|(picked, _)| !picked.contains(&low)) {
+                continue;
+            }
+            let mut pair = pair.map(|j| &there[j]);
+            let apart = pair.map(|t| t.name.to_lowercase()).filter(|n| *n != low); // stored another way
+            if let (Some(name), Some((_, taken))) = (&apart, &mut top) {
+                // another folder's pick goes there: this one lands beside it, as new
+                if !taken.insert(name.clone()) {
+                    pair = None;
                 }
             }
-            Some(t) => match (it.time, t.time) {
-                (Some(a), Some(b)) if a.saturating_sub(b) > DIFF_SLACK => {
-                    plan.newer += 1;
-                    if apart.is_some() {
-                        plan.names.insert(from.clone(), t.name.clone());
-                    }
+            if self.seen.fetch_add(1, Ordering::Relaxed) >= self.cap {
+                break;
+            }
+            let from = src.join(&it.name);
+            match pair {
+                _ if it.link => plan.odd += 1,
+                None => {
+                    plan.new += 1;
                     plan.copy.push((from, dst.to_path_buf()));
                 }
-                (Some(a), Some(b)) if b.saturating_sub(a) > DIFF_SLACK => plan.kept += 1,
-                (Some(_), Some(_)) if it.size.is_some() && t.size.is_some() && it.size != t.size => plan.size_only += 1,
-                (Some(_), Some(_)) => plan.same += 1,
-                _ => plan.unread += 1, // a date not read is never newer
-            },
+                Some(t) if t.link || t.dir != it.dir => plan.odd += 1,
+                Some(t) if it.dir => subs.push((from, dst.join(&t.name))),
+                Some(t) if self.resume => {
+                    let near = matches!((it.time, t.time), (Some(a), Some(b)) if a.abs_diff(b) <= DIFF_SLACK);
+                    let whole = near && it.size.is_some() && it.size == t.size;
+                    let go = (from, dst.to_path_buf());
+                    if t.made > plan.last.0 {
+                        plan.last = (t.made, whole.then(|| go.clone()));
+                    }
+                    if whole {
+                        plan.same += 1;
+                    } else {
+                        plan.copy.push(go);
+                    }
+                }
+                Some(t) => match (it.time, t.time) {
+                    (Some(a), Some(b)) if a.saturating_sub(b) > DIFF_SLACK => {
+                        plan.newer += 1;
+                        if apart.is_some() {
+                            plan.names.insert(from.clone(), t.name.clone());
+                        }
+                        plan.copy.push((from, dst.to_path_buf()));
+                    }
+                    (Some(a), Some(b)) if b.saturating_sub(a) > DIFF_SLACK => plan.kept += 1,
+                    (Some(_), Some(_)) if it.size.is_some() && t.size.is_some() && it.size != t.size => plan.size_only += 1,
+                    (Some(_), Some(_)) => plan.same += 1,
+                    _ => plan.unread += 1, // a date not read is never newer
+                },
+            }
         }
+        (plan, subs)
     }
 }
 
-// The real listing: the entries' own data, a link never followed; an entry not read fails the whole folder.
-fn upd_list(dir: &Path) -> std::io::Result<Vec<UpdItem>> {
+// Comparisons under way: while there is one, the submenu starts with the row that stops them all.
+static COMPARING: AtomicUsize = AtomicUsize::new(0);
+// Counted up by that row: a comparison ends once this differs from what it was at its start. (A flag put down again by a
+// new one would be missed by another stuck on a share that doesn't answer.) Left alone as Grids closes: a backup under
+// way goes on to its end.
+static COMPARE_STOP: AtomicUsize = AtomicUsize::new(0);
+const COMPARE_SAY: (&str, &str) = ("Comparing with the target", "대상과 비교 중");
+
+struct Comparing;
+impl Drop for Comparing {
+    fn drop(&mut self) {
+        COMPARING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn compare_text(ko: bool, seen: usize) -> String {
+    let n = crate::preview::group_digits(seen as u64);
+    match ko {
+        true => format!("{} · {n}개 확인 · Ctrl+M, /, /로 중지", COMPARE_SAY.1),
+        false => format!("{} · {n} checked · Ctrl+M, /, / stops it", COMPARE_SAY.0),
+    }
+}
+
+// Worker thread: update_plan on the disk, counted on the status line. None: stopped, nothing may be copied.
+fn compare(srcs: &[String], dst: &str, cap: usize, resume: bool) -> Option<UpdPlan> {
+    let (ko, at) = (KO.load(Ordering::Relaxed), COMPARE_STOP.load(Ordering::SeqCst));
+    COMPARING.fetch_add(1, Ordering::SeqCst);
+    let on = Comparing;
+    let stopped = || COMPARE_STOP.load(Ordering::SeqCst) != at;
+    let (most, shown) = (AtomicUsize::new(0), Mutex::new(Instant::now()));
+    let stop = |seen: usize| {
+        let seen = most.fetch_max(seen, Ordering::Relaxed).max(seen);
+        // at most once a second, as tidy's
+        if let Some(mut t) = shown.try_lock().ok().filter(|t| t.elapsed() >= Duration::from_secs(1) && !stopped()) {
+            *t = Instant::now();
+            save_note(compare_text(ko, seen), false);
+        }
+        stopped()
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let plan = update_plan(srcs, Path::new(dst), &|d: &Path| upd_list(d, &|| stop(0)), cap, resume, workers, &stop);
+    // a count still waiting for the status line would cover the result
+    SAVED.lock().unwrap_or_else(|e| e.into_inner()).take_if(|t| t.starts_with(COMPARE_SAY.0) || t.starts_with(COMPARE_SAY.1));
+    drop(on); // before the last look: a stop that still found it counted is seen here
+    if stopped() {
+        off_drop();
+        return None;
+    }
+    Some(plan)
+}
+
+// The real listing: the entries' own data, a link never followed; an entry not read, or `stop`, fails the whole folder.
+fn upd_list(dir: &Path, stop: &dyn Fn() -> bool) -> std::io::Result<Vec<UpdItem>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir)? {
+        if stop() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let e = e?;
         let (link, dir) = e.file_type().map_or((true, false), |t| (t.is_symlink(), t.is_dir()));
         let m = e.metadata().ok();
@@ -1740,9 +1891,17 @@ pub(crate) fn newer_text(ko: bool, to: &str, plan: &UpdPlan, aborted: bool, bad:
     (s, plan.over || aborted || plan.size_only + plan.odd + plan.unread + bad > 0)
 }
 
-// The ⇄ menu's entry: files or folders, to another pane's folder or one chosen.
+// The ⇄ menu's entry: files or folders, to another pane's folder or one chosen. While a comparison is under way (a
+// resumed copy's too) its first row stops it, whatever is selected; the others still start one more.
 pub(crate) unsafe fn newer_menu(menu: HMENU, src: usize, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
     folder_sub(menu, picked.is_ok(), &app(|a| a.s.paths[src].clone()), picked, others, (ID_NEWER_TO, ID_NEWER_CHOOSE), M_NEWER);
+    if COMPARING.load(Ordering::SeqCst) > 0 {
+        let pos = GetMenuItemCount(Some(menu)) - 1;
+        let sub = GetSubMenu(menu, pos);
+        _ = InsertMenuW(sub, 0, MF_BYPOSITION | MF_STRING, ID_NEWER_STOP, &HSTRING::from(tr2(M_NEWER_STOP)));
+        _ = InsertMenuW(sub, 1, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+        _ = EnableMenuItem(menu, pos as u32, MF_BYPOSITION | MF_ENABLED);
+    }
 }
 
 // folder_target's refusals for a copy.
@@ -1753,6 +1912,15 @@ fn copy_why() -> [&'static str; 2] {
 // Picked from the ⇄ menu: checked again (folder_target), then on a worker in its turn for the target's disk (as a
 // copy's), planned right before the copy so the target has little time to change in between.
 pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)]) {
+    if p == ID_NEWER_STOP {
+        COMPARE_STOP.fetch_add(1, Ordering::SeqCst); // first: one still counted below sees it before it copies
+        if COMPARING.load(Ordering::SeqCst) == 0 {
+            _ = MessageBeep(MB_ICONWARNING); // over while the menu was up
+        } else {
+            set_note(tr("Stopping the comparison…", "비교를 멈추는 중…").to_string());
+        }
+        return;
+    }
     let Ok(srcs) = picked else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
@@ -1760,11 +1928,13 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
     let Some(dst) = folder_target(src, &app(|a| a.s.paths[src].clone()), p, (ID_NEWER_TO, ID_NEWER_CHOOSE), &srcs, others, copy_why()) else { return };
     let (ko, to, key) = (KO.load(Ordering::Relaxed), short_name(&dst), queue_key(&srcs, &dst, false));
     let label = turn_label(ko, ("Copy what is new in {n}", "새 것만 복사 {n}"), srcs.len(), &dst);
-    copy_job(key, label, tr("Comparing with the target folder…", "대상 폴더와 비교 중…"), move |go| {
+    copy_job(key, label, &compare_text(ko, 0), move |go| {
         if !go {
             return Err(ERROR_CANCELLED.to_hresult().into());
         }
-        let plan = update_plan(&srcs, Path::new(&dst), &upd_list, NEWER_CAP, false);
+        let Some(plan) = compare(&srcs, &dst, NEWER_CAP, false) else {
+            return Ok((tr("Stopped comparing · nothing copied", "비교를 멈춤 · 복사한 것 없음").to_string(), false));
+        };
         let (aborted, bad) = if plan.copy.is_empty() { (false, 0) } else { upd_copy(&plan.copy, &plan.names, false)? };
         Ok(newer_text(ko, &to, &plan, aborted, bad))
     });
@@ -1968,7 +2138,11 @@ pub(crate) unsafe fn cut_copies_tick(main: HWND) {
                 return Err(ERROR_CANCELLED.to_hresult().into());
             }
             // no cap: past one, the record would go with nothing copied
-            let plan = update_plan(&srcs, Path::new(&dst), &upd_list, usize::MAX, true);
+            let Some(plan) = compare(&srcs, &dst, usize::MAX, true) else {
+                drop(f); // closed, not removed: the next start asks again
+                let text = tr("Stopped comparing · nothing copied · Grids asks again on the next start", "비교를 멈춤 · 복사한 것 없음 · 다음에 켤 때 다시 물음");
+                return Ok((text.to_string(), false));
+            };
             let done = if plan.copy.is_empty() { Ok((false, 0)) } else { upd_copy(&plan.copy, &HashMap::new(), true) };
             // the drive went away before the answer: nothing copied, so the record stays and it is asked again
             // (by reach, not by what wasn't read: a folder denied or a source deleted would be asked about forever)
@@ -2868,6 +3042,74 @@ mod tests {
         assert!(update_plan(&gone, Path::new(&away), &upd_list, usize::MAX, true).copy.is_empty());
     }
 
+    // the plan with 4 threads and never stopped, and the listing the same way
+    fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize, resume: bool) -> UpdPlan {
+        super::update_plan(tops, dst, list, cap, resume, 4, &|_| false)
+    }
+
+    fn upd_list(dir: &Path) -> std::io::Result<Vec<UpdItem>> {
+        super::upd_list(dir, &|| false)
+    }
+
+    // 2 trees of 40 folders: the same plan for 1 thread and 4, a target folder's copies together, at most 4 folders read
+    // at once; stopped or past the cap, nothing to copy; a reader that panics costs its branch only
+    #[test]
+    fn update_plan_threads() {
+        const T: u64 = 133_000_000_000_000_000;
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let fake = |p: &Path| -> std::io::Result<Vec<UpdItem>> {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+            now.fetch_sub(1, Ordering::SeqCst);
+            let src = p.starts_with(r"C:\s");
+            let item = |n: &str, dir: bool, time: u64, made: u64| UpdItem { name: n.into(), dir, size: Some(1), time: Some(time), made: Some(made), ..Default::default() };
+            let mut v = vec![item("same", false, T, 7), item("newer", false, if src { T + 2 * DIFF_SLACK } else { T }, 1)];
+            if src {
+                v.push(item("new", false, T, 0));
+            }
+            if p.components().count() < 7 {
+                v.extend(["a", "b", "c"].map(|n| item(n, true, T, 0)));
+            }
+            Ok(v)
+        };
+        let tops = strs(&[r"C:\s\a", r"C:\s\b", r"C:\s\new"]);
+        let run = |list: Lister, workers: usize, cap: usize, resume: bool, stop: &(dyn Fn(usize) -> bool + Sync)| super::update_plan(&tops, Path::new(r"E:\b"), list, cap, resume, workers, stop);
+        for resume in [false, true] {
+            let one = run(&fake, 1, usize::MAX, resume, &|_| false);
+            assert_eq!(most.swap(0, Ordering::SeqCst), 1);
+            let four = run(&fake, 4, usize::MAX, resume, &|_| false);
+            assert!((2..=4).contains(&most.swap(0, Ordering::SeqCst)));
+            assert_eq!(format!("{one:?}"), format!("{four:?}"));
+            assert_eq!((four.new, four.unread), (1 + 2 * 40, 0)); // each folder of the target lacks one file
+            let mut dirs: Vec<&Path> = four.copy.iter().map(|c| c.1.as_path()).collect();
+            if resume {
+                assert_eq!(dirs.pop(), Some(Path::new(r"E:\b\a"))); // the last one made: of equals, the first folder's
+            }
+            dirs.dedup();
+            assert!(dirs.len() == four.new && dirs.is_sorted());
+        }
+        for workers in [1, 4] {
+            let p = run(&fake, workers, usize::MAX, false, &|n| n >= 50);
+            assert!(p.copy.is_empty() && !p.over && (1..60).contains(&p.new));
+            let p = run(&fake, workers, 50, false, &|_| false);
+            assert!(p.copy.is_empty() && p.over);
+        }
+        let trips = |p: &Path| if p == Path::new(r"C:\s\a\b") { panic!("on purpose") } else { fake(p) };
+        let p = run(&trips, 4, usize::MAX, false, &|_| false);
+        assert_eq!((p.unread, p.new), (1, 1 + 2 * 40 - 13));
+        assert!(!p.copy.iter().any(|(from, _)| from.starts_with(r"C:\s\a\b")));
+    }
+
+    // The progress line names the submenu's key, then its Stop row's.
+    #[test]
+    fn compare_words() {
+        assert_eq!(compare_text(false, 12345), "Comparing with the target · 12,345 checked · Ctrl+M, /, / stops it");
+        assert_eq!(compare_text(true, 12345), "대상과 비교 중 · 12,345개 확인 · Ctrl+M, /, /로 중지");
+        for l in [M_NEWER.0, M_NEWER.1, M_NEWER_STOP.0, M_NEWER_STOP.1] {
+            assert_eq!(mnemonic(l), Some('/'), "{l}");
+        }
+    }
+
     #[test]
     fn resume_plan_rules() {
         const T: u64 = 133_000_000_000_000_000;
@@ -2889,12 +3131,12 @@ mod tests {
         let names = |p: &UpdPlan| p.copy.iter().map(|(a, _)| a.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
         // the last file made (cut) goes again anyway: the whole ones stay
         let p = run(4);
-        assert_eq!(names(&p), ["cut.jpg", "half.jpg", "old.jpg", "deep", "none.txt"]);
+        assert_eq!(names(&p), ["none.txt", "cut.jpg", "half.jpg", "old.jpg", "deep"]);
         assert_eq!((p.same, p.new, p.kept, p.size_only, p.unread), (2, 2, 0, 0, 0));
-        assert_eq!(p.copy[0].1, Path::new(r"E:\b\Trip"));
+        assert_eq!(p.copy[1].1, Path::new(r"E:\b\Trip"));
         // the last one made looks whole: copied again all the same
         let p = run(6);
-        assert_eq!(names(&p), ["cut.jpg", "half.jpg", "old.jpg", "deep", "none.txt", "z.jpg"]);
+        assert_eq!(names(&p), ["none.txt", "cut.jpg", "half.jpg", "old.jpg", "deep", "z.jpg"]);
         assert_eq!(p.same, 1);
         // the words
         assert_eq!(resume_text(true, "백업", &p, false, 0), ("이어서 복사 → 백업: 6개 복사 · 같은 파일 1개 건너뜀".to_string(), false));
