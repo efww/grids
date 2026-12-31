@@ -715,19 +715,29 @@ pub(crate) unsafe fn restore_selection(i: usize) {
     let now = selected_size(&fv);
     let none = || warn(tr("No earlier selection in this folder", "이 폴더에 되살릴 이전 선택 없음").into());
     let Some(want) = app(|a| prev_sel(&a.sel_prev, &dir, &now.paths).cloned()) else { return none() };
+    match select_these(i, &fv, now, &want) {
+        None => {}
+        Some(0) => none(),
+        Some(got) => set_note(restore_note(KO.load(Ordering::Relaxed), got, want.len())),
+    }
+}
+
+// The items of pane i's view whose paths are in `want` selected, the rest not, the first one focused and shown; `now`,
+// what was selected, is kept for Num/. How many; 0: none of them here, the selection stays. None: over SEND_MAX, said.
+unsafe fn select_these(i: usize, fv: &IFolderView2, now: Sel, want: &[String]) -> Option<usize> {
     let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
     if n as u32 > SEND_MAX {
-        _ = bulk_select(&fv, |_| false); // touches nothing: only says why
-        return;
+        return bulk_select(fv, |_| false); // touches nothing: only says why
     }
     let keys: std::collections::HashSet<String> = want.iter().map(|p| p.to_lowercase()).collect();
     let path = |k: i32| Some(pwstr(fv.GetItem::<IShellItem>(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?).to_lowercase());
     // first which items are here, so a folder where none is left keeps its selection
     let hits: Vec<i32> = (0..n).filter(|&k| path(k).is_some_and(|p| keys.contains(&p))).collect();
-    let Some(&first) = hits.first() else { return none() };
-    app(|a| remember_sel(&mut a.sel_prev, &dir, now, &want));
+    let Some(&first) = hits.first() else { return Some(0) };
+    let dir = app(|a| a.s.paths[i].clone());
+    app(|a| remember_sel(&mut a.sel_prev, &dir, now, want));
     // the first one clears the rest (SVSI_DESELECTOTHERS), so nothing is deselected one by one
-    _ = bulk_select(&fv, |k| {
+    _ = bulk_select(fv, |k| {
         let flags = if k == first {
             SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0
         } else if hits.binary_search(&k).is_ok() {
@@ -737,7 +747,88 @@ pub(crate) unsafe fn restore_selection(i: usize) {
         };
         fv.SelectItem(k, flags as u32).is_ok()
     });
-    set_note(restore_note(KO.load(Ordering::Relaxed), hits.len(), want.len()));
+    Some(hits.len())
+}
+
+// ---------- Ctrl+J: what the last copy or move brought, selected in its folder (a browser's Ctrl+J, its downloads'
+// "Show in folder") ----------
+
+// The status line after it: `got` of the `want` items that arrived are in the list. `filtered`: it may hide the rest.
+pub(crate) fn arrived_note(ko: bool, mv: bool, got: usize, want: usize, to: &str, filtered: bool) -> String {
+    let filter = if got == want { "" } else { clipsel_filter(ko, filtered) };
+    let how = match (ko, mv) {
+        (true, false) => "복사한",
+        (true, true) => "이동한",
+        (false, false) => "copied",
+        (false, true) => "moved",
+    };
+    match (ko, got) {
+        (true, 0) => format!("방금 {how} {want}개가 이 목록에 없음 · {to}{filter}"),
+        (true, _) if got == want => format!("방금 {how} {want}개 선택 · {to}"),
+        (true, _) => format!("방금 {how} {want}개 중 {got}개 선택 · {to}{filter}"),
+        (false, 0) if want == 1 => format!("The item just {how} isn't in this list · {to}{filter}"),
+        (false, 0) => format!("None of the {want} just {how} are in this list · {to}{filter}"),
+        (false, 1) if want == 1 => format!("Selected the item just {how} · {to}"),
+        (false, _) if got == want => format!("Selected the {want} just {how} · {to}"),
+        (false, _) => format!("Selected {got} of the {want} just {how} · {to}{filter}"),
+    }
+}
+
+// That, said for pane i: a warning when none is there.
+pub(crate) unsafe fn arrived_said(i: usize, job: &Arrived, got: usize) {
+    let text = arrived_note(KO.load(Ordering::Relaxed), job.mv, got, job.items.len(), &short_name(&job.dir), narrowed(i));
+    if got == 0 { warn(text) } else { set_note(text) }
+}
+
+// The job's items in pane i's list, selected. keep: the selection before it goes to Num/ (not Grids' own part of
+// them, while the list fills). As select_these.
+pub(crate) unsafe fn select_arrived(i: usize, job: &Arrived, keep: bool) -> Option<usize> {
+    let fv = view_of::<IFolderView2>(i)?;
+    let now = if keep { selected_size(&fv) } else { Sel { paths: Vec::new(), partial: false } };
+    select_these(i, &fv, now, &job.items)
+}
+
+// Ctrl+J in pane a: to a pane showing the folder the last copy or move went to (this one first), else there in this
+// one (Alt+← comes back), with what arrived selected.
+pub(crate) unsafe fn show_arrived(a: usize) {
+    let Some(job) = app(|x| x.arrived.clone()) else {
+        return warn(tr("Nothing copied or moved yet this time", "이번에 복사·이동한 항목이 없음").into());
+    };
+    // a pane not on its folder yet (a session just loaded) doesn't show it
+    let shown = app(|x| {
+        let live = |k: usize| x.panes[k].as_ref().is_some_and(|p| !p.stale && !p.wait_first);
+        let panes: Vec<_> = (0..x.s.panes()).map(|k| live(k).then(|| (vec![x.s.paths[k].clone()], 0))).collect();
+        crate::session::open_at(&job.dir, &panes, a).map(|(i, _)| i)
+    });
+    let (main, i, dir) = (app(|x| x.main), shown.unwrap_or(a), job.dir.clone());
+    let later = job.clone();
+    let go = move || {
+        if show_in_pane(i, later.dir.clone(), None) {
+            pick_many(main, i, later, None);
+        }
+    };
+    if shown.is_none() {
+        if looked(a, &dir, Fail::FolderCantOpen, &dir, go.clone()) {
+            go();
+        }
+        return;
+    }
+    wake_drop(); // the latest pick: an earlier folder's late answer won't take the pane away
+    set_active_keep(i, true);
+    // counted before the look, so what is listed during it is looked at again
+    let count = view_of::<IFolderView2>(i).and_then(|fv| fv.ItemCount(SVGIO_ALLVIEW).ok()).unwrap_or(0);
+    // nothing listed: the folder may still be opening (Ctrl+J pressed again)
+    if count <= 0 {
+        return go();
+    }
+    focus_view(i);
+    if let Some(got) = select_arrived(i, &job, true) {
+        arrived_said(i, &job, got);
+        // the list may not have caught up with the copy yet (thousands of files, a slow NAS): the rest as they show up
+        if got < job.items.len() {
+            pick_many(main, i, job, Some((count, got)));
+        }
+    }
 }
 
 // ---------- ⇄ menu V: the items a copied list names (Total Commander's "Load selection from clipboard",
@@ -1962,6 +2053,18 @@ mod tests {
         assert_eq!(prev_sel(&m, r"c:\a", &paths(&["r", "q", "p"])), Some(&paths(&["x", "y"])));
         assert_eq!(prev_sel(&m, r"C:\c", &[]), None);
         assert_eq!(prev_sel(&m, r"C:\b", &paths(&["w", "z"])), None);
+    }
+
+    #[test]
+    fn arrived_notes() {
+        assert_eq!(arrived_note(true, false, 12, 12, "Backup", true), "방금 복사한 12개 선택 · Backup");
+        assert_eq!(arrived_note(false, true, 12, 12, "Backup", false), "Selected the 12 just moved · Backup");
+        assert_eq!(arrived_note(true, true, 10, 12, "Backup", false), "방금 이동한 12개 중 10개 선택 · Backup");
+        assert_eq!(arrived_note(false, false, 10, 12, "Backup", true), "Selected 10 of the 12 just copied · Backup · filter on");
+        assert_eq!(arrived_note(true, false, 0, 12, "Backup", true), "방금 복사한 12개가 이 목록에 없음 · Backup · 필터 적용 중");
+        assert_eq!(arrived_note(false, false, 0, 12, "Backup", false), "None of the 12 just copied are in this list · Backup");
+        assert_eq!(arrived_note(false, false, 1, 1, "Backup", false), "Selected the item just copied · Backup");
+        assert_eq!(arrived_note(false, true, 0, 1, "Backup", false), "The item just moved isn't in this list · Backup");
     }
 
     #[test]

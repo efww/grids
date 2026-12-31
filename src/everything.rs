@@ -53,6 +53,15 @@ pub(crate) struct EvPick {
     name: String,
     until: Instant,
     at: Instant, // when it was set: a double-click's second press landing after it isn't the user moving on
+    many: Option<ManyPick>, // Ctrl+J's items instead of `name`
+}
+
+#[derive(Clone)]
+struct ManyPick {
+    job: Arc<Arrived>,
+    count: i32, // the list's items when last looked through: again only once that changes
+    got: usize, // of the job's, selected so far
+    told: bool, // that none is there: said when Ctrl+J was pressed, not again at the end
 }
 
 #[derive(Default)]
@@ -840,8 +849,43 @@ pub(crate) unsafe fn show_looked(i: usize, to: String, name: Option<String>, not
 // One at a time: a later pick replaces it. Also a file given on the command line at start (main).
 pub(crate) unsafe fn pick_later(main: HWND, i: usize, dir: String, name: String, wait: Duration) {
     let at = Instant::now();
-    ev(|e| e.pick = Some(EvPick { pane: i, dir, name, until: at + wait, at }));
+    ev(|e| e.pick = Some(EvPick { pane: i, dir, name, until: at + wait, at, many: None }));
     SetTimer(Some(main), TIMER_EV_SELECT, 50, None);
+}
+
+// pick_later for what a copy brought (Ctrl+J): those the list has are selected at once, more as it fills.
+// seen: a list already looked through and told of (its items, how many of the job's were selected).
+pub(crate) unsafe fn pick_many(main: HWND, i: usize, job: Arc<Arrived>, seen: Option<(i32, usize)>) {
+    let at = Instant::now();
+    let (count, got) = seen.unwrap_or((0, 0));
+    let (dir, many) = (job.dir.clone(), Some(ManyPick { job, count, got, told: seen.is_some() && got == 0 }));
+    ev(|e| e.pick = Some(EvPick { pane: i, dir, name: String::new(), until: at + Duration::from_secs(5), at, many }));
+    SetTimer(Some(main), TIMER_EV_SELECT, 50, None);
+}
+
+// One look for pick_many in pane i, which shows the folder; true = over (all selected, or a list too big to).
+unsafe fn many_tick(i: usize, m: &ManyPick, late: bool) -> bool {
+    let count = view_of::<IFolderView2>(i).and_then(|fv| fv.ItemCount(SVGIO_ALLVIEW).ok()).unwrap_or(0);
+    let mut got = m.got;
+    if count != m.count {
+        let Some(n) = select_arrived(i, &m.job, got == 0) else { return true };
+        if n > 0 && got == 0 {
+            focus_view(i);
+        }
+        if n > 0 && n != got {
+            arrived_said(i, &m.job, n);
+        }
+        got = n;
+        ev(|e| {
+            if let Some(m) = e.pick.as_mut().and_then(|p| p.many.as_mut()) {
+                (m.count, m.got) = (count, got);
+            }
+        });
+    }
+    if late && got == 0 && !m.told {
+        arrived_said(i, &m.job, 0);
+    }
+    got == m.job.items.len()
 }
 
 // Whether input reaching the message loop while a pick_later waits ends that wait: the user has moved on (another
@@ -891,7 +935,11 @@ pub(crate) unsafe fn ev_pick_tick(main: HWND) {
         None => true,
         Some(p) => {
             let there = app(|a| p.pane < a.s.panes() && same_dir(&a.s.paths[p.pane], &p.dir));
-            Instant::now() > p.until || (there && select_name(p.pane, &p.name))
+            let late = Instant::now() > p.until;
+            match &p.many {
+                Some(m) => (there && many_tick(p.pane, m, late)) || late,
+                None => late || (there && select_name(p.pane, &p.name)),
+            }
         }
     };
     if done {

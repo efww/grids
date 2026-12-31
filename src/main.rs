@@ -9566,9 +9566,11 @@ mod tests { tr("in", "안") }
         // Ctrl+Shift+V: the list's paste-and-go; the boxes and an edit box in the list (F2 rename) keep their paste
         assert_eq!((l("Ctrl+Shift+V"), l("Ctrl+V"), route("addr", "Ctrl+Shift+V"), route("filter", "Ctrl+Shift+V")), (PasteGo, Paste, BoxKey, BoxKey));
         assert_eq!((route("rename", "Ctrl+Shift+V"), l("Ctrl+Alt+Shift+V")), (Shell, Typing)); // AltGr+Shift+V: a character
-        // Ctrl+Shift+J: the list's shortcut original; the boxes and a rename box keep theirs, Ctrl+J stays the view's
+        // Ctrl+Shift+J: the list's shortcut original; the boxes and a rename box keep theirs
         assert_eq!((l("Ctrl+Shift+J"), route("addr", "Ctrl+Shift+J"), route("filter", "Ctrl+Shift+J"), route("rename", "Ctrl+Shift+J")), (LinkTarget, BoxKey, BoxKey, Shell));
-        assert_eq!((l("Ctrl+J"), l("Ctrl+Alt+Shift+J")), (Shell, Typing));
+        // Ctrl+J: the list's, to what the last copy brought; the boxes and a rename box keep theirs
+        assert_eq!((l("Ctrl+J"), route("addr", "Ctrl+J"), route("filter", "Ctrl+J"), route("rename", "Ctrl+J")), (Arrived, BoxKey, BoxKey, Shell));
+        assert_eq!((l("Ctrl+Alt+J"), l("Ctrl+Alt+Shift+J")), (Typing, Typing));
         // Ctrl+Shift+Y: navigate together, from the list and both boxes; Ctrl+Y stays the view's redo, AltGr+Shift+Y types
         assert_eq!((l("Ctrl+Shift+Y"), route("addr", "Ctrl+Shift+Y"), route("filter", "Ctrl+Shift+Y")), (Lock, Lock, Lock));
         assert_eq!((l("Ctrl+Y"), l("Ctrl+Alt+Shift+Y")), (Shell, Typing));

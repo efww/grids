@@ -588,6 +588,7 @@ Ctrl+Shift+B\tAdd the active pane's folder to favourites, or remove it if it is 
 Ctrl+Shift+O\tOpen the folders of Explorer windows and tabs in panes (panes already showing one stay put)\n\
 Ctrl+Shift+V\tGo to the path on the clipboard: a folder opens, a file is shown selected in its folder, never run (a copied path, file:/// address or file with :line, or a file copied with Ctrl+C)\n\
 Ctrl+Shift+J\tGo to a shortcut's original: on a .lnk (Start menu, desktop, Recent), a symbolic link or a junction, the pane opens the folder of the file or folder it points to with that selected, no Explorer window (also J in the ⇄ menu)\n\
+Ctrl+J\tGo to the folder the last copy or move went to, with what arrived selected, copies renamed 'name (2)' too (after Ctrl+V or the ⇄ menu's copy / move; not drag and drop or a paste after Ctrl+X, which Windows does itself)\n\
 Enter / Esc\tApply / cancel the address or filter\n\
 Ctrl+Backspace\tIn the address bar, the filter, find boxes and rename fields: delete the word before the cursor (in a path, one folder)\n\
 # Tabs\n\
@@ -702,6 +703,7 @@ Ctrl+Shift+B\t선택한 패널의 폴더를 즐겨찾기에 추가, 이미 있�
 Ctrl+Shift+O\t탐색기 창·탭의 폴더를 패널로 가져오기 (이미 그 폴더를 연 패널은 그대로)\n\
 Ctrl+Shift+V\t클립보드의 경로로 이동: 폴더는 열고, 파일은 실행하지 않고 그 폴더에서 선택해 보여 줌 (복사한 경로, file:/// 주소, :줄 번호가 붙은 파일, Ctrl+C로 복사한 파일)\n\
 Ctrl+Shift+J\t바로 가기 원본 위치로 가기: .lnk(시작 메뉴·바탕 화면·최근 항목), 심볼릭 링크, 정션에서 누르면 탐색기 창 없이 패널이 가리키는 파일·폴더가 있는 폴더를 열고 그 항목을 선택함 (⇄ 메뉴의 J도 같음)\n\
+Ctrl+J\t방금 복사·이동한 폴더로 가서 도착한 항목만 선택, 이름이 겹쳐 '이름 (2)'가 된 사본도 함께 (Ctrl+V나 ⇄ 메뉴의 복사·이동 뒤. Windows가 직접 하는 끌어 놓기, Ctrl+X 뒤 붙여넣기는 빼고)\n\
 Enter / Esc\t주소창·필터 적용 / 취소\n\
 Ctrl+Backspace\t주소창·필터·찾기 칸·이름 바꾸기 칸에서 커서 앞 낱말 하나 지우기 (경로면 폴더 한 단계)\n\
 # 탭\n\

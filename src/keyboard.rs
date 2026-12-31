@@ -615,13 +615,19 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
         }
         // a key of the user's own (grids-keys.txt): in the list or the tree only, never an Edit box (renaming in
         // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once.
-        // It comes before Ctrl+Shift+1 … 8's view change (user_key_skip lets those be a user's).
-        KeyRoute::Shell | KeyRoute::View(_) => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
+        // It comes before Ctrl+Shift+1 … 8's view change and Ctrl+J (user_key_skip lets those be a user's).
+        KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
             (Some(u), _) if !repeat => user_run(a, &u, list()),
             (Some(_), _) => {}
             (None, KeyRoute::View(n)) => {
                 if !repeat {
                     set_view(a, n);
+                }
+            }
+            (None, KeyRoute::Arrived) => {
+                if !repeat {
+                    show_arrived(a);
+                    pane_said(a, false);
                 }
             }
             (None, _) => return shell(),
@@ -833,8 +839,8 @@ pub(crate) fn user_key_skip(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Opti
     if (k == VK_F10 && !ctrl && !alt) || (k == VK_F4 && alt) {
         return Some(KeySkip::Taken);
     }
-    // Ctrl+Shift+1 … 8 (View) could be a user's before Grids had them: a user's still comes first (key())
-    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_))).then_some(KeySkip::Taken)
+    // Ctrl+Shift+1 … 8 (View) and Ctrl+J could be a user's before Grids had them: a user's still comes first (key())
+    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived)).then_some(KeySkip::Taken)
 }
 
 // The file's keys, and the lines left out as (line number, the key or line, why). A UTF-8 BOM, blank lines and
@@ -926,7 +932,7 @@ pub(crate) fn user_keys_path() -> PathBuf {
 }
 
 // The action of the user's key pressed, if it is one.
-fn user_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<UserKey> {
+pub(crate) fn user_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<UserKey> {
     USER_KEYS.with_borrow(|v| v.iter().find(|u| (u.vk, u.ctrl, u.shift, u.alt) == (vk.0, ctrl, shift, alt)).cloned())
 }
 
@@ -1085,6 +1091,7 @@ pub(crate) enum KeyRoute {
     Paste,
     PasteGo,
     LinkTarget,
+    Arrived,
     Shell,
 }
 
@@ -1307,6 +1314,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_V if ctrl && shift && !alt && list() => PasteGo,
         // Ctrl+Shift+J: a shortcut's (or link's) original shown selected in its folder (Explorer's "Open file location")
         VK_J if ctrl && shift && !alt && list() => LinkTarget,
+        // Ctrl+J: to what the last copy or move brought (a browser's downloads)
+        VK_J if ctrl && !shift && !alt && list() => Arrived,
         _ => Shell,
     }
 }
@@ -1966,9 +1975,9 @@ mod tests {
             assert_eq!(parse_user_keys(ex).0.len(), 1, "{ex}");
         }
         assert_eq!(parse_user_keys("").0, vec![]);
-        // the view keys stay a user's to take
-        let (keys, skipped) = parse_user_keys("Ctrl+Shift+1 = ..\nCtrl+Shift+8 = wt\nCtrl+Shift+9 = cmd");
-        assert_eq!((keys.len(), skipped), (3, vec![]));
+        // the view keys and Ctrl+J stay a user's to take
+        let (keys, skipped) = parse_user_keys("Ctrl+Shift+1 = ..\nCtrl+Shift+8 = wt\nCtrl+Shift+9 = cmd\nCtrl+J = wt");
+        assert_eq!((keys.len(), skipped), (4, vec![]));
     }
 
     // "copy > folder" / "move > folder": what reads as one, which folders are taken, and when the key sends.

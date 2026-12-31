@@ -1218,8 +1218,8 @@ pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool)
                 let first_left = fail.as_ref().map(|f| &f.0).or(left.first()).map_or(String::new(), |p| mid_cut(&short_name(p), 40));
                 let picked = if left.is_empty() { Vec::new() } else { seen.tops.into_iter().flatten().collect() };
                 let (why, cancelled) = (fail.map(|f| f.1), seen.cancelled);
-                let to = short_name(&dst);
-                let done = CopyDone { mv, n, to, aborted, missing: missing.len(), first_missing, took: start.elapsed(), left, first_left, why, cancelled, picked, marked: false };
+                let (to, dir, arrived) = (short_name(&dst), seen.dst, seen.arrived.into_iter().collect());
+                let done = CopyDone { mv, n, to, aborted, missing: missing.len(), first_missing, took: start.elapsed(), left, first_left, why, cancelled, picked, marked: false, dir, arrived };
                 COPY_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(done);
                 // Grids already closing: the post just fails (JOBS are joined after the message loop)
                 _ = PostMessageW(Some(HWND(main as _)), WM_COPY_DONE, WPARAM(0), LPARAM(0));
@@ -1264,6 +1264,8 @@ pub(crate) struct Seen {
     pub(crate) fail: Option<(String, HRESULT)>,
     cur: Option<usize>,
     pub(crate) cancelled: bool,
+    pub(crate) dst: String, // the target folder's path as the shell spells it; "" = it has none
+    pub(crate) arrived: std::collections::HashSet<String>, // the new items right in it, whole paths in lower case (Ctrl+J)
 }
 
 impl Seen {
@@ -1294,6 +1296,14 @@ impl Seen {
             self.done[k] = true;
         }
     }
+    // Post…Item: `made`, the new item as the engine named it ("a (2).txt"), when it went. Only what is right in the
+    // target counts, not the files inside a copied folder; past LIST_MAX no list could select them anyway.
+    pub(crate) fn arrive(&mut self, made: &str, hr: HRESULT) {
+        let here = made.rsplit_once('\\').is_some_and(|(dir, name)| !name.is_empty() && same_dir(dir, &self.dst));
+        if here && hr.is_ok() && hr != COPYENGINE_S_USER_IGNORED && self.arrived.len() < LIST_MAX {
+            self.arrived.insert(made.to_lowercase());
+        }
+    }
     // The picked sources that didn't arrive whole: never reached, failed or skipped (themselves or inside them),
     // and after a cancel the one it stopped in.
     pub(crate) fn left(&self) -> Vec<String> {
@@ -1308,8 +1318,17 @@ impl Seen {
 struct CopySink(Arc<Mutex<Seen>>);
 
 impl CopySink {
+    fn path(item: Ref<IShellItem>) -> Option<String> {
+        item.ok().ok().and_then(|it| unsafe { it.GetDisplayName(SIGDN_FILESYSPATH) }.ok()).map(|p| unsafe { pwstr(p) })
+    }
+    // The new item, apart from note: a phone's or a ZIP's source has no path, what it became has. None given: not guessed.
+    fn made(&self, item: Ref<IShellItem>, hr: HRESULT) {
+        if let Some(path) = Self::path(item) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).arrive(&path, hr);
+        }
+    }
     fn note(&self, item: Ref<IShellItem>, hr: Option<HRESULT>) {
-        let Some(path) = item.ok().ok().and_then(|it| unsafe { it.GetDisplayName(SIGDN_FILESYSPATH) }.ok()).map(|p| unsafe { pwstr(p) }) else { return };
+        let Some(path) = Self::path(item) else { return };
         let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
         match hr {
             Some(hr) => seen.post(&path, hr),
@@ -1335,16 +1354,18 @@ impl IFileOperationProgressSink_Impl for CopySink_Impl {
         self.note(item, None);
         Ok(())
     }
-    fn PostMoveItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+    fn PostMoveItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, new: Ref<IShellItem>) -> Result<()> {
         self.note(item, Some(hr));
+        self.made(new, hr);
         Ok(())
     }
     fn PreCopyItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
         self.note(item, None);
         Ok(())
     }
-    fn PostCopyItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+    fn PostCopyItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, new: Ref<IShellItem>) -> Result<()> {
         self.note(item, Some(hr));
+        self.made(new, hr);
         Ok(())
     }
     fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> Result<()> {
@@ -1611,6 +1632,15 @@ pub(crate) struct CopyDone {
     pub(crate) cancelled: bool,    // cancelled in the progress window
     pub(crate) picked: Vec<String>, // all the items handed over, when some are `left` (the source pane's check)
     pub(crate) marked: bool,       // `left` is selected in the source pane now
+    pub(crate) dir: String,        // the target folder's whole path (Seen::dst)
+    pub(crate) arrived: Vec<String>, // what is new right in it (Seen::arrived)
+}
+
+// The last copy or move something arrived from, for Ctrl+J (this run only).
+pub(crate) struct Arrived {
+    pub(crate) mv: bool,
+    pub(crate) dir: String,
+    pub(crate) items: Vec<String>, // whole paths in lower case, never empty
 }
 
 impl CopyDone {
@@ -1778,6 +1808,12 @@ pub(crate) unsafe fn copy_done_msg(main: HWND) {
     if let Some((picked, left)) = FASTDEL_LEFT.lock().unwrap_or_else(|e| e.into_inner()).take() {
         reselect_left(&picked, &left);
     }
+    // Ctrl+J's: a job nothing arrived from (all cancelled or skipped) leaves the one before it
+    let last = done.iter().rposition(|d| !d.arrived.is_empty());
+    if let Some(d) = last.map(|k| &mut done[k]) {
+        let job = Arrived { mv: d.mv, dir: std::mem::take(&mut d.dir), items: std::mem::take(&mut d.arrived) };
+        app(|a| a.arrived = Some(Arc::new(job)));
+    }
     if !done.is_empty() || unpacked.is_some() {
         ask_space(false); // the drive buttons' bars: the target filled up, a move freed its source
     }
@@ -1805,6 +1841,13 @@ pub(crate) unsafe fn copy_done_msg(main: HWND) {
         _ = MessageBeep(MB_ICONWARNING);
     }
     let how = done_notice(took, app_in_front(), !IsWindowVisible(main).as_bool(), app(|a| a.tray_on));
+    // Grids in front, but by another of its windows (a progress window, the preview) while the main one is
+    // minimized or hidden: its status line is not seen, so they stay kept for when it is shown again (WM_SIZE)
+    let seen = how.now && !IsIconic(main).as_bool() && IsWindowVisible(main).as_bool();
+    // only when said at once: by the time a kept one is, Ctrl+J may go to a later job
+    if let Some(k) = last.filter(|_| seen && user_key(VK_J, true, false, false).is_none()) {
+        all[k].0 += tr(" · Ctrl+J to show", " · Ctrl+J로 보기");
+    }
     {
         let mut later = COPY_LATER.lock().unwrap_or_else(|e| e.into_inner());
         for (t, w) in all {
@@ -1812,9 +1855,7 @@ pub(crate) unsafe fn copy_done_msg(main: HWND) {
         }
     }
     if how.now {
-        // Grids in front, but by another of its windows (a progress window, the preview) while the main one is
-        // minimized or hidden: its status line is not seen, so they stay kept for when it is shown again (WM_SIZE)
-        if !IsIconic(main).as_bool() && IsWindowVisible(main).as_bool() {
+        if seen {
             copy_done_back();
             update_status();
         }
@@ -1895,7 +1936,8 @@ pub(crate) unsafe fn run_op_skip(srcs: &Srcs, dst: &str, rename: bool, mv: bool)
         // words stop at "some skipped or cancelled", after a cancel of everything too
         Srcs::Items(_) => vec![None; items.len()],
     };
-    let seen = Arc::new(Mutex::new(Seen::new(tops)));
+    let dst = to.GetDisplayName(SIGDN_FILESYSPATH).map(|p| pwstr(p)).unwrap_or_default();
+    let seen = Arc::new(Mutex::new(Seen { dst, ..Seen::new(tops) }));
     let sink: IFileOperationProgressSink = CopySink(seen.clone()).into();
     let cookie = op.Advise(&sink).ok(); // not heard: judged as before, by GetAnyOperationsAborted alone
     let res = op.PerformOperations();
@@ -2420,6 +2462,29 @@ mod tests {
                 assert!(en.ends_with("(report.docx, …)") && ko_t.ends_with("(report.docx, …)"));
             }
         }
+    }
+
+    // Ctrl+J's items: right in the target only, by the name they got there, once each; not skipped or failed ones.
+    #[test]
+    fn seen_arrived() {
+        let mut s = Seen { dst: r"D:\Backup".into(), ..Default::default() };
+        s.arrive(r"D:\Backup\Report (2).docx", S_OK);
+        s.arrive(r"d:\backup\REPORT (2).docx", S_OK); // the same one again
+        s.arrive(r"D:\Backup\Trip", S_OK);
+        s.arrive(r"D:\Backup\Trip\a.jpg", S_OK);
+        s.arrive(r"D:\Backup2\x.txt", S_OK);
+        s.arrive(r"D:\Backup\skipped.txt", COPYENGINE_S_USER_IGNORED);
+        s.arrive(r"D:\Backup\used.txt", ERROR_SHARING_VIOLATION.to_hresult());
+        let mut got: Vec<_> = s.arrived.iter().map(String::as_str).collect();
+        got.sort();
+        assert_eq!(got, [r"d:\backup\report (2).docx", r"d:\backup\trip"]);
+        // a drive's root; a target with no path of its own takes nothing
+        let mut s = Seen { dst: r"E:\".into(), ..Default::default() };
+        s.arrive(r"E:\a.txt", S_OK);
+        assert!(s.arrived.contains(r"e:\a.txt"));
+        let mut s = Seen::default();
+        s.arrive(r"E:\a.txt", S_OK);
+        assert!(s.arrived.is_empty());
     }
 
     // What the copy engine said folds into the picked sources that didn't arrive whole.
