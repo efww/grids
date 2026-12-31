@@ -1924,6 +1924,7 @@ pub(crate) struct OpenInState {
     pub(crate) no_unblock: bool, // hidden by an administrator's policy
     pub(crate) merge: bool,      // merge_ok: CSV or text files of one type
     pub(crate) docs: bool,       // docpics_ok: a document it can take the pictures out of
+    pub(crate) walls: bool,      // wall_photos: a photo that can be the desktop background
     pub(crate) login: NoLogin,   // one that can't be set to open at sign-in
 }
 
@@ -2227,8 +2228,12 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_SAME => ("Selects smaller or converted copies of a photo; the biggest of each stays", "가장 큰 사진만 남기고 작은 사본·형식만 바꾼 사본을 선택합니다"),
             ID_PHOTO_PDF => ("The selected photos in name order as one A4 PDF beside them; originals stay", "고른 사진을 이름순으로 한 쪽씩 담은 A4 PDF를 옆에 만듭니다 (원본 그대로)"),
             ID_DOC_PICS => ("Pictures in Word, PowerPoint, Excel or HWP files, as they are, to a new folder", "워드·파워포인트·엑셀·한글 문서 속 사진을 그대로 새 폴더에 저장합니다"),
-            p if is_photo_pick(p) && head => ("Smaller copies or one PDF of photos, pictures out of documents, find copies", "사진의 작은 사본·PDF 만들기, 문서 속 사진 꺼내기, 작은 사본 찾기"),
+            p if is_photo_pick(p) && head => ("Photos: smaller copies, PDF, desktop background, out of documents, find copies", "사진의 작은 사본·PDF, 바탕 화면 배경, 문서 속 사진 꺼내기, 같은 사진 찾기"),
             p if is_photo_pick(p) => ("Smaller copies of the selected photos beside them; originals stay", "선택한 사진의 작은 사본을 옆에 만듭니다 (원본은 그대로)"),
+            p if is_wall_pick(p) && head => ("The selected photo as the desktop background, on every monitor or just one", "고른 사진을 바탕 화면 배경으로: 모든 모니터 또는 고른 모니터에만"),
+            ID_WALL => ("Every monitor gets the photo (of several, the first by name)", "모든 모니터의 배경을 그 사진으로 바꿉니다 (여러 장이면 이름순 첫 장)"),
+            p if p == ID_WALL + 1 => ("In name order, one photo per monitor from the left; monitors left over stay", "이름순으로 왼쪽 모니터부터 한 장씩 넣습니다 (남는 모니터는 그대로)"),
+            p if is_wall_pick(p) => ("Only that monitor gets the photo (of several, the first by name)", "그 모니터의 배경만 바꿉니다 (여러 장이면 이름순 첫 장)"),
             ID_SPLIT_STOP => ("Stops it; the pieces or file it was making are removed", "멈추고 만들던 조각·파일은 지웁니다"),
             ID_JOIN if !head => ("Joins .001, .002 … back into one file beside them; pieces stay", "조각 .001, .002 …를 옆에 원래 파일 하나로 합칩니다 (조각은 그대로)"),
             p if is_split_pick(p) => ("One file into .001, .002 … pieces of that size, or a .001 joined back", "파일 하나를 그 크기의 .001, .002 … 조각으로 나누거나 .001을 합칩니다"),
@@ -2310,6 +2315,10 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
                 .or(unpicked)
                 .or(when(!s.no_dirs, ("A folder is selected too: select only files", "폴더가 섞여 있음: 파일만 고르세요")))
                 .or(when(!s.docs, ("No document is selected: select Word, PowerPoint, Excel, ODF or HWP files", "고른 문서가 없음: 워드·파워포인트·엑셀·ODF·한글 문서를 고르세요"))),
+            p if is_wall_pick(p) => when(!s.on_disk, off_disk)
+                .or(unpicked)
+                .or(when(!s.no_dirs, ("A folder is selected too: select only files", "폴더가 섞여 있음: 파일만 고르세요")))
+                .or(when(!s.walls, ("No photo for it is selected: select JPG, PNG, BMP or TIFF files", "배경으로 쓸 사진이 없음: JPG·PNG·BMP·TIFF 파일을 고르세요"))),
             ID_UNBLOCK | ID_RECODE | ID_GROUP | ID_UNGROUP | ID_STAMP => when(!s.on_disk, off_disk).or(unpicked),
             ID_COPIES => when(!s.on_disk, off_disk).or(unpicked).or(when(n != 1, ("Select just one file or folder to copy", "사본을 만들 파일이나 폴더를 하나만 고르세요"))),
             p if is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || is_touch_pick(p) => when(!s.on_disk, off_disk).or(unpicked),

@@ -62,8 +62,8 @@ unsafe fn ini_now() -> String {
     })
 }
 
-/// The monitor setup connected now (mon_sig); None when Windows lists no monitor.
-pub(crate) unsafe fn monitor_sig() -> Option<String> {
+/// Where each connected monitor is (rcMonitor: l, t, r, b), in no set order; empty when Windows can't list them.
+pub(crate) unsafe fn monitor_rects() -> Vec<[i32; 4]> {
     unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, lp: LPARAM) -> BOOL {
         if let Some(r) = r.as_ref() {
             (*(lp.0 as *mut Vec<[i32; 4]>)).push([r.left, r.top, r.right, r.bottom]);
@@ -71,8 +71,16 @@ pub(crate) unsafe fn monitor_sig() -> Option<String> {
         TRUE
     }
     let mut rects: Vec<[i32; 4]> = Vec::new();
-    let ok = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut rects as *mut _ as isize)).as_bool();
-    (ok && !rects.is_empty()).then(|| mon_sig(&rects))
+    if !EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut rects as *mut _ as isize)).as_bool() {
+        rects.clear();
+    }
+    rects
+}
+
+/// The monitor setup connected now (mon_sig); None when Windows lists no monitor.
+pub(crate) unsafe fn monitor_sig() -> Option<String> {
+    let rects = monitor_rects();
+    (!rects.is_empty()).then(|| mon_sig(&rects))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

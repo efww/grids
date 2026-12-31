@@ -158,10 +158,11 @@ pub(crate) fn done_text(ko: bool, c: &ShrinkCount) -> String {
     t
 }
 
-// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Combine into one PDF / Save the pictures
-// inside documents / Find the same photo in other sizes". The sizes and the PDF are for the selected photos (`ok`), the next
-// for the selected documents (`docs`), the last row for the whole folder: it opens in any folder on disk.
-pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, docs: bool, on_disk: bool) {
+// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Combine into one PDF / Set as desktop
+// background ▸ / Save the pictures inside documents / Find the same photo in other sizes". The sizes and the PDF are for the
+// selected photos (`ok`), the background for the `walls` of them it can use, the next for the selected documents (`docs`),
+// the last row for the whole folder: it opens in any folder on disk.
+pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, walls: usize, docs: bool, on_disk: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let hint = tr("The smaller copies go next to the originals as “Name (1920px).jpg”", "줄인 사본은 원본 옆에 ‘이름 (1920px).jpg’로 저장, 원본은 그대로");
     _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(hint));
@@ -175,6 +176,7 @@ pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, docs: bool, on_disk: bool
     }
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     _ = AppendMenuW(sub, ok, ID_PHOTO_PDF, &HSTRING::from(tr2(M_PHOTO_PDF)));
+    wall_menu(sub, walls, idle);
     _ = AppendMenuW(sub, live(docs && idle), ID_DOC_PICS, &HSTRING::from(tr2(M_DOC_PICS)));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     // grey while a checksum, or the job it shares with the duplicate finder, runs
