@@ -1314,9 +1314,8 @@ struct Hwp {
 }
 
 // HWP5: OLE streams are read through the existing Windows structured storage API.
-unsafe fn hwp_read(path: &str, max: usize) -> Option<Hwp> {
+pub(crate) unsafe fn hwp_open(path: &str) -> Option<IStorage> {
     let name = HSTRING::from(path);
-    let mut stg: Option<IStorage> = None;
     for mode in [
         STGM_READ | STGM_SHARE_DENY_WRITE,
         STGM_READ | STGM_SHARE_DENY_NONE | STGM_TRANSACTED,
@@ -1335,11 +1334,14 @@ unsafe fn hwp_read(path: &str, max: usize) -> Option<Hwp> {
         .is_ok()
             && !p.is_null()
         {
-            stg = Some(IStorage::from_raw(p));
-            break;
+            return Some(IStorage::from_raw(p));
         }
     }
-    let stg = stg?;
+    None
+}
+
+unsafe fn hwp_read(path: &str, max: usize) -> Option<Hwp> {
+    let stg = hwp_open(path)?;
     let lost = Cell::new(false);
     let read = |storage: &IStorage, s: &str| -> Option<Vec<u8>> {
         let st = storage

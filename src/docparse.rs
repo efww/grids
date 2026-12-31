@@ -241,7 +241,7 @@ pub(crate) fn csv_sep(text: &str) -> (char, &str) {
 pub(crate) struct ZipEntry {
     pub(crate) name: String,
     pub(crate) size: u64,
-    csize: u64,
+    pub(crate) csize: u64,
     method: u16,
     offset: u64,
 }

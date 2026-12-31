@@ -1837,9 +1837,10 @@ pub(crate) const M_INUSE: (&str, &str) = ("&Which program is using this?", "어�
 pub(crate) const M_HASH: (&str, &str) = ("Chec&ksum (SHA-256) of the selected files", "선택한 파일의 체크섬(SHA-256)(&K)");
 pub(crate) const M_HASH_STOP: (&str, &str) = ("Stop the chec&ksum ({p}%)", "체크섬 계산 중지(&K) ({p}%)");
 pub(crate) const M_ORG: (&str, &str) = ("Sort the selected files into &date, kind or name folders", "선택한 파일을 날짜·종류·이름별 폴더로 정리(&D)");
-pub(crate) const M_PHOTO: (&str, &str) = ("P&hotos: smaller copies, one PDF, find the same photo", "사진: 크기 줄인 사본 · PDF로 묶기 · 같은 사진 찾기(&H)");
+pub(crate) const M_PHOTO: (&str, &str) = ("P&hotos: smaller copies, one PDF, out of documents, find the same photo", "사진: 크기 줄인 사본 · PDF로 묶기 · 문서에서 꺼내기 · 같은 사진 찾기(&H)");
 // in its submenu, under S / M / L
 pub(crate) const M_PHOTO_PDF: (&str, &str) = ("Combine into one &PDF — one photo per page, by name", "PDF 하나로 묶기 — 한 장에 한 쪽, 이름순(&P)");
+pub(crate) const M_DOC_PICS: (&str, &str) = ("Save the pictures inside &documents", "문서에 든 사진 꺼내기(&D)");
 pub(crate) const M_SAME: (&str, &str) = ("&Find the same photo in other sizes and select the smaller ones", "크기·화질만 다른 같은 사진 찾아 선택(&F)");
 // '!' in a tail: every letter and the signs the other rows use are taken
 pub(crate) const M_RECODE: (&str, &str) = ("Fix garbled text files (UTF-8 copies)  (&!)", "글자 깨지는 텍스트 파일 고치기(&!) (UTF-8 사본)");
@@ -2112,7 +2113,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_keep_pick(p) => MI_KEEP,
             p if is_have_pick(p) => MI_DIFF,
             p if is_org_pick(p) => MI_ORG,
-            p if is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_SAME => MI_PHOTO,
+            p if is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
             p if is_split_pick(p) => MI_SPLIT,
             _ => MI_WINMERGE, // ID_WM_PAIR and ID_WM_PANE's rows: is_shell_pick's last
@@ -2371,6 +2372,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<
         busy: hash_busy().is_some() || dupes_busy().is_some(),
         no_unblock: zone_policy_hidden(),
         merge: merge_ok(&picked, no_dirs, &here),
+        docs: docpics_ok(&picked, no_dirs, &here),
     };
     let (mut shown, mut direct) = (menu, None);
     if let Some(letter) = want {

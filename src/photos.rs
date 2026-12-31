@@ -49,7 +49,7 @@ pub(crate) static PHOTOS_STOP: AtomicBool = AtomicBool::new(false);
 static SHRUNK: AtomicUsize = AtomicUsize::new(0);
 static TO_SHRINK: AtomicUsize = AtomicUsize::new(0);
 
-/// (photos done, of) while smaller copies or a PDF (photopdf.rs) are being made.
+/// (photos done, of) while smaller copies or a PDF (photopdf.rs) are being made; docpics.rs counts documents.
 pub(crate) fn photos_progress() -> Option<(u64, u64)> {
     SHRINKING.load(Ordering::SeqCst).then(|| (SHRUNK.load(Ordering::Relaxed) as u64, TO_SHRINK.load(Ordering::Relaxed) as u64))
 }
@@ -158,21 +158,24 @@ pub(crate) fn done_text(ko: bool, c: &ShrinkCount) -> String {
     t
 }
 
-// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Combine into one PDF / Find the same photo
-// in other sizes". The sizes and the PDF are for the selection (`ok`), the last row for the whole folder: it opens in any folder on disk.
-pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, on_disk: bool) {
+// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Combine into one PDF / Save the pictures
+// inside documents / Find the same photo in other sizes". The sizes and the PDF are for the selected photos (`ok`), the next
+// for the selected documents (`docs`), the last row for the whole folder: it opens in any folder on disk.
+pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, docs: bool, on_disk: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let hint = tr("The smaller copies go next to the originals as “Name (1920px).jpg”", "줄인 사본은 원본 옆에 ‘이름 (1920px).jpg’로 저장, 원본은 그대로");
     _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(hint));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     let names = [tr("&Small — long side 1280 px", "작게 — 긴 변 1280px(&S)"), tr("&Medium — 1920 px", "중간 — 1920px(&M)"), tr("&Large — 2560 px", "크게 — 2560px(&L)")];
     let live = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
-    let ok = live(ok && !SHRINKING.load(Ordering::SeqCst));
+    let idle = !SHRINKING.load(Ordering::SeqCst);
+    let ok = live(ok && idle);
     for (k, name) in names.into_iter().enumerate() {
         _ = AppendMenuW(sub, ok, ID_PHOTO + k, &HSTRING::from(name));
     }
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     _ = AppendMenuW(sub, ok, ID_PHOTO_PDF, &HSTRING::from(tr2(M_PHOTO_PDF)));
+    _ = AppendMenuW(sub, live(docs && idle), ID_DOC_PICS, &HSTRING::from(tr2(M_DOC_PICS)));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     // grey while a checksum, or the job it shares with the duplicate finder, runs
     _ = AppendMenuW(sub, live(on_disk && dupes_busy().is_none() && hash_busy().is_none()), ID_SAME, &HSTRING::from(tr2(M_SAME)));
