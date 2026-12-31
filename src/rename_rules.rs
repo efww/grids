@@ -2,12 +2,13 @@
 // No window or disk here, so all of it is covered by the tests at the bottom (run on Windows: joining a Mac's split-up
 // letters, organize::composed, asks Win32's NormalizeString). The window is rename.rs.
 
-use crate::docparse::{zip_find, ZipEntry};
+use crate::docparse::{ansi_strict, legacy_cp, unpercent, zip_find, ZipEntry};
 use crate::organize::composed;
 use crate::quickfind::find_key;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Kind {
@@ -24,11 +25,12 @@ pub(crate) enum Kind {
     Unique,  // no fields: a number only where names clash, wherever the rule is in the stack; mode " (2)" / "_2" / "-2"; see number_clashes
     Song,    // no fields: a music file's own number, artist and title instead of the name; mode the format; see song_name
     RealExt, // no fields: a wrong or missing extension becomes that of what the file holds, wherever the rule is in the stack; see fix_ext
+    Garbled, // no fields: a name in %XX or in the wrong code page's letters becomes readable again; see fix_garbled
 }
 
-pub(crate) const KINDS: [Kind; 13] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad, Kind::Unique, Kind::Song, Kind::RealExt];
+pub(crate) const KINDS: [Kind; 14] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad, Kind::Unique, Kind::Song, Kind::RealExt, Kind::Garbled];
 
-const WORDS: [&str; 13] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad", "unique", "song", "realext"];
+const WORDS: [&str; 14] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad", "unique", "song", "realext", "garbled"];
 
 // One rule. The fields are kept as typed, so the editor shows what the user wrote; numbers are read when applied.
 #[derive(Clone, PartialEq, Debug)]
@@ -202,6 +204,87 @@ pub(crate) fn is_music(it: &Src) -> bool {
 pub(crate) fn song_counts(mode: u8, items: &[Src]) -> [usize; 2] {
     let music = || items.iter().filter(|it| is_music(it));
     [music().count(), music().filter(|it| it.song.as_ref().and_then(|s| song_name(mode, s)).is_none()).count()]
+}
+
+// ---------- "Repair garbled names": %EB%B3%B4 and the like -> 보 ----------
+// After convmv (--unescape too) and browsers showing an address's %XX as letters. A name that isn't surely garbled stays.
+
+/// The readable name of a garbled one; None: not garbled, not sure, or cut off midway. cp: the system's old code page.
+fn fix_garbled(s: &str, cp: u32) -> Option<String> {
+    let t = unescape(s, cp).or_else(|| from_western(s))?;
+    if t.contains(|c: char| c.is_control() || c == '\u{FFFD}') {
+        return None;
+    }
+    let t = song_part(&t);
+    let t = composed(&t).unwrap_or(t); // an address from a Mac: letters in parts
+    (!t.is_empty() && t != s).then_some(t)
+}
+
+fn non_ascii(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_ascii()).count()
+}
+
+/// %XX as letters, and a web form's '+' as the space it stands for.
+fn unescape(s: &str, cp: u32) -> Option<String> {
+    let t = unescape_only(s, cp)?;
+    // a form leaves no space or %20; a '+' at an end, before the extension or doubled is the name's own ("C++")
+    let form = non_ascii(&t) > non_ascii(s) && !s.contains(' ') && !s.contains("%20") && s.split('+').all(|p| !p.is_empty() && !p.starts_with('.'));
+    if form { unescape_only(&s.replace('+', " "), cp) } else { Some(t) }
+}
+
+fn unescape_only(s: &str, cp: u32) -> Option<String> {
+    let mut t = s.to_string();
+    // encoded twice (%25EB) or three times: until letters come out
+    for _ in 0..3 {
+        let codes: Vec<u8> = t.as_bytes().windows(3).filter(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()).flat_map(unpercent).collect();
+        if codes.is_empty() || non_ascii(&t) > non_ascii(s) {
+            break;
+        }
+        // no encoder touches plain letters and digits: "50%50" is just a name
+        if codes.iter().any(u8::is_ascii_alphanumeric) {
+            return None;
+        }
+        t = match String::from_utf8(unpercent(t.as_bytes())) {
+            Ok(x) => x,
+            Err(e) if t.is_ascii() => {
+                let (b, e) = (e.as_bytes(), e.utf8_error());
+                // UTF-8 that breaks off after a good start is a cut name, not the old code page
+                let cut = !b[..e.valid_up_to()].is_ascii() || e.error_len() != Some(1);
+                match cp {
+                    932 | 936 | 950 if !cut => ansi_strict(b, cp)?,
+                    _ => hangul(b)?, // a one-byte code page takes any byte, so it proves nothing
+                }
+            }
+            Err(_) => return None,
+        };
+    }
+    (t != s).then_some(t)
+}
+
+/// A name whose UTF-8 or Korean bytes were read as Western European letters (Windows-1252 or Latin-1).
+fn from_western(s: &str) -> Option<String> {
+    static HIGH: OnceLock<Vec<(char, u8)>> = OnceLock::new(); // 1252's letters for 0x80-0x9F
+    if s.is_ascii() {
+        return None;
+    }
+    let high = HIGH.get_or_init(|| (0x80..=0x9F).filter_map(|b| Some((ansi_strict(&[b], 1252)?.chars().next()?, b))).collect());
+    let b: Vec<u8> = s.chars().map(|c| u8::try_from(c).ok().or_else(|| high.iter().find(|h| h.0 == c).map(|h| h.1))).collect::<Option<_>>()?;
+    String::from_utf8(b).map_or_else(|e| hangul(e.as_bytes()), Some)
+}
+
+/// Code page 949 bytes as text, only when all past ASCII are pairs of its everyday Hangul, two at least ("Müller" has none).
+fn hangul(b: &[u8]) -> Option<String> {
+    let (mut k, mut n) = (0, 0);
+    while k < b.len() {
+        if b[k].is_ascii() {
+            k += 1;
+        } else if (0xB0..=0xC8).contains(&b[k]) && matches!(b.get(k + 1), Some(0xA1..=0xFE)) {
+            (k, n) = (k + 2, n + 1);
+        } else {
+            return None;
+        }
+    }
+    if n >= 2 { ansi_strict(b, 949) } else { None }
 }
 
 // ---------- "Match the real file type": the extension of what the file holds ----------
@@ -833,6 +916,7 @@ fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ex
             Some(n) => n,
             None => s.to_string(),
         },
+        Kind::Garbled => fix_garbled(s, legacy_cp()).unwrap_or_else(|| s.to_string()),
         Kind::Subs | Kind::Pad | Kind::Unique | Kind::RealExt => s.to_string(), // not name by name: see new_names
     }
 }
@@ -1746,6 +1830,67 @@ mod tests {
             assert_eq!(t, format!("p|0|song,1,{mode},0,0,,,,"));
             assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![by(mode)])));
         }
+    }
+
+    #[test]
+    fn garbled_names() {
+        let pct = |b: &[u8]| b.iter().map(|x| format!("%{x:02X}")).collect::<String>();
+        let latin1 = |b: &[u8]| b.iter().map(|&x| x as char).collect::<String>();
+        let west = |b: &[u8]| ansi_strict(b, 1252).unwrap();
+        let is = |s: &str, want: &str| assert_eq!(fix_garbled(s, 949).as_deref(), Some(want), "{s:?}");
+        const OLD: &[u8] = b"\xBA\xB8\xB0\xED\xBC\xAD"; // 보고서 in code page 949
+        assert_eq!(ansi_strict(OLD, 949).as_deref(), Some("보고서"));
+        // %XX: UTF-8, lower case, among plain letters, encoded twice and three times
+        is("%EB%B3%B4%EA%B3%A0%EC%84%9C", "보고서");
+        is("%eb%b3%b4 v2", "보 v2");
+        is("My%20File%20(1)", "My File (1)");
+        let twice = pct("보고".as_bytes()).replace('%', "%25");
+        is(&twice, "보고");
+        is(&twice.replace('%', "%25"), "보고");
+        is("%EB%B3%B4 100%25ab", "보 100%ab");
+        // the old code page: Hangul on a Western system too, another double-byte one when it is the system's
+        for cp in [949, 1252] {
+            assert_eq!(fix_garbled(&pct(OLD), cp).as_deref(), Some("보고서"), "{cp}");
+        }
+        assert_eq!(fix_garbled("%83e%83X%83g", 932).as_deref(), Some("テスト"));
+        // '+' is a space only as a web form writes it; %2B stays a plus
+        is("2024%EB%85%84+%EA%B3%84%ED%9A%8D", "2024년 계획");
+        is("%EB%B3%B4%2B+%EA%B3%A0", "보+ 고");
+        is("C++%EC%9E%85%EB%AC%B8", "C++입문");
+        is("%EB%B3%B4+", "보+");
+        is("%EB%B3%B4+.pdf", "보+.pdf");
+        is("a+b%20%EB%B3%B4", "a+b 보");
+        is("a + %EB%B3%B4", "a + 보");
+        is("a+b%20c", "a+b c");
+        // what a name can't have; a Mac's letters in parts
+        is("%EB%B3%B4%2F%EA%B3%A0%3A1", "보_고_1");
+        is(&pct("\u{1107}\u{1169}".as_bytes()), "보");
+        // read as Western letters, by 1252 and by Latin-1
+        for read in [&west as &dyn Fn(&[u8]) -> String, &latin1] {
+            is(&read(OLD), "보고서");
+            is(&read("보고서 1".as_bytes()), "보고서 1");
+            is(&read("é".as_bytes()), "é");
+        }
+        // names that are fine, not sure or cut stay
+        for s in ["100%", "100%.txt", "50% off", "50%50", "100%ab", "%", "%20", "%0A", "Müller", "España", "Façade", "Ålesund", "한글 이름", "보고서%", "a+b", "report", "", "%25EB%25B3", "%C0abc", "%FCber", &latin1(&OLD[..2]), &latin1(&OLD[..5])] {
+            for cp in [949, 1252] {
+                assert_eq!(fix_garbled(s, cp), None, "{s:?} {cp}");
+            }
+        }
+        for s in ["%EB%B3", "%EB%B3%B4%EA%B3", "%EB%B3.pdf"] {
+            for cp in [949, 1252, 932] {
+                assert_eq!(fix_garbled(s, cp), None, "{s:?} {cp}");
+            }
+        }
+        // as a rule: the extension only when included, with other rules, through a preset and back
+        let it = Rule::new(Kind::Garbled);
+        let (a, b) = ("%EB%B3%B4%EA%B3%A0.pdf", format!("{}.hwp", west(OLD)));
+        assert_eq!(run(&[it.clone()], false, &[a, &b, "a.txt", "a.%EB%B3%B4"]), ["보고.pdf", "보고서.hwp", "a.txt", "a.%EB%B3%B4"]);
+        assert_eq!(run(&[it.clone()], true, &["a.%EB%B3%B4"]), ["a.보"]);
+        assert_eq!(run(&[it.clone(), rule(Kind::Insert, ["_1", "", "", ""], 1)], false, &[a]), ["보고_1.pdf"]);
+        let t = preset_text("p", false, &[it.clone()]);
+        assert_eq!(t, "p|0|garbled,1,0,0,0,,,,");
+        assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![it])));
     }
 
     #[test]

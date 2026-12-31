@@ -122,6 +122,7 @@ fn kind_name_in(kd: Kind, ko: bool) -> &'static str {
         Kind::Unique => tr("Number the clashes", "겹치면 번호 붙이기"),
         Kind::Song => tr("From song info", "곡 정보로"),
         Kind::RealExt => tr("Match the real file type", "실제 형식으로 확장자 맞추기"),
+        Kind::Garbled => tr("Repair garbled names", "깨진 이름 되살리기"),
     }
 }
 
@@ -204,6 +205,7 @@ fn spec_in(k: Kind, ko: bool) -> Spec {
         },
         // once the files are read the hint counts them (real_hint)
         Kind::RealExt => Spec { hint: tr("Files that are right, or not surely known, stay as they are", "이미 맞거나 확실하지 않은 파일은 그대로 둡니다"), ..none },
+        Kind::Garbled => Spec { hint: tr("Only names that are surely garbled change (%EB%B3%B4 → 보)", "확실히 깨진 이름만 바꿉니다 (%EB%B3%B4 → 보)"), ..none },
     }
 }
 
@@ -279,7 +281,7 @@ fn summary_in(r: &Rule, ko: bool) -> String {
         Kind::Date => format!("{} · {mode}", r.f[0]),
         Kind::Pad if !r.f[0].trim().is_empty() => format!("{} {} · {mode}", sp.fields[0], r.f[0].trim()),
         Kind::Case | Kind::Pad | Kind::Unique | Kind::Song => mode.to_string(),
-        Kind::Trim | Kind::Subs | Kind::RealExt => String::new(),
+        Kind::Trim | Kind::Subs | Kind::RealExt | Kind::Garbled => String::new(),
         Kind::List => {
             let n = list_count(&r.f[0]);
             let first: String = list_lines(&r.f[0]).iter().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with("Name\t") && !l.starts_with("이름\t")).unwrap_or("").replace('\t', " · ").chars().take(30).collect();
