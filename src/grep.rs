@@ -94,6 +94,37 @@ pub(crate) fn gr_find(line: &str, q: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// The keyboard's own space, quote or hyphen for one Word or Hangul puts in its place (curly quotes, no-break and
+/// wide spaces, dashes); any other character as it is. One for one, so places can be counted across.
+fn plain_char(c: char) -> char {
+    match c {
+        '\u{A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{3000}' => ' ',
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201C}' | '\u{201D}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        _ => c,
+    }
+}
+
+/// gr_find, then, only where it finds nothing, whatever shape the quotes, spaces and hyphens have on either side.
+fn gr_find_loose(line: &str, q: &str) -> Option<(usize, usize)> {
+    let hit = gr_find(line, q);
+    if hit.is_some() || line.is_ascii() && q.is_ascii() {
+        return hit;
+    }
+    let odd = |s: &str| s.chars().any(|c| plain_char(c) != c);
+    if !odd(q) && !(q.contains([' ', '\'', '"', '-']) && odd(line)) {
+        return None; // most lines: no copy
+    }
+    let plain = |s: &str| s.chars().map(plain_char).collect::<String>();
+    let copy = plain(line);
+    let (at, len) = gr_find(&copy, &plain(q))?;
+    // the copy's bytes are not the line's, its characters are
+    let byte = |end: usize| line.char_indices().nth(copy[..end].chars().count()).map_or(line.len(), |(i, _)| i);
+    let from = byte(at);
+    Some((from, byte(at + len) - from))
+}
+
 /// Every place one of `words` is in `text` (gr_find), as byte ranges in order; ones that overlap or touch are one.
 pub(crate) fn hit_spans(text: &str, words: &[String]) -> Vec<(usize, usize)> {
     let mut all = Vec::new();
@@ -139,7 +170,7 @@ type Found = Option<(Option<usize>, [String; 3], usize)>;
 
 /// The first matching line of `text`, numbered or not, and how many more lines match.
 fn gr_lines(text: &str, q: &str, numbered: bool) -> Found {
-    let mut hits = text.lines().enumerate().filter_map(|(k, line)| gr_find(line, q).map(|m| (k, line, m)));
+    let mut hits = text.lines().enumerate().filter_map(|(k, line)| gr_find_loose(line, q).map(|m| (k, line, m)));
     let (k, line, (at, len)) = hits.next()?;
     Some((numbered.then_some(k + 1), gr_excerpt(line, at, len, 120), hits.count()))
 }
@@ -725,6 +756,43 @@ mod tests {
         let ko = format!("{}오류{}", "가".repeat(40), "나".repeat(80));
         let [b, _, a] = gr_excerpt(&ko, "가".len() * 40, "오류".len(), 60);
         assert_eq!((b.chars().count(), a.chars().count()), (21, 38));
+    }
+
+    #[test]
+    fn grep_finds_quotes_spaces_and_dashes_of_any_shape() {
+        let at = |line: &'static str, q: &str| gr_find_loose(line, q).map(|(a, l)| &line[a..a + l]);
+        // typed on the keyboard: the line's own characters are marked
+        assert_eq!(at("I don\u{2019}t know", "DON'T"), Some("don\u{2019}t"));
+        assert_eq!(at("계약자 \u{201C}갑\u{201D}은", "\"갑\""), Some("\u{201C}갑\u{201D}"));
+        assert_eq!(at("이 법 제\u{A0}3\u{3000}조에", "제 3 조"), Some("제\u{A0}3\u{3000}조"));
+        assert_eq!(at("기간 2024\u{2013}2025년", "2024-2025"), Some("2024\u{2013}2025"));
+        assert_eq!((at("a\u{2014}b", "a-b"), at("영하 \u{2212}5도", "-5도")), (Some("a\u{2014}b"), Some("\u{2212}5도")));
+        // pasted from a document: the file has the keyboard's, or another shape
+        assert_eq!(at("I don't", "don\u{2019}t"), Some("don't"));
+        assert_eq!(at("\u{2018}갑\u{2019}", "\u{2019}갑\u{2019}"), Some("\u{2018}갑\u{2019}"));
+        // the whole line, its start, its end
+        assert_eq!(at("\u{201C}갑\u{201D}", "\"갑\""), Some("\u{201C}갑\u{201D}"));
+        assert_eq!(at("\u{201C}갑\u{201D} 을", "\"갑"), Some("\u{201C}갑"));
+        assert_eq!(at("을 \u{2018}갑\u{2019}", "갑'"), Some("갑\u{2019}"));
+        // another kind of character is another text
+        assert_eq!((at("a\u{A0}b", "a-b"), at("a\u{2013}b", "a b"), at("\u{2018}갑\u{2019}", "\"갑\""), at("한\u{A0}글", "")), (None, None, None, None));
+        // an exact match is the one gr_find gives, even after a looser one
+        for (line, q) in [("a\u{2013}b a-b", "a-b"), ("let x = TODO(fix);", "todo"), ("한국어 문서", "문서"), ("don\u{2019}t", "don\u{2019}t")] {
+            assert!(gr_find(line, q).is_some() && gr_find_loose(line, q) == gr_find(line, q), "{line}");
+        }
+        let (n, cut, more) = gr_lines("없음\n갑\u{2013}을 계약\n갑-을\n갑 을\n끝 갑\u{2014}을", "갑-을", true).unwrap();
+        assert_eq!((n, cut, more), (Some(2), ["".to_string(), "갑\u{2013}을".into(), " 계약".into()], 2));
+        // names (the filter's marks) stay exact
+        let name = "don\u{2019}t don't";
+        assert_eq!(hit_spans(name, &["don't".to_string()]), [(name.len() - 5, name.len())]);
+
+        let doc = "<w:document><w:body><w:p><w:r><w:t>첫 줄</w:t></w:r></w:p><w:p><w:r><w:t>제\u{A0}3\u{A0}조 \u{201C}갑\u{201D}</w:t></w:r></w:p></w:body></w:document>";
+        let p = std::env::temp_dir().join(format!("grids-test-{}-quotes.docx", std::process::id()));
+        std::fs::write(&p, crate::tests::zip_bytes(&[(b"word/document.xml", doc.as_bytes(), true, 0x800)])).unwrap();
+        let text = office_words(&p.to_string_lossy());
+        _ = std::fs::remove_file(&p);
+        let (n, cut, more) = gr_lines(&text.unwrap(), "제 3 조 \"갑\"", false).unwrap();
+        assert_eq!((n, cut[1].as_str(), more), (None, "제\u{A0}3\u{A0}조 \u{201C}갑\u{201D}", 0));
     }
 
     #[test]
