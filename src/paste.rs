@@ -1056,13 +1056,19 @@ pub(crate) fn keep_job(job: std::thread::JoinHandle<()>) {
 
 // View menu switch (grids.ini queue_copies=), read by the workers: they can't use app().
 pub(crate) static QUEUE_ON: AtomicBool = AtomicBool::new(true);
-// start_copy's jobs in the order they were asked for, each with the drive or share it writes to and whether
-// it has started (one let through with the switch off still runs when the switch comes back on: not waiting).
-static QUEUE: Mutex<Vec<(u64, String, bool)>> = Mutex::new(Vec::new());
+// start_copy's jobs in the order they were asked for.
+static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
 static QUEUE_TURN: Condvar = Condvar::new();
 static QUEUE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn queue() -> std::sync::MutexGuard<'static, Vec<(u64, String, bool)>> {
+pub(crate) struct Queued {
+    pub(crate) id: u64,
+    pub(crate) key: String,   // the drive or share it writes to
+    pub(crate) started: bool, // one let through with the switch off still runs when it comes back on: not waiting
+    pub(crate) label: String, // turn_label's, for the recent notes menu
+}
+
+fn queue() -> std::sync::MutexGuard<'static, Vec<Queued>> {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1074,16 +1080,42 @@ pub(crate) fn queue_key(srcs: &[String], dst: &str, mv: bool) -> Option<String> 
 }
 
 // A job waits while one asked for before it writes to the same drive or share.
-pub(crate) fn must_wait(ahead: &[(u64, String, bool)], key: &str) -> bool {
-    ahead.iter().any(|(_, k, _)| k == key)
+pub(crate) fn must_wait(ahead: &[Queued], key: &str) -> bool {
+    ahead.iter().any(|j| j.key == key)
 }
 
-// How many jobs in the line are waiting their turn (0 with the switch off: none waits; one already started isn't).
-pub(crate) fn queued_in(line: &[(u64, String, bool)], on: bool) -> usize {
-    if !on {
-        return 0;
-    }
-    (0..line.len()).filter(|&k| !line[k].2 && must_wait(&line[..k], &line[k].1)).count()
+// The jobs in the line waiting their turn (with the switch off none waits; one already started isn't).
+fn waiting_in(line: &[Queued], on: bool) -> impl Iterator<Item = &Queued> {
+    line.iter().enumerate().filter(move |(k, j)| on && !j.started && must_wait(&line[..*k], &j.key)).map(|(_, j)| j)
+}
+
+pub(crate) fn queued_in(line: &[Queued], on: bool) -> usize {
+    waiting_in(line, on).count()
+}
+
+// Takes those of `ids` still waiting out of the line: how many. One started or gone meanwhile is left alone.
+pub(crate) fn cancel_in(line: &mut Vec<Queued>, on: bool, ids: &[u64]) -> usize {
+    let off: Vec<u64> = waiting_in(line, on).map(|j| j.id).filter(|id| ids.contains(id)).collect();
+    line.retain(|j| !off.contains(&j.id));
+    off.len()
+}
+
+// The waiting jobs' numbers and labels, in their order, for the recent notes menu.
+pub(crate) fn waiting_jobs() -> Vec<(u64, String)> {
+    waiting_in(&queue(), QUEUE_ON.load(Ordering::Relaxed)).map(|j| (j.id, j.label.clone())).collect()
+}
+
+// Cancelled under the lock Turn::wait marks a start under: a job either starts or is cancelled, never both.
+pub(crate) fn cancel_waiting(ids: &[u64]) -> usize {
+    let n = cancel_in(&mut queue(), QUEUE_ON.load(Ordering::Relaxed), ids);
+    QUEUE_TURN.notify_all();
+    n
+}
+
+// A job in the recent notes menu, "Copy 12 items → Backup": `what` in English and Korean, {n} the items.
+pub(crate) fn turn_label(ko: bool, what: (&str, &str), n: usize, dst: &str) -> String {
+    let (what, n) = if ko { (what.1, format!("{n}개")) } else { (what.0, items_en(n)) };
+    format!("{} → {}", what.replace("{n}", &n), short_name(dst))
 }
 
 // For the status line: jobs waiting now.
@@ -1096,33 +1128,32 @@ pub(crate) fn queued() -> usize {
 pub(crate) struct Turn(u64);
 
 impl Turn {
-    pub(crate) fn take(key: String) -> Turn {
+    pub(crate) fn take(key: String, label: String) -> Turn {
         let id = QUEUE_NEXT.fetch_add(1, Ordering::Relaxed);
-        queue().push((id, key, false));
+        queue().push(Queued { id, key, started: false, label });
         Turn(id)
     }
 
     // Blocks the worker until nothing before it writes to its disk, or the switch is turned off. Then marked
-    // started, so the switch turned back on doesn't count it as waiting.
-    pub(crate) fn wait(&self) {
+    // started, so the switch turned back on doesn't count it as waiting. False: cancelled meanwhile, not to be run.
+    #[must_use]
+    pub(crate) fn wait(&self) -> bool {
         let mut line = queue();
         while QUEUE_ON.load(Ordering::Relaxed) && self.blocked(&line) {
             line = QUEUE_TURN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
-        if let Some(me) = line.iter_mut().find(|(id, _, _)| *id == self.0) {
-            me.2 = true;
-        }
+        line.iter_mut().find(|j| j.id == self.0).map(|j| j.started = true).is_some()
     }
 
     // One asked for before it writes to the same disk (switch aside).
-    fn blocked(&self, line: &[(u64, String, bool)]) -> bool {
-        line.iter().position(|(id, _, _)| *id == self.0).is_some_and(|me| must_wait(&line[..me], &line[me].1))
+    fn blocked(&self, line: &[Queued]) -> bool {
+        line.iter().position(|j| j.id == self.0).is_some_and(|me| must_wait(&line[..me], &line[me].key))
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        queue().retain(|(id, _, _)| *id != self.0);
+        queue().retain(|j| j.id != self.0);
         QUEUE_TURN.notify_all();
     }
 }
@@ -1143,9 +1174,9 @@ pub(crate) fn set_queue(on: bool) {
     QUEUE_TURN.notify_all();
 }
 
-// Said (and read out) when a job has to wait: `n` jobs waiting, this one too.
+// Said (and read out) when a job has to wait: `n` jobs waiting, this one too, and where to cancel it.
 pub(crate) fn wait_text(n: usize) -> String {
-    tr("Starts when the copy before it ends · {n} waiting", "앞의 복사가 끝나면 시작합니다 · 대기 {n}개").replace("{n}", &n.to_string())
+    tr("Starts when the copy before it ends · {n} waiting · cancel: Ctrl+Shift+I", "앞의 복사가 끝나면 시작합니다 · 대기 {n}개 · 취소: Ctrl+Shift+I").replace("{n}", &n.to_string())
 }
 
 // What a copy starts from: file paths, or items with no file path (on a phone or camera, inside a ZIP), each as its
@@ -1179,8 +1210,12 @@ pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool,
     // the worker can't use app(): the main window is taken here, on the UI thread
     let main = app(|x| x.main.0 as isize);
     // in line now, on the UI thread: the order asked is the order run
-    let paths = if let Srcs::Paths(p) = &srcs { &p[..] } else { &[] };
-    let turn = queue_key(paths, &dst, mv).map(Turn::take);
+    let (paths, n) = match &srcs {
+        Srcs::Paths(p) => (&p[..], p.len()),
+        Srcs::Items(v) => (&[][..], v.len()),
+    };
+    let what = if mv { ("Move {n}", "이동 {n}") } else { ("Copy {n}", "복사 {n}") };
+    let turn = queue_key(paths, &dst, mv).map(|k| Turn::take(k, turn_label(KO.load(Ordering::Relaxed), what, n, &dst)));
     let waits = turn_waits(turn.as_ref());
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
@@ -1216,12 +1251,10 @@ pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool,
                 Srcs::Paths(p) if !mv && !rename => log_copy(p, &dst),
                 _ => None,
             };
-            if let Some(t) = &_turn {
-                t.wait();
-            }
+            let go = _turn.as_ref().is_none_or(Turn::wait);
             // the time taken counts from the real start, not from the wait before it
             let start = Instant::now();
-            (run_copy(&srcs, &dst, rename, mv), start)
+            (if go { run_copy(&srcs, &dst, rename, mv) } else { Err(ERROR_CANCELLED.to_hresult().into()) }, start)
         };
         match res {
             Ok((aborted, n, missing, seen)) => {
@@ -2423,6 +2456,26 @@ mod tests {
         assert!(net_drives(&v(&[r"Z:\a", r"y:\b", r"\\srv\x"]), remote));
         assert!(!net_drives(&v(&[r"Z:\a", r"C:\b"]), remote));
         assert!(!net_drives(&v(&[r"\\srv\x"]), remote));
+    }
+
+    // A cancelled job's wait ends with false and the one behind it still gets its turn. Keys of its own: the line
+    // is shared with the other tests.
+    #[test]
+    fn cancel_waiting_job() {
+        let take = |key: &str| Turn::take(key.into(), String::new());
+        let (a, other) = (take("cancel-test"), take("cancel-test-other"));
+        assert!(a.wait());
+        let (b, c) = (take("cancel-test"), take("cancel-test"));
+        assert_eq!(cancel_waiting(&[a.0, other.0, u64::MAX]), 0); // running, alone on its disk, no such job
+        let id = b.0;
+        let worker = std::thread::spawn(move || b.wait());
+        assert_eq!(cancel_waiting(&[id]), 1);
+        assert!(!worker.join().unwrap());
+        assert_eq!(cancel_waiting(&[id]), 0);
+        assert!(c.blocked(&queue())); // still behind `a`
+        drop(a);
+        assert_eq!(cancel_waiting(&[c.0]), 0); // its turn has come
+        assert!(c.wait() && other.wait());
     }
 
     #[test]

@@ -1911,8 +1911,8 @@ pub(crate) fn help_text(area: HelpArea, ko: bool) -> &'static str {
             "폴더 트리: 폴더를 누르면 지금 패널에서 열기 · 오른쪽 가장자리를 끌어 너비 조절 · Ctrl+Shift+E: 숨기기·보이기",
         ),
         Status => (
-            "Status line: what just happened · click it for the recent notifications (Ctrl+Shift+I)",
-            "상태줄: 방금 일어난 일 · 누르면 최근 알림 (Ctrl+Shift+I)",
+            "Status line: what just happened · click it for the recent notifications, or to cancel a waiting copy (Ctrl+Shift+I)",
+            "상태줄: 방금 일어난 일 · 누르면 최근 알림, 기다리는 복사 취소 (Ctrl+Shift+I)",
         ),
         Border => (
             "Border between panes: drag to resize (it snaps in line with other panes, hold Shift to move it freely) · double-click: back to even sizes · Ctrl+Alt+← / → / ↑ / ↓: move it from the keys",

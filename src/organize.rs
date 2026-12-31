@@ -1595,7 +1595,11 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
     };
     let Some(dst) = folder_target(src, &app(|a| a.s.paths[src].clone()), p, (ID_NEWER_TO, ID_NEWER_CHOOSE), &srcs, others, copy_why()) else { return };
     let (ko, to, key) = (KO.load(Ordering::Relaxed), short_name(&dst), queue_key(&srcs, &dst, false));
-    copy_job(key, tr("Comparing with the target folder…", "대상 폴더와 비교 중…"), move || {
+    let label = turn_label(ko, ("Copy what is new in {n}", "새 것만 복사 {n}"), srcs.len(), &dst);
+    copy_job(key, label, tr("Comparing with the target folder…", "대상 폴더와 비교 중…"), move |go| {
+        if !go {
+            return Err(ERROR_CANCELLED.to_hresult().into());
+        }
         let plan = update_plan(&srcs, Path::new(&dst), &upd_list, NEWER_CAP, false);
         let (aborted, bad) = if plan.copy.is_empty() { (false, 0) } else { upd_copy(&plan.copy, false)? };
         Ok(newer_text(ko, &to, &plan, aborted, bad))
@@ -1603,11 +1607,12 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
 }
 
 // `work` (its plan and copy; Ok: the status line's words when it is over, and whether they warn) on a worker, in its
-// turn for the target's disk (`key`, queue_key's). `note` shows at once, unless it waits.
-unsafe fn copy_job(key: Option<String>, note: &str, work: impl FnOnce() -> Result<(String, bool)> + Send + 'static) {
+// turn for the target's disk (`key`, queue_key's; `label`, turn_label's). `note` shows at once, unless it waits.
+// `work` is told whether to go: false = cancelled while it waited, it must copy nothing.
+unsafe fn copy_job(key: Option<String>, label: String, note: &str, work: impl FnOnce(bool) -> Result<(String, bool)> + Send + 'static) {
     let main = app(|a| a.main.0 as isize);
     let busy = Busy::new();
-    let turn = key.map(Turn::take);
+    let turn = key.map(|k| Turn::take(k, label));
     let waits = turn_waits(turn.as_ref());
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
@@ -1616,11 +1621,9 @@ unsafe fn copy_job(key: Option<String>, note: &str, work: impl FnOnce() -> Resul
         let (res, start) = {
             let _run = CopyRun::new();
             let _turn = turn;
-            if let Some(t) = &_turn {
-                t.wait();
-            }
+            let go = _turn.as_ref().is_none_or(Turn::wait);
             let start = Instant::now();
-            (work(), start)
+            (work(go), start)
         };
         let said = match res {
             Ok(said) => said,
@@ -1791,7 +1794,12 @@ pub(crate) unsafe fn cut_copies_tick(main: HWND) {
             continue;
         }
         let (to, key) = (short_name(&dst), queue_key(&srcs, &dst, false));
-        copy_job(key, tr("Looking for what is missing…", "빠진 파일을 찾는 중…"), move || {
+        let label = turn_label(ko, ("Resume copying {n}", "이어서 복사 {n}"), srcs.len(), &dst);
+        copy_job(key, label, tr("Looking for what is missing…", "빠진 파일을 찾는 중…"), move |go| {
+            if !go {
+                drop(CopyLog(f)); // the user's own cancel: not asked about again
+                return Err(ERROR_CANCELLED.to_hresult().into());
+            }
             // no cap: past one, the record would go with nothing copied
             let plan = update_plan(&srcs, Path::new(&dst), &upd_list, usize::MAX, true);
             let done = if plan.copy.is_empty() { Ok((false, 0)) } else { upd_copy(&plan.copy, true) };
@@ -1966,7 +1974,11 @@ pub(crate) unsafe fn keep_pick(src: usize, p: usize, picked: std::result::Result
     };
     let Some(dst) = folder_target(src, &base, p, (ID_KEEP_TO, ID_KEEP_CHOOSE), &srcs, others, copy_why()) else { return };
     let (ko, to, key) = (KO.load(Ordering::Relaxed), short_name(&dst), queue_key(&srcs, &dst, false));
-    copy_job(key, tr("Copying with the subfolders…", "하위 폴더 구조째 복사 중…"), move || {
+    let label = turn_label(ko, ("Copy {n} with the subfolders", "하위 폴더 구조째 복사 {n}"), srcs.len(), &dst);
+    copy_job(key, label, tr("Copying with the subfolders…", "하위 폴더 구조째 복사 중…"), move |go| {
+        if !go {
+            return Err(ERROR_CANCELLED.to_hresult().into());
+        }
         let mut plan = keep_plan(&base, &srcs, Path::new(&dst));
         let all = plan.copy.len() + plan.left;
         let (made, aborted, bad) = keep_copy(&mut plan, Path::new(&dst))?;

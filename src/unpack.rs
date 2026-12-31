@@ -142,7 +142,7 @@ unsafe fn unpack_start(i: usize, dst: String, picked: std::result::Result<Vec<St
     let (main, ko) = (app(|a| a.main.0 as isize), KO.load(Ordering::Relaxed));
     let fallback = tr("Unpacked", "압축 푼 파일").to_string();
     let busy = Busy::new();
-    let turn = queue_key(&archives, &dst, false).map(Turn::take);
+    let turn = queue_key(&archives, &dst, false).map(|k| Turn::take(k, turn_label(ko, ("Unpack {n}", "압축 풀기 {n}"), archives.len(), &dst)));
     let waits = turn_waits(turn.as_ref());
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
@@ -152,11 +152,9 @@ unsafe fn unpack_start(i: usize, dst: String, picked: std::result::Result<Vec<St
         let (res, start) = {
             let _run = CopyRun::new();
             let _turn = turn;
-            if let Some(t) = &_turn {
-                t.wait();
-            }
+            let go = _turn.as_ref().is_none_or(Turn::wait);
             let start = Instant::now();
-            (unpack_work(&archives, &dst, &fallback), start)
+            (if go { unpack_work(&archives, &dst, &fallback) } else { Err(ERROR_CANCELLED.to_hresult().into()) }, start)
         };
         match res {
             Ok(mut c) => {

@@ -651,7 +651,7 @@ Tab\tIn the preview: a caret in the text, code, table or list shown: arrow keys 
 # Grids and help\n\
 Ctrl+O\tSaved sessions, the one you're in picked (arrow keys or Home/End to choose, Enter to switch, 1 … 9 opens the numbered card at once, F2 to rename, Del to delete, Esc or Ctrl+O to close)\n\
 Ctrl+/\tKeyboard shortcuts (this list; Enter or a double-click on a row marked ▶ runs it in the active pane; Ctrl+F or Tab: find box, in English or Korean words, for the View menu's settings too (at the end of this list, each switch with whether it is on; Enter switches it); Ctrl+↑/↓: previous / next group; Ctrl+P or the print button: all of them as a printable page in the browser)\n\
-Ctrl+Shift+I\tRecent notifications: the status line's last 15 notes of this run, newest first with how long ago (⚠ marks a failure); pick one to copy its words, or Clear history (or click the status line)\n\
+Ctrl+Shift+I\tRecent notifications: the status line's last 15 notes of this run, newest first with how long ago (⚠ marks a failure); pick one to copy its words, or Clear history; copies waiting for the one before them are listed too, to cancel one or all (or click the status line)\n\
 Alt / F10\tView menu (Alt pressed and let go alone): settings, change layout, light / dark theme, language, help; ↑/↓ and Enter to choose, or let Alt go and press an item's underlined letter (X: Show file name extensions), Esc to close\n\
 Ctrl\tHeld alone for about a second: every button, field and pane number on screen shows its shortcut as a keycap, gone when Ctrl is let go (View > Hold Ctrl to show shortcut hints)\n\
 F1\tHelp by task: pick what you want to do (copy files to another pane, save this layout, find a file …) and follow a few short steps, in your web browser; works offline, with a link to the README on GitHub at the end\n\
@@ -667,7 +667,7 @@ Drive buttons (C, D …): open that drive in the active pane; its drive is under
 Phone / camera buttons: a phone or camera plugged in by USB (no drive letter) gets an icon button after the drive letters; click: open it in the active pane; right-click: the device menu (Import pictures and videos, Properties …)\n\
 Drag a splitter: near another column's boundary or an even split it snaps in line; hold Shift to move it freely\n\
 Double-click a splitter: split evenly\n\
-Status line: click it for the notes it showed lately (newest first; pick one to copy it), as Ctrl+Shift+I\n\
+Status line: click it for the notes it showed lately (newest first; pick one to copy it) and to cancel a waiting copy, as Ctrl+Shift+I\n\
 Update button (blue, top right): a newer Grids is out; click to restart into it (settings, folders and sessions stay)\n\
 Pane header: right-click for a colour label (saved with the session); right-click the address bar's folder icon or a folder in the path for that folder's Windows menu (Pin to Quick access, Open in Terminal, Properties …; the colour label is at its bottom); double-click to maximize / restore the pane; drop a folder on it to open it there (a file: its folder)\n\
 Tabs: click to switch, × or middle-click to close, + or double-click the empty strip for a new tab, right-click to duplicate, move left / right, close or reopen a closed tab; drop files on another tab to copy / move them into its folder as in Explorer (Ctrl copies, Shift moves)\n\
@@ -767,7 +767,7 @@ Tab\t미리보기에서: 보이는 글·코드·표·목록에 커서를 놓기.
 # Grids·도움말\n\
 Ctrl+O\t저장한 세션 (지금 세션이 골라진 채 열림, 방향키·Home/End 고르기, Enter 바꾸기, 1 … 9는 번호가 붙은 카드 바로 열기, F2 이름 바꾸기, Del 삭제, Esc 또는 Ctrl+O 닫기)\n\
 Ctrl+/\t단축키 목록 (이 창, ▶가 붙은 줄은 Enter나 더블클릭으로 지금 패널에서 바로 실행, Ctrl+F 또는 Tab: 찾기 칸, 영어·한국어 낱말 모두, 보기 메뉴 설정도 찾아 Enter로 켜고 끔(이 목록 맨 끝에 지금 켬/끔과 함께), Ctrl+↑/↓: 이전·다음 묶음, Ctrl+P 또는 인쇄 버튼: 전체를 인쇄용 표로 브라우저에서 열기)\n\
-Ctrl+Shift+I\t최근 알림: 이번에 상태줄에 떴던 알림 최근 15개를 최근 순으로, 몇 분 전인지와 함께 (실패 알림은 ⚠), 고르면 그 문구를 복사, 기록 지우기도 가능 (상태줄 클릭도 같음)\n\
+Ctrl+Shift+I\t최근 알림: 이번에 상태줄에 떴던 알림 최근 15개를 최근 순으로, 몇 분 전인지와 함께 (실패 알림은 ⚠), 고르면 그 문구를 복사, 기록 지우기도 가능, 앞 복사를 기다리는 작업도 함께 보여 하나씩 또는 모두 취소 (상태줄 클릭도 같음)\n\
 Alt / F10\t보기 메뉴 (Alt는 혼자 눌렀다 떼기): 설정, 레이아웃 바꾸기, 라이트/다크 테마, 언어, 도움말. ↑/↓와 Enter로 고르거나 Alt를 뗀 뒤 밑줄 친 글자 하나로 바로 고르기 (X: 파일 확장명 표시), Esc로 닫기\n\
 Ctrl\t혼자 1초쯤 누르고 있기: 화면의 버튼·칸·패널 번호마다 단축키가 키캡으로 뜨고, Ctrl을 떼면 사라짐 (보기 > Ctrl을 길게 눌러 단축키 보기)\n\
 F1\t할 일별 도움말: 하려는 일(다른 패널로 파일 복사, 배치 저장, 파일 찾기 …)을 고르면 몇 단계로 짧게 알려 줌. 웹 브라우저로 열리고 인터넷 없이도 됨, 맨 끝에 GitHub README 링크\n\
@@ -783,7 +783,7 @@ Ctrl+Alt+G\t다른 앱의 열기·저장 대화 상자에서: Grids에 열린 �
 휴대폰·카메라 버튼: USB로 꽂은 휴대폰·카메라(드라이브 문자 없음)는 드라이브 버튼 뒤에 아이콘 버튼으로 생김, 클릭: 지금 패널에서 열기, 오른쪽 클릭: 기기 메뉴(사진 및 동영상 가져오기·속성 …)\n\
 스플리터 끌기: 다른 열의 경계나 균등 위치에 가까이 가면 줄이 맞게 붙음, Shift를 누르면 자유롭게\n\
 스플리터 더블클릭: 균등 분할\n\
-상태줄: 클릭하면 최근에 뜬 알림을 최근 순으로 다시 보기 (고르면 복사), Ctrl+Shift+I와 같음\n\
+상태줄: 클릭하면 최근에 뜬 알림을 최근 순으로 다시 보기 (고르면 복사), 기다리는 복사 취소도 여기서, Ctrl+Shift+I와 같음\n\
 업데이트 버튼 (파란색, 오른쪽 위): 새 Grids가 나옴, 누르면 재시작해 업데이트 (설정·폴더·세션 유지)\n\
 패널 머리줄: 오른쪽 클릭 = 패널 색 라벨 (세션에 저장), 주소 칸 폴더 아이콘·경로 조각 오른쪽 클릭 = 그 폴더의 Windows 메뉴(빠른 액세스에 고정·터미널에서 열기·속성 …, 패널 색은 그 메뉴 맨 아래), 더블클릭 = 크게 보기 / 복원, 폴더를 끌어다 놓으면 그 패널에서 열기 (파일은 그 파일이 든 폴더)\n\
 탭: 클릭 = 전환, × 또는 가운데 클릭 = 닫기, + 또는 탭 줄 빈 곳 더블클릭 = 새 탭, 오른쪽 클릭 = 복제·왼쪽/오른쪽으로 옮기기·닫기·닫은 탭 다시 열기, 파일을 다른 탭에 끌어다 놓으면 탐색기처럼 그 탭 폴더로 복사·이동(Ctrl 복사·Shift 이동)\n\

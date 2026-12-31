@@ -1410,6 +1410,10 @@ pub(crate) const NOTE_LOG_MAX: usize = 15;
 // the log menu's own numbers (TPM_RETURNCMD, 0: closed with nothing picked): the entries newest first, then Clear
 pub(crate) const ID_LOG_ITEM: usize = 1;
 pub(crate) const ID_LOG_CLEAR: usize = 100;
+// the jobs waiting for their disk (paste.rs waiting_jobs), a line for each to cancel it: + its place; then all of them
+pub(crate) const ID_LOG_CANCEL: usize = 200;
+pub(crate) const LOG_CANCEL_MAX: usize = 10;
+pub(crate) const ID_LOG_CANCEL_ALL: usize = 250;
 pub(crate) const NOTE_LOG_EMPTY: (&str, &str) = ("No notifications yet", "아직 알림 없음");
 pub(crate) const NOTE_LOG_CLEAR: (&str, &str) = ("&Clear history", "기록 지우기(&C)");
 
@@ -1461,6 +1465,41 @@ pub(crate) fn note_log_items(log: &RecentNotes, now: std::time::SystemTime, ko: 
         .collect()
 }
 
+// The menu's (number, line)s for the `waiting` jobs: the first LOG_CANCEL_MAX, and with two or more one for all.
+pub(crate) fn cancel_items(ko: bool, waiting: &[(u64, String)]) -> Vec<(usize, String)> {
+    let pick = |p: (&'static str, &'static str)| if ko { p.1 } else { p.0 };
+    let one = pick(("Cancel waiting: ", "대기 취소: "));
+    let mut out = Vec::new();
+    for (k, (_, label)) in waiting.iter().take(LOG_CANCEL_MAX).enumerate() {
+        out.push((ID_LOG_CANCEL + k, format!("{one}{}", mid_cut(label, 80).replace('&', "&&"))));
+    }
+    if waiting.len() > 1 {
+        let all = pick(("Cancel &all waiting ({n})", "기다리는 작업 모두 취소 ({n}개)(&A)"));
+        out.push((ID_LOG_CANCEL_ALL, all.replace("{n}", &waiting.len().to_string())));
+    }
+    out
+}
+
+// The jobs the picked number `k` stands for, of those the menu was made from; none for its other lines.
+pub(crate) fn cancel_picked(k: usize, waiting: &[(u64, String)]) -> &[(u64, String)] {
+    if k == ID_LOG_CANCEL_ALL {
+        return waiting;
+    }
+    k.checked_sub(ID_LOG_CANCEL).and_then(|n| waiting.get(n..=n)).unwrap_or_default()
+}
+
+// Said after it: `n` of the `picked` were still waiting and are cancelled now.
+pub(crate) fn cancelled_text(ko: bool, picked: &[(u64, String)], n: usize) -> String {
+    match (picked, n, ko) {
+        (_, 0, false) => "Already started · cancel it in its progress window".into(),
+        (_, 0, true) => "이미 시작했습니다 · 진행 창에서 취소하세요".into(),
+        ([(_, label)], _, false) => format!("Cancelled while waiting: {label}"),
+        ([(_, label)], _, true) => format!("대기 취소함: {label}"),
+        (_, _, false) => format!("Cancelled while waiting: {n} of {} jobs", picked.len()),
+        (_, _, true) => format!("대기 취소함: 작업 {}개 중 {n}개", picked.len()),
+    }
+}
+
 // A left click on the main window outside the splitters: on the status line, the log, unless that very click
 // closed it a moment ago (GetMessageTime: the click's time, no later than the menu's closing).
 pub(crate) unsafe fn status_click(x: i32, y: i32) {
@@ -1476,7 +1515,8 @@ pub(crate) unsafe fn status_click(x: i32, y: i32) {
 
 // The recent notes as a menu rising from the status line's left end. `keys`: opened from the keyboard, its first
 // line lit (as Alt's view menu), so arrows go on and a screen reader reads it. A line picked: its full words to
-// the clipboard, nothing said on the status line (a failure is); Clear history empties the log.
+// the clipboard, nothing said on the status line (a failure is); Clear history empties the log. Between them,
+// only while jobs wait for their disk: a line for each to cancel it (never first: ↓ Enter stays the newest note).
 // Not with_menu_help: its WM_MENUSELECTs would read these numbers as the view menu's (TPM_NONOTIFY sends none).
 // Only with the main window shown, not minimized, enabled and in front (as view_menu_key): else the menu would
 // rise from a window behind, and a failed TrackPopupMenu leave the posted ↓ to move the list's selection.
@@ -1500,6 +1540,15 @@ pub(crate) unsafe fn open_note_log(keys: bool) {
         for (k, label) in items.iter().enumerate() {
             _ = AppendMenuW(menu, MF_STRING, ID_LOG_ITEM + k, &HSTRING::from(label.as_str()));
         }
+    }
+    let waiting = waiting_jobs();
+    if !waiting.is_empty() {
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        for (id, label) in cancel_items(ko, &waiting) {
+            _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label));
+        }
+    }
+    if !items.is_empty() {
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         _ = AppendMenuW(menu, MF_STRING, ID_LOG_CLEAR, &HSTRING::from(pick(NOTE_LOG_CLEAR)));
     }
@@ -1511,7 +1560,11 @@ pub(crate) unsafe fn open_note_log(keys: bool) {
     let k = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN, at.x, at.y, None, main, None).0 as usize;
     LOG_CLOSED.set(Some(windows::Win32::System::SystemInformation::GetTickCount()));
     _ = DestroyMenu(menu);
-    if k == ID_LOG_CLEAR {
+    let off = cancel_picked(k, &waiting);
+    if !off.is_empty() {
+        let ids: Vec<u64> = off.iter().map(|j| j.0).collect();
+        set_note(cancelled_text(ko, off, cancel_waiting(&ids)));
+    } else if k == ID_LOG_CLEAR {
         app(|a| a.note_log.clear());
     } else if let Some((text, ..)) = k.checked_sub(ID_LOG_ITEM).filter(|&n| n < log.len()).map(|n| &log[log.len() - 1 - n]) {
         if let Err(e) = put_clip(text, CLIP_TRIES) {

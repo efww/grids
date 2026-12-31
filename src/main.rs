@@ -902,7 +902,8 @@ mod tests {
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
         let mut log: Vec<usize> = (0..NOTE_LOG_MAX).map(|k| ID_LOG_ITEM + k).collect();
-        log.push(ID_LOG_CLEAR);
+        log.extend([ID_LOG_CLEAR, ID_LOG_CANCEL_ALL]);
+        log.extend((0..LOG_CANCEL_MAX).map(|k| ID_LOG_CANCEL + k));
         distinct("recent notes menu", &log);
         assert!(!log.contains(&0) && ID_LOG_CLEAR >= ID_LOG_ITEM + NOTE_LOG_MAX);
     }
@@ -2475,7 +2476,7 @@ mod tests {
         assert_eq!(key(&[r"E:\a"], r"E:\x", false).as_deref(), Some("e:"));
         assert_eq!(key(&[r"C:\a"], THIS_PC, false), None); // not a drive or share
         // only the target counts: the same source to another disk runs alongside
-        let line = |ks: &[&str]| ks.iter().enumerate().map(|(k, s)| (k as u64, s.to_string(), false)).collect::<Vec<_>>();
+        let line = |ks: &[&str]| ks.iter().enumerate().map(|(k, s)| Queued { id: k as u64, key: s.to_string(), started: false, label: String::new() }).collect::<Vec<_>>();
         assert!(must_wait(&line(&["e:"]), "e:"));
         assert!(!must_wait(&line(&["d:"]), "e:"));
         assert!(!must_wait(&line(&[]), "e:"));
@@ -2487,10 +2488,43 @@ mod tests {
         assert_eq!(queued_in(&line(&["c:", "d:"]), true), 0);
         // one let through while the switch was off, still running when it comes back on: not counted as waiting
         let mut l = line(&["e:", "e:", "e:"]);
-        l[1].2 = true;
+        l[1].started = true;
         assert_eq!(queued_in(&l, true), 1);
         // the note while one waits, in both languages
-        assert!(wait_text(1).ends_with("1 waiting") || wait_text(1).ends_with("대기 1개"));
+        assert!(wait_text(1).ends_with(" · 1 waiting · cancel: Ctrl+Shift+I") || wait_text(1).ends_with(" · 대기 1개 · 취소: Ctrl+Shift+I"));
+        // cancelled: only those waiting, never one started, first to its disk or unknown; none with the switch off
+        let left = |l: &[Queued]| l.iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!((cancel_in(&mut l, true, &[0, 1, 9]), left(&l)), (0, vec![0, 1, 2]));
+        assert_eq!((cancel_in(&mut l, false, &[2]), left(&l)), (0, vec![0, 1, 2]));
+        assert_eq!((cancel_in(&mut l, true, &[2]), left(&l)), (1, vec![0, 1]));
+        let mut l = line(&["e:", "d:", "e:", "e:", "d:"]);
+        assert_eq!((cancel_in(&mut l, true, &[0, 1, 2, 3, 4]), left(&l)), (3, vec![0, 1])); // all of them
+    }
+
+    // The recent notes menu's lines for the waiting jobs, what each stands for, and what is said after.
+    #[test]
+    fn cancel_menu() {
+        let copy = ("Copy {n}", "복사 {n}");
+        assert_eq!(turn_label(false, copy, 12, r"E:\Backup"), "Copy 12 items → Backup");
+        assert_eq!(turn_label(false, copy, 1, r"E:\"), "Copy 1 item → E:");
+        assert_eq!(turn_label(true, copy, 12, r"E:\Backup"), "복사 12개 → Backup");
+        let jobs = |n: u64| (0..n).map(|k| (70 + k, format!("Copy {k} → R&D"))).collect::<Vec<_>>();
+        let (one, many) = (jobs(1), jobs(12));
+        assert!(cancel_items(false, &[]).is_empty());
+        assert_eq!(cancel_items(false, &one), [(ID_LOG_CANCEL, "Cancel waiting: Copy 0 → R&&D".to_string())]);
+        assert_eq!(cancel_items(true, &one), [(ID_LOG_CANCEL, "대기 취소: Copy 0 → R&&D".to_string())]);
+        let items = cancel_items(true, &many);
+        assert_eq!(items.len(), LOG_CANCEL_MAX + 1);
+        assert_eq!(items[LOG_CANCEL_MAX], (ID_LOG_CANCEL_ALL, "기다리는 작업 모두 취소 (12개)(&A)".to_string()));
+        assert_eq!(cancel_picked(ID_LOG_CANCEL + 3, &many), &many[3..4]);
+        assert_eq!(cancel_picked(ID_LOG_CANCEL_ALL, &many), &many[..]);
+        assert!([0, ID_LOG_ITEM, ID_LOG_CLEAR].iter().all(|&k| cancel_picked(k, &many).is_empty()));
+        assert_eq!(cancelled_text(false, &one, 1), "Cancelled while waiting: Copy 0 → R&D");
+        assert_eq!(cancelled_text(true, &one, 1), "대기 취소함: Copy 0 → R&D");
+        assert_eq!(cancelled_text(false, &one, 0), "Already started · cancel it in its progress window");
+        assert_eq!(cancelled_text(true, &one, 0), "이미 시작했습니다 · 진행 창에서 취소하세요");
+        assert_eq!(cancelled_text(false, &many, 11), "Cancelled while waiting: 11 of 12 jobs");
+        assert_eq!(cancelled_text(true, &many, 12), "대기 취소함: 작업 12개 중 12개");
     }
 
     #[test]

@@ -560,18 +560,16 @@ unsafe fn pack_start(i: usize, dst: String, picked: std::result::Result<Vec<Stri
     let here = app(|a| a.s.paths[i] == dst);
     let fallback = tr("Archive", "압축 파일").to_string();
     let busy = Busy::new();
-    let turn = queue_key(&all, &dst, false).map(Turn::take);
+    let turn = queue_key(&all, &dst, false).map(|k| Turn::take(k, turn_label(ko, ("Pack {n} into a ZIP", "ZIP으로 묶기 {n}"), all.len(), &dst)));
     let waits = turn_waits(turn.as_ref());
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
         let (res, start) = {
             let _run = CopyRun::new();
             let _turn = turn;
-            if let Some(t) = &_turn {
-                t.wait();
-            }
+            let go = _turn.as_ref().is_none_or(Turn::wait);
             let start = Instant::now();
-            (pack_job(&all, &dst, &fallback), start)
+            (if go { pack_job(&all, &dst, &fallback) } else { Err(PackFail::Stop) }, start)
         };
         let (text, warn) = match res {
             Err(PackFail::Stop) => return,
