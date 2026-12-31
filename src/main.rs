@@ -558,6 +558,8 @@ fn main() -> Result<()> {
         QUEUE_ON.store(s.queue_copies, Ordering::Relaxed);
         KIND_ON.store(s.kind_ink, Ordering::Relaxed);
         DIM_ON.store(s.dim_idle, Ordering::Relaxed);
+        TONE_ON[0].store(s.tone_light, Ordering::Relaxed); // before set_caption below
+        TONE_ON[1].store(s.tone_dark, Ordering::Relaxed);
         refresh_hc(); // a contrast theme already on: its colours from the first paint
         let view_menu = make_menus()?;
         let main = CreateWindowExW(
@@ -900,6 +902,7 @@ mod tests {
         main.push(ID_LANG);
         main.extend((0..LIGHT.accents.len()).map(|k| ID_ACCENT + k));
         main.extend([ID_ACCENT_PICK, ID_ACCENT_SYS]);
+        main.extend((0..TONE_ITEMS.len()).map(|k| ID_TONE + k));
         distinct("main WM_COMMAND", &main);
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
@@ -3827,7 +3830,7 @@ mod tests {
             sys(0xFFFFFF, 0x000000, 0xFFFFFF, 0x000000, 0x600000, 0x37006E, 0xFFFFFF), // hc white
             sys(0x000000, 0xFFFFFF, 0x000000, 0xFFFFFF, 0xA6A6A6, 0x0000C0, 0xFFFFFF), // made up: a dark blue highlight on black
         ];
-        let mut pals: Vec<Palette> = vec![LIGHT, DARK];
+        let mut pals: Vec<Palette> = THEMES.map(|t| *t.1).to_vec();
         pals.extend(hc.iter().map(hc_palette));
         for (k, p) in pals.iter().enumerate() {
             for (name, c) in p.accents {
@@ -3836,7 +3839,7 @@ mod tests {
                     assert!(contrast(p.text, fill) >= 4.5, "{k} {name} {warn}: text on {fill:06X}");
                     assert!(contrast(ink, fill) >= 3.0, "{k} {name} {warn}: ⚠ {ink:06X} on {fill:06X}");
                 }
-                if k < 2 {
+                if k < THEMES.len() {
                     assert_ne!(note_chip_colors(p, c, true).0, note_chip_colors(p, c, false).0, "{k} {name}");
                 }
             }
@@ -3860,7 +3863,7 @@ mod tests {
         assert_eq!(drive_use(tb / 10, tb).map(|u| u.1), Some(true));
         assert_eq!(drive_use(tb / 10 + 1, tb).map(|u| u.1), Some(false));
         // the bar reads on its track in every theme and colour; a full drive is the theme's red
-        for p in [&LIGHT, &DARK] {
+        for (_, p, _) in THEMES {
             for (name, c) in p.accents {
                 assert!(contrast(bar_fill(p, c, false), p.line) >= 1.5, "{name}");
                 assert_eq!(bar_fill(p, c, true), p.warn);
@@ -3886,7 +3889,7 @@ mod tests {
             assert_eq!(fill(100), LIGHT.warn);
             assert_ne!(fill(101), LIGHT.warn);
         }
-        for p in [&LIGHT, &DARK] {
+        for (_, p, _) in THEMES {
             for (name, c) in p.accents {
                 let (track, ink) = drive_bar_colors(p, c, true, false);
                 assert!(contrast(ink, track) >= 1.5, "{name}"); // the fill reads on the tinted track
@@ -3989,7 +3992,8 @@ mod tests {
 
     #[test]
     fn palette_contrast() {
-        for ((theme, p), floor) in [("light", &LIGHT), ("dark", &DARK)].into_iter().zip(&CONTRAST_FLOOR) {
+        // THEMES goes light, dark, light, dark: each background tone is held to its theme's floor
+        for ((theme, p, _), floor) in THEMES.into_iter().zip(CONTRAST_FLOOR.iter().cycle()) {
             let got = contrast_pairs(p);
             assert_eq!(got.len(), floor.len());
             for ((what, c), min) in got.iter().zip(floor) {
@@ -4010,7 +4014,7 @@ mod tests {
     // stands apart from an inactive header (card), and it differs from the selection colour (Gray included).
     #[test]
     fn quiet_accent_reads() {
-        for (theme, p) in [("light", &LIGHT), ("dark", &DARK)] {
+        for (theme, p, _) in THEMES {
             for (name, c) in p.accents {
                 let q = quiet_accent(c, p.card);
                 assert!(contrast(on_color(q), q) >= 4.5, "{theme} {name}: ink {:.2}", contrast(on_color(q), q));
@@ -4024,11 +4028,12 @@ mod tests {
     // and keeps the colour's hue; a deep accent is paled until the text reads.
     #[test]
     fn sel_tint_reads() {
-        for (theme, p, dark) in [("light", &LIGHT, false), ("dark", &DARK, true)] {
+        for (theme, p, dark) in THEMES {
             for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
                 let t = sel_tint(c, p.card, p.text, dark);
                 assert!(contrast(p.text, t) >= 4.5, "{theme} {name}: text {:.2}", contrast(p.text, t));
-                if name != "white" || dark {
+                // white on the light plates and black on the darkest one hardly show: a colour picked by hand, kept as it is
+                if (name != "white" || dark) && (name != "black" || theme != "dark black") {
                     assert!(contrast(t, p.card) >= 1.15, "{theme} {name}: card {:.2}", contrast(t, p.card));
                 }
             }
@@ -4041,7 +4046,7 @@ mod tests {
     // colour on both; a picked row's secondary words read at 4.5:1, or as well as its name where that is under 4.5.
     #[test]
     fn accent_words_read() {
-        for (theme, p) in [("light", &LIGHT), ("dark", &DARK)] {
+        for (theme, p, _) in THEMES {
             for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
                 let (card, pill) = (accent_ink(c, p.card, p.text), accent_ink(c, p.pill, p.text));
                 for (ink, ground) in [(card, p.card), (pill, p.pill), (pill, p.card)] {
@@ -4059,7 +4064,7 @@ mod tests {
     // the row itself; it stands off the row with the six colours.
     #[test]
     fn match_chip_reads() {
-        for (theme, p, dark) in [("light", &LIGHT, false), ("dark", &DARK, true)] {
+        for (theme, p, dark) in THEMES {
             for (name, c) in p.accents {
                 let (chip, on) = (match_chip(c, p.card, p.text, dark, false), match_chip(c, p.card, p.text, dark, true));
                 assert!(contrast(p.text, chip) >= 4.5, "{theme} {name}: {:.2}", contrast(p.text, chip));
@@ -4075,7 +4080,7 @@ mod tests {
     // plate; a selected row under the mouse reads too and differs from a plain selected one (the six colours).
     #[test]
     fn hover_tint_reads() {
-        for (theme, p, dark) in [("light", &LIGHT, false), ("dark", &DARK, true)] {
+        for (theme, p, dark) in THEMES {
             let palette: Vec<_> = p.accents.iter().map(|a| a.1).collect();
             for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
                 let (h, s, hot) = (hover_tint(c, p.card, p.text, dark), sel_tint(c, p.card, p.text, dark), sel_hot_tint(c, p.card, p.text, dark));
@@ -4099,8 +4104,9 @@ mod tests {
     // keeps), the dark card in the dark one. Kept apart from palette_contrast's fixed table.
     #[test]
     fn kind_ink_reads() {
-        for (inks, bg) in KIND_INK.iter().zip([0xFFFFFF, DARK.card]) {
-            for c in inks {
+        for (_, p, dark) in THEMES {
+            let bg = if dark { p.card } else { 0xFFFFFF };
+            for c in &KIND_INK[dark as usize] {
                 assert!(contrast(*c, bg) >= 4.5, "{c:06X} on {bg:06X}: {:.2}", contrast(*c, bg));
             }
         }
@@ -4110,7 +4116,7 @@ mod tests {
     // selection colour's header (its ink), but still at 1.5:1 or better.
     #[test]
     fn faint_nav_reads() {
-        for (theme, p) in [("light", &LIGHT), ("dark", &DARK)] {
+        for (theme, p, _) in THEMES {
             let heads = std::iter::once(("card", p.card, p.sub)).chain(p.accents.iter().map(|&(n, c)| (n, c, on_color(c))));
             for (name, bg, fg) in heads {
                 let (faint, usual) = (contrast(faint_ink(bg, fg), bg), contrast(fg, bg));
@@ -4855,7 +4861,7 @@ mod tests {
         // The language item ("한국어 (Korean)") is not in these tables; the READMEs name it as English or Korean.
         let skip = [ID_HELP, ID_ABOUT];
         let mut names: Vec<(&str, &str)> = VIEW_TOP.iter().chain(&VIEW_END).chain(&VIEW_BUTTONS).filter(|v| !skip.contains(&v.0)).map(|v| (v.1, v.2)).collect();
-        names.push(VIEW_COLOUR);
+        names.extend([VIEW_COLOUR, VIEW_TONE]);
         // the Windows integration submenu's items by their path: "View > Windows integration > <name>"
         let names = names.into_iter().map(|n| ("", n)).chain(VIEW_WIN.iter().map(|v| (" > ", (v.1, v.2))));
         let missing: Vec<String> = names
@@ -4891,6 +4897,7 @@ mod tests {
             let subs = [
                 (p(&VIEW_WIN_ITEM), VIEW_WIN.iter().map(|v| p(&(v.1, v.2))).collect::<Vec<_>>()),
                 (p(&VIEW_COLOUR), [ACCENT_SYS_ITEM, ACCENT_PICK_ITEM].iter().chain(&ACCENT_ITEMS).map(&p).collect()),
+                (p(&VIEW_TONE), TONE_ITEMS.iter().map(&p).collect()),
             ];
             let mut top: Vec<String> = VIEW_TOP.iter().chain(&VIEW_BUTTONS).chain(&VIEW_END).map(|v| p(&(v.1, v.2))).collect();
             top.extend(subs.iter().map(|s| s.0.clone()));
@@ -4929,7 +4936,7 @@ mod tests {
             assert!(ko == en || ko.split('\t').next().unwrap().contains(&format!("(&{c})")), "{ko}");
             c
         };
-        // the top level as make_menus puts it up (Selection colour's heading as 0, Windows integration's as 1)
+        // the top level as make_menus puts it up (Selection colour's heading as 0, Windows integration's as 1, the background tone's as 2)
         let mut top = vec![VIEW_BUTTONS[0]];
         for v in VIEW_TOP {
             if v.0 == ID_FOLLOW {
@@ -4937,7 +4944,7 @@ mod tests {
             }
             top.push(v);
         }
-        top.extend([(0, VIEW_COLOUR.0, VIEW_COLOUR.1), (ID_LANG, VIEW_LANG, VIEW_LANG)]);
+        top.extend([(0, VIEW_COLOUR.0, VIEW_COLOUR.1), (2, VIEW_TONE.0, VIEW_TONE.1), (ID_LANG, VIEW_LANG, VIEW_LANG)]);
         top.extend(VIEW_END);
         let of: std::collections::HashMap<usize, char> = top.iter().map(|&(id, en, ko)| (id, letter(en, ko))).collect();
         assert_eq!(of.len(), top.len());
@@ -4967,6 +4974,8 @@ mod tests {
         sub.sort();
         sub.dedup();
         assert_eq!(sub.len(), n, "a Selection colour letter is used twice");
+        let tones: std::collections::HashSet<char> = TONE_ITEMS.iter().map(|&(en, ko)| letter(en, ko)).collect();
+        assert_eq!(tones.len(), TONE_ITEMS.len(), "a background tone letter is used twice");
         // the shortcut window's and both READMEs' Alt / F10 row give an example that picks at once: X
         let ext = VIEW_TOP.iter().find(|v| v.0 == ID_EXT).unwrap();
         let docs = [
@@ -5006,10 +5015,12 @@ mod tests {
         view.push((ID_LANG, "", ""));
         view.extend([(ID_ACCENT_SYS, "", ""), (ID_ACCENT_PICK, "", "")]);
         view.extend((0..LIGHT.accents.len()).map(|k| (ID_ACCENT + k, "", "")));
+        view.extend((0..TONE_ITEMS.len()).map(|k| (ID_TONE + k, "", "")));
         for (id, en, ko) in view {
             check(format!("view {id}"), (en, ko), &|ko| view_help(id, false, ko));
         }
         check("view: Selection colour".into(), ("", ""), &|ko| view_help(ID_ACCENT_SYS, true, ko));
+        check("view: background tone".into(), ("", ""), &|ko| view_help(ID_TONE, true, ko));
         check("view: Windows integration".into(), ("", ""), &|ko| view_help(VIEW_WIN[0].0, true, ko));
         assert_eq!(view_help(0, false, false), None);
         // the ⇄ menu: pane rows, other folders, the shell helpers; (number, label, also a submenu's first item)
@@ -5329,6 +5340,13 @@ mod tests {
         assert_eq!(view_changes(&s, &new), [ID_ACCENT_SYS]);
         assert!(reset_text(&s, &new, true).starts_with("선택 색: Windows 강조 색, 라벤더 (라이트), 직접 고른 색 (다크) → 그레이\n\n"));
         assert!(reset_text(&s, &new, false).starts_with("Selection colour: Windows accent colour, Lavender (light), your own colour (dark) → Gray\n\n"));
+        // the background tones: one line, naming only the themes that change
+        let mut s = Session { tone_dark: true, ..new.clone() };
+        assert_eq!(view_changes(&s, &new), [ID_TONE]);
+        assert!(reset_text(&s, &new, true).starts_with("테마 바탕 톤: 다크: 검정 → 다크: 차콜\n\n"));
+        s.tone_light = true;
+        assert_eq!(view_changes(&s, &new), [ID_TONE]);
+        assert!(reset_text(&s, &new, false).starts_with("Background tone of the theme: Light: gray, Dark: black → Light: ivory, Dark: charcoal\n\n"));
         // favourites, the language, Windows integration, update checks and what the tips learned aren't view settings
         let s = Session { favs: vec!["C:".into()], ko: true, ext_tab: false, hotkey: false, updates: false, dark: true, key_tips_seen: [1; TIP_N], ..new.clone() };
         assert!(view_changes(&s, &new).is_empty());
@@ -8345,7 +8363,7 @@ mod tests { tr("in", "안") }
     // another tab (on bg), the × (on card), '+' (on bg), the filter icon slot / the ring round the badge (on pill).
     #[test]
     fn head_hover_shades() {
-        for (theme, p) in [("light", &LIGHT), ("dark", &DARK)] {
+        for (theme, p, _) in THEMES {
             for (name, under, t) in [
                 ("tab", p.bg, press_tint(false, false)),
                 ("×", p.card, press_tint(false, true)),

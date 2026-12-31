@@ -1071,7 +1071,7 @@ mod tests {
     // in high contrast the picked one from the others, and all from the plate.
     #[test]
     fn usage_strip_colours() {
-        for p in [&LIGHT, &DARK] {
+        for (_, p, _) in THEMES {
             for (name, a) in p.accents {
                 let [on, hot, cell, rest] = strip_inks(p, a, false);
                 for (x, y) in [(on, hot), (hot, cell), (cell, rest), (rest, p.card)] {

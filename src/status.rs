@@ -1939,6 +1939,9 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         _ if head && (id == ID_ACCENT_SYS || (ID_ACCENT..ID_ACCENT + LIGHT.accents.len()).contains(&id) || id == ID_ACCENT_PICK) => {
             ("The colour of selected items and the active pane's outline", "선택한 항목과 지금 패널 테두리의 색")
         }
+        _ if head && (ID_TONE..ID_TONE + TONE_ITEMS.len()).contains(&id) => {
+            ("The colour of the frame, toolbar, pane headers and tree, per theme", "테두리·도구줄·머리줄·트리의 색을 테마마다 고릅니다")
+        }
         _ if head && VIEW_WIN.iter().any(|v| v.0 == id) => (
             "With Windows: calling Grids up, starting, tray icon, Explorer, desktop icons",
             "Windows와 함께 쓰기: 불러오기·시작 시 실행·알림 영역·탐색기·바탕 화면 아이콘",
@@ -1982,6 +1985,10 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_ACCENT_SYS => ("Selections take Windows' accent colour and follow its changes", "Windows 강조 색을 쓰고, 바뀌면 같이 바뀝니다"),
         ID_ACCENT_PICK => ("Pick any colour for selections", "선택 색을 직접 고릅니다"),
         id if (ID_ACCENT..ID_ACCENT + LIGHT.accents.len()).contains(&id) => ("This colour for selections and the active pane's outline", "선택과 지금 패널 테두리를 이 색으로"),
+        id if id == ID_TONE => ("The light theme's frame and toolbar in warm ivory, as at first", "라이트 테마의 테두리·도구줄을 따뜻한 아이보리로 (처음 색)"),
+        id if id == ID_TONE + 1 => ("The light theme's frame and toolbar in gray, like Explorer's", "라이트 테마의 테두리·도구줄을 탐색기 같은 회색으로"),
+        id if id == ID_TONE + 2 => ("The dark theme's frame, headers and tree in charcoal, as at first", "다크 테마의 테두리·머리줄·트리를 차콜로 (처음 색)"),
+        id if id == ID_TONE + 3 => ("The dark theme's frame in black, its headers and tree darker too", "다크 테마의 테두리·도구줄은 검정, 머리줄·트리도 더 어둡게"),
         ID_LANG => ("Menus and messages in Korean; pick again for English", "메뉴와 알림을 한국어로 (다시 누르면 영어)"),
         ID_TOUR => ("A short walk through Grids' main parts", "Grids의 주요 부분을 짧게 둘러봅니다"),
         ID_VIEW_RESET => ("Lists the view settings you changed, to put them all back at once", "처음 상태와 달라진 보기 설정을 보여 주고 한 번에 되돌립니다"),

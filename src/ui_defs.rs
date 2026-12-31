@@ -98,6 +98,7 @@ pub(crate) const HOME: &str = "https://github.com/efww/grids";
 pub(crate) const ID_ACCENT: usize = 1400; // + preset index
 pub(crate) const ID_ACCENT_PICK: usize = 1410;
 pub(crate) const ID_ACCENT_SYS: usize = 1411; // selection colour: follow Windows' accent colour
+pub(crate) const ID_TONE: usize = 1412; // + TONE_ITEMS index (1412–1415): the background tone of the light, then the dark theme
 pub(crate) const EM_SETSEL: u32 = 0xB1;
 pub(crate) const EM_GETSEL: u32 = 0xB0;
 pub(crate) const EM_SCROLLCARET: u32 = 0xB7;
@@ -180,6 +181,32 @@ pub(crate) const DARK: Palette = Palette {
     accents: [("하늘", 0x4C6FA8), ("그레이", 0x4B4B4B), ("라벤더", 0x6A5AA8), ("세이지", 0x3E8676), ("피치", 0xA8624A), ("로즈", 0xA65A78)],
 };
 
+// The other background tone of each theme (View > Background tone of the theme). Warning and selection colours are the
+// theme's own, so saved colours, ticks and pane labels stay the same.
+pub(crate) const LIGHT_GRAY: Palette = Palette {
+    bg: 0xF3F3F3,
+    card: 0xFFFFFF, // the light list and tree keep Windows' white whatever this is
+    line: 0xE1E1E1,
+    pill: 0xF3F3F3,
+    text: 0x262626,
+    sub: 0x626262,
+    ..LIGHT
+};
+
+pub(crate) const DARK_BLACK: Palette = Palette {
+    bg: 0x000000,
+    card: 0x191A1C, // about Windows 11's own dark list, which can't be recoloured: header and list read as one plate
+    line: 0x2A2C30,
+    pill: 0x25272B,
+    ..DARK
+};
+
+// Every palette with its theme's name and whether it is a dark one, for the contrast tests.
+#[cfg(test)]
+pub(crate) const THEMES: [(&str, &Palette, bool); 4] =
+    [("light", &LIGHT, false), ("dark", &DARK, true), ("light gray", &LIGHT_GRAY, false), ("dark black", &DARK_BLACK, true)];
+
+pub(crate) static TONE_ON: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2]; // copies of Session::tone_light, tone_dark for theme_pal
 pub(crate) static DARK_ON: AtomicBool = AtomicBool::new(false);
 pub(crate) static KO: AtomicBool = AtomicBool::new(false);
 pub(crate) static TABS_ON: AtomicBool = AtomicBool::new(true); // copy of Session::tabs_on for pane_geo
@@ -217,10 +244,11 @@ pub(crate) fn pal() -> Palette {
 
 // The saved theme's palette, whatever is on screen: selection colour presets, menu ticks, colour labels.
 pub(crate) fn theme_pal(dark: bool) -> &'static Palette {
-    if dark {
-        &DARK
-    } else {
-        &LIGHT
+    match (dark, TONE_ON[dark as usize].load(Ordering::Relaxed)) {
+        (false, false) => &LIGHT,
+        (false, true) => &LIGHT_GRAY,
+        (true, false) => &DARK,
+        (true, true) => &DARK_BLACK,
     }
 }
 

@@ -58,6 +58,8 @@ pub(crate) struct Session {
     pub(crate) kind_ink: bool,         // file names coloured by kind in the classic list (View menu, panes.rs dark_view_proc), app-wide
     pub(crate) dim_idle: bool,         // the other panes' file lists dimmed (View menu, panes.rs dark_view_proc), app-wide
     pub(crate) fav_quick: bool,        // favourites are pinned to Explorer's Quick access too (View menu, favourites.rs sync_quick_pins), app-wide
+    pub(crate) tone_light: bool,       // the light theme's background is gray, not ivory (View menu, panes.rs set_tone), app-wide
+    pub(crate) tone_dark: bool,        // the dark theme's is black, not charcoal
     pub(crate) qa_pins: Vec<String>,   // the folders Grids itself pinned there, the only ones it unpins; app-wide
     pub(crate) ext_tab: bool,          // folders handed over by other apps open in a new tab or go to the pane showing them (View menu, sessions_ui.rs ext_open), app-wide
 }
@@ -119,6 +121,8 @@ impl Default for Session {
             kind_ink: true,
             dim_idle: false,
             fav_quick: false,
+            tone_light: false,
+            tone_dark: false,
             qa_pins: Vec::new(),
             ext_tab: true,
         }
@@ -423,6 +427,8 @@ impl Session {
                 "kind_ink" => s.kind_ink = v.trim() != "0",
                 "dim_idle" => s.dim_idle = v.trim() == "1",
                 "fav_quick" => s.fav_quick = v.trim() == "1",
+                "tone_light" => s.tone_light = v.trim() == "gray",
+                "tone_dark" => s.tone_dark = v.trim() == "black",
                 "qa_pin" if !v.trim().is_empty() => s.qa_pins.push(v.trim().to_string()),
                 "lang" => s.ko = v.trim() == "ko",
                 "session" => s.file = v.trim().to_string(),
@@ -534,6 +540,12 @@ impl Session {
         }
         if self.fav_quick {
             o += "fav_quick=1\n"; // only when on, as compact
+        }
+        if self.tone_light {
+            o += "tone_light=gray\n"; // only when not ivory, as compact
+        }
+        if self.tone_dark {
+            o += "tone_dark=black\n"; // only when not charcoal, as compact
         }
         o += &format!("lang={}\n", if self.ko { "ko" } else { "en" });
         if !self.file.is_empty() && one(&self.file) {
@@ -1758,6 +1770,8 @@ mod tests {
             kind_ink: false,
             dim_idle: true,
             fav_quick: true,
+            tone_light: true,
+            tone_dark: true,
             qa_pins: strs(&[r"C:\Users\홍길동"]),
             ext_tab: false,
         }
@@ -1820,6 +1834,8 @@ mod tests {
             "kind_ink=0",
             "dim_idle=1",
             "fav_quick=1",
+            "tone_light=gray",
+            "tone_dark=black",
             "lang=ko",
             r"session=C:\Grids\sessions\일.grids",
             "order=15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0",
@@ -2236,6 +2252,11 @@ mod tests {
             assert!(!Session::parse(v).compact, "{v:?}");
         }
         assert!(!Session::default().to_ini().contains("compact=")); // off: not written at all
+        // background tones: only their own word picks one, each theme apart, and the usual ones aren't written
+        let tones = |t: &str| Session::parse(t).to_ini().lines().filter(|l| l.starts_with("tone_")).map(String::from).collect::<Vec<_>>();
+        assert_eq!(tones("tone_light=gray\r\n"), ["tone_light=gray"]);
+        assert_eq!(tones("tone_dark=black\n"), ["tone_dark=black"]);
+        assert!(tones("tone_light=black\ntone_dark=gray\n").is_empty() && tones("tone_light=1\ntone_dark=\n").is_empty() && tones("").is_empty());
         // name colours: on unless turned off, and written only then
         assert!(Session::default().kind_ink && Session::parse("").kind_ink && Session::parse("kind_ink=1\n").kind_ink);
         assert!(!Session::parse("kind_ink=0\n").kind_ink);
@@ -2394,6 +2415,8 @@ mod tests {
             kind_ink: true,
             dim_idle: false,
             fav_quick: false,
+            tone_light: false,
+            tone_dark: false,
             qa_pins: strs(&[r"F:\fav"]),
             ext_tab: true,
         };

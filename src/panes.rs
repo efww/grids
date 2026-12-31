@@ -1337,6 +1337,40 @@ pub(crate) unsafe fn follow_sys_accent() {
     }
 }
 
+// View menu > Background tone of the theme: `on` is gray for the light theme, black for the dark one. Picked for the
+// theme not on screen, or under high contrast, it is only saved, and the status line says so.
+pub(crate) unsafe fn set_tone(dark: bool, on: bool) {
+    put_tone(dark, on);
+    if HC_ON.load(Ordering::Relaxed) {
+        set_note(hc_text().into());
+    } else if app(|a| a.s.dark) != dark {
+        set_note(tone_note(dark, on, KO.load(Ordering::Relaxed)).into());
+    }
+}
+
+pub(crate) fn tone_note(dark: bool, on: bool, ko: bool) -> &'static str {
+    let (en, k) = match (dark, on) {
+        (false, false) => ("The light theme will use ivory", "라이트 테마에서 아이보리 바탕을 씁니다"),
+        (false, true) => ("The light theme will use gray", "라이트 테마에서 회색 바탕을 씁니다"),
+        (true, false) => ("The dark theme will use charcoal", "다크 테마에서 차콜 바탕을 씁니다"),
+        (true, true) => ("The dark theme will use black", "다크 테마에서 검정 바탕을 씁니다"),
+    };
+    if ko { k } else { en }
+}
+
+// Saves a theme's tone and, where that theme is on screen, recolours in place (retheme: only light or dark changing
+// makes panes again), saying nothing.
+pub(crate) unsafe fn put_tone(dark: bool, on: bool) {
+    let shown = app(|a| {
+        *(if dark { &mut a.s.tone_dark } else { &mut a.s.tone_light }) = on;
+        a.s.dark == dark
+    });
+    let changed = TONE_ON[dark as usize].swap(on, Ordering::Relaxed) != on;
+    if changed && shown && !HC_ON.load(Ordering::Relaxed) {
+        retheme();
+    }
+}
+
 // The selection colour on screen changed by itself (Windows' accent): every place it shows, open popups too.
 pub(crate) unsafe fn repaint_accent() {
     paint_accent(app(|a| a.s.accent_now()));
@@ -3414,7 +3448,7 @@ mod tests {
     // The sorted column's title, chevron and bar share one colour: it reads at 4.5:1, under the mouse too
     #[test]
     fn sorted_title_reads() {
-        for (theme, p) in [("light", &LIGHT), ("dark", &DARK)] {
+        for (theme, p, _) in THEMES {
             for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
                 for hot in [false, true] {
                     let ground = header_ground(p, hot);

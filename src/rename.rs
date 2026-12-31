@@ -2642,7 +2642,7 @@ mod tests {
     // by their colour or an outline; by colour alone on the plain plate. A problem row reads too, in red on the plate.
     #[test]
     fn diff_chips_read() {
-        for (theme, p, dark) in [("light", &LIGHT, false), ("dark", &DARK, true)] {
+        for (theme, p, dark) in THEMES {
             for (name, accent) in p.accents {
                 for (what, sel, keys, hot) in [("plate", false, false, false), ("selected", true, true, false), ("quiet", true, false, false), ("hover", false, false, true)] {
                     let ground = row_ground(accent, p, dark, sel, keys, hot);

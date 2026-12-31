@@ -1450,7 +1450,7 @@ mod tests {
         let hc = |face, face_text, gray, hl, hl_text| hc_palette(&SysColors { face, face_text, window: face, window_text: face_text, gray, hl, hl_text });
         let black = hc(0x000000, 0xFFFFFF, 0x3FF23F, 0x1AEBFF, 0x000000);
         let white = hc(0xFFFFFF, 0x000000, 0x600000, 0x37006E, 0xFFFFFF);
-        for (k, p) in [LIGHT, DARK, black, white].iter().enumerate() {
+        for (k, p) in [LIGHT, DARK, LIGHT_GRAY, DARK_BLACK, black, white].iter().enumerate() {
             for (name, c) in p.accents {
                 assert!(contrast(bar_fill(p, c, false), p.line) >= 1.5, "{k} {name}: fill on track");
                 let busy = job_busy_color(p, c);

@@ -812,6 +812,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 id @ ID_ACCENT..=1405 => set_accent(theme_pal(app(|a| a.s.dark)).accents[id - ID_ACCENT].1),
                 ID_ACCENT_PICK => pick_accent(),
                 ID_ACCENT_SYS => follow_sys_accent(),
+                id if (ID_TONE..ID_TONE + TONE_ITEMS.len()).contains(&id) => set_tone(id - ID_TONE >= 2, (id - ID_TONE) % 2 == 1),
                 ID_KEYS => open_keys(),
                 ID_NOTES => open_note_log(true), // posted: the view menu is closed by now
                 ID_TOUR => open_tour(),
@@ -864,6 +865,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_ACCENT_SYS, sys);
                 for (k, (_, c)) in theme_pal(dark).accents.iter().enumerate() {
                     check(ID_ACCENT + k, !sys && *c == accent);
+                }
+                let (gray, black) = app(|a| (a.s.tone_light, a.s.tone_dark));
+                for (k, on) in [!gray, gray, !black, black].into_iter().enumerate() {
+                    check(ID_TONE + k, on);
                 }
                 let sub = HMENU(wp.0 as _);
                 let n = GetMenuItemCount(Some(sub));
@@ -4228,6 +4233,10 @@ pub(crate) const ACCENT_SYS_ITEM: (&str, &str) = ("&Windows accent colour", "Win
 pub(crate) const ACCENT_PICK_ITEM: (&str, &str) = ("&Custom...", "직접 선택(&C)...");
 pub(crate) const ACCENT_ITEMS: [(&str, &str); 6] =
     [("&Sky", "하늘(&S)"), ("&Gray", "그레이(&G)"), ("&Lavender", "라벤더(&L)"), ("S&age", "세이지(&A)"), ("&Peach", "피치(&P)"), ("&Rose", "로즈(&R)")];
+// The background tone submenu under it: ID_TONE + index, the light theme's two (usual one first), then the dark theme's.
+pub(crate) const VIEW_TONE: (&str, &str) = ("Background tone o&f the theme", "테마 바탕 톤(&F)");
+pub(crate) const TONE_ITEMS: [(&str, &str); 4] =
+    [("Light: &ivory", "라이트: 아이보리(&I)"), ("Light: &gray", "라이트: 회색(&G)"), ("Dark: &charcoal", "다크: 차콜(&C)"), ("Dark: &black", "다크: 검정(&B)")];
 
 // View > Reset view settings…: the switches it puts back, each with its setting. What it leaves alone (Windows' own
 // settings, Windows integration, the language, update checks) is listed in the view_reset_changes test.
@@ -4248,12 +4257,15 @@ pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 13] = [
 ];
 
 /// The view settings that differ from a new install's, by command; ID_ACCENT_SYS stands for the selection colour as a
-/// whole (both themes' colours and following Windows' accent).
+/// whole (both themes' colours and following Windows' accent), ID_TONE for both themes' background tones.
 pub(crate) fn view_changes(s: &Session, new: &Session) -> Vec<usize> {
     let colour = |s: &Session| (s.accent, s.accent_dark, s.accent_sys);
     let mut ids: Vec<usize> = VIEW_RESET.iter().filter(|(_, on)| on(s) != on(new)).map(|r| r.0).collect();
     if colour(s) != colour(new) {
         ids.push(ID_ACCENT_SYS);
+    }
+    if (s.tone_light, s.tone_dark) != (new.tone_light, new.tone_dark) {
+        ids.push(ID_TONE);
     }
     ids
 }
@@ -4291,6 +4303,12 @@ pub(crate) fn reset_text(s: &Session, new: &Session, ko: bool) -> String {
         }
         out += &format!("{}: {} → {}\n", shown(VIEW_COLOUR.0, VIEW_COLOUR.1), lost.join(", "), name(&LIGHT.accents, new.accent));
     }
+    if ids.contains(&ID_TONE) {
+        let changed = [(0, s.tone_light, new.tone_light), (2, s.tone_dark, new.tone_dark)].into_iter().filter(|c| c.1 != c.2);
+        let item = |k: usize| shown(TONE_ITEMS[k].0, TONE_ITEMS[k].1);
+        let (from, to): (Vec<_>, Vec<_>) = changed.map(|(k, was, now)| (item(k + was as usize), item(k + now as usize))).unzip();
+        out += &format!("{}: {} → {}\n", shown(VIEW_TONE.0, VIEW_TONE.1), from.join(", "), to.join(", "));
+    }
     out.push('\n');
     out + t(
         "Pane folders, layout, sessions, favourites, hidden files and extensions, the language, update checks and Windows integration stay as they are.",
@@ -4318,6 +4336,10 @@ unsafe fn reset_view(h: HWND) {
         if !HC_ON.load(Ordering::Relaxed) {
             repaint_accent();
         }
+    }
+    if ids.contains(&ID_TONE) {
+        put_tone(false, new.tone_light);
+        put_tone(true, new.tone_dark);
     }
     for &id in ids.iter().filter(|&&id| id != ID_ACCENT_SYS) {
         flip_view(h, id);
@@ -4414,6 +4436,14 @@ pub(crate) unsafe fn make_menus() -> Result<HMENU> {
     AppendMenuW(colors, MF_SEPARATOR, 0, PCWSTR::null())?;
     item(colors, MF_STRING, ID_ACCENT_PICK, tr(ACCENT_PICK_ITEM.0, ACCENT_PICK_ITEM.1))?;
     item(view, MF_POPUP, colors.0 as usize, tr(VIEW_COLOUR.0, VIEW_COLOUR.1))?;
+    let tones = CreatePopupMenu()?;
+    for (k, (en, ko)) in TONE_ITEMS.iter().enumerate() {
+        if k == 2 {
+            AppendMenuW(tones, MF_SEPARATOR, 0, PCWSTR::null())?;
+        }
+        item(tones, MF_STRING, ID_TONE + k, tr(en, ko))?;
+    }
+    item(view, MF_POPUP, tones.0 as usize, tr(VIEW_TONE.0, VIEW_TONE.1))?;
     AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null())?;
     item(view, MF_STRING, ID_LANG, VIEW_LANG)?;
     AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null())?;
