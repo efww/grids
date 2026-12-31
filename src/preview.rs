@@ -1015,8 +1015,9 @@ fn zip_list(path: &str) -> Option<Body> {
 
 // ---------- documents read without their programs ----------
 
-/// A Word, PowerPoint, OpenDocument (.odt, .odp) or HWP / HWPX file's words, for find in files (grep.rs); None when
-/// it can't be read, as with a password-protected or distribution-only HWP. HWP needs COM on the calling thread.
+/// A Word, Excel, PowerPoint, OpenDocument (.odt, .ods, .odp) or HWP / HWPX file's words, for find in files (grep.rs),
+/// a workbook's from all its sheets; None when it can't be read, as with a password-protected Excel file or HWP, or a
+/// distribution-only HWP. HWP needs COM on the calling thread.
 pub(crate) fn office_words(path: &str) -> Option<String> {
     let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
@@ -1026,9 +1027,44 @@ pub(crate) fn office_words(path: &str) -> Option<String> {
             let es = zip_entries(&mut f)?;
             Some(hwpx_text(&mut f, &es, COMPARE_MAX, &mut false).0)
         }
-        // no slide heads: searching "slide" would otherwise match every deck
-        _ => match office_body(path, &ext, false, &mut false)? { Body::Text { text, .. } => Some(text), _ => None },
+        "xlsx" | "xlsm" | "xltx" => xlsx_words(path),
+        // no slide heads: searching "slide" would otherwise match every deck. An .ods is read as a text document: a line
+        // for each row of every sheet, where its own arm makes a table of the first
+        _ => match office_body(path, if ext == "ods" { "odt" } else { &ext }, false, &mut false)? { Body::Text { text, .. } => Some(text), _ => None },
     }
+}
+
+/// How much of each Excel sheet find in files reads for numbers, dates and formula results.
+pub(crate) const WORDS_ROWS: usize = 20_000;
+pub(crate) const WORDS_COLS: usize = 60;
+const WORDS_MAX: usize = 64 << 20; // past this much text of one workbook no further sheet is read
+
+// The shared strings whole, a line each (xlsx_rows cuts them at CELL_MAX), then every sheet's other cells, hidden
+// sheets too, a line for each row: given no strings, xlsx_rows leaves their cells empty, so no text counts twice.
+fn xlsx_words(path: &str) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let es = zip_entries(&mut f)?;
+    let mut read = |e: &ZipEntry| zip_read(&mut f, e, 32 << 20).map(|b| decode_text(&b)).unwrap_or_default();
+    let mut part = |name: &str| zip_find(&es, name).map(&mut read).unwrap_or_default();
+    let mut out = xlsx_strings(&part("xl/sharedStrings.xml")).join("\n");
+    let formats = xlsx_formats(&part("xl/styles.xml"), &part("xl/workbook.xml"));
+    for e in &es {
+        let name = e.name.to_ascii_lowercase();
+        if !name.starts_with("xl/worksheets/") || !name.ends_with(".xml") {
+            continue;
+        }
+        if out.len() > WORDS_MAX {
+            break;
+        }
+        for mut row in xlsx_rows(&read(e), &[], &formats, WORDS_ROWS, WORDS_COLS).0 {
+            row.retain(|c| !c.is_empty());
+            if !row.is_empty() {
+                out.push('\n');
+                out += &row.join("\t");
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Word, Excel, PowerPoint and OpenDocument files as their words (the second best, when no preview handler).
@@ -1049,7 +1085,7 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
     // tab-stop lists are settings, not tabs; a text box's Fallback repeats its Choice; OpenDocument keeps deleted
     // text (tracked changes) and comments among the body's own; Word keeps deleted runs, and moved ones in their old
     // place too. w:rt, first for `guides` to leave off: the reading over a word, stored before it, would split the text
-    let skip = ["w:rt", "w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "office:annotation"];
+    let skip = ["w:rt", "w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "table:tracked-changes", "office:annotation"];
     let text = |xml: String, t: &[&str], p: &[&str]| {
         xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &skip)
     };
@@ -2298,6 +2334,54 @@ mod tests {
         limit_document(&mut over, &mut cut);
         assert_eq!((over.len(), cut), (TEXT_MAX - 1, true));
         assert!(over.ends_with('a'));
+    }
+
+    // Find in files reads every sheet, hidden ones too, long cells to their end, numbers and dates as F3 shows them.
+    #[test]
+    fn office_words_reads_sheets() {
+        let words = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("grids_words_{}_{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let got = office_words(path.to_str().unwrap());
+            let _ = std::fs::remove_file(&path);
+            got
+        };
+        let long = "가".repeat(CELL_MAX) + "끝말";
+        let strings = format!("<sst><si><t>한빛상사</t></si><si><t>{long}</t></si><si><t>숨은 글</t></si></sst>");
+        let styles = r#"<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="3"/><xf numFmtId="14"/></cellXfs></styleSheet>"#;
+        let book = r#"<workbook><sheets><sheet name="A" r:id="a"/><sheet name="B" r:id="b"/><sheet name="H" state="hidden" r:id="c"/></sheets></workbook>"#;
+        let sheet = |rows: &str| format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+        // the first string in two cells: one line all the same
+        let one = sheet(r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="3"><c r="A3" t="s"><v>0</v></c><c r="C3" s="1"><v>1234567</v></c><c r="D3" s="2"><v>46354</v></c></row>"#);
+        let two = sheet(r#"<row r="1"><c r="B1" t="str"><f>A1</f><v>수식 글</v></c><c r="C1" t="inlineStr"><is><t>둘째 시트</t></is></c></row>"#);
+        let hidden = sheet(r#"<row r="1"><c r="A1" t="s"><v>2</v></c><c r="B1"><v>777</v></c></row>"#);
+        let z = zip_bytes(&[
+            (b"xl/workbook.xml", book.as_bytes(), true, 0x800),
+            (b"xl/sharedStrings.xml", strings.as_bytes(), true, 0x800),
+            (b"xl/styles.xml", styles.as_bytes(), true, 0x800),
+            (b"xl/worksheets/sheet1.xml", one.as_bytes(), true, 0x800),
+            (b"xl/worksheets/_rels/sheet1.xml.rels", b"<Relationships/>", true, 0x800),
+            (b"xl/worksheets/Sheet2.xml", two.as_bytes(), true, 0x800),
+            (b"xl/worksheets/sheet3.xml", hidden.as_bytes(), true, 0x800),
+        ]);
+        let want = format!("한빛상사\n{long}\n숨은 글\n1,234,567\t2026-11-28\n수식 글\t둘째 시트\n777");
+        for name in ["a.xlsx", "a.XLSM", "a.xltx"] {
+            assert_eq!(words(name, &z).as_deref(), Some(want.as_str()), "{name}");
+        }
+
+        let ods = concat!(
+            "<office:spreadsheet><table:tracked-changes><table:change-track-table-cell><text:p>지운 글</text:p></table:change-track-table-cell></table:tracked-changes>",
+            "<table:table><table:table-row><table:table-cell><text:p>첫 시트</text:p></table:table-cell>",
+            "<table:table-cell><office:annotation><text:p>메모</text:p></office:annotation><text:p>1,234</text:p></table:table-cell></table:table-row></table:table>",
+            "<table:table><table:table-row><table:table-cell><text:p>둘째 시트</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>"
+        );
+        let z = zip_bytes(&[(b"content.xml", ods.as_bytes(), true, 0x800)]);
+        assert_eq!(words("b.ods", &z).as_deref(), Some("첫 시트\t1,234\n둘째 시트"));
+
+        // not a ZIP, as an Excel file with a password isn't
+        for name in ["c.xlsx", "c.xlsm", "c.xltx", "c.ods"] {
+            assert_eq!(words(name, b"not a document"), None, "{name}");
+        }
     }
 
     // Find in files reads an HWP's or HWPX's body, or nothing: never the short preview text in its place.

@@ -95,7 +95,7 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 14] = [
             ("Open the folder to search in and press `Alt+F7` (also in the ⇄ button's menu).", "찾을 폴더를 열고 `Alt+F7`을 누릅니다(⇄ 버튼의 메뉴에도 있음)."),
             ("Type a word that is in the file. The subfolders are searched too, and each file shows with the line found.", "파일 안에 있는 낱말을 칩니다. 하위 폴더까지 찾고, 파일마다 찾은 줄을 보여 줍니다."),
             ("Pick a file with `↑` / `↓` and press `Enter` to see it selected in the pane.", "`↑` / `↓`로 파일을 고르고 `Enter`를 누르면 패널에서 그 파일이 선택됩니다."),
-            ("Text, Word, PowerPoint and Hangul files are searched; PDF and Excel files aren't.", "텍스트·워드·파워포인트·한글 파일을 찾고, PDF와 엑셀 파일은 찾지 않습니다."),
+            ("Text, Word, Excel, PowerPoint and Hangul files are searched; PDF files aren't.", "텍스트·워드·엑셀·파워포인트·한글 파일을 찾고, PDF 파일은 찾지 않습니다."),
         ],
     ),
     (

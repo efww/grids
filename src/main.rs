@@ -5526,6 +5526,7 @@ mod tests {
             (format!("GR_FILE_MAX={GR_FILE_MAX}"), grep_en, format!("a line over {} MB", GR_FILE_MAX >> 20), grep_ko, format!("{}MB 넘는 줄", GR_FILE_MAX >> 20)),
             (format!("GR_HUGE_MAX={GR_HUGE_MAX}"), grep_en, format!("files over {} GB", exact(GR_HUGE_MAX, 1 << 30, "GR_HUGE_MAX")), grep_ko, format!("{}GB 넘는 파일", GR_HUGE_MAX >> 30)),
             (format!("GR_FILES_MAX={GR_FILES_MAX}, GR_HITS_MAX={GR_HITS_MAX}"), grep_en, format!("after {} files or {GR_HITS_MAX} results", commas(GR_FILES_MAX as u64)), grep_ko, format!("파일 {} 개나 결과 {GR_HITS_MAX}개", man(GR_FILES_MAX as u64))),
+            (format!("WORDS_ROWS={WORDS_ROWS}, WORDS_COLS={WORDS_COLS}"), grep_en, format!("first {} rows and {WORDS_COLS} columns", commas(WORDS_ROWS as u64)), grep_ko, format!("앞 {}행·{WORDS_COLS}열", commas(WORDS_ROWS as u64))),
             (format!("EDIT_MAX={EDIT_MAX}"), "| Ctrl+E |", format!("Up to {EDIT_MAX} at a time"), "| Ctrl+E |", format!("한 번에 {EDIT_MAX}개까지")),
             (format!("TIP_MAX={TIP_MAX}"), "Shortcut tips:", format!("at most {TIP_MAX} times in all"), "단축키 팁:", format!("모두 합쳐 {TIP_MAX}번까지")),
             (format!("START_N={START_N}"), "Start tips:", format!("one of {START_N} keys that have no button ({})", START_TIPS.map(|t| t.0).join(", ")),
