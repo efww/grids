@@ -14,7 +14,7 @@ use windows::Win32::System::Com::StructuredStorage::{PROPBAG2, PROPVARIANT};
 
 pub(crate) const ID_PHOTO: usize = 1155; // ⇄ menu: + 0 small, + 1 medium, + 2 large (1154 is ID_EXPLORER)
 pub(crate) const PHOTO_EDGES: [u32; 3] = [1280, 1920, 2560];
-const PIXEL_MAX: u64 = 250_000_000; // bigger pictures count as unreadable (a 200 MP phone photo still goes)
+pub(crate) const PIXEL_MAX: u64 = 250_000_000; // bigger pictures count as unreadable (a 200 MP phone photo still goes)
 const JPEG_QUALITY: f32 = 0.85;
 const TAKEN_JPEG: &str = "/app1/ifd/exif/{ushort=36867}"; // EXIF DateTimeOriginal
 // decoded pixel formats whose colour profile doesn't fit the RGB copy (CMYK and greyscale originals)
@@ -48,7 +48,7 @@ pub(crate) static PHOTOS_STOP: AtomicBool = AtomicBool::new(false);
 static SHRUNK: AtomicUsize = AtomicUsize::new(0);
 static TO_SHRINK: AtomicUsize = AtomicUsize::new(0);
 
-/// (photos done, of) while smaller copies are being made.
+/// (photos done, of) while smaller copies or a PDF (photopdf.rs) are being made.
 pub(crate) fn photos_progress() -> Option<(u64, u64)> {
     SHRINKING.load(Ordering::SeqCst).then(|| (SHRUNK.load(Ordering::Relaxed) as u64, TO_SHRINK.load(Ordering::Relaxed) as u64))
 }
@@ -155,18 +155,21 @@ pub(crate) fn done_text(ko: bool, c: &ShrinkCount) -> String {
     t
 }
 
-// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Find the same photo in other sizes".
-// The sizes are for the selection (`ok`), the last row for the whole folder: it opens in any folder on disk.
+// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Combine into one PDF / Find the same photo
+// in other sizes". The sizes and the PDF are for the selection (`ok`), the last row for the whole folder: it opens in any folder on disk.
 pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, on_disk: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
-    let hint = tr("Copies go next to the originals as “Name (1920px).jpg”", "원본 옆에 ‘이름 (1920px).jpg’로 저장, 원본은 그대로");
+    let hint = tr("The smaller copies go next to the originals as “Name (1920px).jpg”", "줄인 사본은 원본 옆에 ‘이름 (1920px).jpg’로 저장, 원본은 그대로");
     _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(hint));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     let names = [tr("&Small — long side 1280 px", "작게 — 긴 변 1280px(&S)"), tr("&Medium — 1920 px", "중간 — 1920px(&M)"), tr("&Large — 2560 px", "크게 — 2560px(&L)")];
     let live = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
+    let ok = live(ok && !SHRINKING.load(Ordering::SeqCst));
     for (k, name) in names.into_iter().enumerate() {
-        _ = AppendMenuW(sub, live(ok && !SHRINKING.load(Ordering::SeqCst)), ID_PHOTO + k, &HSTRING::from(name));
+        _ = AppendMenuW(sub, ok, ID_PHOTO + k, &HSTRING::from(name));
     }
+    _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+    _ = AppendMenuW(sub, ok, ID_PHOTO_PDF, &HSTRING::from(tr2(M_PHOTO_PDF)));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     // grey while a checksum, or the job it shares with the duplicate finder, runs
     _ = AppendMenuW(sub, live(on_disk && dupes_busy().is_none() && hash_busy().is_none()), ID_SAME, &HSTRING::from(tr2(M_SAME)));
@@ -187,23 +190,30 @@ pub(crate) unsafe fn shrink_photos(src: usize, k: usize, picked: std::result::Re
         return;
     };
     let photos: Vec<String> = picked.unwrap_or_default().into_iter().filter(|p| shrink_ext(p)).collect();
+    let (n, ko) = (photos.len(), KO.load(Ordering::Relaxed));
+    photo_job(n, progress_text(ko, 0, n), move || {
+        let c = shrink_all(&photos, edge, ko);
+        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(done_text(ko, &c));
+    });
+}
+
+// Runs `work` on `n` photos on a worker thread with COM up, one such run at a time; `note` is said as it starts.
+pub(crate) unsafe fn photo_job(n: usize, note: String, work: impl FnOnce() + Send + 'static) {
     if SHRINKING.swap(true, Ordering::SeqCst) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
     PHOTOS_STOP.store(false, Ordering::Relaxed); // a cancelled restart may have left it up
     SHRUNK.store(0, Ordering::Relaxed);
-    TO_SHRINK.store(photos.len(), Ordering::Relaxed);
+    TO_SHRINK.store(n, Ordering::Relaxed);
     let done = ShrinkingDone; // released when the worker ends, or right away if it can't start
-    let ko = KO.load(Ordering::Relaxed);
-    set_note(progress_text(ko, 0, photos.len()));
+    set_note(note);
     let busy = Busy::new();
     let job = std::thread::Builder::new().spawn(move || {
         let _busy = busy;
         let _done = done;
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let c = shrink_all(&photos, edge, ko);
-        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(done_text(ko, &c));
+        work();
         if com {
             CoUninitialize();
         }
@@ -211,6 +221,16 @@ pub(crate) unsafe fn shrink_photos(src: usize, k: usize, picked: std::result::Re
     match job {
         Ok(job) => keep_job(job),
         Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
+// Photo `k` of the run is next: the taskbar's count, and `text` on the status line.
+pub(crate) fn photo_step(k: usize, shown: &mut Instant, text: impl FnOnce() -> String) {
+    SHRUNK.store(k, Ordering::Relaxed);
+    // the status line at most once a second: each new note is read out by screen readers
+    if k > 0 && shown.elapsed() >= Duration::from_secs(1) {
+        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text());
+        *shown = Instant::now();
     }
 }
 
@@ -230,12 +250,7 @@ unsafe fn shrink_all(photos: &[String], edge: u32, ko: bool) -> ShrinkCount {
         if PHOTOS_STOP.load(Ordering::Relaxed) {
             break;
         }
-        SHRUNK.store(k, Ordering::Relaxed);
-        // the status line at most once a second: each new note is read out by screen readers
-        if k > 0 && shown.elapsed() >= Duration::from_secs(1) {
-            *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(progress_text(ko, k, photos.len()));
-            shown = Instant::now();
-        }
+        photo_step(k, &mut shown, || progress_text(ko, k, photos.len()));
         let Ok(m) = std::fs::metadata(p) else {
             c.bad += 1; // gone since the menu, or its folder was
             continue;
@@ -255,7 +270,7 @@ unsafe fn shrink_all(photos: &[String], edge: u32, ko: bool) -> ShrinkCount {
 }
 
 // The EXIF orientation (1: as it is) and date taken of a picture.
-unsafe fn orient_taken(frame: &IWICBitmapFrameDecode, jpeg: bool) -> (u16, Option<PROPVARIANT>) {
+pub(crate) unsafe fn orient_taken(frame: &IWICBitmapFrameDecode, jpeg: bool) -> (u16, Option<PROPVARIANT>) {
     let reader = frame.GetMetadataQueryReader().ok();
     let tag = |name: &str| {
         let mut v = PROPVARIANT::default();
@@ -277,38 +292,62 @@ unsafe fn shrink_file(wic: &IWICImagingFactory, path: &str, edge: u32, modified:
     if w as u64 * h as u64 > PIXEL_MAX {
         return Err(E_OUTOFMEMORY.into());
     }
-    let Some((dw, dh)) = fit_size(w, h, edge) else { return Ok(Shrunk::Small) };
+    let Some(to) = fit_size(w, h, edge) else { return Ok(Shrunk::Small) };
     let (orient, taken) = orient_taken(&frame, jpeg);
+    let ctx = rgb_profiles(wic, &frame);
+    let (ow, oh, px) = upright_px(wic, &frame, to, orient)?;
+    let see_through = px.chunks_exact(4).any(|p| p[3] != 255);
+    let png = png_in || see_through;
+    // encoded in memory, then written under a free name (save_unique: never over a file, nothing half written left)
+    let bytes = encode_pic(wic, (ow, oh), &px, png, see_through, ctx.first(), &taken)?;
+    let file = Path::new(path);
+    let (Some(dir), Some(fname)) = (file.parent(), file.file_name()) else { return Err(E_FAIL.into()) };
+    let fname = fname.to_string_lossy();
+    let Ok(saved) = save_unique(dir, |k| shrunk_name(&fname, edge, png, k), &bytes) else { return Ok(Shrunk::Unsaved) };
+    if let (Some(t), Ok(f)) = (modified, std::fs::File::options().write(true).open(dir.join(saved))) {
+        _ = f.set_modified(t);
+    }
+    Ok(Shrunk::Made)
+}
+
+// A picture's colour profiles, the first is the one to use.
+pub(crate) unsafe fn rgb_profiles(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Vec<Option<IWICColorContext>> {
     // the colour profile (a phone's Display P3): without it the copy's colours look washed out
     // how many: asked the documented way, with no array (the wrapper would pass a dangling one)
     // only from an RGB-family original: the copy's pixels are RGB, a CMYK or grey profile would skew its colours
     let mut n = 0u32;
     let mut ctx: Vec<Option<IWICColorContext>> = Vec::new();
     let rgb = frame.GetPixelFormat().is_ok_and(|f| !NOT_RGB.contains(&f));
-    let count = (Interface::vtable(&frame).GetColorContexts)(Interface::as_raw(&frame), 0, std::ptr::null_mut(), &mut n);
+    let count = (Interface::vtable(frame).GetColorContexts)(Interface::as_raw(frame), 0, std::ptr::null_mut(), &mut n);
     if rgb && count.is_ok() && (1..=8).contains(&n) {
         ctx = (0..n).map(|_| wic.CreateColorContext().ok()).collect();
         let got = ctx.iter().all(Option::is_some) && frame.GetColorContexts(&mut ctx, &mut n).is_ok();
         ctx.retain(|c| got && c.as_ref().and_then(|c| c.GetType().ok()) == Some(WICColorContextProfile));
     }
+    ctx
+}
+
+// The picture scaled to dw × dh, then turned upright: (width, height, BGRA pixels, rows top down).
+pub(crate) unsafe fn upright_px(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, (dw, dh): (u32, u32), orient: u16) -> Result<(u32, u32, Vec<u8>)> {
     // shrunk straight from the decoder (premultiplied, so see-through edges don't fringe), then held in memory
     let pre = wic.CreateFormatConverter()?;
-    pre.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+    pre.Initialize(frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
     let sc = wic.CreateBitmapScaler()?;
     sc.Initialize(&pre, dw, dh, WICBitmapInterpolationModeFant)?;
     let straight = wic.CreateFormatConverter()?;
     straight.Initialize(&sc, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
     let mut px = vec![0u8; dw as usize * dh as usize * 4];
     straight.CopyPixels(std::ptr::null(), dw * 4, &mut px)?;
-    let see_through = px.chunks_exact(4).any(|p| p[3] != 255);
     let (ow, oh, px) = upright(dw as usize, dh as usize, px, orient);
-    let (ow, oh) = (ow as u32, oh as u32);
-    let bmp = wic.CreateBitmapFromMemory(ow, oh, &GUID_WICPixelFormat32bppBGRA, ow * 4, &px)?;
-    let png = png_in || see_through;
+    Ok((ow as u32, oh as u32, px))
+}
+
+// BGRA pixels as the bytes of a PNG or a JPEG file (without the see-through part unless `see_through`).
+pub(crate) unsafe fn encode_pic(wic: &IWICImagingFactory, (ow, oh): (u32, u32), px: &[u8], png: bool, see_through: bool, profile: Option<&Option<IWICColorContext>>, taken: &Option<PROPVARIANT>) -> Result<Vec<u8>> {
+    let bmp = wic.CreateBitmapFromMemory(ow, oh, &GUID_WICPixelFormat32bppBGRA, ow * 4, px)?;
     let fmt = if see_through { GUID_WICPixelFormat32bppBGRA } else { GUID_WICPixelFormat24bppBGR };
     let out_px = wic.CreateFormatConverter()?;
     out_px.Initialize(&bmp, &fmt, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-    // encoded in memory, then written under a free name (save_unique: never over a file, nothing half written left)
     let out = SHCreateMemStream(None).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
     let enc = wic.CreateEncoder(if png { &GUID_ContainerFormatPng } else { &GUID_ContainerFormatJpeg }, std::ptr::null())?;
     enc.Initialize(&out, WICBitmapEncoderNoCache)?;
@@ -322,11 +361,11 @@ unsafe fn shrink_file(wic: &IWICImagingFactory, path: &str, edge: u32, modified:
     }
     fr.Initialize(props.as_ref())?;
     fr.SetSize(ow, oh)?;
-    if let Some(first) = ctx.first() {
+    if let Some(first) = profile {
         _ = fr.SetColorContexts(std::slice::from_ref(first));
     }
     // the date taken, as it was read; no orientation tag: the pixels are upright now
-    if let (false, Some(t)) = (png, &taken) {
+    if let (false, Some(t)) = (png, taken) {
         if let Ok(wr) = fr.GetMetadataQueryWriter() {
             _ = wr.SetMetadataByName(&HSTRING::from(TAKEN_JPEG), t);
         }
@@ -341,14 +380,7 @@ unsafe fn shrink_file(wic: &IWICImagingFactory, path: &str, edge: u32, modified:
     let mut read = 0u32;
     out.Read(bytes.as_mut_ptr().cast(), len as u32, Some(&mut read)).ok()?;
     bytes.truncate(read as usize);
-    let file = Path::new(path);
-    let (Some(dir), Some(fname)) = (file.parent(), file.file_name()) else { return Err(E_FAIL.into()) };
-    let fname = fname.to_string_lossy();
-    let Ok(saved) = save_unique(dir, |k| shrunk_name(&fname, edge, png, k), &bytes) else { return Ok(Shrunk::Unsaved) };
-    if let (Some(t), Ok(f)) = (modified, std::fs::File::options().write(true).open(dir.join(saved))) {
-        _ = f.set_modified(t);
-    }
-    Ok(Shrunk::Made)
+    Ok(bytes)
 }
 
 // ---------- ⇄ menu: the same photo in other sizes or formats, all but the biggest of each selected ----------
@@ -794,6 +826,87 @@ mod tests {
             std::fs::write(&txt, b"not a picture").unwrap();
             assert!(shrink_file(&wic, &txt.to_string_lossy(), 1280, None).is_err());
             assert!(!d.join("fake (1280px).jpg").exists());
+            _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    // Real files into a PDF (photopdf.rs), read back with Windows' own PDF engine: a page each, the red corner where it
+    // belongs, see-through parts white, every page of a TIFF; an unreadable file is told, the originals stay as they were.
+    #[test]
+    fn real_pictures_into_a_pdf() {
+        use crate::preview::{pdf_open, pdf_page, Paged};
+        unsafe {
+            _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); // as hwp_pages_on_windows: the PDF engine is waited for
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let d = std::env::temp_dir().join(format!("grids-photopdf-{}", std::process::id()));
+            _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            make_pic(&wic, &d.join("p1.png"), 3200, 2400, false, 1, "");
+            make_pic(&wic, &d.join("p2.jpg"), 1600, 1200, true, 6, "2024:05:01 12:34:56"); // upright: 1200 × 1600
+            make_pic_of(&wic, &d.join("p3.png"), 800, 600, false, 1, "", &|x, _| if x < 400 { [0, 0, 0, 0] } else { [0, 0, 255, 255] });
+            std::fs::write(d.join("p4.jpg"), b"not a picture").unwrap();
+            // two pages of 300 × 400, blue then red
+            let stream = wic.CreateStream().unwrap();
+            stream.InitializeFromFilename(&HSTRING::from(d.join("p5.tif").to_string_lossy().as_ref()), GENERIC_WRITE.0).unwrap();
+            let enc = wic.CreateEncoder(&GUID_ContainerFormatTiff, std::ptr::null()).unwrap();
+            enc.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+            for red in [0u8, 255] {
+                let px = [255 - red, 0, red, 255].repeat(300 * 400);
+                let bmp = wic.CreateBitmapFromMemory(300, 400, &GUID_WICPixelFormat32bppBGRA, 1200, &px).unwrap();
+                let (mut fr, mut props) = (None, None);
+                enc.CreateNewFrame(&mut fr, &mut props).unwrap();
+                let fr = fr.unwrap();
+                fr.Initialize(props.as_ref()).unwrap();
+                fr.WriteSource(&bmp, std::ptr::null()).unwrap();
+                fr.Commit().unwrap();
+            }
+            enc.Commit().unwrap();
+            drop((enc, stream));
+            let names = ["p1.png", "p2.jpg", "p3.png", "p4.jpg", "p5.tif"];
+            let paths = names.map(|n| d.join(n).to_string_lossy().into_owned());
+            let before = names.map(|n| std::fs::read(d.join(n)).unwrap());
+            let mut told = Vec::new();
+            let c = combine_photos(&paths, &d, "Set", &|| false, &mut |k| told.push(k)).unwrap();
+            let first = std::fs::read(d.join("Set.pdf")).unwrap();
+            assert_eq!(c, PdfMade { name: "Set.pdf".into(), photos: 4, pages: 5, bytes: first.len() as u64, bad: 1, online: 0, missed: "p4.jpg".into() });
+            assert_eq!(told, [0, 1, 2, 3, 4]);
+            let doc = pdf_open(&d.join("Set.pdf").to_string_lossy()).unwrap();
+            let Paged::Pdf(pdf) = &doc else { panic!("not a PDF") };
+            assert_eq!(pdf.PageCount().unwrap(), 5);
+            // (the page is on its side, the colours an eighth in from the picture's top left, top right and bottom left)
+            let page = |i: u32, w: u32, h: u32| {
+                let [pw, ph, x, y, iw, ih] = page_fit(w, h);
+                let p = pdf_page(&doc, i, pw as i32, ph as i32).unwrap();
+                let at = |fx: f64, fy: f64| {
+                    let (px, py) = ((x + iw * fx) / pw * p.w as f64, (y + ih * fy) / ph * p.h as f64);
+                    let o = (py as usize * p.w as usize + px as usize) * 4;
+                    let (b, g, r) = (p.bgra[o], p.bgra[o + 1], p.bgra[o + 2]);
+                    match (b > 200, g > 200, r > 200) {
+                        (true, true, true) => 'w',
+                        (false, false, true) if b < 60 && g < 60 => 'r',
+                        (true, false, false) if g < 60 && r < 60 => 'b',
+                        _ => '?',
+                    }
+                };
+                (p.w > p.h, [at(0.125, 0.125), at(0.875, 0.125), at(0.125, 0.875)])
+            };
+            assert_eq!(page(0, 2560, 1920), (true, ['r', 'b', 'b']));
+            assert_eq!(page(1, 1200, 1600), (false, ['b', 'r', 'b'])); // turned: the red corner top right
+            assert_eq!(page(2, 800, 600), (true, ['w', 'r', 'w'])); // see-through: white, not black
+            assert_eq!(page(3, 300, 400), (false, ['b', 'b', 'b']));
+            assert_eq!(page(4, 300, 400), (false, ['r', 'r', 'r']));
+            // again: a second name, the first PDF left alone
+            assert_eq!(combine_photos(&paths[..1], &d, "Set", &|| false, &mut |_| {}).unwrap().name, "Set (2).pdf");
+            // stopped on the second photo, or nothing readable: no file
+            let asked = std::cell::Cell::new(0);
+            let stop = || asked.replace(asked.get() + 1) == 1;
+            assert_eq!(combine_photos(&paths, &d, "Stopped", &stop, &mut |_| {}), Err(PdfFail::Stop));
+            let c = combine_photos(&paths[3..4], &d, "None", &|| false, &mut |_| {}).unwrap();
+            assert_eq!((c.name.as_str(), c.pages, c.bad), ("", 0, 1));
+            assert!(!d.join("Stopped.pdf").exists() && !d.join("None.pdf").exists());
+            assert_eq!(std::fs::read(d.join("Set.pdf")).unwrap(), first);
+            assert!(names.map(|n| std::fs::read(d.join(n)).unwrap()) == before, "the originals changed");
+            drop(doc);
             _ = std::fs::remove_dir_all(&d);
         }
     }

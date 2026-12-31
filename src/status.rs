@@ -2136,7 +2136,8 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_ORG_NAME => ("One folder per file name; subtitles go with their video, RAW with JPG", "파일 이름마다 폴더를 만들어 옮깁니다 (영상과 자막, RAW와 JPG는 함께)"),
             p if is_org_pick(p) => ("Moves the selected files, not folders, into date, kind or name folders", "선택한 파일을 연·월·일, 종류 또는 이름별 폴더로 옮깁니다 (파일만, 폴더 제외)"),
             ID_SAME => ("Selects smaller or converted copies of a photo; the biggest of each stays", "가장 큰 사진만 남기고 작은 사본·형식만 바꾼 사본을 선택합니다"),
-            p if is_photo_pick(p) && head => ("Smaller copies of the selected photos, or find those already here", "고른 사진의 작은 사본을 만들거나 이미 있는 작은 사본을 찾습니다"),
+            ID_PHOTO_PDF => ("The selected photos in name order as one A4 PDF beside them; originals stay", "고른 사진을 이름순으로 한 쪽씩 담은 A4 PDF를 옆에 만듭니다 (원본 그대로)"),
+            p if is_photo_pick(p) && head => ("Smaller copies or one PDF of the selected photos, or find copies already here", "고른 사진의 작은 사본이나 PDF를 만들고, 이미 있는 작은 사본을 찾습니다"),
             p if is_photo_pick(p) => ("Smaller copies of the selected photos beside them; originals stay", "선택한 사진의 작은 사본을 옆에 만듭니다 (원본은 그대로)"),
             ID_SPLIT_STOP => ("Stops it; the pieces or file it was making are removed", "멈추고 만들던 조각·파일은 지웁니다"),
             ID_JOIN if !head => ("Joins .001, .002 … back into one file beside them; pieces stay", "조각 .001, .002 …를 옆에 원래 파일 하나로 합칩니다 (조각은 그대로)"),
@@ -2204,7 +2205,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
             ID_UNBLOCK if s.no_unblock => None,
             p if p == ID_TOUCH + 2 => None, // undo: needs no selection, only a change to undo
             ID_UNBLOCK | ID_RECODE | ID_GROUP | ID_UNGROUP | ID_STAMP => when(!s.on_disk, off_disk).or(unpicked),
-            p if is_org_pick(p) || is_photo_pick(p) || is_touch_pick(p) => when(!s.on_disk, off_disk).or(unpicked),
+            p if is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || is_touch_pick(p) => when(!s.on_disk, off_disk).or(unpicked),
             _ => None,
         },
         _ => None,
