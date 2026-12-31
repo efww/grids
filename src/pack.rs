@@ -105,6 +105,13 @@ struct Packed {
     links: usize, // junctions and symbolic links, skipped
     online: usize,
     numbered: usize, // same name as another picked item: " (2)" … added in the ZIP
+    left: usize,     // files another app holds or not allowed to be read, left out
+    first_left: String, // the first one's name
+}
+
+// A file held by another app or not allowed to be read: left out of the ZIP. Any other error (a drive gone) stops it.
+fn unreadable(e: &std::io::Error) -> bool {
+    [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].iter().any(|c| e.raw_os_error() == Some(c.0 as i32))
 }
 
 // One picked item and everything under it, folders first; links and online-only cloud files are counted, not read.
@@ -249,10 +256,12 @@ fn pack_method(it: &Item) -> u32 {
     if it.dir || stored_kind(&it.name) { 0 } else { 8 }
 }
 
-// The ZIP being written: the central directory so far, where the entry being written starts, and what went into it.
+// The ZIP being written: the central directory so far and its entries, where the entry being written starts, and what
+// went into it.
 struct ZipOut<'a, W> {
     w: &'a mut W,
     cd: Vec<u8>,
+    n: u32,
     off: u64,
     crc: u32,
     size: u64,
@@ -303,6 +312,7 @@ impl<W: Write + Seek> ZipOut<'_, W> {
         le(cd, &[it.name.len() as u32, 0, 0, 0, 0], true);
         le(cd, &[if it.dir { 0x10 } else { 0x20 }, self.off as u32], false); // MS-DOS attributes: folder / archive
         cd.extend(it.name.as_bytes());
+        self.n += 1;
         self.off += 30 + it.name.len() as u64 + self.csize;
         Ok(())
     }
@@ -326,22 +336,32 @@ impl<W: Write + Seek> ZipOut<'_, W> {
 }
 
 // The ZIP: each entry's local header, its data, then the header filled in (no data descriptor), the central
-// directory and its end. UTF-8 names (flag bit 11). Returns the ZIP's size.
-fn pack_write<W: Write + Seek>(w: &mut W, items: &[Item]) -> std::result::Result<u64, PackFail> {
+// directory and its end. UTF-8 names (flag bit 11). Returns the ZIP's size and the items left out (unreadable).
+fn pack_write<W: Write + Seek>(w: &mut W, items: &[Item]) -> std::result::Result<(u64, Vec<usize>), PackFail> {
     pack_write_on(w, items, std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
 }
 
 // This thread alone reads and writes, in the list's order; the bytes are the same for any number of `workers`.
-fn pack_write_on<W: Write + Seek>(w: &mut W, items: &[Item], workers: usize) -> std::result::Result<u64, PackFail> {
-    let mut z = ZipOut { w, cd: Vec::new(), off: 0, crc: 0, size: 0, csize: 0 };
+fn pack_write_on<W: Write + Seek>(w: &mut W, items: &[Item], workers: usize) -> std::result::Result<(u64, Vec<usize>), PackFail> {
+    let mut z = ZipOut { w, cd: Vec::new(), n: 0, off: 0, crc: 0, size: 0, csize: 0 };
     let (mut batch, mut held, mut open, mut comps) = (Vec::new(), 0, false, Vec::new());
+    let (mut left, mut first) = (Vec::new(), None);
     for (k, it) in items.iter().enumerate() {
         let io = |e| at(e, &it.path);
-        if !it.dir && pack_method(it) == 0 {
+        // opened before anything of its entry is written, so a file left out leaves no trace
+        let mut f = match (!it.dir).then(|| std::fs::File::open(&it.path)).transpose() {
+            Err(e) if unreadable(&e) => {
+                first.get_or_insert(io(e));
+                left.push(k);
+                continue;
+            }
+            f => f.map_err(io)?,
+        };
+        if let (Some(f), 0) = (&mut f, pack_method(it)) {
             z.flush(&mut batch, &mut open, items, &mut comps, workers)?;
             held = 0;
             z.begin(it)?;
-            let (mut f, mut buf) = (std::fs::File::open(&it.path).map_err(io)?, vec![0u8; 1 << 16]);
+            let mut buf = vec![0u8; 1 << 16];
             loop {
                 let n = f.read(&mut buf).map_err(io)?;
                 z.data(it, &buf[..n], &buf[..n])?;
@@ -352,7 +372,6 @@ fn pack_write_on<W: Write + Seek>(w: &mut W, items: &[Item], workers: usize) -> 
             z.end(it)?;
             continue;
         }
-        let mut f = if it.dir { None } else { Some(std::fs::File::open(&it.path).map_err(io)?) };
         loop {
             if PACK_STOP.load(Ordering::Relaxed) {
                 return Err(PackFail::Stop);
@@ -375,23 +394,28 @@ fn pack_write_on<W: Write + Seek>(w: &mut W, items: &[Item], workers: usize) -> 
             }
         }
     }
+    // not one file could be read: no ZIP of empty folders
+    if let Some(e) = first.filter(|_| left.len() == items.iter().filter(|t| !t.dir).count()) {
+        return Err(e);
+    }
     z.flush(&mut batch, &mut open, items, &mut comps, workers)?;
-    let ZipOut { w, mut cd, off, .. } = z;
+    let ZipOut { w, mut cd, n, off, .. } = z;
     let end = off + cd.len() as u64;
     if end > 0xFFFF_FFFF {
         return Err(PackFail::Big);
     }
     let mut e = 0x0605_4b50u32.to_le_bytes().to_vec();
-    le(&mut e, &[0, 0, items.len() as u32, items.len() as u32], true);
+    le(&mut e, &[0, 0, n, n], true);
     le(&mut e, &[cd.len() as u32, off as u32], false);
     le(&mut e, &[0], true);
     cd.extend(e);
     w.write_all(&cd).map_err(|e| at(e, "ZIP"))?;
-    Ok(end + 22)
+    Ok((end + 22, left))
 }
 
 // Worker thread: the whole list first (so a ZIP made inside a picked folder never holds itself), the limits, then
-// the ZIP under a free name; a ZIP left half-written (a locked file, an error, Grids closing) is removed.
+// the ZIP under a free name; a ZIP left half-written (an error, Grids closing) is removed. A file that can't be opened
+// is left out and told, but for Office's own ~$ lock file, which is nobody's work.
 fn pack_job(all: &[String], dst: &str, fallback: &str) -> std::result::Result<Packed, PackFail> {
     let (mut items, mut c) = (Vec::new(), Packed { items: all.len(), ..Default::default() });
     let mut tops = Vec::new();
@@ -423,9 +447,14 @@ fn pack_job(all: &[String], dst: &str, fallback: &str) -> std::result::Result<Pa
     drop(w);
     let wide = HSTRING::from(path.as_str());
     match res {
-        Ok(zip) => {
+        Ok((zip, left)) => {
             unsafe { SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, Some(wide.as_ptr() as _), None) };
-            c.bytes = items.iter().map(|t| t.size).sum();
+            c.bytes = items.iter().map(|t| t.size).sum::<u64>() - left.iter().map(|&k| items[k].size).sum::<u64>();
+            c.items -= left.iter().filter(|k| tops.binary_search(k).is_ok()).count();
+            let mut told = left.iter().map(|&k| (short_name(&items[k].path), items[k].size)).filter(|(n, size)| junk_kind(n, *size, || false) != Some(3));
+            if let Some((n, _)) = told.next() {
+                (c.first_left, c.left) = (n, 1 + told.count());
+            }
             (c.name, c.zip) = (name, zip);
             Ok(c)
         }
@@ -445,6 +474,13 @@ fn pack_text(ko: bool, c: &Packed) -> (String, bool) {
         (true, false) => format!("{n}개를 ZIP으로 묶었습니다 → {} ({} → {})", mid_cut(&c.name, 40), human(c.bytes), human(c.zip)),
         (false, false) => format!("Packed {n} {} into a ZIP → {} ({} → {})", if n == 1 { "item" } else { "items" }, mid_cut(&c.name, 40), human(c.bytes), human(c.zip)),
     };
+    if c.left > 0 {
+        let (k, more, name) = (c.left, c.left - 1, mid_cut(&c.first_left, 30));
+        s += &if ko { format!(" · 못 읽은 {k}개 빠짐: {name}") } else { format!(" · {k} unreadable left out: {name}") };
+        if more > 0 {
+            s += &if ko { format!(" 외 {more}개") } else { format!(" and {more} more") };
+        }
+    }
     for (k, en, kr) in [
         (c.numbered, "{k} with the same name numbered", "이름이 겹친 {k}개는 번호를 붙임"),
         (c.links, "{k} links skipped", "링크 {k}개 건너뜀"),
@@ -455,7 +491,7 @@ fn pack_text(ko: bool, c: &Packed) -> (String, bool) {
             s += &if ko { kr } else { en }.replace("{k}", &k.to_string());
         }
     }
-    (s, c.name.is_empty() || c.links + c.online > 0)
+    (s, c.name.is_empty() || c.links + c.online + c.left > 0)
 }
 
 fn pack_fail_text(ko: bool, f: &PackFail) -> String {
@@ -620,8 +656,8 @@ mod tests {
         walk(&root.join("t").to_string_lossy(), "t".into(), &mut items, &mut Packed::default()).unwrap();
         let [one, many] = [1, 5].map(|workers| {
             let mut cur = std::io::Cursor::new(Vec::new());
-            let size = pack_write_on(&mut cur, &items, workers).unwrap();
-            assert_eq!(size, cur.get_ref().len() as u64);
+            let done = pack_write_on(&mut cur, &items, workers).unwrap();
+            assert_eq!(done, (cur.get_ref().len() as u64, vec![]));
             cur.into_inner()
         });
         _ = std::fs::remove_dir_all(&root);
@@ -655,9 +691,9 @@ mod tests {
         let mut items = vec![];
         walk(&top.to_string_lossy(), "사진 모음".into(), &mut items, &mut c).unwrap();
         let mut cur = std::io::Cursor::new(Vec::new());
-        let size = pack_write(&mut cur, &items).unwrap();
+        let done = pack_write(&mut cur, &items).unwrap();
         let z = cur.into_inner();
-        assert_eq!(size, z.len() as u64);
+        assert_eq!(done, (z.len() as u64, vec![]));
         assert!(z.len() < text.len() / 4, "deflated: {}", z.len());
         let mut r = std::io::Cursor::new(z.clone());
         let es = zip_entries(&mut r).unwrap();
@@ -720,9 +756,9 @@ mod tests {
         assert!(got_big == big, "{} of {} bytes", got_big.len(), big.len());
     }
 
-    // Real files through pack_job: a ZIP name already there is kept, a locked file leaves no ZIP behind, a ZIP made
-    // inside the picked folder doesn't hold itself, a junction alone packs nothing. Everything is read before the
-    // folder goes, then asserted. PACK_STOP is never set here: it is global and would stop zip_round_trip too.
+    // Real files through pack_job: a ZIP name already there is kept, locked files are left out (all of them locked: no
+    // ZIP), a ZIP made inside the picked folder doesn't hold itself, a junction alone packs nothing. Everything is read
+    // before the folder goes, then asserted. PACK_STOP is never set here: it is global and would stop zip_round_trip too.
     #[test]
     fn pack_job_files() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -748,17 +784,33 @@ mod tests {
         let a_zip = entries(&root.join("v1.2 (2).zip"));
         let a_kept = std::fs::read(root.join("v1.2.zip")).ok();
 
-        // (b) b.txt locked: stopped at it, no half-written Archive.zip left
+        // (b) locked files left out: one deflated, one stored, Office's own lock file (not told); the rest reads back
         let lk = root.join("lock");
         std::fs::create_dir_all(&lk).unwrap();
         std::fs::write(lk.join("a.txt"), b"a").unwrap();
-        std::fs::write(lk.join("b.txt"), b"b").unwrap();
+        std::fs::write(lk.join("b.txt"), b"bb").unwrap();
+        std::fs::create_dir_all(lk.join("in")).unwrap();
+        for (n, b) in [("c.jpg", "ccc"), ("d.jpg", "dddd"), ("~$보고서.xlsx", "lock")] {
+            std::fs::write(lk.join("in").join(n), b).unwrap();
+        }
+        let hold = |n: &str| std::fs::OpenOptions::new().read(true).share_mode(0).open(lk.join(n)).unwrap();
+        let pack = |names: &[&str], to: &Path| {
+            let all: Vec<String> = names.iter().map(|n| s(&lk.join(n))).collect();
+            pack_job(&all, &s(to), "Archive").map(|c| (c.name, c.items, c.bytes, c.left, c.first_left))
+        };
+        let mut held = vec![hold("in\\~$보고서.xlsx")];
+        let quiet = pack(&["in"], &root);
+        let quiet_zip = entries(&root.join("in.zip"));
+        held.extend([hold("b.txt"), hold("in\\c.jpg")]);
+        let b = pack(&["a.txt", "b.txt", "in"], &root);
+        let b_raw = std::fs::read(root.join("Archive.zip")).unwrap_or_default();
+        let b_zip = entries(&root.join("Archive.zip"));
+        // every file locked, a folder among the picked: stopped at the first, no ZIP left
+        held.push(hold("in\\d.jpg"));
         let b_before = listing(&lk);
-        let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(lk.join("b.txt"));
-        let b = pack_job(&[s(&lk.join("a.txt")), s(&lk.join("b.txt"))], &s(&lk), "Archive");
-        drop(hold);
-        let b_failed = matches!(&b, Err(PackFail::Io(_, p)) if p.ends_with("b.txt"));
+        let none = pack(&["b.txt", "in"], &lk);
         let b_after = listing(&lk);
+        drop(held);
 
         // (c) folder A packed into A\sub: A.zip there, not inside itself
         std::fs::create_dir_all(root.join("A").join("sub")).unwrap();
@@ -794,7 +846,12 @@ mod tests {
         assert_eq!(a.ok().as_deref(), Some("v1.2 (2).zip"));
         assert_eq!(a_zip, Some(vec![pair("v1.2/", b""), pair("v1.2/x.txt", b"hello zip")]));
         assert_eq!(a_kept.as_deref(), Some(&b"keep"[..]));
-        assert!(b_failed, "{b:?}", b = b.map(|c| c.name));
+        assert_eq!(quiet.ok(), Some(("in.zip".into(), 1, 7, 0, String::new())));
+        assert_eq!(quiet_zip, Some(vec![pair("in/", b""), pair("in/c.jpg", b"ccc"), pair("in/d.jpg", b"dddd")]));
+        assert_eq!(b.ok(), Some(("Archive.zip".into(), 2, 5, 2, "b.txt".into())));
+        assert_eq!(b_zip, Some(vec![pair("a.txt", b"a"), pair("in/", b""), pair("in/d.jpg", b"dddd")]));
+        assert_eq!(b_raw[b_raw.len() - 14..b_raw.len() - 10], [3, 0, 3, 0]); // the end record's two entry counts
+        assert!(matches!(&none, Err(PackFail::Io(_, p)) if p.ends_with("b.txt")), "{none:?}");
         assert_eq!(b_after, b_before);
         assert_eq!(c.ok().as_deref(), Some("A.zip"));
         assert_eq!(c_zip, Some(vec![pair("A/", b""), pair("A/f.txt", b"f"), pair("A/sub/", b"")]));
@@ -832,7 +889,7 @@ mod tests {
 
     #[test]
     fn pack_texts() {
-        let c = Packed { name: "사진.zip".into(), items: 3, bytes: 13_002_342, zip: 10_276_045, links: 0, online: 1, numbered: 0 };
+        let c = Packed { name: "사진.zip".into(), items: 3, bytes: 13_002_342, zip: 10_276_045, online: 1, ..Default::default() };
         assert_eq!(pack_text(true, &c), ("3개를 ZIP으로 묶었습니다 → 사진.zip (12.4 MB → 9.8 MB) · 온라인 전용 1개 건너뜀".into(), true));
         let c = Packed { name: "a.zip".into(), items: 1, bytes: 10, zip: 120, ..Default::default() };
         assert_eq!(pack_text(false, &c), ("Packed 1 item into a ZIP → a.zip (10 B → 120 B)".into(), false));
@@ -841,5 +898,14 @@ mod tests {
         let c = Packed { name: "a.zip".into(), items: 10, bytes: 10, zip: 120, numbered: 9, ..Default::default() };
         assert_eq!(pack_text(false, &c), ("Packed 10 items into a ZIP → a.zip (10 B → 120 B) · 9 with the same name numbered".into(), false));
         assert_eq!(pack_text(true, &c), ("10개를 ZIP으로 묶었습니다 → a.zip (10 B → 120 B) · 이름이 겹친 9개는 번호를 붙임".into(), false));
+        // left out: a warning naming the first, as both READMEs quote it
+        let mut c = Packed { name: "a.zip".into(), items: 3, bytes: 10, zip: 120, left: 2, first_left: "mail.pst".into(), ..Default::default() };
+        assert_eq!(pack_text(false, &c), ("Packed 3 items into a ZIP → a.zip (10 B → 120 B) · 2 unreadable left out: mail.pst and 1 more".into(), true));
+        assert!(include_str!("../README.md").contains("`2 unreadable left out: mail.pst and 1 more`"));
+        c.first_left = "메일.pst".into();
+        assert_eq!(pack_text(true, &c), ("3개를 ZIP으로 묶었습니다 → a.zip (10 B → 120 B) · 못 읽은 2개 빠짐: 메일.pst 외 1개".into(), true));
+        assert!(include_str!("../README.ko.md").contains("`못 읽은 2개 빠짐: 메일.pst 외 1개`"));
+        c.left = 1;
+        assert!(pack_text(true, &c).0.ends_with(" · 못 읽은 1개 빠짐: 메일.pst") && pack_text(false, &c).0.ends_with(" · 1 unreadable left out: 메일.pst"));
     }
 }
