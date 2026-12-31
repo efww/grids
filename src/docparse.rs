@@ -1201,6 +1201,65 @@ pub(crate) fn notes_own(xml: &str) -> String {
     out + &xml[kept..]
 }
 
+/// A Word header or footer without the words its fields stored for the page number, page count, date, time and file
+/// name: with those in it, a version only longer or saved under another name would read as changed. The tags stay, as
+/// xml_text counts them. A field of another kind, or one that isn't closed, stays whole.
+pub(crate) fn no_auto_fields(xml: &str) -> String {
+    const AUTO: [&str; 7] = ["PAGE", "NUMPAGES", "SECTIONPAGES", "DATE", "TIME", "SAVEDATE", "FILENAME"];
+    // the whole first word: PAGEREF is another field
+    let auto = |code: &str| {
+        let word = code.split(|c: char| c.is_whitespace() || c == '\\').find(|w| !w.is_empty()).unwrap_or("");
+        AUTO.iter().any(|a| word.eq_ignore_ascii_case(a))
+    };
+    // the open fields: whether a w:fldSimple, the instruction so far, where the result starts
+    let mut open: Vec<(bool, String, Option<usize>)> = Vec::new();
+    let mut words: Vec<(usize, usize)> = Vec::new(); // the text in each w:t
+    let mut cut: Vec<(usize, usize)> = Vec::new(); // results to empty, in order, none inside another
+    let (mut inside, mut from) = ("", 0);
+    for (i, tag, after) in tags(xml) {
+        match (inside, open.last_mut()) {
+            ("w:t", _) => words.push((from, i)),
+            ("w:instrText", Some((_, code, None))) => code.push_str(&xml[from..i]),
+            _ => {}
+        }
+        from = after;
+        let (_, close, empty) = tag_name(tag);
+        let mut ended = None; // the kind of field that ends here
+        match (full_name(tag), close) {
+            (name @ ("w:t" | "w:instrText"), _) => inside = if close || empty { "" } else { name },
+            ("w:fldSimple", false) if !empty => open.push((true, attr(tag, "w:instr").unwrap_or("").to_string(), Some(after))),
+            ("w:fldSimple", true) => ended = Some(true),
+            ("w:fldChar", false) => match (attr(tag, "w:fldCharType"), open.last_mut()) {
+                (Some("begin"), _) => open.push((false, String::new(), None)),
+                (Some("separate"), Some((false, _, start))) => *start = Some(after),
+                (Some("end"), _) => ended = Some(false),
+                _ => {}
+            },
+            _ => {}
+        }
+        if ended.is_none() || open.last().map(|f| f.0) != ended {
+            continue;
+        }
+        if let Some((_, _, Some(start))) = open.pop().filter(|f| auto(&f.1)) {
+            while cut.last().is_some_and(|c| c.0 >= start) {
+                cut.pop();
+            }
+            cut.push((start, i));
+        }
+    }
+    let mut out = String::new();
+    let mut kept = 0; // copied up to here
+    let mut cut = cut.into_iter().peekable();
+    for (a, b) in words {
+        while cut.next_if(|c| c.1 <= a).is_some() {}
+        if cut.peek().is_some_and(|c| c.0 <= a) {
+            out += &xml[kept..a];
+            kept = b;
+        }
+    }
+    out + &xml[kept..]
+}
+
 /// The files holding the words of the SmartArt in a slide or a Word body, in its order and each once, as paths in the
 /// ZIP; and whether the file of one couldn't be told. `rels` is that part's .rels, `dir` its folder ("ppt/slides").
 pub(crate) fn diagram_parts(xml: &str, rels: &str, dir: &str) -> (Vec<String>, bool) {
@@ -2149,7 +2208,7 @@ mod diagram_parts_tests {
 
 #[cfg(test)]
 mod notes_tests {
-    use super::{notes_own, notes_part};
+    use super::{no_auto_fields, notes_own, notes_part};
 
     #[test]
     fn link_to_notes() {
@@ -2196,6 +2255,52 @@ mod notes_tests {
         for i in (0..all.len()).filter(|&i| all.is_char_boundary(i)) {
             notes_own(&all[..i]);
         }
+    }
+
+    // A header's automatic fields lose the words they stored and nothing else.
+    #[test]
+    fn automatic_fields_left_out() {
+        let t = |t: &str| format!("<w:r><w:t>{t}</w:t></w:r>");
+        let simple = |code: &str, x: &str| format!(r#"<w:fldSimple w:instr="{code}">{x}</w:fldSimple>"#);
+        let mark = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+        let code = |c: &str| format!(r#"<w:r><w:instrText xml:space="preserve">{c}</w:instrText></w:r>"#);
+        let field = |codes: &str, x: &str| [mark("begin"), codes.to_string(), mark("separate"), x.to_string(), mark("end")].concat();
+        let page = field(&code(" PAGE "), &t("7"));
+        for (x, want) in [
+            (simple(r" PAGE  \* MERGEFORMAT ", &t("7")), ""),
+            (simple("numpages", &t("7")), ""),
+            (page.clone(), ""),
+            (field(&code(r#" DATE \@ "yyyy-MM-dd" "#), &(t("2026-") + &t("12-31"))), ""),
+            (field(&code("TIME"), &t("7")) + &field(&code("SectionPages"), &t("7")) + &field(&code("SAVEDATE"), &t("7")), ""),
+            (field(&code(r" FILENAME \p "), &t("a.docx")), ""),
+            // the instruction in pieces
+            (field(&(code(" NUM") + &code("PAGES ")), &t("7")), ""),
+            // others stay, also one whose name only starts alike
+            (field(&code(" PAGEREF _Toc1 "), &t("7")), "7"),
+            (simple(" STYLEREF 1 ", &t("장")), "장"),
+            (field("", &t("7")), "7"),
+            // one inside another: in its result, in its instruction, and both automatic
+            (field(&code(" STYLEREF 1 "), &(t("장 ") + &page + &t(" 끝"))), "장  끝"),
+            (field(&(code(" IF ") + &page + &code(" = 1 ")), &t("표지")), "표지"),
+            (field(&code("PAGE"), &(t("1") + &simple("DATE", &t("2")) + &t("3"))), ""),
+            // an empty one, and one without a result, take nothing after them along
+            (r#"<w:fldSimple w:instr="PAGE"/>"#.to_string(), ""),
+            (mark("begin") + &code("PAGE") + &mark("end"), ""),
+            // not closed, or closed as the other kind: nothing is lost
+            (page.replace(&mark("end"), ""), "7"),
+            (simple("PAGE", &t("7")).replace("</w:fldSimple>", ""), "7"),
+            (simple("PAGE", &(t("7") + &mark("end"))).replace("</w:fldSimple>", ""), "7"),
+        ] {
+            let x = format!("<w:p>{}{x}{}</w:p>", t("앞["), t("]뒤"));
+            let got = no_auto_fields(&x);
+            assert_eq!(super::xml_text(&got, &["w:t"], &["w:p"], &[], &[], &[]), format!("앞[{want}]뒤\n"), "{x}");
+            assert_eq!(super::tags(&got).count(), super::tags(&x).count(), "{x}");
+            // cut anywhere: no panic
+            for i in (0..x.len()).filter(|&i| x.is_char_boundary(i)) {
+                no_auto_fields(&x[..i]);
+            }
+        }
+        assert_eq!(no_auto_fields(""), "");
     }
 }
 

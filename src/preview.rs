@@ -1098,7 +1098,8 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
     // sentence, and the reading over a word (text:ruby-text, w:rt), stored next to it. The notes' own pass leaves off
     // the first, `guides` all three, as a note's words may have readings too
     let skip = ["text:note", "text:ruby-text", "w:rt", "w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "table:tracked-changes", "office:annotation"];
-    let (tab, br) = (["w:tab", "a:tab", "text:tab"], ["w:br", "a:br", "text:line-break"]);
+    // w:ptab: what sets a header's left, middle and right apart
+    let (tab, br) = (["w:tab", "w:ptab", "a:tab", "text:tab"], ["w:br", "a:br", "text:line-break"]);
     let text = |xml: String, t: &[&str], p: &[&str]| xml_text(&xml, t, p, &tab, &br, &skip);
     // those readings, a line for each paragraph with a space between them
     let guides = |xml: &str| -> String {
@@ -1140,14 +1141,41 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
             let art = smart_art(&mut part, "word/document.xml", &xml);
             let mut ruby = guides(&xml);
             let mut out = text(xml, &["w:t"], &["w:p"]);
-            let mut notes = |name: &str| {
-                let xml = part(name).unwrap_or_default();
-                ruby += &guides(&xml);
-                text(xml, &["w:t"], &["w:p"])
+            // a part's readings and its words
+            let mut notes = |name: &str, paged: bool| {
+                let mut xml = part(name).unwrap_or_default();
+                if paged {
+                    xml = no_auto_fields(&xml);
+                }
+                (guides(&xml), trim(&text(xml, &["w:t"], &["w:p"])))
             };
-            let (foot, end) = (notes("word/footnotes.xml"), notes("word/endnotes.xml"));
+            let (foot, end) = (notes("word/footnotes.xml", false), notes("word/endnotes.xml", false));
+            let mut many = false;
+            // the headers or footers, those repeated for each section once
+            let mut pages = |kind: &str| {
+                let files = word_pages(&es, kind);
+                many |= files.len() > 300;
+                let mut each = Vec::new();
+                for name in files.iter().take(300) {
+                    let got = notes(name, true);
+                    if !each.contains(&got) {
+                        each.push(got);
+                    }
+                }
+                let (readings, words): (Vec<_>, Vec<_>) = each.into_iter().unzip();
+                (readings.concat(), words.join("\n"))
+            };
+            let (top, bottom) = (pages("word/header"), pages("word/footer"));
+            let said = notes("word/comments.xml", false);
+            *lost |= many;
             // files of their own; the separator lines among the notes have no text and leave blank lines only
-            let more = [(art, "SmartArt"), (foot, tr("Footnotes", "각주")), (end, tr("Endnotes", "미주")), (ruby, tr("Phonetic guides", "윗주"))];
+            let mut more = vec![(art, "SmartArt")];
+            let labels = [tr("Footnotes", "각주"), tr("Endnotes", "미주"), tr("Headers", "머리글"), tr("Footers", "바닥글"), tr("Comments", "메모")];
+            for ((readings, words), label) in [foot, end, top, bottom, said].into_iter().zip(labels) {
+                ruby += &readings;
+                more.push((words, label));
+            }
+            more.push((ruby, tr("Phonetic guides", "윗주")));
             add_parts(&mut out, &more, heads);
             out
         }
@@ -1237,6 +1265,21 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
     };
     *lost |= unread;
     Some(Body::Text { text: trim(&body), kind: TextKind::Plain, cut: false })
+}
+
+// A Word file's headers ("word/header") or footers in the ZIP, header10 after header2.
+fn word_pages(es: &[ZipEntry], kind: &str) -> Vec<String> {
+    let mut v: Vec<(u32, String)> = es
+        .iter()
+        .filter_map(|e| {
+            let name = e.name.to_ascii_lowercase();
+            let n = name.strip_prefix(kind)?.strip_suffix(".xml")?;
+            let n = (!n.contains('/')).then(|| n.parse().unwrap_or(u32::MAX))?;
+            Some((n, name))
+        })
+        .collect();
+    v.sort();
+    v.into_iter().map(|(_, name)| name).collect()
 }
 
 // Puts what is read apart from a document's body after it, each (words, head) without its blank lines; no words, no head.
@@ -2125,6 +2168,50 @@ mod tests {
         both[at] = 0;
         assert_eq!(read("damaged", &both).1, Ok(("본문\n끝\n출처".to_string(), true)));
         assert!(read_as("notesonly", "docx", &zip(&[("word/footnotes.xml", &one)])).is_none());
+    }
+
+    // Headers, footers and comments follow the notes; page numbers and the like in the first two don't count.
+    #[test]
+    fn office_word_headers_and_comments() {
+        let p = |t: &str| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>");
+        let doc = format!("<w:document><w:body>{}</w:body></w:document>", p("본문"));
+        let head = |t: &str| format!("<w:hdr>{}</w:hdr>", p(t));
+        let foot = |n: usize| format!(r#"<w:ftr><w:p><w:r><w:t>대외비</w:t></w:r><w:r><w:ptab w:alignment="right"/></w:r><w:r><w:t>영업부</w:t></w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>{n}</w:t></w:r></w:fldSimple></w:p></w:ftr>"#);
+        let note = |t: &str| format!(r#"<w:comments><w:comment w:id="0" w:author="작성자"><w:p><w:r><w:annotationRef/></w:r><w:r><w:t>{t}</w:t></w:r></w:p></w:comment></w:comments>"#);
+        let zip = |h: &str, n: usize, c: &str| {
+            let (ten, h, f, g, c) = (head("열째"), head(h), foot(n), foot(n + 1), note(c));
+            let parts = [("document", &doc), ("header10", &ten), ("Header2", &h), ("header1", &h), ("footer1", &f), ("footer2", &g), ("comments", &c)];
+            let parts = parts.map(|(n, x)| (format!("word/{n}.xml"), x));
+            zip_bytes(&parts.iter().map(|(n, x)| (n.as_bytes(), x.as_bytes(), false, 0x800)).collect::<Vec<_>>())
+        };
+        // for find in files, and for the comparison
+        let read = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("grids_headers_{}_{name}.docx", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let got = (office_words(path.to_str().unwrap()), unsafe { doc_text(path.to_str().unwrap()) });
+            let _ = std::fs::remove_file(&path);
+            got
+        };
+        let both = |t: &str, lost: bool| (Some(t.to_string()), Ok((t.to_string(), lost)));
+        let mut z = zip("문서 1판", 3, "확인 요망");
+        let (h, f, c) = (tr("Headers", "머리글"), tr("Footers", "바닥글"), tr("Comments", "메모"));
+        assert_eq!(text_of("headers", "docx", &z), format!("본문\n\n── {h} ──\n문서 1판\n열째\n\n── {f} ──\n대외비\t영업부\n\n── {c} ──\n확인 요망"));
+        assert_eq!(read("a", &z), both("본문\n문서 1판\n열째\n대외비\t영업부\n확인 요망", false));
+        // other versions: only a header changed, only a comment, only the page numbers
+        assert_eq!(read("b", &zip("문서 2판", 3, "확인 요망")), both("본문\n문서 2판\n열째\n대외비\t영업부\n확인 요망", false));
+        assert_eq!(read("c", &zip("문서 1판", 3, "확인함")), both("본문\n문서 1판\n열째\n대외비\t영업부\n확인함", false));
+        assert_eq!(read("d", &zip("문서 1판", 8, "확인 요망")), read("a", &z));
+        // the local header of header10.xml damaged: the rest is read, and it says so
+        let at = (4..z.len()).find(|&i| z[i..].starts_with(b"PK\x03\x04")).unwrap();
+        z[at] = 0;
+        assert_eq!(read("damaged", &z), both("본문\n문서 1판\n대외비\t영업부\n확인 요망", true));
+        // 300 headers are read, of one more it says so
+        let same = head("같음");
+        let mut parts = vec![("word/document.xml".to_string(), &doc)];
+        parts.extend((1..=301).map(|n| (format!("word/header{n}.xml"), &same)));
+        let parts: Vec<_> = parts.iter().map(|(n, x)| (n.as_bytes(), x.as_bytes(), false, 0x800)).collect();
+        assert_eq!(read("most", &zip_bytes(&parts[..301])), both("본문\n같음", false));
+        assert_eq!(read("many", &zip_bytes(&parts)), both("본문\n같음", true));
     }
 
     // The readings over words (phonetic guides) come last, a line for each paragraph, so the words under them stay whole.
