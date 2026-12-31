@@ -654,7 +654,7 @@ Ctrl+/\tKeyboard shortcuts (this list; Enter or a double-click on a row marked �
 Ctrl+Shift+I\tRecent notifications: the status line's last 15 notes of this run, newest first with how long ago (⚠ marks a failure); pick one to copy its words, or Clear history (or click the status line)\n\
 Alt / F10\tView menu (Alt pressed and let go alone): settings, change layout, light / dark theme, language, help; ↑/↓ and Enter to choose, or let Alt go and press an item's underlined letter (X: Show file name extensions), Esc to close\n\
 Ctrl\tHeld alone for about a second: every button, field and pane number on screen shows its shortcut as a keycap, gone when Ctrl is let go (View > Hold Ctrl to show shortcut hints)\n\
-F1\tHelp (opens the README on GitHub)\n\
+F1\tHelp by task: pick what you want to do (copy files to another pane, save this layout, find a file …) and follow a few short steps, in your web browser; works offline, with a link to the README on GitHub at the end\n\
 Shift+F1\tWhat's this?: the pointer turns to a question mark; click any part of Grids (header, tabs, border, list, a button) to see what its clicks and keys do, Enter for the focused one, Esc to cancel\n\
 Win+Alt+E\tBring Grids to front from any app (again: minimize)\n\
 Ctrl+Alt+G\tIn another app's Open / Save dialog: jump to a folder open in Grids, or (Open only) fill in the file selected in Grids. In an Explorer window: open its folder (and the selected item) in the active pane and close the window\n\n\
@@ -770,7 +770,7 @@ Ctrl+/\t단축키 목록 (이 창, ▶가 붙은 줄은 Enter나 더블클릭으
 Ctrl+Shift+I\t최근 알림: 이번에 상태줄에 떴던 알림 최근 15개를 최근 순으로, 몇 분 전인지와 함께 (실패 알림은 ⚠), 고르면 그 문구를 복사, 기록 지우기도 가능 (상태줄 클릭도 같음)\n\
 Alt / F10\t보기 메뉴 (Alt는 혼자 눌렀다 떼기): 설정, 레이아웃 바꾸기, 라이트/다크 테마, 언어, 도움말. ↑/↓와 Enter로 고르거나 Alt를 뗀 뒤 밑줄 친 글자 하나로 바로 고르기 (X: 파일 확장명 표시), Esc로 닫기\n\
 Ctrl\t혼자 1초쯤 누르고 있기: 화면의 버튼·칸·패널 번호마다 단축키가 키캡으로 뜨고, Ctrl을 떼면 사라짐 (보기 > Ctrl을 길게 눌러 단축키 보기)\n\
-F1\t도움말 (GitHub README 열기)\n\
+F1\t할 일별 도움말: 하려는 일(다른 패널로 파일 복사, 배치 저장, 파일 찾기 …)을 고르면 몇 단계로 짧게 알려 줌. 웹 브라우저로 열리고 인터넷 없이도 됨, 맨 끝에 GitHub README 링크\n\
 Shift+F1\t이건 무엇인가요?: 포인터가 물음표로 바뀌고, 머리줄·탭·경계선·목록·버튼 등 궁금한 곳을 누르면 그곳의 클릭과 단축키 설명이 뜸, Enter는 지금 포커스, Esc 취소\n\
 Win+Alt+E\t어디서나 Grids 앞으로 (다시 누르면 최소화)\n\
 Ctrl+Alt+G\t다른 앱의 열기·저장 대화 상자에서: Grids에 열린 폴더로 이동하거나, (열기만) Grids에서 선택한 파일 넣기. 탐색기 창에서: 그 폴더(와 선택한 항목)를 지금 패널에 열고 창 닫기\n\n\
@@ -821,5 +821,5 @@ pub(crate) const KEY_WORDS: &[(&str, &str)] = &[
     ("F3, Space", "quicklook 훑어보기"),
     ("Ctrl+O", "workspace 작업공간"),
     ("Alt, F10", "preferences options 환경설정 옵션"),
-    ("F1", "manual 설명서"),
+    ("F1", "manual guide 설명서 사용법"),
 ];

@@ -331,7 +331,8 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
                 open_rename(a);
             }
         }
-        KeyRoute::Help => open_help(),
+        KeyRoute::Help if !repeat => open_help(), // held, it opens once
+        KeyRoute::Help => {}
         KeyRoute::WhatsThis => {
             if !repeat {
                 help_pick_start();

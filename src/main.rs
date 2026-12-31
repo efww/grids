@@ -110,6 +110,7 @@ mod fastdel;
 mod doccmp;
 mod syntax;
 mod diskimage;
+mod guide;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -173,6 +174,7 @@ use split::*;
 use fastdel::*;
 use doccmp::*;
 use diskimage::*;
+use guide::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -4726,7 +4728,15 @@ mod tests {
     fn readme_view_paths_exist() {
         let pick = |ko: bool| move |v: &(&str, &str)| menu_shown(if ko { v.1 } else { v.0 });
         let mut bad = Vec::new();
-        for (file, doc, ko, head, skip) in [("README.md", include_str!("../README.md"), false, "View > ", "Explorer's "), ("README.ko.md", include_str!("../README.ko.md"), true, "보기 > ", "탐색기 '")] {
+        // the F1 guide's paths too
+        let guide = [false, true].map(|ko| guide_lines(ko).join("\n"));
+        assert!(guide[0].contains("View > ") && guide[1].contains("보기 > "));
+        for (file, doc, ko, head, skip) in [
+            ("README.md", include_str!("../README.md"), false, "View > ", "Explorer's "),
+            ("README.ko.md", include_str!("../README.ko.md"), true, "보기 > ", "탐색기 '"),
+            ("F1 guide", guide[0].as_str(), false, "View > ", "Explorer's "),
+            ("F1 guide (Korean)", guide[1].as_str(), true, "보기 > ", "탐색기 '"),
+        ] {
             let p = pick(ko);
             let subs = [
                 (p(&VIEW_WIN_ITEM), VIEW_WIN.iter().map(|v| p(&(v.1, v.2))).collect::<Vec<_>>()),
@@ -4988,6 +4998,55 @@ mod tests {
             for k in keys(en).into_iter().filter(|_| !matches!(a, Edit | Filter)) {
                 assert!(listed.contains(&k), "{a:?}: {k} is not in the shortcut list");
             }
+        }
+    }
+
+    // The F1 guide's text in one language: each task and its steps, then the lines under them.
+    fn guide_lines(ko: bool) -> Vec<&'static str> {
+        GUIDE.iter().flat_map(|(task, steps)| std::iter::once(task).chain(*steps)).chain(&GUIDE_MORE).map(|p| if ko { p.1 } else { p.0 }).collect()
+    }
+
+    // The F1 guide: 2 to 4 steps a task, the same `keys` in both languages, each shortcut in the shortcut window's list
+    // (Ctrl+Z, Windows' undo, aside), and a page with nothing loaded from outside, each task's link with its place.
+    #[test]
+    fn guide_page() {
+        let listed: std::collections::BTreeSet<String> = app_key_rows(KEYS_EN).iter().flatten().flat_map(|k| key_words(&k[k.find(':').unwrap() + 1..])).collect();
+        let marked = |s: &str| {
+            assert_eq!(s.matches('`').count() % 2, 0, "{s}");
+            let mut v: Vec<String> = s.split('`').skip(1).step_by(2).map(String::from).collect();
+            v.sort(); // the two languages may name them in another order
+            v
+        };
+        for (task, steps) in &GUIDE {
+            assert!((2..=4).contains(&steps.len()), "{}", task.0);
+        }
+        let (en, ko) = (guide_lines(false), guide_lines(true));
+        for (e, k) in en.iter().zip(&ko) {
+            assert!(k.chars().any(hangul), "{k}");
+            assert_eq!(marked(e), marked(k), "{e} / {k}");
+            for key in marked(e).iter().flat_map(|m| key_words(m)) {
+                assert!(key == "Ctrl+Z" || listed.contains(&key), "{e}: {key} is not in the shortcut list");
+            }
+            // no shortcut left without its marks, unchecked and plain on the page
+            for s in [e, k] {
+                let plain = s.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+                assert!(key_words(&plain).is_empty(), "{s}");
+            }
+        }
+        assert!(en.iter().any(|l| l.contains(LOAD_SAVE_LABEL.0)) && ko.iter().any(|l| l.contains(LOAD_SAVE_LABEL.1)));
+        for (is_ko, readme) in [(false, "/README.md\""), (true, "/README.ko.md\"")] {
+            let h = guide_html(is_ko, "9.9.9");
+            assert!(h.starts_with("<!doctype html>") && h.contains("<meta charset=\"utf-8\">") && h.contains("9.9.9</h1>"));
+            for out in ["<script", "<link", "<img", "src=", "@import", "url("] {
+                assert!(!h.contains(out), "{out}");
+            }
+            assert!(!h.contains('`') && h.contains("<kbd>Ctrl+M</kbd>") && h.contains(" &gt; "));
+            assert_eq!(h.matches("<ol>").count(), GUIDE.len());
+            for i in 0..GUIDE.len() {
+                assert!(h.contains(&format!("<a href=\"#t{i}\">")) && h.contains(&format!("<h2 id=\"t{i}\">")), "{i}");
+            }
+            // the one address outside: the README in this language
+            assert_eq!((h.matches("href=\"http").count(), h.matches(readme).count()), (1, 1));
         }
     }
 
@@ -5657,7 +5716,7 @@ mod tests {
         both.extend(update::OLD_EXES.iter().chain(&[update::NEW_EXE]).map(|n| format!("`{n}`")));
         both.push(format!("`{}`", update::record_path(Path::new(update::NEW_EXE)).display()));
         both.extend([rename::JOURNAL_PREFIX, organize::COPY_JOURNAL].map(|p| format!("`{p}*.txt`")));
-        both.extend([format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{}`", keys_window::SHEET_FILE), format!("`%TEMP%\\{COMPARE_FILE}`")]);
+        both.extend([format!("`{}`", jumplist::JUMP_REMOVED), format!("`%TEMP%\\{}`", hwpdoc::HWP_TEMP_DIR), format!("`%TEMP%\\{}`", keys_window::SHEET_FILE), format!("`%TEMP%\\{COMPARE_FILE}`"), format!("`%TEMP%\\{GUIDE_FILE}`")]);
         both.extend(["`grids.ini`", "`sessions`", "(Grids).lnk`"].map(String::from));
         both.extend([USER_KEYS_FILE, INI_BAK].map(|f| format!("`{f}`")));
         both.extend([autostart::START_MARK, autostart::CRASH_LOG, autostart::CRASH_LAST].map(|f| format!("`{f}`")));
@@ -5698,6 +5757,7 @@ mod tests {
         ("fonts.rs", include_str!("fonts.rs")),
         ("geometry.rs", include_str!("geometry.rs")),
         ("grep.rs", include_str!("grep.rs")),
+        ("guide.rs", include_str!("guide.rs")),
         ("hashsum.rs", include_str!("hashsum.rs")),
         ("hwpdoc.rs", include_str!("hwpdoc.rs")),
         ("jumplist.rs", include_str!("jumplist.rs")),

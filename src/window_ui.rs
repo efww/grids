@@ -1562,10 +1562,12 @@ pub(crate) unsafe fn come_here(main: HWND) {
     }
 }
 
-// The README on GitHub, in the UI language.
+// F1, View > Help topics: the guide (guide.rs) in the UI language, in the default browser; no network needed.
 pub(crate) unsafe fn open_help() {
-    let url = format!("{HOME}/blob/main/{}", tr("README.md", "README.ko.md"));
-    ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    let ko = KO.load(Ordering::Relaxed);
+    if let Err(why) = open_page(GUIDE_FILE, &guide_html(ko, env!("CARGO_PKG_VERSION")), ko) {
+        warn(format!("{}: {why}", tr("Can't open the help page", "도움말을 열 수 없음")));
+    }
 }
 
 // What changed in the running version: its release page on GitHub.
@@ -4187,7 +4189,7 @@ pub(crate) const VIEW_END: [(usize, &str, &str); 12] = [
     (ID_CTRL_HINTS, "Hold &Ctrl to show shortcut hints", "Ctrl을 길게 눌러 단축키 보기(&C)"),
     (ID_WHATS, "&Quick help: what's this?\tShift+F1", "이건 무엇인가요?(&Q)\tShift+F1"),
     (ID_KEYS, "Ke&yboard shortcuts\tCtrl+/", "단축키(&Y)\tCtrl+/"),
-    (ID_HELP, "Help (&online)\tF1", "도움말 (온라인)(&O)\tF1"),
+    (ID_HELP, "Help t&opics\tF1", "도움말(&O)\tF1"),
     (ID_NEWS, "Wh&at's new in this version", "이번 버전에서 달라진 점(&A)"),
     (ID_UPDATES, "Check for &updates", "업데이트 확인(&U)"),
     (ID_ABOUT, "&About Grids", "Grids 정보(&A)"),

@@ -488,18 +488,22 @@ pub(crate) fn html_esc(t: &str) -> String {
     t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+// The look of this sheet and of the F1 guide (guide.rs): light, dark and in print.
+pub(crate) const PAGE_STYLE: &str = "\
+body{font:14px/1.45 'Segoe UI','Malgun Gothic',sans-serif;max-width:60em;margin:2em auto;padding:0 1em;color:#1b1b1b;background:#fff}\n\
+table{border-collapse:collapse;width:100%;margin-bottom:1em}th,td{text-align:left;vertical-align:top;padding:.35em .5em;border-bottom:1px solid #ddd}\n\
+th{font-weight:600;color:#555}td:first-child{width:30%}kbd{display:inline-block;margin:0 .2em .2em 0;padding:0 .4em;border:1px solid #888;border-radius:4px;font:inherit;white-space:nowrap}\n\
+h2{font-size:1.1em;margin:1.4em 0 .3em;break-after:avoid}tr{break-inside:avoid}\n\
+@media (prefers-color-scheme:dark){body{color:#e6e6e6;background:#1e1e1e}th{color:#aaa}th,td{border-color:#444}kbd{border-color:#999}}\n\
+@media print{body{color:#000;background:#fff;margin:0;max-width:none}th{color:#000}th,td{border-color:#ccc}kbd{border-color:#000}}\n";
+
 // key_rows as one HTML page: a heading and a table per group, keycaps as <kbd>, the mouse & buttons section last.
 // One column in print, only a row kept from breaking across pages (some descriptions run to several lines).
 pub(crate) fn keys_html(rows: &[Vec<KeyRow>; 2], ko: bool, ver: &str) -> String {
     let (title, key_h, what_h, mouse) = if ko { ("Grids 단축키", "키", "하는 일", "마우스·버튼") } else { ("Grids keyboard shortcuts", "Keys", "What it does", "Mouse & buttons") };
     let mut h = format!(
         "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{title} {ver}</title><style>\n\
-body{{font:14px/1.45 'Segoe UI','Malgun Gothic',sans-serif;max-width:60em;margin:2em auto;padding:0 1em;color:#1b1b1b;background:#fff}}\n\
-table{{border-collapse:collapse;width:100%;margin-bottom:1em}}th,td{{text-align:left;vertical-align:top;padding:.35em .5em;border-bottom:1px solid #ddd}}\n\
-th{{font-weight:600;color:#555}}td:first-child{{width:30%}}kbd{{display:inline-block;margin:0 .2em .2em 0;padding:0 .4em;border:1px solid #888;border-radius:4px;font:inherit;white-space:nowrap}}\n\
-h2{{font-size:1.1em;margin:1.4em 0 .3em;break-after:avoid}}tr{{break-inside:avoid}}\n\
-@media (prefers-color-scheme:dark){{body{{color:#e6e6e6;background:#1e1e1e}}th{{color:#aaa}}th,td{{border-color:#444}}kbd{{border-color:#999}}}}\n\
-@media print{{body{{color:#000;background:#fff;margin:0;max-width:none}}th{{color:#000}}th,td{{border-color:#ccc}}kbd{{border-color:#000}}}}\n\
+{PAGE_STYLE}\
 </style></head><body><h1>{title} · {ver}</h1>\n",
         if ko { "ko" } else { "en" }
     );
