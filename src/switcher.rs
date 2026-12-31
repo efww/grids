@@ -101,6 +101,21 @@ pub(crate) fn sw_line(it: &SwItem, ko: bool) -> String {
     v.join(" · ")
 }
 
+const SW_NONE: (&str, &str) = ("No open pane or tab has that name", "그런 이름의 패널·탭이 없음");
+
+/// What typing in the find box reads out: the row Enter now goes to and how many there are ("3 · Downloads ·
+/// C:\…\Downloads · 2 found"), or that there is none. None: nothing typed.
+pub(crate) fn sw_speech(items: &[SwItem], shown: &[usize], first: Option<usize>, query: &str, ko: bool) -> Option<String> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let Some(it) = first.and_then(|k| shown.get(k)).and_then(|&j| items.get(j)) else {
+        return Some(if ko { SW_NONE.1 } else { SW_NONE.0 }.to_string());
+    };
+    let n = shown.len();
+    Some(format!("{} · {}", sw_line(it, ko), if ko { format!("{n}개 찾음") } else { format!("{n} found") }))
+}
+
 pub(crate) struct SwGeo {
     pub(crate) w: i32,
     pub(crate) h: i32,
@@ -151,6 +166,7 @@ struct Sw {
     items: Vec<SwItem>,
     shown: Vec<usize>,
     words: Vec<String>, // what `shown` was found by, marked in the rows
+    said: Option<String>, // what typing read out last, not said twice; None once ↑/↓ read another row
 }
 
 thread_local! {
@@ -241,11 +257,14 @@ unsafe fn sw_fill() {
     }
     let q = text_of(edit);
     let ko = ko_now();
-    let (lines, first) = sw(|s| {
+    let (lines, first, say) = sw(|s| {
         s.shown = sw_filter(&s.items, &q);
         s.words = sw_words(&q);
         let first = sw_first(&s.items, &s.shown, !q.trim().is_empty());
-        (s.shown.iter().map(|&k| sw_line(&s.items[k], ko)).collect::<Vec<_>>(), first)
+        let words = sw_speech(&s.items, &s.shown, first, &q, ko);
+        let say = words.clone().filter(|_| s.said != words);
+        s.said = words;
+        (s.shown.iter().map(|&k| sw_line(&s.items[k], ko)).collect::<Vec<_>>(), first, say)
     });
     SendMessageW(list, WM_SETREDRAW, Some(WPARAM(0)), None);
     SendMessageW(list, LB_RESETCONTENT, None, None);
@@ -260,6 +279,9 @@ unsafe fn sw_fill() {
     _ = ShowWindow(list, if lines.is_empty() { SW_HIDE } else { SW_SHOWNA });
     _ = InvalidateRect(Some(list), None, true);
     _ = InvalidateRect(Some(h), None, false);
+    if let Some(t) = say {
+        say_only(&t);
+    }
 }
 
 // ↑/↓, PgUp/PgDn: the pick moves (no wrap), and screen readers hear the row.
@@ -270,6 +292,7 @@ unsafe fn sw_move(d: i32) {
     let Some(k) = ev_step((cur >= 0).then_some(cur as usize), n, d) else { return };
     SendMessageW(list, LB_SETCURSEL, Some(WPARAM(k)), None);
     let ko = ko_now();
+    sw(|s| s.said = None);
     if let Some(line) = sw(|s| s.shown.get(k).and_then(|&j| s.items.get(j)).map(|it| sw_line(it, ko))) {
         say_only(&line);
     }
@@ -416,7 +439,7 @@ unsafe fn sw_paint(h: HWND) {
         frame(dc, g.field, 1, accent);
         text(dc, g.glass, ICON_SEARCH, icon_font, pal().sub, DT_CENTER);
         if none {
-            text(dc, g.list, tr("No open pane or tab has that name", "그런 이름의 패널·탭이 없음"), font, pal().sub, DT_CENTER);
+            text(dc, g.list, tr(SW_NONE.0, SW_NONE.1), font, pal().sub, DT_CENTER);
         }
     });
 }
@@ -542,6 +565,25 @@ mod tests {
         assert_eq!(sw_first(&items, &[], true), None);
         let only_here = sw_filter(&items, r"me\downloads");
         assert_eq!(sw_first(&items, &only_here, true), Some(0));
+    }
+
+    #[test]
+    fn switcher_typing_read_out() {
+        let panes = [tabs(&[r"C:\Downloads"], 0), tabs(&[r"E:\Old\downloads"], 0), tabs(&[r"D:\Work"], 0)];
+        let items = sw_items(&panes, 0, false, false);
+        let say = |q: &str, ko| {
+            let shown = sw_filter(&items, q);
+            sw_speech(&items, &shown, sw_first(&items, &shown, !q.trim().is_empty()), q, ko)
+        };
+        // nothing typed (on opening too): silent
+        assert_eq!((say("", false), say("  ", true)), (None, None));
+        assert_eq!(say("nowhere", false).unwrap(), "No open pane or tab has that name");
+        assert_eq!(say("nowhere", true).unwrap(), "그런 이름의 패널·탭이 없음");
+        assert_eq!(say("work", false).unwrap(), r"3 · Work · D:\Work · 1 found");
+        assert_eq!(say("work", true).unwrap(), r"3 · Work · D:\Work · 1개 찾음");
+        // several: the row Enter goes to, not the one you are in
+        assert_eq!(say("down", false).unwrap(), r"2 · downloads · E:\Old\downloads · 2 found");
+        assert_eq!(say("down", true).unwrap(), r"2 · downloads · E:\Old\downloads · 2개 찾음");
     }
 
     #[test]

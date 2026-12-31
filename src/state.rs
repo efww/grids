@@ -78,15 +78,17 @@ pub(crate) struct NetSample {
     pub(crate) items: i32,
 }
 
-// A folder moved to in the active pane, read out (dir_speech) once its item count holds still (status.rs say_dir_tick).
-// Runtime only.
+// A folder moved to in the active pane, or its name filter changed there (nav.rs apply_filter): read out (dir_speech)
+// once its item count holds still (status.rs say_dir_tick). Runtime only.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SayDir {
     pub(crate) pane: usize,
     pub(crate) path: String,
     pub(crate) n: Option<i32>,        // the count last seen (None: no list yet)
     pub(crate) steady: Instant,       // when that count was first seen
-    pub(crate) start: Instant,        // the move's end (on_nav): past DIR_GIVE_UP, the name alone
+    pub(crate) start: Instant,        // the move's end (on_nav) or the filter's re-read: past DIR_GIVE_UP, the name alone
+    pub(crate) hold: Duration,        // from start, how long the old list may still be up: not counted till then
+    pub(crate) name: bool,            // the folder's name too; false (only the filter changed): the count alone
     pub(crate) said: Option<Instant>, // a.said then: a note read out since (missing folder, drive gone …) says enough
 }
 

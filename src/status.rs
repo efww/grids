@@ -1155,9 +1155,27 @@ pub(crate) fn dir_speech(ko: bool, name: &str, n: Option<i32>, filtered: bool) -
     [Some(name.to_string()).filter(|s| !s.is_empty()), count].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
-// update_status's look at a folder moved to (on_nav set a.say_dir): read out once, or dropped without a word when the
-// pane is no longer the active one or shows another folder, a note was read out since, or (when it is time to speak)
-// the keyboard is not in that pane (another app, a dialog, the tree). seen: the active list's count and filter, if any.
+/// The name filter changed in pane `i` (apply_filter): its new count to read out, in place of the one waiting (`was`).
+/// A folder just moved to whose name was not read yet keeps it.
+pub(crate) fn say_filtered(was: Option<&SayDir>, i: usize, path: &str, said: Option<Instant>, hold: Duration, now: Instant) -> SayDir {
+    let name = was.is_some_and(|d| d.name && d.pane == i && d.path == path && d.said == said);
+    SayDir { pane: i, path: path.to_string(), n: None, steady: now, start: now, hold, name, said }
+}
+
+/// One look at the list's count `n`: dir_say_ready, its clock starting once `hold` is over.
+pub(crate) fn dir_look(d: &mut SayDir, n: Option<i32>, loading: bool, now: Instant) -> DirSay {
+    let Some(age) = (now - d.start).checked_sub(d.hold) else { return DirSay::Wait };
+    let say = dir_say_ready(d.n, n, loading, now - d.steady, age);
+    if d.n != n {
+        (d.n, d.steady) = (n, now);
+    }
+    say
+}
+
+// update_status's look at a.say_dir (a folder moved to, on_nav; filtered, apply_filter): read out once, or dropped
+// without a word when the pane is no longer the active one or shows another folder, a note was read out since, or (when
+// it is time to speak) the keyboard is not in that pane (another app, a dialog, the tree). seen: the active list's
+// count and filter, if any.
 unsafe fn say_dir_tick(i: usize, path: &str, seen: Option<(i32, bool)>, focus: HWND) {
     let now = Instant::now();
     let Some((say, pane)) = app(|a| {
@@ -1168,22 +1186,21 @@ unsafe fn say_dir_tick(i: usize, path: &str, seen: Option<(i32, bool)>, focus: H
             return None;
         }
         let n = seen.map(|s| s.0);
-        let say = dir_say_ready(d.n, n, p.is_some_and(|p| p.loading.is_some()), now - d.steady, now - d.start);
-        if d.n != n {
-            (d.n, d.steady) = (n, now);
-        }
+        let say = dir_look(d, n, p.is_some_and(|p| p.loading.is_some()), now);
         if say == DirSay::Wait {
             return None;
         }
         let d = a.say_dir.take()?;
         let n = (say == DirSay::Count).then_some(d.n).flatten();
-        let words = dir_speech(KO.load(Ordering::Relaxed), &place_label(&d.path), n, seen.is_some_and(|s| s.1));
+        let name = if d.name { place_label(&d.path) } else { String::new() };
+        let words = dir_speech(KO.load(Ordering::Relaxed), &name, n, seen.is_some_and(|s| s.1));
         Some((words, p.map(|p| p.hwnd)?))
     }) else {
         return;
     };
-    // the list, the address or the filter edit of that pane: anything else would read a folder out of nowhere
-    if !focus.0.is_null() && IsChild(pane, focus).as_bool() {
+    // the list, the address or the filter edit of that pane: anything else would read a folder out of nowhere.
+    // No words (a filtered list still counting after DIR_GIVE_UP): no event either
+    if !say.is_empty() && !focus.0.is_null() && IsChild(pane, focus).as_bool() {
         say_only(&say);
     }
 }
@@ -2563,6 +2580,37 @@ mod tests {
         assert_eq!(dir_say_ready(Some(23), Some(23), true, ms(2000), late), DirSay::NameOnly);
         assert_eq!(dir_say_ready(None, None, false, late, late), DirSay::NameOnly);
         assert_eq!(dir_say_ready(Some(23), Some(23), false, ms(2000), late), DirSay::Count);
+    }
+
+    // The name filter typed in (apply_filter → say_dir_tick)
+    #[test]
+    fn filter_count_read_out() {
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        // a folder that took 4 s to open: the old list's count isn't taken while the re-read may run, and the
+        // give-up clock starts only after it
+        let mut d = say_filtered(None, 1, r"C:\A", None, reread_time(Some(4000)), t);
+        assert!(!d.name);
+        assert_eq!(dir_look(&mut d, Some(230), false, t + ms(3900)), DirSay::Wait);
+        assert_eq!(d.n, None);
+        assert_eq!(dir_look(&mut d, Some(12), false, t + ms(4100)), DirSay::Wait);
+        assert_eq!(dir_look(&mut d, Some(12), false, t + ms(4400)), DirSay::Count);
+        // no match holds a second; never still: no words
+        let mut d = say_filtered(None, 1, r"C:\A", None, reread_time(None), t);
+        assert_eq!(dir_look(&mut d, Some(0), false, t + ms(299)), DirSay::Wait);
+        assert_eq!(dir_look(&mut d, Some(0), false, t + ms(300)), DirSay::Wait);
+        assert_eq!(dir_look(&mut d, Some(0), false, t + ms(1200)), DirSay::Wait);
+        assert_eq!(dir_look(&mut d, Some(0), false, t + ms(1300)), DirSay::Count);
+        assert_eq!(dir_look(&mut d, Some(7), false, t + ms(3300)), DirSay::NameOnly);
+        assert_eq!(dir_speech(true, "", None, true), "");
+        // the count alone
+        assert_eq!(dir_speech(true, "", Some(12), true), "항목 12개 표시 · 이름 필터 켜짐");
+        assert_eq!(dir_speech(false, "", Some(0), true), "nothing matches the name filter");
+        // a move's name not read yet stays; not another pane's or folder's, nor one a note was read out over
+        let moved = SayDir { name: true, ..d };
+        let keeps = |i, path, said| say_filtered(Some(&moved), i, path, said, ms(300), t).name;
+        assert!(keeps(1, r"C:\A", None));
+        assert!(!keeps(2, r"C:\A", None) && !keeps(1, r"C:\B", None) && !keeps(1, r"C:\A", Some(t)));
     }
 
     fn nop(_: usize) {}

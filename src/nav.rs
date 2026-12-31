@@ -3607,6 +3607,12 @@ pub(crate) unsafe fn apply_filter(i: usize) {
             set_hide(i, None);
         }
         sieve_again(i);
+        app(|a| {
+            if let Some(p) = a.panes[i].as_ref().filter(|_| a.s.active == i) {
+                let hold = reread_time(p.pace.list_ms);
+                a.say_dir = Some(say_filtered(a.say_dir.as_ref(), i, &a.s.paths[i], a.said, hold, Instant::now()));
+            }
+        });
     }
 }
 
@@ -4254,7 +4260,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         app(|a| {
             if a.s.active == i {
                 let now = Instant::now();
-                a.say_dir = Some(SayDir { pane: i, path: parse.clone(), n: None, steady: now, start: now, said: a.said });
+                a.say_dir = Some(SayDir { pane: i, path: parse.clone(), n: None, steady: now, start: now, hold: Duration::ZERO, name: true, said: a.said });
             }
         });
     }
@@ -4378,6 +4384,10 @@ pub(crate) unsafe fn spot_input(m: &MSG) {
 const FIRST_WAIT: Duration = Duration::from_secs(2);
 const FIRST_REREAD: Duration = Duration::from_millis(300); // a re-read is given this long, or as long as opening took
 
+pub(crate) fn reread_time(list_ms: Option<u32>) -> Duration {
+    FIRST_REREAD.max(Duration::from_millis(list_ms.unwrap_or(0) as u64))
+}
+
 // PathMatchSpec on `name` as it is; only when that fails, once more with letters a Mac stored apart joined in the name
 // and the pattern (`joined`: composed(spec), None when it has none). Reads no app state: IncludeObject's thread calls it.
 pub(crate) fn name_fits(name: &str, spec: &HSTRING, joined: Option<&HSTRING>) -> bool {
@@ -4444,8 +4454,7 @@ unsafe fn first_look(i: usize, w: &mut FirstWait) -> bool {
     let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
     let reread = app(|a| {
         a.panes[i].as_ref().is_some_and(|p| {
-            let ms = Duration::from_millis(p.pace.list_ms.unwrap_or(0) as u64);
-            p.loading.is_none() && p.pace.at.is_none_or(|t| t.elapsed() >= FIRST_REREAD.max(ms))
+            p.loading.is_none() && p.pace.at.is_none_or(|t| t.elapsed() >= reread_time(p.pace.list_ms))
         })
     });
     let name_at = |k: i32| {
