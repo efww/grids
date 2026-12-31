@@ -2519,9 +2519,9 @@ fn file_param(v: &str, name: &str) -> Option<String> {
 }
 
 /// The readable body of a MIME part and its rank: text/plain 2, HTML as text 1, any other text (a calendar) 0;
-/// None when blank. Attachments' names listed.
+/// None when blank. Attachments' names listed, "" for one without.
 /// `depth`: how many multiparts deep; past MIME_DEPTH the nesting is someone's stack-overflow bomb, not mail.
-fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, depth: u32, ko: bool) -> Option<(u8, String)> {
+fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, depth: u32) -> Option<(u8, String)> {
     let get = |k: &str| head.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let ctype = get("content-type").unwrap_or("text/plain");
     let kind = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -2529,7 +2529,7 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
     let is_text = kind.starts_with("text/");
     let attached = disp.to_ascii_lowercase().starts_with("attachment");
     if attached || !is_text {
-        let unnamed = || (attached && depth > 0).then(|| String::from(if ko { "(이름 없음)" } else { "(unnamed)" }));
+        let unnamed = || (attached && depth > 0).then(String::new);
         if let Some(name) = file_param(disp, "filename").or_else(|| file_param(ctype, "name")).or_else(unnamed) {
             files.push(name);
             // a mail that is nothing but one text "attachment" still shows that text
@@ -2551,7 +2551,7 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
                 break;
             }
             let (h, b) = split_head(part.trim_start_matches(['\r', '\n']));
-            let Some((rank, t)) = mime_body(&headers(h), b, files, depth + 1, ko) else { continue };
+            let Some((rank, t)) = mime_body(&headers(h), b, files, depth + 1) else { continue };
             match &mut best {
                 // parts that follow each other (a list's footer, text between pictures) are all the body
                 Some((r, all)) if !one_of && *r > 0 && rank > 0 => {
@@ -2582,30 +2582,51 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
     (!text.is_empty()).then_some((rank, text))
 }
 
-/// An .eml as readable text: Subject, From, To, Cc, Date, attachments, then the body.
-pub(crate) fn eml_text(raw: &[u8], ko: bool) -> String {
+/// An .eml taken apart. `mail`: it has a header mails have; `head`: Subject, From, To, Cc and Date, each as (English
+/// label, Korean label, value); `files`: its attachments' names, "" for one without.
+struct Eml { mail: bool, head: Vec<(&'static str, &'static str, String)>, files: Vec<String>, body: String }
+
+fn eml_parts(raw: &[u8]) -> Eml {
     // headers are ASCII (or should be); bodies decode by their own charset, so read as Latin-1 to keep bytes
     let m: String = raw.iter().map(|&b| b as char).collect();
     let (h, body) = split_head(&m);
-    let head = headers(h);
-    let mut out = String::new();
-    let label = |en: &'static str, k: &'static str| if ko { k } else { en };
-    for (key, en, k) in [("subject", "Subject", "제목"), ("from", "From", "보낸 사람"), ("to", "To", "받는 사람"), ("cc", "Cc", "참조"), ("date", "Date", "날짜")] {
-        if let Some((_, v)) = head.iter().find(|(n, _)| n == key) {
-            out += &format!("{}: {}\n", label(en, k), mime_words(&latin_bytes_as_text(v)));
-        }
-    }
+    let all = headers(h);
+    let get = |key: &str| all.iter().find(|(n, _)| n == key).map(|(_, v)| v);
+    let head: Vec<_> = [("subject", "Subject", "제목"), ("from", "From", "보낸 사람"), ("to", "To", "받는 사람"), ("cc", "Cc", "참조"), ("date", "Date", "날짜")]
+        .into_iter()
+        .filter_map(|(key, en, ko)| Some((en, ko, mime_words(&latin_bytes_as_text(get(key)?)))))
+        .collect();
     let mut files = Vec::new();
-    let text = mime_body(&head, body, &mut files, 0, ko).map(|(_, t)| t).unwrap_or_default();
+    let body = mime_body(&all, body, &mut files, 0).map(|(_, t)| t).unwrap_or_default();
+    Eml { mail: !head.is_empty() || get("content-type").is_some(), head, files, body }
+}
+
+/// An .eml as readable text: Subject, From, To, Cc, Date, attachments, then the body.
+pub(crate) fn eml_text(raw: &[u8], ko: bool) -> String {
+    let Eml { head, files, body, .. } = eml_parts(raw);
+    let mut out = String::new();
+    for (en, k, v) in head {
+        out += &format!("{}: {v}\n", if ko { k } else { en });
+    }
     if !files.is_empty() {
-        out += &format!("{}: {}\n", label("Attachments", "첨부"), files.join(", "));
+        let unnamed = if ko { "(이름 없음)" } else { "(unnamed)" };
+        let names: Vec<&str> = files.iter().map(|f| if f.is_empty() { unnamed } else { f.as_str() }).collect();
+        out += &format!("{}: {}\n", if ko { "첨부" } else { "Attachments" }, names.join(", "));
     }
     out.push('\n');
-    out.push_str(&text);
+    out.push_str(&body);
     out
 }
 
-// Back to the bytes of text read one byte per char (eml_text).
+/// What Alt+F7 searches of an .eml: eml_text without its labels, or "Subject" would be found in every mail.
+/// None: not a mail (UTF-16 text, notes named .eml), to be searched as the text it is.
+pub(crate) fn mail_words(raw: &[u8]) -> Option<String> {
+    let Eml { mail, head, files, body } = eml_parts(raw);
+    let lines: Vec<String> = head.into_iter().map(|(.., v)| v).chain(files).chain([body]).collect();
+    mail.then(|| lines.join("\n"))
+}
+
+// Back to the bytes of text read one byte per char (eml_parts).
 fn latin(s: &str) -> Vec<u8> {
     s.chars().map(|c| c as u32 as u8).collect()
 }
@@ -2617,10 +2638,10 @@ fn latin_bytes_as_text(v: &str) -> String {
 
 #[cfg(test)]
 mod mail_tests {
-    use super::{eml_text, file_param, html_text, mime_words, param, unescape};
+    use super::{eml_text, file_param, html_text, mail_words, mime_words, param, unescape};
 
     fn name(v: &str) -> Option<String> { file_param(v, "filename") }
-    // a header value as eml_text reads it: one char per byte
+    // a header value as eml_parts reads it: one char per byte
     fn bytes(s: &str) -> String { s.bytes().map(|b| b as char).collect() }
 
     #[test]
@@ -2719,6 +2740,30 @@ mod mail_tests {
             let t = eml_text(format!("Subject: s\r\nContent-Type: {ctype}\r\n\r\n{body}").as_bytes(), false);
             assert_eq!(t, format!("Subject: s\n\n{want}"), "{what}");
         }
+    }
+
+    #[test]
+    fn words_to_search() {
+        const B64: &str = "text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64";
+        const QP: &str = "text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable";
+        const PDF: &str = "application/pdf\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"=?UTF-8?B?6rKs7KCB7IScLnBkZg==?=\"";
+        const HEAD: &str = "Message-ID: <x1>\r\nSubject: =?UTF-8?B?6rOE7JW97IScIOqygO2GoA==?=\r\nFrom: =?UTF-8?B?7ZmN6ri464+Z?= <a@b.c>\r\nTo: d@e.f\r\n";
+        let words = |parts: &[(&str, &str)]| {
+            let (ctype, body) = multi("mixed", "X", parts);
+            mail_words(format!("{HEAD}Content-Type: {ctype}\r\n\r\n{body}").as_bytes()).unwrap()
+        };
+        let top = "계약서 검토\n홍길동 <a@b.c>\nd@e.f\n";
+        // the attachment by its name, not by the letters it is stored as; no labels
+        let t = words(&[(B64, "7JWI64WV7ZWY7IS47JqUCuqzhOyVveyEnCDrs7Trg4Xri4jri6Q="), (PDF, "JVBEneedle")]);
+        assert_eq!(t, format!("{top}견적서.pdf\n안녕하세요\n계약서 보냅니다"));
+        assert_eq!(words(&[(QP, "the agree=\r\nment =EA=B3=84=EC=95=\r\n=BD=EC=84=9C")]), format!("{top}the agreement 계약서"));
+        assert_eq!(words(&[("text/html; charset=utf-8", "<p>계약<b>서</b></p>")]), format!("{top}계약서"));
+        // one without a name adds no word of ours
+        assert_eq!(words(&[("text/plain", "body"), ("text/plain\r\nContent-Disposition: attachment", "file")]), format!("{top}\nbody"));
+        // no subject or sender, but a mail; and files that aren't
+        assert_eq!(mail_words(format!("Content-Type: {B64}\r\n\r\naGk=").as_bytes()).as_deref(), Some("hi"));
+        let wide: Vec<u8> = "\u{FEFF}Subject: x\r\n\r\nhi".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!((mail_words(&wide), mail_words(b"notes\n10:30 lunch"), mail_words(b"")), (None, None, None));
     }
 
     #[test]
