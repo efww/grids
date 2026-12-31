@@ -1855,6 +1855,151 @@ pub(crate) extern "system" fn match_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
+// ---------- the ⇄ menu's ?: older versions of a file (report_v1, _v2, _final, Shift+F5's dated copies) ----------
+// The "keep the last N" rule of backup programs and dupeGuru's grouping by file name, for versions named by hand.
+
+pub(crate) const ID_OLDVER: usize = 1202; // ⇄ menu (1201 is ID_CHANGED)
+const VER_SEP: [char; 4] = [' ', '_', '-', '.'];
+
+// The kinds of version words; numbers are compared only within one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum VerKind {
+    Number,
+    Final,
+    Edit,
+}
+
+// What version_key reads in a file name.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Version {
+    pub(crate) key: (String, String), // the name without its version marks, and ".ext": lower case, letters joined
+    pub(crate) mark: Option<(VerKind, Vec<u64>)>, // the last mark: v1.3 is [1, 3], a word with no number [1]
+    pub(crate) stamped: bool, // a dated copy (Shift+F5)
+}
+
+// "report (2026-11-27 14.30)", also with " (2)" after it: "report".
+fn cut_stamp(s: &str) -> Option<&str> {
+    fn paren(s: &str) -> Option<(&str, &str)> {
+        s.strip_suffix(')')?.rsplit_once(" (")
+    }
+    let dated = |t: &str| t.len() == 16 && t.bytes().zip(*b"0000-00-00 00.00").all(|(c, p)| if p == b'0' { c.is_ascii_digit() } else { c == p });
+    let (mut base, mut t) = paren(s)?;
+    if !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()) {
+        (base, t) = paren(base)?;
+    }
+    dated(t).then_some(base)
+}
+
+// "report_v2", "report (final)": what is before the mark, and the mark. A word needs a separator or its own ( ).
+fn cut_mark(s: &str) -> Option<(&str, (VerKind, Vec<u64>))> {
+    use VerKind::*;
+    const WORDS: [(&str, VerKind); 8] = [("ver", Number), ("rev", Number), ("v", Number), ("최종본", Final), ("최종", Final), ("final", Final), ("수정본", Edit), ("수정", Edit)];
+    let inner = s.strip_suffix(')').and_then(|x| x.rsplit_once('('));
+    let tok = inner.map_or(s, |(_, t)| t);
+    let head = tok.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let num = &tok[head.len()..];
+    WORDS.iter().find_map(|&(word, kind)| {
+        let before = head.strip_suffix(word)?;
+        let n: Vec<u64> = match kind {
+            Number => num.split('.').map(|d| d.parse().ok()).collect::<Option<_>>()?,
+            _ if num.is_empty() => vec![1],
+            _ => vec![num.parse().ok()?],
+        };
+        match inner {
+            Some((base, _)) => before.is_empty().then_some((base, (kind, n))),
+            None => before.ends_with(VER_SEP).then_some((before, (kind, n))),
+        }
+    })
+}
+
+/// A file name taken apart: its version marks peeled off the end one by one. Not a mark: "(1)" or a date alone
+/// (often another document), and one with nothing left before it ("(v2).docx", "_final.docx").
+pub(crate) fn version_key(name: &str) -> Version {
+    let name = composed(name).unwrap_or_else(|| name.to_string()).to_lowercase();
+    let (mut stem, ext) = stamp_ext(&name);
+    let (mut mark, mut stamped) = (None, false);
+    loop {
+        let (base, m) = match (cut_stamp(stem), cut_mark(stem)) {
+            (Some(base), _) => (base, None),
+            (None, Some((base, m))) => (base.trim_end_matches(VER_SEP), Some(m)),
+            (None, None) => break,
+        };
+        if base.trim_matches(VER_SEP).is_empty() {
+            break;
+        }
+        stamped |= m.is_none();
+        mark = mark.or(m);
+        stem = base;
+    }
+    Version { key: (stem.to_string(), ext.to_string()), mark, stamped }
+}
+
+/// The older versions among a folder's files: (their places, ascending; groups; bytes). Files alike but for the marks,
+/// one marked at least, are a group. The one modified last stays; of the same time (a copy has its original's) the
+/// name with no mark, then the highest number, then not a dated copy. A higher number of the same kind saved earlier
+/// stays too, and so does another kind of mark of the same time; a group with a date not read is left alone.
+pub(crate) fn old_versions(items: &[DiffItem]) -> (Vec<usize>, usize, u64) {
+    let mut by_name: std::collections::HashMap<(String, String), Vec<(usize, Version)>> = Default::default();
+    for (k, item) in items.iter().enumerate() {
+        let mut v = version_key(&item.0);
+        by_name.entry(std::mem::take(&mut v.key)).or_default().push((k, v));
+    }
+    let marked = |v: &Version| v.mark.is_some() || v.stamped;
+    let (mut hits, mut groups) = (Vec::new(), 0);
+    for g in by_name.values() {
+        if !g.iter().any(|(_, v)| marked(v)) || g.iter().any(|(k, _)| items[*k].2.is_none()) {
+            continue;
+        }
+        let rank = |(k, v): &(usize, Version)| (items[*k].2, !marked(v), v.mark.as_ref().map(|m| m.1.clone()), !v.stamped, std::cmp::Reverse(*k));
+        let Some((newest, top)) = g.iter().max_by_key(|x| rank(x)) else { continue };
+        let stays = |k: usize, v: &Version| match (&v.mark, &top.mark) {
+            (Some(a), Some(b)) if a.0 == b.0 => a.1 > b.1,
+            (Some(_), Some(_)) => items[k].2 == items[*newest].2,
+            _ => false,
+        };
+        let before = hits.len();
+        hits.extend(g.iter().filter(|(k, v)| k != newest && !stays(*k, v)).map(|(k, _)| *k));
+        groups += usize::from(hits.len() > before);
+    }
+    hits.sort_unstable();
+    let bytes = hits.iter().map(|&k| items[k].1.unwrap_or(0)).sum();
+    (hits, groups, bytes)
+}
+
+/// The status line after it: `n` files selected in `groups` groups.
+pub(crate) fn old_versions_note(ko: bool, n: usize, groups: usize, bytes: u64, filtered: bool) -> String {
+    let s = match (ko, n) {
+        (false, 0) => "No older versions to select in this folder".to_string(),
+        (true, 0) => "이 폴더에 선택할 옛 버전 파일이 없습니다".to_string(),
+        (false, _) => {
+            let (v, g) = (if n == 1 { "version" } else { "versions" }, if groups == 1 { "group" } else { "groups" });
+            format!("Selected {n} older {v} in {groups} {g} · {} · the newest of each kept · F8 steps through", human(bytes))
+        }
+        (true, _) => format!("옛 버전 {n}개 선택 ({groups}묶음) · {} · 묶음마다 최신은 남김 · F8로 하나씩 확인", human(bytes)),
+    };
+    s + clipsel_filter(ko, filtered)
+}
+
+/// The ⇄ menu's ?: old_versions of pane src's folder selected, whatever was; with none, the selection stays.
+pub(crate) unsafe fn select_old_versions(src: usize) {
+    let here = app(|a| a.s.paths[src].clone());
+    let (Some(fv), true) = (view_of::<IFolderView2>(src), is_fs(&here)) else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+    if n as u32 > SEND_MAX {
+        warn(tr("Too many items to look through (over 10,000)", "항목이 너무 많아 찾지 않음 (1만 개 초과)").into());
+        return;
+    }
+    let (idx, items) = diff_items(&fv, n);
+    let (hits, groups, bytes) = old_versions(&items);
+    if !hits.is_empty() {
+        diff_apply(src, &fv, &hits.iter().map(|&k| idx[k]).collect::<Vec<i32>>());
+    }
+    set_note(old_versions_note(KO.load(Ordering::Relaxed), hits.len(), groups, bytes, narrowed(src)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2190,6 +2335,73 @@ mod tests {
 
     fn item(name: &str, size: Option<u64>, time: Option<u64>) -> DiffItem {
         (name.to_string(), size, time)
+    }
+
+    #[test]
+    fn version_keys() {
+        use VerKind::*;
+        let is = |name: &str, base: &str, ext: &str, mark: Option<(VerKind, &[u64])>, stamped: bool| {
+            let want = Version { key: (base.into(), ext.into()), mark: mark.map(|(k, n)| (k, n.to_vec())), stamped };
+            assert_eq!(version_key(name), want, "{name}");
+        };
+        is("보고서_v2.HWP", "보고서", ".hwp", Some((Number, &[2])), false);
+        is("보고서 (v1.10).hwp", "보고서", ".hwp", Some((Number, &[1, 10])), false);
+        is("Plan-Rev3.docx", "plan", ".docx", Some((Number, &[3])), false);
+        is("보고서_최종.hwp", "보고서", ".hwp", Some((Final, &[1])), false);
+        is("보고서_최종2.hwp", "보고서", ".hwp", Some((Final, &[2])), false);
+        is("보고서(수정본).hwp", "보고서", ".hwp", Some((Edit, &[1])), false);
+        is("thesis_final_v3.docx", "thesis", ".docx", Some((Number, &[3])), false); // the last mark's number
+        is("Report (2026-11-27 14.30) (2).docx", "report", ".docx", None, true);
+        is("Report_v2 (2026-11-27 14.30).docx", "report", ".docx", Some((Number, &[2])), true);
+        // no extension: Shift+F5's own rule, so the '.' in the time is none
+        is("README (2026-11-27 14.30)", "readme", "", None, true);
+        is(".gitignore (2026-11-27 14.30)", ".gitignore", "", None, true);
+        // split-up letters from a Mac: 보고서_최종 in jamo
+        let jamo = "\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}_\u{110E}\u{116C}\u{110C}\u{1169}\u{11BC}.hwp";
+        is(jamo, "보고서", ".hwp", Some((Final, &[1])), false);
+        // no mark: "(1)" or a date alone, no separator, no number after v, nothing left before it
+        for name in ["명세서 (1)", "회의록_20261201", "회의록 (2026-12-01)", "보고서최종", "dev2", "plan_v", "plan_v2.", "보고서_v2 (1)", "(v2)", "_final", "-최종", "v2", "final"] {
+            is(&format!("{name}.docx"), name, ".docx", None, false);
+        }
+    }
+
+    #[test]
+    fn old_version_rules() {
+        // (name, date modified; 0: not read), 10 bytes each
+        let old = |files: &[(&str, u64)]| {
+            let items: Vec<DiffItem> = files.iter().map(|&(n, t)| item(n, Some(10), (t > 0).then_some(t))).collect();
+            let (hits, groups, bytes) = old_versions(&items);
+            assert_eq!(bytes, 10 * hits.len() as u64);
+            (hits, groups)
+        };
+        // the newest stays, whatever its mark; names and extensions in any case; two groups
+        assert_eq!(old(&[("보고서_v1.hwp", 1), ("보고서_최종.HWP", 3), ("보고서_v2.hwp", 2), ("a.txt", 1), ("A_v2.txt", 2)]), (vec![0, 2, 3], 2));
+        assert_eq!(old(&[("a_v1.txt", 1), ("a_v2.txt", 2), ("a.txt", 3)]), (vec![0, 1], 1));
+        // not versions of each other
+        assert_eq!(old(&[("명세서.pdf", 1), ("명세서 (1).pdf", 2), ("회의록_20261201.hwp", 1), ("회의록_20261208.hwp", 2)]), (vec![], 0));
+        assert_eq!(old(&[("a_v1.hwp", 1), ("a_v2.pdf", 2), ("(v2).docx", 1), ("_final.docx", 2), ("-최종.docx", 3)]), (vec![], 0));
+        // a higher number saved earlier stays too, but not across kinds
+        assert_eq!(old(&[("a_v1.txt", 1), ("a_v3.txt", 2), ("a_v2.txt", 3)]), (vec![0], 1));
+        assert_eq!(old(&[("보고서_최종.hwp", 2), ("보고서_최종2.hwp", 1)]), (vec![], 0));
+        assert_eq!(old(&[("a_v3.txt", 1), ("a_final.txt", 2)]), (vec![0], 1));
+        // the same time, as Shift+F5's copy has: the original stays, then the highest number, then not the copy
+        assert_eq!(old(&[("a (2026-11-27 14.30).txt", 5), ("a.txt", 5)]), (vec![0], 1));
+        assert_eq!(old(&[("README", 5), ("README (2026-11-27 14.30)", 5), ("README (2026-11-27 14.30) (2)", 5)]), (vec![1, 2], 1));
+        assert_eq!(old(&[("a_v2.txt", 5), ("a_v10.txt", 5), ("a_v10 (2026-11-27 14.30).txt", 5)]), (vec![0, 2], 1));
+        assert_eq!(old(&[("a_v3.txt", 5), ("a_final.txt", 5)]), (vec![], 0)); // v3 or final: can't tell
+        // a date not read: the whole group is left alone; a size not read counts as 0
+        assert_eq!(old(&[("a_v1.txt", 1), ("a_v2.txt", 0), ("a_v3.txt", 3)]), (vec![], 0));
+        assert_eq!(old_versions(&[item("a_v1", None, Some(1)), item("a_v2", Some(3), Some(2))]), (vec![0], 1, 0));
+    }
+
+    #[test]
+    fn old_version_notes() {
+        const MB48: u64 = 48 << 20;
+        assert_eq!(old_versions_note(false, 7, 3, MB48, false), "Selected 7 older versions in 3 groups · 48.0 MB · the newest of each kept · F8 steps through");
+        assert_eq!(old_versions_note(false, 1, 1, 0, true), "Selected 1 older version in 1 group · 0 B · the newest of each kept · F8 steps through · filter on");
+        assert_eq!(old_versions_note(true, 7, 3, MB48, true), "옛 버전 7개 선택 (3묶음) · 48.0 MB · 묶음마다 최신은 남김 · F8로 하나씩 확인 · 필터 적용 중");
+        assert_eq!(old_versions_note(false, 0, 0, 0, false), "No older versions to select in this folder");
+        assert_eq!(old_versions_note(true, 0, 0, 0, true), "이 폴더에 선택할 옛 버전 파일이 없습니다 · 필터 적용 중");
     }
 
     #[test]

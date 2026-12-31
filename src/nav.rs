@@ -1887,6 +1887,8 @@ pub(crate) const M_CHANGED: (&str, &str) = ("Show recently changed files, subfol
 pub(crate) const M_CHANGED_STOP: (&str, &str) = ("Stop looking for recently changed files  (&$)", "최근에 바뀐 파일 찾기 중지(&$)");
 pub(crate) const M_DUPES: (&str, &str) = ("Select duplicate &files in this folder (same content)", "이 폴더의 중복 파일 찾아 선택(&F) (내용 기준)");
 pub(crate) const M_DUPES_STOP: (&str, &str) = ("Stop finding duplicate &files ({p}%)", "중복 찾기 중지(&F) ({p}%)");
+// '?' in a tail: '$' is taken too
+pub(crate) const M_OLDVER: (&str, &str) = ("Select older versions in this folder (keep the newest)  (&?)", "이 폴더의 옛 버전 파일 선택(&?) (최신만 남김)");
 pub(crate) const M_LIST_N: (&str, &str) = ("Copy the &list of {n} selected items as a table", "선택한 {n}개 목록을 표로 복사(&L)");
 pub(crate) const M_LIST: (&str, &str) = ("Copy this folder's file &list as a table (for Excel)", "이 폴더 파일 목록을 표로 복사(&L) (엑셀용)");
 pub(crate) const M_CLIPADD_N: (&str, &str) = ("&Add {n} selected items to the clipboard", "선택한 {n}개를 클립보드에 더하기(&A)");
@@ -2011,6 +2013,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_CONFLICTS => MI_CONFLICTS,
             ID_CHANGED => MI_STAMP, // Recent
             ID_DUPES => MI_DUPES,
+            ID_OLDVER => MI_STAMP, // Recent
             ID_GREP => ICON_SEARCH,
             ID_USAGE => MI_USAGE,
             ID_LIST => MI_LIST,

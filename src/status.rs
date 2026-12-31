@@ -2120,6 +2120,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_CONFLICTS => ("Second copies OneDrive or Dropbox kept when two PCs changed one file", "두 PC에서 따로 고쳐 둘로 갈라진 파일을 하위 폴더까지 이름으로 찾습니다"),
             ID_CHANGED => ("The 20 files changed last here and in subfolders, newest first; again stops", "하위 폴더까지 최근에 고친 파일 20개를 최신순으로 봅니다 (다시 누르면 중지)"),
             ID_DUPES => ("Selects all but one of each set of same-content files; again stops", "내용이 같은 파일을 하나씩만 남기고 선택합니다 (다시 누르면 중지)"),
+            ID_OLDVER => ("Same names but for _v2, final or a copy's date; the newest of each stays", "이름 끝의 _v2·최종·사본 날짜만 다른 파일을 최신만 남기고 선택합니다"),
             ID_GREP => ("Files here and in subfolders with that text inside, with the line", "이 폴더와 하위 폴더에서 그 글자가 든 파일을 맞은 줄과 함께 찾습니다"),
             ID_USAGE => ("What takes up the most space in this folder", "이 폴더에서 무엇이 용량을 많이 차지하는지 봅니다"),
             ID_LIST => ("Names, sizes and dates as a table, to paste into Excel", "이름·크기·날짜를 표로 복사해 엑셀에 붙여 넣게 합니다"),
@@ -2186,7 +2187,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
             p if (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p) && head => when(s.alone, alone),
             p if is_have_pick(p) && head => when(s.alone, alone).or(when(!s.on_disk, off_disk)).or(when(s.busy, busy)),
             // the folder, whatever is selected
-            ID_EMPTY | ID_JUNK | ID_COMPOSE | ID_UNDELETE | ID_CHANGED | ID_GREP |ID_USAGE | ID_CLIPSEL | ID_MKLIST => when(!s.on_disk, off_disk),
+            ID_EMPTY | ID_JUNK | ID_COMPOSE | ID_UNDELETE | ID_CHANGED | ID_OLDVER | ID_GREP | ID_USAGE | ID_CLIPSEL | ID_MKLIST => when(!s.on_disk, off_disk),
             ID_DUPES | ID_SAME => when(!s.on_disk, off_disk).or(when(s.busy, busy)),
             // the selection, wherever it is
             ID_INUSE | ID_CLIPADD | ID_PRINT => unpicked,

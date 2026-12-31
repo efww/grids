@@ -784,12 +784,17 @@ pub(crate) const ID_STAMP: usize = 1143; // ⇄ menu (1141 / 1142 are dialog jum
 // or a name with no '.', only a leading one (".gitignore") or a space / ')' after the last one ("README (… 14.30)"
 // stamped again, "Meeting 3.5 notes"), takes it all at the end. '.' stands in for ':'.
 pub(crate) fn stamp_name(name: &str, is_dir: bool, t: &SYSTEMTIME, k: u32) -> String {
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !is_dir && !s.is_empty() && !e.contains([' ', ')']) => (s, format!(".{e}")),
-        _ => (name, String::new()),
-    };
+    let (stem, ext) = if is_dir { (name, "") } else { stamp_ext(name) };
     let stamp = format!("{stem} ({:04}-{:02}-{:02} {:02}.{:02})", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
     format!("{}{ext}", group_name(&stamp, k))
+}
+
+// A file's name cut where the stamp goes: (stem, ".docx", or "" when it all goes at the end).
+pub(crate) fn stamp_ext(name: &str) -> (&str, &str) {
+    match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.contains([' ', ')']) => name.split_at(s.len()),
+        _ => (name, ""),
+    }
 }
 
 // The first stamp_name not taken; None when 999 are.
@@ -2168,6 +2173,8 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
         None => (MF_STRING | MF_GRAYED, tr2(M_DUPES).to_string()),
     };
     _ = AppendMenuW(menu, flags, ID_DUPES, &HSTRING::from(label));
+    let flags = if is_fs(&here) { MF_STRING } else { MF_STRING | MF_GRAYED };
+    _ = AppendMenuW(menu, flags, ID_OLDVER, &HSTRING::from(tr2(M_OLDVER))); // by name and date only: no job to wait for
     let flags = if disk_folder(&here) { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(menu, flags, ID_GREP, &HSTRING::from(tr2(M_GREP)));
     let flags = if is_fs(&here) { MF_STRING } else { MF_STRING | MF_GRAYED };
@@ -2430,7 +2437,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_CHANGED ||p == ID_DUPES || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_SAME || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_CHANGED || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_SAME || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -2464,6 +2471,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_CONFLICTS, _, _) => conflicts_pick(src),
         (ID_CHANGED, _, _) => changed_pick(src), // checked again there (or stops the walk)
         (ID_DUPES, _, _) => dupes_pick(src), // the folder the pane shows now (or stops the run going on)
+        (ID_OLDVER, _, _) => select_old_versions(src), // the folder the pane shows now, checked again there
         (ID_GREP, _, _) => open_grep(src),
         (ID_USAGE, _, _) => open_usage(src),
         (ID_LIST, _, _) => copy_list(src), // the view's selection (or all its items), read again now
