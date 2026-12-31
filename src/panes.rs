@@ -3153,11 +3153,8 @@ unsafe fn apply_layout(h: Vec<usize>, perm: [usize; MAXP], home: Homes, kept: Op
                 a.prev_active = Some(src); // Ctrl+` goes back to the pane split
             }
             a.s.active = g.to;
-        } else if gone {
-            // the active pane's cell went: the nearest cell left takes over
-            let (c, r) = slot(&old_h, old_active);
-            let c = c.min(h.len() - 1);
-            a.s.active = h[..c].iter().sum::<usize>() + r.min(h[c] - 1);
+        } else {
+            a.s.active = active_after(&old_h, old_active, a.s.active, &h);
         }
         a.s.set_heights(h);
         if let Some(g) = kept {

@@ -344,6 +344,17 @@ pub(crate) fn held_pane(perm: &[usize; MAXP], k: usize) -> usize {
     perm.iter().position(|&p| p == k).unwrap_or(k)
 }
 
+/// The active slot after a layout pick `old_h` -> `new_h`: `moved`, the slot remap gave the active pane (`old_active`
+/// before), or when its cell went, the nearest cell left.
+pub(crate) fn active_after(old_h: &[usize], old_active: usize, moved: usize, new_h: &[usize]) -> usize {
+    if moved < new_h.iter().sum() {
+        return moved;
+    }
+    let (c, r) = slot(old_h, old_active);
+    let c = c.min(new_h.len() - 1);
+    new_h[..c].iter().sum::<usize>() + r.min(new_h[c] - 1)
+}
+
 /// Why a split or close by key does not happen; the status line says which.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum GridLimit {

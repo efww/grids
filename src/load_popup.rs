@@ -272,11 +272,11 @@ pub(crate) fn load_place(b: RECT, work: RECT, w: i32, h: i32, gap: i32, up: Opti
     (fit(RECT { left: b.left, top, right: b.left + w, bottom: top + h }, work), up)
 }
 
-// The popup's rect on screen under (or over) the Load button, inside that button's monitor work area (the main
-// window's when the button can't be found); `up`: keep the side it opened on. No monitor info: no limit, as before.
-unsafe fn load_at(main: HWND, w: i32, h: i32, dpi: i32, up: Option<bool>) -> RECT {
+// Toolbar button `id` on screen, and its monitor's work area (the main window's when the button can't be found).
+// No monitor info: no limit.
+pub(crate) unsafe fn button_work(main: HWND, id: i32) -> (RECT, RECT) {
     let mut rc = RECT::default();
-    if let Ok(b) = GetDlgItem(Some(main), ID_TB_LOAD) {
+    if let Ok(b) = GetDlgItem(Some(main), id) {
         _ = GetWindowRect(b, &mut rc);
     }
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -286,6 +286,13 @@ unsafe fn load_at(main: HWND, w: i32, h: i32, dpi: i32, up: Option<bool>) -> REC
     } else {
         RECT { left: i32::MIN / 4, top: i32::MIN / 4, right: i32::MAX / 4, bottom: i32::MAX / 4 }
     };
+    (rc, work)
+}
+
+// The popup's rect on screen under (or over) the Load button, inside that button's monitor work area; `up`: keep
+// the side it opened on.
+unsafe fn load_at(main: HWND, w: i32, h: i32, dpi: i32, up: Option<bool>) -> RECT {
+    let (rc, work) = button_work(main, ID_TB_LOAD);
     let (r, up) = load_place(rc, work, w, h, 6 * dpi / 96, up);
     LOAD_UP.store(up, Ordering::Relaxed);
     r

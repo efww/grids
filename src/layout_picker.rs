@@ -12,6 +12,8 @@ pub(crate) struct PickGeo {
     pub(crate) gap: i32,
     pub(crate) label: RECT,
     pub(crate) presets: [RECT; 6],
+    pub(crate) preview: RECT, // the panes as they would be, right of the cells and presets
+    pub(crate) note: RECT,    // under it: the panes that would be hidden
 }
 
 pub(crate) fn pick_geo(dpi: i32) -> PickGeo {
@@ -24,7 +26,11 @@ pub(crate) fn pick_geo(dpi: i32) -> PickGeo {
         let (x, y) = (pad + (i as i32 % 3) * (pw + gap), label.bottom + (i as i32 / 3) * (ph + gap));
         RECT { left: x, top: y, right: x + pw, bottom: y + ph }
     });
-    PickGeo { w: 2 * pad + gw, h: label.bottom + 2 * ph + gap + pad, pad, cell, gap, label, presets }
+    // the preview ends level with the first row of presets, the note is level with the second
+    let x = 2 * pad + gw;
+    let preview = RECT { left: x, top: pad, right: x + s(210), bottom: label.bottom + ph };
+    let note = RECT { top: preview.bottom + gap, bottom: preview.bottom + gap + ph, ..preview };
+    PickGeo { w: preview.right + pad, h: note.bottom + pad, pad, cell, gap, label, presets, preview, note }
 }
 
 pub(crate) fn pick_cell(g: &PickGeo, r: usize, c: usize) -> RECT {
@@ -75,22 +81,42 @@ pub(crate) fn grid_intro(h: &[usize], ko: bool) -> String {
     }
 }
 
+/// What set_layout(h) would show, and the folders of the panes on show now that it would hide, in slot order.
+/// A slot with no folder yet opens This PC, so it is named that.
+pub(crate) fn preview_session(s: &Session, home: &Homes, h: &[usize]) -> (Session, Vec<String>) {
+    let (perm, _) = remap(&s.heights, h, home);
+    let mut p = s.clone();
+    permute_in(&mut p, None, &perm);
+    p.active = active_after(&s.heights, s.active, p.active, h);
+    p.set_heights(h.to_vec());
+    p.paths.iter_mut().filter(|d| d.is_empty()).for_each(|d| *d = THIS_PC.into());
+    let gone = (p.panes()..MAXP).filter(|&k| perm[k] < s.panes()).map(|k| p.paths[k].clone()).collect();
+    (p, gone)
+}
+
+// The line under the preview ("" when every pane stays). "Hidden", not closed: a pane returns with its cell.
+pub(crate) fn hidden_note(gone: &[String], ko: bool) -> String {
+    if gone.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = gone.iter().map(|p| place_label(p)).collect();
+    format!("{}: {}", if ko { "숨김" } else { "Hidden" }, names.join(", "))
+}
+
 pub(crate) unsafe fn open_grid() {
     let (main, dpi, open, closed, cur) = app(|a| (a.main, a.dpi, a.grid, a.grid_closed, a.s.heights.clone()));
     // a click on the button first deactivates (closes) the popup; don't reopen it right away
     if !open.0.is_null() || closed.is_some_and(|t| t.elapsed().as_millis() < 300) {
         return;
     }
-    let mut rc = RECT::default();
-    if let Ok(b) = GetDlgItem(Some(main), ID_TB_LAYOUT) {
-        _ = GetWindowRect(b, &mut rc);
-    }
     let g = pick_geo(dpi);
+    let (btn, work) = button_work(main, ID_TB_LAYOUT);
+    let (rc, _) = load_place(btn, work, g.w, g.h, 6 * dpi / 96, None);
     let intro = grid_intro(&cur, KO.load(Ordering::Relaxed));
     app(|a| (a.grid_preview, a.grid_drag, a.grid_preset) = (cur, None, None));
-    let y = rc.bottom + 6 * dpi / 96;
+    let (pw, ph) = (rc.right - rc.left, rc.bottom - rc.top);
     // hidden until a screen reader has its name (no role: it has no items to count)
-    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsPicker"), w!(""), WS_POPUP, rc.left, y, g.w, g.h, Some(main), None, None, None) else {
+    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsPicker"), w!(""), WS_POPUP, rc.left, rc.top, pw, ph, Some(main), None, None, None) else {
         return;
     };
     popup_chrome(h);
@@ -102,6 +128,8 @@ pub(crate) unsafe fn open_grid() {
 pub(crate) unsafe fn paint_grid(h: HWND) {
     let (preview, cur, hot, dpi, font, accent) =
         app(|a| (a.grid_preview.clone(), a.s.heights.clone(), a.grid_preset, a.dpi, a.font, a.s.accent_now()));
+    let (after, gone) = app(|a| preview_session(&a.s, &a.home, &preview));
+    let ko = KO.load(Ordering::Relaxed);
     let soft = blend(accent, pal().card, 0.8);
     let g = pick_geo(dpi);
     let on = |v: &[usize], r: usize, c: usize| c < v.len() && r < v[c];
@@ -120,7 +148,9 @@ pub(crate) unsafe fn paint_grid(h: HWND) {
                 fill(dc, pick_cell(&g, r, c), col);
             }
         }
-        text(dc, g.label, &grid_label(&preview, KO.load(Ordering::Relaxed)), font, pal().text, DT_CENTER);
+        text(dc, g.label, &grid_label(&preview, ko), font, pal().text, DT_CENTER);
+        draw_thumb(dc, g.preview, &after, font, dpi, accent);
+        text(dc, g.note, &hidden_note(&gone, ko), font, pal().text, DT_LEFT);
         // preset thumbnails: the panes of each layout on a tile
         for (i, (p, t)) in PRESETS.iter().zip(g.presets).enumerate() {
             let (tile, pane) = if hot == Some(i) { (soft, accent) } else { (pal().pill, blend(pal().card, pal().text, 0.25)) };
@@ -147,7 +177,12 @@ pub(crate) extern "system" fn grid_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             });
             if changed {
                 _ = InvalidateRect(Some(h), None, false);
-                let speech = grid_speech(&app(|a| a.grid_preview.clone()), KO.load(Ordering::Relaxed));
+                let ko = KO.load(Ordering::Relaxed);
+                let (v, gone) = app(|a| (a.grid_preview.clone(), preview_session(&a.s, &a.home, &a.grid_preview).1));
+                let mut speech = grid_speech(&v, ko);
+                if !gone.is_empty() {
+                    speech += &format!(" · {}", hidden_note(&gone, ko));
+                }
                 a11y_say(h, &speech, keys);
             }
         };
@@ -219,5 +254,75 @@ pub(crate) extern "system" fn grid_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             _ => return DefWindowProcW(h, msg, wp, lp),
         }
         LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 2 × 2: A over B, C (labelled) over D
+    fn four(active: usize) -> Session {
+        let mut s = Session { active, ..Default::default() };
+        s.set_heights(vec![2, 2]);
+        s.active = active;
+        for (p, n) in s.paths.iter_mut().zip(["A", "B", "C", "D"]) {
+            *p = format!("C:\\{n}");
+        }
+        (s.colr, s.tints[2]) = (vec![0.3, 0.7], 5);
+        s
+    }
+
+    fn dirs(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| format!("C:\\{n}")).collect()
+    }
+
+    #[test]
+    fn preview_is_what_remap_gives() {
+        let (s, none) = (four(1), [None; MAXP]);
+        for h in PRESETS.iter().map(|p| p.to_vec()).chain((0..16).map(|k| vec![k / 4 + 1; k % 4 + 1])) {
+            let (perm, _) = remap(&s.heights, &h, &none);
+            let (p, gone) = preview_session(&s, &none, &h);
+            let n = p.panes();
+            assert_eq!((&p.heights, &p.colr), (&h, &even(h.len())));
+            for j in 0..n {
+                let from = s.paths[perm[j]].as_str();
+                assert_eq!((p.paths[j].as_str(), p.tints[j]), (if from.is_empty() { THIS_PC } else { from }, s.tints[perm[j]]), "{h:?} slot {j}");
+            }
+            let want: Vec<String> = (0..4).filter(|j| !perm[..n].contains(j)).map(|j| s.paths[j].clone()).collect();
+            assert_eq!(gone, want, "{h:?}");
+            assert!(p.active < n, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn preview_hidden_and_active() {
+        let none = [None; MAXP];
+        // the bottom row goes: B was active, so the cell above it takes over; C moves to slot 1 and stays active
+        let (p, gone) = preview_session(&four(1), &none, &[1, 1]);
+        assert_eq!((p.active, p.paths[..2].to_vec(), gone.clone()), (0, dirs(&["A", "C"]), dirs(&["B", "D"])));
+        assert_eq!(preview_session(&four(2), &none, &[1, 1]).0.active, 1);
+        assert_eq!(preview_session(&four(3), &none, &[1, 1]).0.active, 1);
+        assert_eq!((hidden_note(&gone, false), hidden_note(&gone, true)), ("Hidden: B, D".into(), "숨김: B, D".into()));
+        assert_eq!(hidden_note(&[], false), "");
+        // a hidden pane comes back with its cell
+        let mut s = four(0);
+        let (perm, home) = remap(&s.heights, &[1, 1], &none);
+        permute_in(&mut s, None, &perm);
+        s.set_heights(vec![1, 1]);
+        let (p, gone) = preview_session(&s, &home, &[2, 2]);
+        assert_eq!((p.paths[..4].to_vec(), gone.len()), (dirs(&["A", "B", "C", "D"]), 0));
+    }
+
+    #[test]
+    fn preview_beside_the_cells() {
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            let g = pick_geo(dpi);
+            let left = g.presets.iter().chain([&g.label, &pick_cell(&g, 3, 3)]).map(|r| r.right).max().unwrap();
+            assert!(g.preview.left > left && g.note.left > left && g.preview.bottom < g.note.top, "{dpi}");
+            assert!(g.preview.right < g.w && g.note.right < g.w && g.note.bottom < g.h && g.presets[5].bottom < g.h, "{dpi}");
+            // the mouse over it picks nothing
+            assert_eq!(pick_at(&g, g.preview.left, g.preview.top, false), None);
+        }
     }
 }
