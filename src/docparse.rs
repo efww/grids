@@ -2995,3 +2995,280 @@ mod mail_tests {
         assert_eq!(html_text("<div>&zwnj;&nbsp;&zwnj;&nbsp;</div><p>don&rsquo;t</p>"), "don’t");
     }
 }
+
+// ---------- RTF: WordPad, Word and business programs write it, often under .doc ----------
+
+const RTF_DEPTH: usize = 256; // groups in groups; a file of nothing but '{' would fill the memory
+
+/// The file is RTF, whatever its name says.
+pub(crate) fn is_rtf(b: &[u8]) -> bool { b.starts_with(b"{\\rtf") }
+
+// What a group sets and its } puts back. skip: not words of the document. fonts: in the font table. note: words that
+// stand in the middle of a paragraph but follow it here. uc: how many characters stand in for one \u.
+#[derive(Clone, Copy)]
+struct RtfGroup { skip: bool, fonts: bool, note: bool, deleted: bool, uc: usize, font: i64 }
+
+// `cp`: the document's code page. `bytes`: \'xx not decoded yet, `half` when they end inside a two-byte character.
+// `left`: stand-ins for the last \u still to pass over.
+struct Rtf { g: RtfGroup, fonts: std::collections::HashMap<i64, u32>, cp: u32, out: String, notes: String, bytes: Vec<u8>, half: bool, left: usize }
+
+impl Rtf {
+    fn font_cp(&self) -> u32 { self.fonts.get(&self.g.font).copied().unwrap_or(self.cp) }
+
+    fn mute(&self) -> bool { self.g.skip || self.g.deleted }
+
+    fn flush(&mut self) {
+        self.half = false;
+        if self.bytes.is_empty() { return; }
+        let t = ansi(&self.bytes, self.font_cp());
+        self.bytes.clear();
+        if self.g.note { self.notes.push_str(&t) } else { self.out.push_str(&t) }
+    }
+
+    fn put(&mut self, c: char) {
+        self.flush();
+        if self.mute() { return; }
+        if self.g.note { self.notes.push(c) } else { self.out.push(c) }
+    }
+
+    // A byte of the font's code page.
+    fn byte(&mut self, c: u8) {
+        if self.mute() { return; }
+        let lead = match self.font_cp() {
+            932 => matches!(c, 0x81..=0x9F | 0xE0..=0xFC),
+            936 | 949 | 950 | 1361 => c > 0x80,
+            _ => false,
+        };
+        self.half = lead && !self.half;
+        self.bytes.push(c);
+    }
+
+    // A character written as itself; it may be the second half of a two-byte one (\'8cc is 똠).
+    fn literal(&mut self, c: u8) {
+        if self.left > 0 {
+            self.left -= 1;
+        } else if c >= 0x80 || self.half && c >= 0x40 {
+            self.byte(c);
+        } else if c >= b' ' || c == b'\t' {
+            self.put(c as char);
+        }
+    }
+
+    fn symbol(&mut self, c: char) {
+        if self.left > 0 { self.left -= 1 } else { self.put(c) }
+    }
+
+    // A paragraph's or table row's end: its notes follow.
+    fn end_line(&mut self) {
+        self.put('\n');
+        if !self.g.note && !self.mute() { self.add_notes(); }
+    }
+
+    fn add_notes(&mut self) {
+        let t = self.notes.trim();
+        if !t.is_empty() {
+            if !self.out.is_empty() && !self.out.ends_with('\n') { self.out.push('\n'); }
+            self.out.push_str(t);
+            self.out.push('\n');
+        }
+        self.notes.clear();
+    }
+}
+
+// The code page of a font's \fcharset; None: the document's own.
+fn rtf_charset_cp(charset: i64) -> Option<u32> {
+    Some(match charset {
+        0 | 2 => 1252, // 2: symbols, a byte each
+        77 => 10000,
+        128 => 932,
+        129 => 949,
+        130 => 1361,
+        134 => 936,
+        136 => 950,
+        161 => 1253,
+        162 => 1254,
+        163 => 1258,
+        177 => 1255,
+        178 => 1256,
+        186 => 1257,
+        204 => 1251,
+        222 => 874,
+        238 => 1250,
+        _ => return None,
+    })
+}
+
+/// An RTF file's words as the document shows them, without its codes; footnotes, text boxes, headers and footers
+/// follow the paragraph they stand in. One cut short gives what is there. `cp`: the code page when it names none.
+/// None: not RTF.
+pub(crate) fn rtf_words(b: &[u8], cp: u32) -> Option<String> {
+    is_rtf(b).then_some(())?;
+    let g = RtfGroup { skip: false, fonts: false, note: false, deleted: false, uc: 1, font: 0 };
+    let mut r = Rtf { g, fonts: Default::default(), cp, out: String::new(), notes: String::new(), bytes: Vec::new(), half: false, left: 0 };
+    let mut stack: Vec<RtfGroup> = Vec::new();
+    let (mut star, mut deff, mut high, mut i) = (false, 0, 0, 0);
+    while let Some(&c) = b.get(i) {
+        i += 1;
+        match c {
+            b'{' => {
+                if stack.len() >= RTF_DEPTH { break; }
+                r.flush();
+                (star, r.left) = (false, 0);
+                stack.push(r.g);
+            }
+            b'}' => {
+                r.flush();
+                (star, r.left) = (false, 0);
+                let note = r.g.note;
+                let Some(g) = stack.pop() else { break };
+                r.g = g;
+                if note && !g.note { r.notes.push('\n'); }
+                if stack.is_empty() { break; }
+            }
+            b'\r' | b'\n' => {} // the file's own lines, even inside a word
+            b'\\' if b.get(i).is_some_and(u8::is_ascii_alphabetic) => {
+                let from = i;
+                while b.get(i).is_some_and(u8::is_ascii_alphabetic) { i += 1; }
+                let word = &b[from..i];
+                let minus = b.get(i) == Some(&b'-') && b.get(i + 1).is_some_and(u8::is_ascii_digit);
+                i += minus as usize;
+                let mut n: Option<i64> = None;
+                while let Some(d) = b.get(i).filter(|d| d.is_ascii_digit()) {
+                    n = Some(n.unwrap_or(0).saturating_mul(10).saturating_add((d - b'0') as i64));
+                    i += 1;
+                }
+                let n = n.map(|n| if minus { -n } else { n });
+                i += (b.get(i) == Some(&b' ')) as usize; // ends the code, not a space of the text
+                r.flush();
+                r.left = 0;
+                // {\* marks what a reader that doesn't know it leaves out
+                if std::mem::take(&mut star) && !matches!(word, b"shpinst" | b"nesttableprops") { r.g.skip = true; }
+                match word {
+                    b"bin" => i = i.saturating_add(n.unwrap_or(0).max(0) as usize).min(b.len()),
+                    b"u" => {
+                        let u = n.map_or(0xFFFD, |n| if n < 0 { n + 0x1_0000 } else { n });
+                        let u = match u {
+                            0xDC00..=0xDFFF if high != 0 => 0x1_0000 + ((high - 0xD800) << 10) + (u - 0xDC00),
+                            _ => u,
+                        };
+                        high = if (0xD800..0xDC00).contains(&u) { u } else { 0 };
+                        if high == 0 { r.put(u32::try_from(u).ok().and_then(char::from_u32).unwrap_or('\u{FFFD}')); }
+                        r.left = r.g.uc;
+                    }
+                    b"uc" => r.g.uc = n.unwrap_or(1).max(0) as usize,
+                    b"ansicpg" => r.cp = n.and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0).unwrap_or(cp),
+                    b"deff" => {
+                        deff = n.unwrap_or(0);
+                        r.g.font = deff;
+                    }
+                    b"f" => r.g.font = n.unwrap_or(0),
+                    b"plain" => (r.g.font, r.g.deleted) = (deff, false),
+                    b"deleted" => r.g.deleted = n != Some(0),
+                    b"fonttbl" => (r.g.fonts, r.g.skip) = (true, true),
+                    b"fcharset" if r.g.fonts => r.fonts.extend(n.and_then(rtf_charset_cp).map(|cp| (r.g.font, cp))),
+                    b"colortbl" | b"stylesheet" | b"info" | b"pict" | b"objdata" | b"fldinst" | b"nonshppict" | b"shprslt" | b"sp"
+                    | b"nonesttables" | b"xe" | b"tc" => r.g.skip = true,
+                    b"footnote" | b"shptxt" | b"header" | b"headerl" | b"headerr" | b"headerf" | b"footer" | b"footerl" | b"footerr"
+                    | b"footerf" => r.g.note = true,
+                    b"par" | b"sect" | b"row" | b"nestrow" => r.end_line(),
+                    b"line" | b"page" | b"column" => r.put('\n'),
+                    b"tab" | b"cell" | b"nestcell" => r.put('\t'),
+                    b"emdash" => r.put('—'),
+                    b"endash" => r.put('–'),
+                    b"lquote" => r.put('‘'),
+                    b"rquote" => r.put('’'),
+                    b"ldblquote" => r.put('“'),
+                    b"rdblquote" => r.put('”'),
+                    b"bullet" => r.put('•'),
+                    b"emspace" | b"enspace" | b"qmspace" => r.put(' '),
+                    _ => {}
+                }
+            }
+            b'\\' => {
+                let Some(&c) = b.get(i) else { break };
+                i += 1;
+                match c {
+                    b'\'' => {
+                        let hex = |k: usize| b.get(k).and_then(|&c| (c as char).to_digit(16));
+                        let (Some(hi), Some(lo)) = (hex(i), hex(i + 1)) else { continue };
+                        i += 2;
+                        if r.left > 0 { r.left -= 1 } else { r.byte((hi << 4 | lo) as u8) }
+                    }
+                    b'*' => star = true,
+                    b'\\' | b'{' | b'}' => r.literal(c),
+                    b'~' => r.symbol('\u{A0}'),
+                    b'_' => r.symbol('\u{2011}'),
+                    b'\t' => r.symbol('\t'),
+                    b'\r' | b'\n' => r.end_line(), // TextEdit's \par
+                    _ => {}
+                }
+            }
+            _ => r.literal(c),
+        }
+    }
+    r.flush();
+    r.add_notes();
+    Some(r.out)
+}
+
+#[cfg(test)]
+mod rtf_tests {
+    use super::{rtf_words, RTF_DEPTH};
+
+    fn words(body: &str) -> String { rtf_words(format!("{{\\rtf1\\ansi {body}").as_bytes(), 1252).unwrap() }
+
+    #[test]
+    fn rtf_shows_its_words_only() {
+        for (what, body, want) in [
+            ("\\u and its stand-ins", r"\u-10916?\u44544?!}", "한글!"),
+            ("\\uc is the group's", r"{\uc2\u-10916\'c7\'d1\uc0\u44544 }\u44544?a}", "한글글a"),
+            ("a brace ends the stand-ins", r"\uc3{\u-10916?}a}", "한a"),
+            ("surrogates", r"\u-10179?\u-8704?\u55357?}", "😀"),
+            ("words cut by codes and line ends", "Annual {\\b re}{\\i\\fs20 port} 20\r\n27\\par two}", "Annual report 2027\ntwo"),
+            ("characters", r"\\\{a\}\~b\_c\-d\emdash\ldblquote e\rdblquote}", "\\{a}\u{A0}b\u{2011}cd—“e”"),
+            ("TextEdit's line end", "a\\\r\nb}", "a\nb"),
+            ("a table", r"a\cell b\cell\row c}", "a\tb\t\nc"),
+            ("font table and the like", r"{\fonttbl{\f0 Arial;}}{\colortbl;\red0;}{\stylesheet{Normal;}}{\info{\title T}}{\*\generator G;}x}", "x"),
+            ("pictures", r"{\pict\wmetafile8 0102ab}{\*\shppict{\pict ff}}x}", "x"),
+            ("a link", r"{\field{\*\fldinst{HYPERLINK x}}{\fldrslt{here}}}}", "here"),
+            ("removed words", r"a{\deleted b\par}\deleted c\deleted0 d}", "ad"),
+            ("a footnote", r"one{\footnote\pard\plain note} two\par three}", "one two\nnote\nthree"),
+            ("a text box, not its properties", r"a{\shp{\*\shpinst\shpleft1{\sp{\sn shapeType}{\sv 202}}{\shptxt box\par}}{\shprslt{\*\do old}}}b\par c}", "ab\nbox\nc"),
+            ("after its end", "a}b", "a"),
+        ] {
+            assert_eq!(words(body), want, "{what}");
+        }
+        assert_eq!((rtf_words(b"notes {\\rtf1}", 949), rtf_words(b"", 949)), (None, None));
+        let bin = b"{\\rtf1 a{\\pict\\bin5 }}\0{\\}b\\bin99999999999999999999 cd";
+        assert_eq!(rtf_words(bin, 1252).unwrap(), "ab");
+    }
+
+    #[test]
+    fn rtf_cut_short() {
+        let whole = r"{\rtf1\ansi one{\footnote note}\u-10916?\'41\bin3 abc\par}";
+        for end in 5..whole.len() {
+            assert!(rtf_words(&whole.as_bytes()[..end], 949).is_some(), "{end}");
+        }
+        assert_eq!(words(r"one{\footnote note"), "one\nnote\n");
+        assert_eq!(words(&format!("a{}b", "{".repeat(RTF_DEPTH * 4))), "a");
+    }
+
+    #[cfg(windows)] // needs Windows' code pages
+    #[test]
+    fn rtf_code_pages() {
+        let fonts = r"\ansicpg1252\deff1{\fonttbl{\f0\fnil\fcharset129 \'b1\'bc\'b8\'b2;}{\f1\fcharset0 Arial;}{\f2\fcharset128 M;}{\f3\fcharset1 X;}}";
+        for (what, body, want) in [
+            ("CP949 by the font", r"\f0\'c7\'d1\'b1\'db \f1\'e9}", "한글 é"),
+            ("a second byte as a letter", r"\f0\'8cc\'b9\'e6 a}", "똠방 a"),
+            ("Japanese", r"\f2\'83A\'83\'43}", "アイ"),
+            ("a line end inside a character", "\\f0\\'c7\r\n\\'d1}", "한"),
+            ("back to the default font", r"{\f0\'c7\'d1}\'e9\f0\plain\'e9}", "한éé"),
+            ("a font with no code page of its own", r"\f3\'e9}", "é"),
+        ] {
+            assert_eq!(words(&format!("{fonts}{body}")), want, "{what}");
+        }
+        assert_eq!(words(r"\ansicpg949\'c7\'d1}"), "한");
+        assert_eq!(rtf_words(br"{\rtf1\ansi\'c7\'d1}", 949).unwrap(), "한"); // names none: the caller's
+        assert_eq!(rtf_words(b"{\\rtf1\\ansi \xC7\xD1 a}", 949).unwrap(), "한 a");
+    }
+}
