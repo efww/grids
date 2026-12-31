@@ -931,10 +931,20 @@ fn zip_list(path: &str) -> Option<Body> {
 
 // ---------- documents read without their programs ----------
 
-/// A Word or PowerPoint file's words, for find in files (grep.rs); None when it can't be read.
+/// A Word, PowerPoint or HWP / HWPX file's words, for find in files (grep.rs); None when it can't be read, as with
+/// a password-protected or distribution-only HWP. HWP needs COM on the calling thread.
 pub(crate) fn office_words(path: &str) -> Option<String> {
-    // no slide heads: searching "slide" would otherwise match every deck
-    match office_body(path, &path.rsplit_once('.')?.1.to_ascii_lowercase(), false, &mut false)? { Body::Text { text, .. } => Some(text), _ => None }
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "hwp" => unsafe { hwp_read(path, COMPARE_MAX) }.filter(|h| h.flags.is_some_and(|f| f & 6 == 0)).map(|h| h.text),
+        "hwpx" => {
+            let mut f = std::fs::File::open(path).ok()?;
+            let es = zip_entries(&mut f)?;
+            Some(hwpx_text(&mut f, &es, COMPARE_MAX, &mut false).0)
+        }
+        // no slide heads: searching "slide" would otherwise match every deck
+        _ => match office_body(path, &ext, false, &mut false)? { Body::Text { text, .. } => Some(text), _ => None },
+    }
 }
 
 /// Word, Excel, PowerPoint and OpenDocument files as their words (the second best, when no preview handler).
@@ -1242,7 +1252,7 @@ unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
 
 // ---------- a file's whole text, to compare two versions (doccmp.rs) ----------
 
-/// How much text of one file is compared.
+/// How much text of one file is compared, and of one HWP / HWPX searched (office_words).
 const COMPARE_MAX: usize = 4 << 20;
 
 /// Files doc_text reads, by the name alone (Excel is left out: only its first sheet is read here).
@@ -1965,6 +1975,56 @@ mod tests {
         limit_document(&mut over, &mut cut);
         assert_eq!((over.len(), cut), (TEXT_MAX - 1, true));
         assert!(over.ends_with('a'));
+    }
+
+    // Find in files reads an HWP's or HWPX's body, or nothing: never the short preview text in its place.
+    #[test]
+    fn office_words_reads_hwp() {
+        use windows::Win32::System::Com::StructuredStorage::StgCreateStorageEx;
+        let at = |name: &str| std::env::temp_dir().join(format!("grids_words_{}_{name}", std::process::id())).to_str().unwrap().to_string();
+        let words = |path: String| {
+            let got = office_words(&path);
+            let _ = std::fs::remove_file(&path);
+            got
+        };
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let zip = |name: &str, part: &str, data: &str| {
+            std::fs::write(at(name), zip_bytes(&[(part.as_bytes(), data.as_bytes(), true, 0x800)])).unwrap();
+            words(at(name))
+        };
+        assert_eq!(zip("a.HWPX", "Contents/section0.xml", "<hs:sec><hp:p><hp:t>가나</hp:t></hp:p></hs:sec>"), Some("가나\n".into()));
+        assert!(!zip("b.hwpx", "Preview/PrvText.txt", "short").unwrap_or_default().contains("short"));
+        for name in ["c.hwp", "c.hwpx"] {
+            std::fs::write(at(name), b"not a document").unwrap();
+            assert_eq!(words(at(name)), None, "{name}");
+        }
+        // a small HWP: FileHeader with these flags, PrvText and one section
+        let hwp = |name: &str, flags: u32, section: &[u8]| {
+            unsafe {
+                let mode = STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+                let put = |s: &IStorage, name: &str, b: &[u8]| {
+                    let st = s.CreateStream(&HSTRING::from(name), mode, 0, 0).unwrap();
+                    st.Write(b.as_ptr() as _, b.len() as u32, None).ok().unwrap();
+                };
+                let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+                StgCreateStorageEx(&HSTRING::from(at(name)), mode, STGFMT_STORAGE, 0, None, None, &IStorage::IID, &mut p).unwrap();
+                let stg = IStorage::from_raw(p);
+                let mut head = [0u8; 256];
+                head[36..40].copy_from_slice(&flags.to_le_bytes());
+                put(&stg, "FileHeader", &head);
+                put(&stg, "PrvText", &"short".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+                let body = stg.CreateStorage(&HSTRING::from("BodyText"), mode, 0, 0).unwrap();
+                put(&body, "Section0", section);
+            } // closed here: nothing else can open the file until then
+            words(at(name))
+        };
+        let plain = crate::docparse::hwp_text_record(0, "본문 바늘");
+        assert_eq!(hwp("d.hwp", 0, &plain), Some("본문 바늘\n".into()));
+        assert_eq!(hwp("e.hwp", 1, &miniz_oxide::deflate::compress_to_vec(&plain, 6)), Some("본문 바늘\n".into()));
+        for flags in [2, 4] {
+            assert_eq!(hwp("f.hwp", flags, &plain), None, "password or distribution-only: {flags}");
+        }
+        if com { unsafe { CoUninitialize() } }
     }
 
     // Compared text: a part that can't be read, or is read short, is never passed off as the whole.

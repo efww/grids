@@ -609,6 +609,10 @@ pub(crate) fn hwp5_body(data: &[u8]) -> String {
     out
 }
 
+// re-exported, as the UI text checks end a file's app code at a plain `mod` (main.rs app_code)
+#[cfg(test)]
+pub(crate) use hwp_tests::text as hwp_text_record;
+
 #[cfg(test)]
 mod hwp_tests {
     #[test]
@@ -638,7 +642,7 @@ mod hwp_tests {
         let b: Vec<u8> = u.iter().chain([13u16].iter()).flat_map(|c| c.to_le_bytes()).collect();
         rec(67, level, &b)
     }
-    fn text(level: u32, s: &str) -> Vec<u8> { para(level, &units(s)) }
+    pub(crate) fn text(level: u32, s: &str) -> Vec<u8> { para(level, &units(s)) }
     fn table() -> Vec<u8> { rec(77, 2, &[0; 8]) }
     // a table cell's LIST_HEADER, its row address at offset 10
     fn cell(row: u16) -> Vec<u8> {
