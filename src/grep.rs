@@ -7,8 +7,9 @@ use windows::Win32::UI::Controls::{EM_SETCUEBANNER, MEASUREITEMSTRUCT};
 // ---------- Alt+F7: find text inside the files of this folder and its subfolders ----------
 // Total Commander's Find text (Alt+F7), VS Code's Ctrl+Shift+F: every other finder in Grids looks at names only.
 // One worker walks the pane's folder and, with up to three helpers, reads its files a batch at a time (ripgrep, VS Code);
-// each search has a generation, so a newer one, or closing, stops the last. The rows of a finished one, or of one
-// left by Enter, stay in GR_JOB for the next Alt+F7 (KEPT).
+// each search has a generation, so a newer one, or closing, stops the last. Texts over GR_FILE_MAX come after all the
+// others, one at a time and a piece at a time (klogg, ripgrep). The rows of a finished one, or of one left by Enter
+// or at its large files, stay in GR_JOB for the next Alt+F7 (KEPT).
 // Rows come through GR_JOB (a lock, never a pointer in a message), read by the popup on a timer: a late worker's go
 // nowhere. The popup is the Ctrl+P one's frame with a progress line under it.
 
@@ -18,7 +19,9 @@ const GR_LIST: i32 = 2;
 pub(crate) const GR_ROWS: usize = 12;
 const TIMER_TYPE: usize = 1; // on the popup: typing stopped (0.3 s), or a wait for a stuck worker
 const TIMER_POLL: usize = 2; // on the popup: the worker's rows and counts
-pub(crate) const GR_FILE_MAX: u64 = 16 << 20;
+pub(crate) const GR_FILE_MAX: u64 = 16 << 20; // read whole; a larger text in pieces, no line of it longer than this
+pub(crate) const GR_HUGE_MAX: u64 = 4 << 30;
+const GR_PIECE: usize = 4 << 20;
 pub(crate) const GR_FILES_MAX: usize = 50_000;
 pub(crate) const GR_HITS_MAX: usize = 500;
 const GR_STUCK_MAX: usize = 2; // workers left hanging on a dead share before a new search waits for them
@@ -36,24 +39,30 @@ const BINARY: [&str; 28] = ["exe", "dll", "sys", "msi", "obj", "lib", "pdb", "jp
 pub(crate) struct GrHit { pub(crate) name: String, pub(crate) dir: String, pub(crate) rel: String, pub(crate) line: Option<usize>, pub(crate) cut: [String; 3], pub(crate) more: usize }
 
 /// Capped: stopped at GR_FILES_MAX or GR_HITS_MAX, not everything was looked at. Wait: an earlier worker still
-/// hangs, this search starts once it lets go. Left: Enter or a click on a row went to a file before the end.
+/// hangs, this search starts once it lets go. Left: Enter or a click on a row went to a file before the end, or the
+/// popup closed while the large files were read.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum GrState { #[default] Idle, Run, Done, Capped, Wait, Left }
 
-/// The counts the progress line shows: files looked at, too large, online-only; folders not read (to their end).
+/// The counts the progress line shows: files looked at, too large (or a large one not read to its end), online-only;
+/// folders not read (to their end).
 type Counts = [usize; 4];
 
-#[derive(Default)]
-struct Job { gen: u64, hits: Vec<GrHit>, n: Counts, end: Option<GrState> }
+/// The large file being read: which one, of how many, its name, how much of it is read (%).
+type Reading = (usize, usize, String, u64);
 
-static GR_JOB: Mutex<Job> = Mutex::new(Job { gen: 0, hits: Vec::new(), n: [0; 4], end: None });
+#[derive(Default)]
+struct Job { gen: u64, hits: Vec<GrHit>, n: Counts, large: Option<Reading>, end: Option<GrState> }
+
+static GR_JOB: Mutex<Job> = Mutex::new(Job { gen: 0, hits: Vec::new(), n: [0; 4], large: None, end: None });
 static GR_GEN: AtomicU64 = AtomicU64::new(0);
 static GR_LIVE: AtomicUsize = AtomicUsize::new(0);
 
 fn job<R>(f: impl FnOnce(&mut Job) -> R) -> R { f(&mut GR_JOB.lock().unwrap_or_else(|e| e.into_inner())) }
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum GrKind { Text, Office, Big, Online, Skip }
+/// Large: a text read in pieces, after the others. Big: never opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum GrKind { Text, Office, Large, Big, Online, Skip }
 
 /// What a file is to the search, from its folder listing alone (never opened here): hidden ones follow the
 /// panes' hidden items setting, known binaries are left out, online-only files are counted, not downloaded.
@@ -64,7 +73,8 @@ pub(crate) fn gr_kind(name: &str, size: u64, attr: u32, show_hidden: bool) -> Gr
         _ if BINARY.contains(&ext.as_str()) => GrKind::Skip,
         _ if cloud_only(attr) => GrKind::Online,
         _ if OFFICE.contains(&ext.as_str()) => GrKind::Office,
-        _ if size > GR_FILE_MAX => GrKind::Big,
+        _ if size > GR_HUGE_MAX => GrKind::Big,
+        _ if size > GR_FILE_MAX => GrKind::Large,
         _ => GrKind::Text,
     }
 }
@@ -186,7 +196,55 @@ fn gr_text(path: &Path) -> Option<String> {
     Some(decode_text(&b))
 }
 
+// A large text, `size` bytes of it (one still being written may have more by now), read `piece` bytes at a time and
+// searched up to the last line end so far: what gr_lines finds in it whole. `go` hears how much is read before each
+// piece, false stops. None: stopped, or not all of it can be searched (a read error, a line over GR_FILE_MAX, a NUL
+// past a head that looked like text).
+fn gr_large(f: impl std::io::Read, size: u64, q: &str, piece: usize, mut go: impl FnMut(u64) -> bool) -> Option<Found> {
+    let mut f = f.take(size);
+    let mut head = Vec::new();
+    f.by_ref().take(8192).read_to_end(&mut head).ok()?;
+    if !looks_text(&head) { return Some(None); }
+    let bom = match head[..] {
+        [0xEF, 0xBB, 0xBF, ..] => 3,
+        [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => 2,
+        _ => 0,
+    };
+    let nl = if head.first() == Some(&0xFF) { [b'\n', 0] } else { [0, b'\n'] }; // UTF-16's, by its BOM
+    let mut b = head[..bom].to_vec(); // what isn't searched yet, always behind the BOM: decode_text goes by it
+    let mut f = (&head[bom..]).chain(f);
+    let (mut read, mut lines, mut found): (u64, usize, Found) = (0, 0, None);
+    loop {
+        if !go(read) { return None; }
+        let had = b.len();
+        let n = f.by_ref().take(piece as u64).read_to_end(&mut b).ok()?;
+        read += n as u64;
+        if bom != 2 && b[had..].contains(&0) { return None; }
+        let end = match bom {
+            _ if n == 0 => Some(b.len()),
+            // whole units only: a lone 0x0A byte may be half of another character
+            2 => b[had & !1..].chunks_exact(2).rposition(|c| c == nl).map(|i| (had & !1) + i * 2 + 2),
+            _ => b[had..].iter().rposition(|&c| c == b'\n').map(|i| had + i + 1),
+        };
+        let Some(end) = end else {
+            if b.len() > GR_FILE_MAX as usize { return None; }
+            continue;
+        };
+        let text = decode_text(&b[..end]);
+        if let Some((line, cut, more)) = gr_lines(&text, q, true) {
+            match &mut found {
+                Some((.., m)) => *m += more + 1,
+                None => found = Some((line.map(|k| k + lines), cut, more)),
+            }
+        }
+        if n == 0 { return Some(found); }
+        if found.is_none() { lines += text.lines().count(); }
+        b.drain(bom..end);
+    }
+}
+
 // A file the walk met; `dir`: its folder whole and under the searched one, shared by the folder's files.
+#[derive(Clone)]
 struct Item { path: PathBuf, name: String, dir: Arc<(String, String)>, kind: GrKind, size: u64 }
 
 // What `read` finds in each of `items`, in their order; the ones only counted are None. Up to `workers` threads, this
@@ -238,6 +296,30 @@ fn gr_flush(items: Vec<Item>, workers: usize, gen: u64, read: &(impl Fn(&Item) -
     })
 }
 
+// Reads the large file `it`, number `k` of `of`, and adds its row; the walk has counted it already. False as gr_flush's.
+fn gr_late(it: Item, k: usize, of: usize, q: &str, gen: u64) -> bool {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let Item { path, name, dir, size, .. } = it;
+    let on = |j: &Job| j.gen == gen && GR_GEN.load(Ordering::Relaxed) == gen;
+    let go = |read: u64| job(|j| {
+        if on(j) { j.large = Some((k, of, name.clone(), (read * 100 / size.max(1)).min(100))); }
+        on(j)
+    });
+    if !go(0) { return false; }
+    // locked, or one that trips the reader: left out, as gr_text and gr_read do
+    let found = match std::fs::File::open(&path) {
+        Ok(f) => catch_unwind(AssertUnwindSafe(|| gr_large(f, size, q, GR_PIECE, go))).unwrap_or(Some(None)),
+        Err(_) => Some(None),
+    };
+    job(|j| {
+        if !on(j) { return false; }
+        j.n[1] += found.is_none() as usize;
+        j.hits.extend(found.flatten().map(|(line, cut, more)| GrHit { name, dir: dir.0.clone(), rel: dir.1.clone(), line, cut, more }));
+        if j.hits.len() >= GR_HITS_MAX { j.end = Some(GrState::Capped); }
+        j.end.is_none()
+    })
+}
+
 fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
     let read = |it: &Item| match it.kind {
         GrKind::Office => office_words(&it.path.to_string_lossy()).and_then(|t| gr_lines(&t, &q, false)),
@@ -248,6 +330,7 @@ fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
     let unread = || job(|j| j.n[3] += (j.gen == gen && GR_GEN.load(Ordering::Relaxed) == gen) as usize);
     let mut stack = vec![root.clone()];
     let mut batch: Vec<Item> = Vec::new();
+    let mut late: Vec<Item> = Vec::new(); // the large ones: counted with their batch, read once all the others are
     let (mut seen, mut reads, mut since) = (0, 0, Instant::now()); // reads, since: this batch's
     while let Some(dir) = stack.pop() {
         // before a folder that may be slow to open; not at every folder, or small ones would never fill a batch
@@ -273,6 +356,7 @@ fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
             seen += 1;
             reads += matches!(kind, GrKind::Text | GrKind::Office) as usize;
             batch.push(Item { path: e.path(), name, dir: shared.clone(), kind, size: m.len() });
+            if kind == GrKind::Large { late.extend(batch.last().cloned()); }
             let full = reads >= GR_BATCH || batch.len() >= GR_BATCH_ALL || seen >= GR_FILES_MAX || since.elapsed() >= GR_BATCH_WAIT;
             if full && !flush(&mut batch) { return; }
         }
@@ -280,6 +364,10 @@ fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
         stack.extend(subs.into_iter().rev()); // the folder's own files first, then its subfolders in listing order
     }
     if !flush(&mut batch) { return; }
+    let of = late.len();
+    for (k, it) in late.into_iter().enumerate() {
+        if !gr_late(it, k + 1, of, &q, gen) { return; }
+    }
     job(|j| j.end = j.end.or((j.gen == gen).then_some(GrState::Done)));
 }
 
@@ -308,6 +396,15 @@ pub(crate) fn gr_status(st: GrState, [seen, big, online, unread]: Counts, hits: 
     }
 }
 
+/// The progress line while the large files are read. The name comes last: a long one is cut, not the counts.
+pub(crate) fn gr_reading((k, of, name, pct): &Reading, hits: usize, ko: bool) -> String {
+    let n = |v: usize| group_digits(v as u64);
+    match ko {
+        false => format!("Checking large files {}/{} · {pct}% · {} found · {name}", n(*k), n(*of), n(hits)),
+        true => format!("큰 파일 확인 중 {}/{} · {pct}% · {}개 찾음 · {name}", n(*k), n(*of), n(hits)),
+    }
+}
+
 /// The progress line of a list brought back (`kept`: the folder it was searched in) says so first.
 fn gr_said(kept: Option<&str>, status: String, ko: bool) -> String {
     match kept.map(short_name) {
@@ -331,7 +428,7 @@ pub(crate) fn gr_line(h: &GrHit, ko: bool) -> String {
 // extension's icon (lower case; -1: none to be had), asked of the shell once; `kept`: the rows are the last popup's;
 // `went`: the row Enter, a click or Ctrl+C took, closing the popup; `at`: the folder the pane shows once it closes
 #[derive(Default)]
-struct Gr { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, at: String, w: i32, last: Option<String>, gen: u64, hits: Vec<GrHit>, st: GrState, n: Counts, icons: std::collections::HashMap<String, i32>, kept: bool, went: Option<usize> }
+struct Gr { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, at: String, w: i32, last: Option<String>, gen: u64, hits: Vec<GrHit>, st: GrState, n: Counts, large: Option<Reading>, icons: std::collections::HashMap<String, i32>, kept: bool, went: Option<usize> }
 
 // What the closed popup leaves for the next one: the folder and text searched, the folder the pane was left in (`at`),
 // and the row. Its rows stay in GR_JOB, under generation `gen`.
@@ -413,7 +510,7 @@ pub(crate) unsafe fn open_grep(i: usize) {
     SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); // typing replaces it
 }
 
-// Typing stopped (2 characters or more) or Enter: a new search; the one before stops at its next file.
+// Typing stopped (2 characters or more) or Enter: a new search; the one before stops at its next file or piece.
 unsafe fn gr_start() {
     let (h, edit, list, root) = gr(|s| (s.h, s.edit, s.list, s.root.clone()));
     if h.0.is_null() { return; }
@@ -438,7 +535,7 @@ unsafe fn gr_start() {
         return;
     }
     job(|j| *j = Job { gen: g, ..Job::default() });
-    gr(|s| (s.last, s.st, s.n) = (Some(q.clone()), GrState::Run, [0; 4]));
+    gr(|s| (s.last, s.st, s.n, s.large) = (Some(q.clone()), GrState::Run, [0; 4], None));
     let hidden = hidden();
     GR_LIVE.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("grids-grep".into()).spawn(move || {
@@ -460,14 +557,14 @@ unsafe fn gr_start() {
 // TIMER_POLL: the rows found since the last look, and the counts; at the end the count is read out.
 unsafe fn gr_poll() {
     let (h, list, gen, have) = gr(|s| (s.h, s.list, s.gen, s.hits.len()));
-    let Some((new, n, end)) = job(|j| (j.gen == gen).then(|| (j.hits[have.min(j.hits.len())..].to_vec(), j.n, j.end))) else { return };
+    let Some((new, n, large, end)) = job(|j| (j.gen == gen).then(|| (j.hits[have.min(j.hits.len())..].to_vec(), j.n, j.large.clone(), j.end))) else { return };
     let ko = KO.load(Ordering::Relaxed);
     for hit in &new {
         let t = HSTRING::from(gr_line(hit, ko));
         SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
     }
     let st = end.unwrap_or(GrState::Run);
-    let count = gr(|s| { s.hits.extend(new); (s.n, s.st) = (n, st); s.hits.len() });
+    let count = gr(|s| { s.hits.extend(new); (s.n, s.large, s.st) = (n, large, st); s.hits.len() });
     if count > 0 && SendMessageW(list, LB_GETCURSEL, None, None).0 < 0 {
         SendMessageW(list, LB_SETCURSEL, Some(WPARAM(0)), None);
         _ = ShowWindow(list, SW_SHOWNA);
@@ -654,7 +751,7 @@ unsafe fn gr_draw(d: &DRAWITEMSTRUCT) {
 
 unsafe fn gr_paint(h: HWND) {
     let (dpi, fh, font, small, icon_font, accent) = app(|a| (a.dpi, a.fh, a.font, a.small_font, a.icon_font, a.s.accent_now()));
-    let (w, st, n, count, kept) = gr(|s| (s.w, s.st, s.n, s.hits.len(), s.kept.then(|| s.root.clone())));
+    let (w, st, n, large, count, kept) = gr(|s| (s.w, s.st, s.n, s.large.clone(), s.hits.len(), s.kept.then(|| s.root.clone())));
     let ko = KO.load(Ordering::Relaxed);
     let (g, status) = gr_geo(fh, dpi, w);
     buffered(h, |dc, rc| {
@@ -671,7 +768,11 @@ unsafe fn gr_paint(h: HWND) {
         if count == 0 { text(dc, g.list, none, font, pal().sub, DT_CENTER); }
         fill(dc, RECT { bottom: status.top + 1, ..status }, pal().line);
         let ink = if matches!(st, GrState::Capped | GrState::Wait | GrState::Left) { accent_ink(accent, pal().card, pal().text) } else { pal().sub };
-        text(dc, status, &gr_said(kept.as_deref(), gr_status(st, n, count, ko), ko), small, ink, DT_LEFT);
+        let line = match large.as_ref().filter(|_| st == GrState::Run) {
+            Some(l) => gr_reading(l, count, ko),
+            None => gr_said(kept.as_deref(), gr_status(st, n, count, ko), ko),
+        };
+        text(dc, status, &line, small, ink, DT_LEFT);
     });
 }
 
@@ -712,9 +813,10 @@ pub(crate) extern "system" fn gr_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 // nothing searched in this popup: what an earlier one left stays
                 let (last, root, at, gen, went, list) = gr(|s| (s.last.take(), s.root.clone(), s.at.clone(), s.gen, s.went, s.list));
                 if let Some(q) = last {
-                    GR_GEN.fetch_add(1, Ordering::Relaxed); // the worker stops at its next file; its rows go nowhere
+                    GR_GEN.fetch_add(1, Ordering::Relaxed); // the worker stops at its next file or piece; its rows go nowhere
                     let keep = job(|j| {
-                        if went.is_some() { j.end = j.end.or(Some(GrState::Left)); }
+                        // on the large files, which may take minutes: the others' rows outlive a click elsewhere
+                        if went.is_some() || j.large.is_some() { j.end = j.end.or(Some(GrState::Left)); }
                         let keep = j.gen == gen && j.end.is_some() && !j.hits.is_empty();
                         if !keep { *j = Job::default(); }
                         keep
@@ -839,7 +941,9 @@ mod tests {
         use GrKind::*;
         let k = |name, size, attr| gr_kind(name, size, attr, false);
         assert_eq!((k("main.rs", 10, 0x20), k("Makefile", 10, 0x80), k("ok.log", GR_FILE_MAX, 0x20)), (Text, Text, Text));
-        assert_eq!((k("big.log", GR_FILE_MAX + 1, 0x20), k("report.DOCX", 50 << 20, 0x20), k("deck.pptx", 1, 0x20)), (Big, Office, Office));
+        assert_eq!((k("big.log", GR_FILE_MAX + 1, 0x20), k("report.DOCX", 50 << 20, 0x20), k("deck.pptx", 1, 0x20)), (Large, Office, Office));
+        assert_eq!((k("big.csv", GR_HUGE_MAX, 0x20), k("big.csv", GR_HUGE_MAX + 1, 0x20)), (Large, Big));
+        assert_eq!((k("big.log", GR_FILE_MAX + 1, 0x40_0000), k("big.iso", GR_FILE_MAX + 1, 0x20), k("big.log", GR_FILE_MAX + 1, 0x22)), (Online, Skip, Skip));
         // a binary isn't counted as online-only; an online-only document is never opened
         assert_eq!((k("photo.JPG", 1, 0x20), k("tool.exe", 1, 0x40_0000), k("notes.txt", 1, 0x40_0000), k("notes.docx", 1, 0x1000)), (Skip, Skip, Online, Online));
         assert_eq!((k("a.HWP", 50 << 20, 0x20), k("b.hwpx", 1, 0x20), k("c.hwp", 1, 0x40_0000)), (Office, Office, Online));
@@ -869,6 +973,52 @@ mod tests {
         let hit = GrHit { name: "a.rs".into(), dir: r"C:\p\src".into(), rel: "src".into(), line: Some(12), cut: ["x ".into(), "TODO".into(), " y".into()], more: 2 };
         assert_eq!(gr_line(&hit, false), "a.rs · line 12 · x TODO y · 2 more · src");
         assert_eq!(gr_line(&GrHit { line: None, more: 0, rel: String::new(), ..hit }, true), "a.rs · x TODO y");
+    }
+
+    #[test]
+    fn grep_reads_large_files_in_pieces() {
+        let large = |b: &[u8], piece: usize| gr_large(b, b.len() as u64, "needle", piece, |_| true);
+        // U+0A05 beside U+4100: in UTF-16 a line end's two bytes, but halves of two characters
+        let text = "첫 줄 \u{0A05}\u{4100}\u{0A05}\r\n\r\n셋 needle 하나\r\n넷\nNEEDLE 다섯\n\nneedle 끝";
+        let wide = |s: &str, unit: fn(u16) -> [u8; 2]| "\u{FEFF}".encode_utf16().chain(s.encode_utf16()).flat_map(unit).collect::<Vec<u8>>();
+        for text in [text.to_string(), format!("{text}\n")] {
+            for b in [text.clone().into_bytes(), format!("\u{FEFF}{text}").into_bytes(), wide(&text, u16::to_le_bytes), wide(&text, u16::to_be_bytes)] {
+                let whole = gr_lines(&decode_text(&b), "needle", true);
+                assert_eq!(whole, Some((Some(3), ["셋 ".into(), "needle".into(), " 하나".into()], 2)));
+                for piece in (1..40).chain([GR_PIECE]) {
+                    assert_eq!(large(&b, piece), Some(whole.clone()), "{piece} bytes at a time");
+                }
+            }
+        }
+        // CP949 "바늘"; the first match's line is ASCII, as the code page is the system's
+        let old = b"\xB9\xD9\xB4\xC3\r\n\xB9\xD9\xB4\xC3 x\r\na needle\r\n\xB9\xD9\xB4\xC3 needle\r\n";
+        for piece in 1..40 {
+            assert_eq!(large(old, piece), Some(Some((Some(3), ["a ".into(), "needle".into(), String::new()], 1))), "{piece} bytes at a time");
+        }
+        assert_eq!((large(b"nothing\nhere", 4), large(b"", 4), large(b"needle\0", 4)), (Some(None), Some(None), Some(None)));
+        assert_eq!(gr_large(&b"one\nneedle"[..], 6, "needle", 4, |_| true), Some(None)); // no further than the listing's size
+
+        // not to be searched to the end: one endless line, a NUL past the head, a read error midway
+        let line = |size: u64| gr_large(std::io::repeat(b'x'), size, "needle", GR_PIECE, |_| true);
+        assert_eq!((line(GR_FILE_MAX), line(GR_FILE_MAX + 1)), (Some(None), None));
+        let lines = b"needle\n".repeat(2000);
+        assert_eq!(large(&[&lines[..], b"\0"].concat(), 1000), None);
+        struct Gone;
+        impl std::io::Read for Gone {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Err(std::io::Error::other("the share is gone")) }
+        }
+        assert_eq!(gr_large((&lines[..]).chain(Gone), 1 << 20, "needle", 1000, |_| true), None);
+
+        // how much is read is told before each piece, to the end; false stops there
+        let mut told = Vec::new();
+        assert!(gr_large(&lines[..], 14_000, "needle", 5000, |read| { told.push(read); true }).is_some());
+        assert_eq!(told, [0, 5000, 10_000, 14_000]);
+        let mut asked = 0;
+        assert_eq!(gr_large(&lines[..], 14_000, "needle", 5000, |_| { asked += 1; asked < 3 }), None);
+        assert_eq!(asked, 3);
+
+        let at = (2, 3, "app.log".to_string(), 45);
+        assert_eq!((gr_reading(&at, 1234, false), gr_reading(&at, 12, true)), ("Checking large files 2/3 · 45% · 1,234 found · app.log".into(), "큰 파일 확인 중 2/3 · 45% · 12개 찾음 · app.log".into()));
     }
 
     #[test]
@@ -928,7 +1078,9 @@ mod tests {
         put(".env", b"needle");
         attrib_h(&root.join("hid"));
         attrib_h(&root.join(".env"));
-        std::fs::File::create(root.join("big.log")).unwrap().set_len(GR_FILE_MAX + 1).unwrap(); // counted, not read
+        put("big.log", &vec![b'x'; GR_FILE_MAX as usize + 1]); // one endless line: given up, counted as large
+        let row = format!("{}\n", "x".repeat(99));
+        put(r"sub\huge.log", format!("{}the needle", row.repeat(180_000)).as_bytes()); // over 17 MB, the match at its very end
         // a junction back to the top: never followed, so nothing shows twice
         let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(root.join(r"sub\loop")).arg(&root).output();
         assert!(made.is_ok_and(|o| o.status.success()) && root.join(r"sub\loop\a.txt").exists());
@@ -943,8 +1095,12 @@ mod tests {
         };
         let pair = |rel: &str, name: &str| (rel.to_string(), name.to_string());
         let (hits, n, end) = run(&root, false);
-        assert_eq!(names(&hits), [pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log")]);
-        assert_eq!((n, end), ([12, 1, 0, 0], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, d.hwpx, e.odt, f.ppsx, tool.exe, x.pdf, b.md, c.txt, cut.log
+        assert_eq!(names(&hits), [pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
+        assert_eq!((n, end), ([13, 1, 0, 0], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, d.hwpx, e.odt, f.ppsx, tool.exe, x.pdf, b.md, c.txt, cut.log, huge.log
+        // the large ones after all the others, read to the end
+        let huge = hits.last().unwrap();
+        assert_eq!((huge.name.as_str(), huge.line, huge.cut.concat().as_str(), huge.more), ("huge.log", Some(180_001), "the needle", 0));
+        assert_eq!(job(|j| j.large.clone()), Some((2, 2, "huge.log".into(), 100)));
         let a = hits.iter().find(|h| h.name == "a.txt").unwrap();
         assert_eq!((a.line, a.cut[1].as_str(), a.more, a.dir.as_str()), (Some(2), "needle", 1, root.to_str().unwrap()));
         let b = hits.iter().find(|h| h.name == "b.md").unwrap();
@@ -961,8 +1117,8 @@ mod tests {
 
         // hidden items shown: the hidden file and folder join in
         let (hits, n, end) = run(&root, true);
-        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log")]);
-        assert_eq!((n, end), ([13, 1, 0, 0], Some(GrState::Done)));
+        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
+        assert_eq!((n, end), ([14, 1, 0, 0], Some(GrState::Done)));
 
         // a folder that can't be read is counted, and the search still ends; never in a newer search's job (below)
         assert_eq!(run(&root.join("gone"), false), (Vec::new(), [0, 0, 0, 1], Some(GrState::Done)));
@@ -988,7 +1144,7 @@ mod tests {
         let (hits, n, end) = run(&flat, false);
         assert_eq!((hits.len(), n[0], end), (GR_HITS_MAX, GR_HITS_MAX, Some(GrState::Capped)));
 
-        // batches across subfolders, large, binary and heavy files among them: one reader or four, the same rows in
+        // batches across subfolders, binary (a large one too) and heavy files among them: one reader or four, the same rows in
         // the same order, the same counts and end
         for d in 0..10 {
             let dir = many.join(format!("d{d}"));
@@ -1002,7 +1158,7 @@ mod tests {
             std::fs::File::create(dir.join("g.log")).unwrap().set_len(GR_FILE_MAX + 1).unwrap();
         }
         let (one, four) = (run_on(&many, false, 1), run_on(&many, false, 4));
-        assert_eq!((one.0.len(), one.1, one.2), (110, [240, 10, 0, 0], Some(GrState::Done)));
+        assert_eq!((one.0.len(), one.1, one.2), (110, [240, 0, 0, 0], Some(GrState::Done)));
         assert_eq!(one, four);
 
         // files that trip the reader, a light and a heavy one: only they are left out
