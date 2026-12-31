@@ -13,7 +13,7 @@ pub(crate) const COMPARE_FILE: &str = "grids-compare.html";
 const LINE_EDITS: usize = 2000; // more lines gone and come than this: what lies between counts as changed whole
 const WORD_EDITS: usize = 200; // the same for the words of one line
 const AROUND: usize = 3; // unchanged lines kept next to a change
-const SAME: (&str, &str) = ("The two documents' body text is the same (formatting and pictures not compared)", "두 문서의 본문 글이 같음 (서식·그림은 비교하지 않음)");
+const SAME: (&str, &str) = ("The two documents' body text is the same (formatting, pictures and equation signs such as roots not compared)", "두 문서의 본문 글이 같음 (서식·그림과 근호 같은 수식 기호는 비교하지 않음)");
 const SAME_PART: (&str, &str) = ("The part that was read is the same (not all of the text could be read)", "읽은 앞부분은 같음 (글 전체를 읽지는 못함)");
 
 // one comparison at a time: the menu entry is grey meanwhile
@@ -231,9 +231,9 @@ fn compare_html(old: &Doc, new: &Doc, a: &[&str], b: &[&str], spans: &[Span], ko
     let (lang, title, count, fold) = if ko { ("ko", "두 문서의 글 비교", "바뀐 곳", "같은 줄") } else { ("en", "Text of two documents compared", "Places changed:", "Unchanged lines:") };
     let unit = |u: &'static str| if ko { u } else { "" };
     let note = if ko {
-        "왼쪽이 수정한 날짜가 오래된 파일입니다. 줄 끝 공백과 줄바꿈 방식(CRLF/LF) 차이는 무시했습니다. 본문 글만 비교하며 서식·그림은 비교하지 않습니다(머리말·꼬리말은 빠질 수 있음). 파워포인트의 발표자 노트는 그 슬라이드 글 뒤에, 워드의 각주·미주는 본문 뒤에, 한글 문서의 각주·미주는 그 문단 바로 뒤에 이어서 비교합니다. 워드의 머리글·바닥글·메모도 본문 뒤에 이어서 비교하며, 머리글·바닥글의 쪽 번호·자동 날짜와 시각·파일 이름은 뺍니다."
+        "왼쪽이 수정한 날짜가 오래된 파일입니다. 줄 끝 공백과 줄바꿈 방식(CRLF/LF) 차이는 무시했습니다. 본문 글만 비교하며 서식·그림은 비교하지 않습니다(머리말·꼬리말은 빠질 수 있음). 파워포인트의 발표자 노트는 그 슬라이드 글 뒤에, 워드의 각주·미주는 본문 뒤에, 한글 문서의 각주·미주는 그 문단 바로 뒤에 이어서 비교합니다. 워드의 머리글·바닥글·메모도 본문 뒤에 이어서 비교하며, 머리글·바닥글의 쪽 번호·자동 날짜와 시각·파일 이름은 뺍니다. 수식은 글로 풀어 읽습니다. 워드·파워포인트는 1/2, x^2처럼 읽고 근호·괄호 같은 기호는 비교하지 않으며, 한글 문서는 수식 편집기에 친 명령 글 그대로(예: 1 over 2) 그 문단 바로 뒤에 이어서 비교합니다."
     } else {
-        "The file modified earlier is on the left. Blanks at line ends and CRLF / LF differences are ignored. Only the body text is compared, not formatting or pictures (headers and footers may be missing). PowerPoint speaker notes are compared after their slide's text, a Word document's footnotes and endnotes are compared after its body, a Hangul document's right after their paragraph. A Word document's headers, footers and comments are compared after its body too, without the page numbers, automatic dates and times, and file name in its headers and footers."
+        "The file modified earlier is on the left. Blanks at line ends and CRLF / LF differences are ignored. Only the body text is compared, not formatting or pictures (headers and footers may be missing). PowerPoint speaker notes are compared after their slide's text, a Word document's footnotes and endnotes are compared after its body, a Hangul document's right after their paragraph. A Word document's headers, footers and comments are compared after its body too, without the page numbers, automatic dates and times, and file name in its headers and footers. Equations are read as text: in Word and PowerPoint like 1/2 and x^2, without signs such as roots and brackets; in a Hangul document as typed in its equation editor (such as 1 over 2), right after their paragraph."
     };
     let part = match (old.cut || new.cut, ko) {
         (false, _) => "",

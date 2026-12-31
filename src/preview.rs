@@ -1151,14 +1151,15 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
             let xml = part("word/document.xml")?;
             let art = smart_art(&mut part, "word/document.xml", &xml);
             let mut ruby = guides(&xml);
-            let mut out = text(xml, &["w:t"], &["w:p"]);
+            // m:t: the words of an equation
+            let mut out = text(xml, &["w:t", "m:t"], &["w:p"]);
             // a part's readings and its words
             let mut notes = |name: &str, paged: bool| {
                 let mut xml = part(name).unwrap_or_default();
                 if paged {
                     xml = no_auto_fields(&xml);
                 }
-                (guides(&xml), trim(&text(xml, &["w:t"], &["w:p"])))
+                (guides(&xml), trim(&text(xml, &["w:t", "m:t"], &["w:p"])))
             };
             let (foot, end) = (notes("word/footnotes.xml", false), notes("word/endnotes.xml", false));
             let mut many = false;
@@ -1240,13 +1241,13 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
                 let link = notes_part(&part(&format!("{dir}/_rels/{file}.rels"))?, dir)?;
                 let xml = link.and_then(|path| part(&path));
                 unread_notes |= xml.is_none();
-                Some(trim(&text(notes_own(&xml?), &["a:t"], &["a:p"]))).filter(|t| !t.is_empty())
+                Some(trim(&text(notes_own(&xml?), &["a:t", "m:t"], &["a:p"]))).filter(|t| !t.is_empty())
             };
             let mut out = String::new();
             for (n, name) in slides.iter().take(300) {
                 let xml = part(name).unwrap_or_default();
                 let art = smart_art(&mut part, name, &xml);
-                let mut t = text(xml, &["a:t"], &["a:p"]) + &art;
+                let mut t = text(xml, &["a:t", "m:t"], &["a:p"]) + &art;
                 if let Some(more) = noted.then(|| notes(&mut part, name)).flatten() {
                     t.truncate(t.trim_end().len());
                     if heads {
@@ -2274,6 +2275,46 @@ mod tests {
         for i in (0..main.len()).filter(|&i| main.is_char_boundary(i)) {
             let _ = xml_text(&main[..i], &["w:t"], &["w:p"], &[], &[], &["w:rt"]);
             let _ = xml_text(&main[..i], &["w:rt"], &["w:p"], &["w:rt"], &[], &[]);
+        }
+    }
+
+    // An equation's words stand where it does, and two documents with only an equation changed aren't the same text.
+    #[test]
+    fn office_equations() {
+        let read = |name: &str, part: &str, xml: &str| {
+            let path = std::env::temp_dir().join(format!("grids_math_{}_{name}", std::process::id()));
+            std::fs::write(&path, zip_bytes(&[(part.as_bytes(), xml.as_bytes(), false, 0x800)])).unwrap();
+            let got = unsafe { doc_text(path.to_str().unwrap()) };
+            let _ = std::fs::remove_file(&path);
+            let (text, cut) = got.unwrap();
+            assert!(!cut, "{name}");
+            text
+        };
+        let m = |t: &str| format!("<m:r><m:rPr><m:sty m:val=\"p\"/></m:rPr><m:t>{t}</m:t></m:r>");
+        let half = |n: &str| format!("<m:f><m:fPr><m:ctrlPr/></m:fPr><m:num>{}</m:num><m:den>{}</m:den></m:f>", m(n), m("2"));
+        let w = |t: &str| format!("<w:r><w:t>{t}</w:t></w:r>");
+        let doc = |math: &str| format!("<w:document><w:body><w:p>{}<m:oMath>{math}</m:oMath>{}</w:p></w:body></w:document>", w("값 "), w(" 끝"));
+        let word = |math: &str| read("a.docx", "word/document.xml", &doc(math));
+        assert_eq!(word(&half("1")), "값 1/2 끝");
+        assert_ne!(word(&half("1")), word(&half("3")));
+        assert_eq!(word(&format!("<m:sSup><m:e>{}</m:e><m:sup>{}</m:sup></m:sSup>", m("x"), m("2"))), "값 x^2 끝");
+        assert_eq!(word(&format!("<m:sSub><m:e>{}</m:e><m:sub>{}</m:sub></m:sSub>", m("x"), m("i"))), "값 x_i 끝");
+        assert_eq!(word(&format!("<m:nary><m:sub/><m:sup/><m:e>{}</m:e></m:nary>", m("n"))), "값 n 끝");
+        // deleted with Track Changes
+        assert_eq!(word(&format!("<w:del>{}</w:del>{}", half("7"), m("y"))), "값 y 끝");
+
+        // PowerPoint keeps a picture of the slide's equation beside it
+        let slide = |n: &str| format!("<p:sld><mc:AlternateContent><mc:Choice Requires=\"a14\"><a:p><a:r><a:t>답 </a:t></a:r><a14:m><m:oMath>{}</m:oMath></a14:m></a:p></mc:Choice><mc:Fallback><a:p><a:r><a:t>답 </a:t></a:r>{}</a:p></mc:Fallback></mc:AlternateContent></p:sld>", half(n), half(n));
+        assert_eq!(read("a.pptx", "ppt/slides/slide1.xml", &slide("1")), "답 1/2");
+        let sec = |n: &str| format!("<hs:sec><hp:p><hp:run><hp:t>답</hp:t><hp:equation><hp:script>{n} over 2</hp:script></hp:equation></hp:run></hp:p></hs:sec>");
+        assert_eq!(read("a.hwpx", "Contents/section0.xml", &sec("1")), "답\n1 over 2\n");
+        assert_ne!(read("a.hwpx", "Contents/section0.xml", &sec("1")), read("b.hwpx", "Contents/section0.xml", &sec("3")));
+
+        // without m:t asked for, nothing is added; cut anywhere, no panic
+        let x = doc(&half("1"));
+        assert_eq!(xml_text(&x, &["w:t"], &["w:p"], &[], &[], &[]), "값  끝\n");
+        for i in (0..x.len()).filter(|&i| x.is_char_boundary(i)) {
+            let _ = xml_text(&x[..i], &["w:t", "m:t"], &["w:p"], &[], &[], &["w:del"]);
         }
     }
 

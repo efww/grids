@@ -456,10 +456,12 @@ const CELL: [&str; 4] = ["w:tc", "a:tc", "table:table-cell", "table:covered-tabl
 /// ("w:t", "a:p", "hp:t", "text:p"). Everything inside a `skip` element is left out: tab-stop definitions
 /// ("w:tabs", "a:tabLst") and the Fallback copy of a text box Word writes twice ("mc:Fallback"); nesting counts.
 /// A table row whose cells hold a line at most is one line, a tab between cells (join_row).
+/// With "m:t" (an equation's words) among `text`, a fraction reads "1/2" and scripts "x^2" and "x_2", not "12" and "x2".
 pub(crate) fn xml_text(xml: &str, text: &[&str], para: &[&str], tab: &[&str], br: &[&str], skip: &[&str]) -> String {
     let mut out = String::new();
     let mut depth = 0usize;
     let mut skipped = 0usize;
+    let math = text.contains(&"m:t");
     // where each cell of the open row starts in `out`; a table inside a cell takes the place of the row around it
     let mut row: Option<Vec<usize>> = None;
     let mut rest = xml;
@@ -486,6 +488,13 @@ pub(crate) fn xml_text(xml: &str, text: &[&str], para: &[&str], tab: &[&str], br
         }
         if text.contains(&name) && !empty {
             depth = if close { depth.saturating_sub(1) } else { depth + 1 };
+        }
+        // shortcut: brackets and root signs are attributes and stay out, (a+b)/2 is "a+b/2"; read m:dPr when that matters
+        match (name, close) {
+            ("m:num", true) if math => out.push('/'),
+            ("m:sup", false) if math && !empty => out.push('^'),
+            ("m:sub", false) if math && !empty => out.push('_'),
+            _ => {}
         }
         if close && para.contains(&name) {
             out.push('\n');
@@ -528,8 +537,13 @@ fn join_row(out: &mut String, cells: &[usize]) {
     out.push_str(&line);
 }
 
+// A Hangul equation as typed in its editor ("1 over 2"), on one line: a line break in it would split a table row.
+fn equation_line(script: &str) -> String {
+    script.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 // HWPX body in document order. Cells remain separate, including empty cells.
-// A footnote or endnote stands in the middle of its paragraph's text: its words follow that paragraph, as in HWP.
+// A footnote, endnote or equation stands in the middle of its paragraph's text: its words follow that paragraph, as in HWP.
 pub(crate) fn hwpx_body(xml: &str) -> String {
     let mut out = String::new();
     let mut rest = xml;
@@ -540,6 +554,8 @@ pub(crate) fn hwpx_body(xml: &str) -> String {
     // open notes, and the words of those whose paragraph is still open
     let mut note_depth = 0usize;
     let mut note = String::new();
+    // equations in a note, until their paragraph there closes
+    let mut math = String::new();
     while let Some(i) = rest.find('<') {
         if text_depth > 0 {
             let to = if note_depth > 0 { &mut note } else if table > 0 { &mut cell } else { &mut out };
@@ -556,9 +572,18 @@ pub(crate) fn hwpx_body(xml: &str) -> String {
             ("hp:t", true) => text_depth = text_depth.saturating_sub(1),
             ("hp:footNote" | "hp:endNote", false) if !empty => note_depth += 1,
             ("hp:footNote" | "hp:endNote", true) => note_depth = note_depth.saturating_sub(1),
+            ("hp:script", false) if !empty => {
+                let line = equation_line(&unescape(&rest[..rest.find('<').unwrap_or(rest.len())]));
+                if !line.is_empty() {
+                    let to = if note_depth > 0 { &mut math } else { &mut note };
+                    to.push_str(&line);
+                    to.push('\n');
+                }
+            },
             // inside a note only its words count: a table there leaves the one around the note alone
             _ if note_depth > 0 => match (name, close) {
-                ("hp:p", true) | ("hp:lineBreak", false) => note.push('\n'),
+                ("hp:p", true) => { note.push('\n'); note.push_str(&math); math.clear(); },
+                ("hp:lineBreak", false) => note.push('\n'),
                 ("hp:tab", false) => note.push('\t'),
                 ("hp:nbSpace" | "hp:fwSpace", false) => note.push(' '),
                 _ => {}
@@ -588,6 +613,7 @@ pub(crate) fn hwpx_body(xml: &str) -> String {
         }
     }
     // a file cut short, or a note never closed
+    note.push_str(&math);
     if !note.is_empty() {
         if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
         out.push_str(&note);
@@ -636,10 +662,17 @@ pub(crate) fn hwp5_body(data: &[u8]) -> String {
             if let Some((_, cells)) = row.as_mut() { cells.push(String::new()); }
             cell_level = Some(level); continue;
         }
-        if tag == 67 {
+        // 67: a paragraph's text. 88: an equation in it, after 4 bytes of attributes and its length
+        if tag == 67 || tag == 88 && b.len() >= 6 {
             let in_cell = row.is_some() && cell_level.is_some_and(|l| level > l);
             if !in_cell { hwp5_close_row(&mut out, &mut row); }
-            let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0],c[1]])).collect();
+            let units = |b: &[u8]| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0],c[1]])).collect() };
+            let mut u = units(if tag == 88 { &b[6..] } else { b });
+            if tag == 88 {
+                u.truncate(le16(b, 4) as usize);
+                u = equation_line(&String::from_utf16_lossy(&u)).encode_utf16().collect();
+                if u.is_empty() { continue; }
+            }
             let mut v = Vec::new(); let mut i = 0;
             while i < u.len() {
                 let c = u[i];
@@ -875,6 +908,58 @@ mod hwp_tests {
         let lines = |t: String| t.lines().filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
         assert_eq!(lines(hwp5_body(&hwp)), ["금액은 천만 원", "부가세 별도", "| 가나 칸 각주 | 다 |", "뒤"]);
         assert_eq!(lines(hwpx_body(&x)), lines(hwp5_body(&hwp)));
+    }
+
+    // The EQEDIT record of an equation: attributes, the script's length and the script, then its size, colour and font.
+    fn eqedit(level: u32, script: &str) -> Vec<u8> {
+        let u = units(script);
+        let mut b = vec![0; 4];
+        b.extend((u.len() as u16).to_le_bytes());
+        b.extend(u.iter().flat_map(|c| c.to_le_bytes()));
+        b.extend([0xe8, 3, 0, 0, 0, 0, 0, 0, 0x56, 0, 0, 0, 4, 0, b'f', 0, b'o', 0, b'n', 0, b't', 0]);
+        rec(88, level, &b)
+    }
+    // an equation where it stands in its paragraph's text, in HWPX
+    fn equation(script: &str) -> String {
+        format!(r#"</hp:t><hp:equation version="Equation Version 60"><hp:shapeComment>수식입니다.</hp:shapeComment><hp:script>{script}</hp:script></hp:equation><hp:t>"#)
+    }
+
+    // Equations follow their paragraph, a line each, and read the same from HWP and HWPX.
+    #[test]
+    fn equations_same_in_hwp_and_hwpx() {
+        let ctrl = |code: u16| vec![code, 0, 0, 0, 0, 0, 0, code];
+        // equations are control 11, notes 17
+        let with = |level: u32, codes: &[u16], a: &str, b: &str| para(level, &[units(a), codes.iter().flat_map(|&c| ctrl(c)).collect(), units(b)].concat());
+        let hwp = [
+            with(0, &[11, 11], "값은 ", "이다"), rec(71, 1, b"deqe"), eqedit(2, "1 over 2"), rec(71, 1, b"deqe"), eqedit(2, "x^2\r\n<\t3"),
+            text(0, "다음"),
+            table(), cell(0), with(3, &[11], "가", "나"), rec(71, 4, b"deqe"), eqedit(5, "a\nover b"), eqedit(5, "|c|"), cell(0), text(3, "다"),
+            rec(66, 0, &[0; 22]), with(1, &[17], "본", "문"), rec(71, 1, b"  nf"), rec(72, 2, &[0; 34]), with(3, &[11], "각", "주"), eqedit(5, "3 over 4"),
+            text(0, "뒤"),
+        ].concat();
+        let x = hp(&format!("값은 {}{}이다", equation("1 over 2"), equation("x^2\r\n&lt;\t3")))
+            + &hp("다음")
+            + &hp_table(&[&hp(&format!("가{}{}나", equation("a\nover b"), equation("|c|"))), &hp("다")])
+            + &hp(&format!("본{}문", note("footNote", &hp(&format!("각{}주", equation("3 over 4"))))))
+            + &hp("뒤");
+        let lines = |t: String| t.lines().filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
+        let want = ["값은 이다", "1 over 2", "x^2 < 3", "다음", "| 가나 a over b \\|c\\| | 다 |", "본문", "각주", "3 over 4", "뒤"];
+        assert_eq!(lines(hwp5_body(&hwp)), want);
+        assert_eq!(lines(hwpx_body(&x)), want);
+        // no words: no line
+        assert_eq!(hwpx_body(&hp(&format!("가<hp:script/>{}나", equation(" ")))), "가나\n");
+        assert_eq!(hwp5_body(&[text(0, "가"), eqedit(2, " ")].concat()), "가\n");
+        // shorter than its length says, or without one
+        assert_eq!(hwp5_body(&[text(0, "가"), rec(88, 2, &[0, 0, 0, 0, 9, 0, b'x', 0, b'y'])].concat()), "가\nx\n");
+        assert_eq!(hwp5_body(&[text(0, "가"), rec(88, 2, &[0, 0, 0, 0, 9])].concat()), "가\n");
+        // cut anywhere: no panic
+        for n in 0..=hwp.len() {
+            hwp5_body(&hwp[..n]);
+        }
+        for n in (0..=x.len()).filter(|&n| x.is_char_boundary(n)) {
+            hwpx_body(&x[n..]);
+            hwpx_body(&x[..n]);
+        }
     }
 
     // Hangul's optional hyphen (Hancom writes "hypen") shows only where a line breaks: it stays out of the text.
