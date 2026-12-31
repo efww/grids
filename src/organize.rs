@@ -7,7 +7,8 @@ use windows::Win32::Storage::EnhancedStorage::PKEY_Photo_DateTaken;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 // ---------- ⇄ menu: the selected files into year / month / day folders, kind folders, or one folder per name ----------
-// Photos go by the date they were taken, everything else (and photos without one) by the date modified.
+// Photos go by the date they were taken, and so do the picked files named like one (a Live Photo's MOV, a raw file's
+// XMP: pair_dates); everything else (and photos without one) by the date modified.
 // By kind, the extension picks one of FILE_KINDS' folders (Pictures, Documents …); no date is read.
 // By name, each file goes to a folder of its own name, the files that belong together to one (name_buckets).
 // One undoable shell move; a name clash gets Windows' own conflict box. Only folders made here are ever
@@ -144,6 +145,23 @@ pub(crate) fn pick_date(taken: Option<[u16; 6]>, modified: [u16; 6]) -> [u16; 6]
     taken.filter(|t| t[0] != 0).unwrap_or(modified)
 }
 
+// The date each (path, date taken, date modified) goes by: its own date taken, else that of the first photo listed
+// that it pairs with (pair_keys, as Alt+Num* pairs them), else its date modified. From the names alone, so nothing more
+// is read: an online-only file stays online.
+pub(crate) fn pair_dates(files: &[(String, Option<[u16; 6]>, [u16; 6])]) -> Vec<[u16; 6]> {
+    let own = |taken: Option<[u16; 6]>| taken.filter(|t| t[0] != 0);
+    let mut photos = HashMap::<String, [u16; 6]>::new();
+    for (path, taken, _) in files {
+        if let Some(t) = own(*taken) {
+            for key in pair_keys(path) {
+                photos.entry(key).or_insert(t);
+            }
+        }
+    }
+    let pair = |path: &str| pair_keys(path).iter().find_map(|k| photos.get(k).copied());
+    files.iter().map(|(path, taken, modified)| pick_date(own(*taken).or_else(|| pair(path)), *modified)).collect()
+}
+
 // Extensions whose date taken is worth asking for (camera JPEG / HEIF / PNG / TIFF and raw files).
 pub(crate) fn photo_ext(path: &str) -> bool {
     const EXTS: [&str; 18] = ["jpg", "jpeg", "jpe", "heic", "heif", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "srw"];
@@ -220,8 +238,8 @@ pub(crate) fn ask_text(ko: bool, files: usize, folders: &[String], undated: usiz
         return text;
     }
     text.push_str(match ko {
-        true => "\n\n사진은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.",
-        false => "\n\nPhotos go by the date taken, other files by the date modified.",
+        true => "\n\n사진과 그 짝 파일(이름이 같은 영상·XMP 등)은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.",
+        false => "\n\nPhotos and the files that go with them (same name: videos, XMP …) go by the date taken, other files by the date modified.",
     });
     if undated > 0 {
         text.push_str(&match ko {
@@ -243,7 +261,7 @@ pub(crate) unsafe fn org_menu(menu: HMENU, ok: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let t = GetLocalTime();
     let today = [t.wYear, t.wMonth, t.wDay, 0, 0, 0];
-    let hint = tr("Photos by date taken, other files by date modified", "사진은 찍은 날짜, 나머지는 수정한 날짜 기준");
+    let hint = tr("Photos and their pairs by date taken, others by date modified", "사진과 짝 파일은 찍은 날짜, 나머지는 수정한 날짜 기준");
     _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(hint));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     // One underlined letter each (Y / M / D) so the keyboard picks them in one press.
@@ -313,6 +331,8 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
     let mut named = if level == ORG_NAME { name_buckets(srcs) } else { Vec::new() };
     // a file of the folder's name is in the way: that folder's files stay, the rest still move
     let mut blocked = HashMap::<String, bool>::new();
+    // by date: the readable files and their places in items, whose folders wait until every date taken is known
+    let (mut dated, mut places) = (Vec::new(), Vec::new());
     for (k, s) in srcs.iter().enumerate() {
         let Ok(m) = std::fs::metadata(s) else {
             items.push((s.clone(), None)); // gone or unreadable: left alone
@@ -342,8 +362,12 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
         }
         // online-only cloud files: the date taken would download the whole file
         let taken = (photo_ext(s) && !held_cloud_only(m.file_attributes())).then(|| date_taken(s)).flatten();
-        let date = pick_date(taken, local_date(m.last_write_time()));
-        items.push((s.clone(), bucket_name(date, level)));
+        dated.push((s.clone(), taken, local_date(m.last_write_time())));
+        places.push(k);
+        items.push((s.clone(), None));
+    }
+    for (k, date) in places.into_iter().zip(pair_dates(&dated)) {
+        items[k].1 = bucket_name(date, level);
     }
     let (groups, undated) = group_plan(&items);
     if groups.is_empty() {
@@ -1798,6 +1822,37 @@ mod tests {
     }
 
     #[test]
+    fn pairs_go_by_the_photos_date() {
+        let (shot, other, copied) = ([2024, 7, 14, 9, 12, 0], [2023, 1, 2, 0, 0, 0], [2026, 12, 31, 10, 0, 0]);
+        let dates = |files: &[(&str, Option<[u16; 6]>)]| {
+            pair_dates(&files.iter().map(|&(n, taken)| (format!("C:\\Pics\\{n}"), taken, copied)).collect::<Vec<_>>())
+        };
+        // a Live Photo, raw + XMP in both spellings (the second by its second key), an edited JPG that lost its date
+        for (photo, with) in [
+            ("IMG_1.HEIC", "IMG_1.MOV"),
+            ("IMG_1.CR3", "IMG_1.xmp"),
+            ("IMG_1.CR3", "IMG_1.CR3.xmp"),
+            ("IMG_1.CR3", "IMG_1.JPG"),
+            ("IMG_1.HEIC", "img_1.mov"),
+        ] {
+            assert_eq!(dates(&[(photo, Some(shot)), (with, None)]), [shot, shot], "{with}");
+            assert_eq!(dates(&[(with, None), (photo, Some(shot))]), [shot, shot], "{with} first");
+        }
+        // an empty date taken is none; an online-only photo (its date not read) goes with the local one of its name
+        assert_eq!(dates(&[("a.jpg", Some([0; 6])), ("a.mov", None)]), [copied, copied]);
+        assert_eq!(dates(&[("a.jpg", Some([0; 6])), ("a.heic", Some(shot))]), [shot, shot]);
+        assert_eq!(dates(&[("a.heic", None), ("a.jpg", Some(shot))]), [shot, shot]);
+        // no pair: the date modified, also for photos of one name with no date taken between them
+        assert_eq!(dates(&[("IMG_1.HEIC", Some(shot)), ("IMG_10.MOV", None), ("report.docx", None)]), [shot, copied, copied]);
+        assert_eq!(dates(&[("a.jpg", None), ("a.cr3", None)]), [copied, copied]);
+        // two photos of one name keep their own dates, the rest go with the one listed first
+        assert_eq!(dates(&[("a.mov", None), ("a.jpg", Some(other)), ("a.heic", Some(shot))]), [other, other, shot]);
+        // a date modified that couldn't be read: the photo's folder all the same
+        let unread = [("C:\\a.jpg".to_string(), Some(shot), copied), ("C:\\a.mov".to_string(), None, [0; 6])];
+        assert_eq!(pair_dates(&unread), [shot, shot]);
+    }
+
+    #[test]
     fn date_folder_plan() {
         let it = |p: &str, b: Option<&str>| (p.to_string(), b.map(str::to_string));
         let items = [it(r"C:\p\c.jpg", Some("2026-11")), it(r"C:\p\a.jpg", Some("2026-09")), it(r"C:\p\x.txt", None), it(r"C:\p\b.jpg", Some("2026-11"))];
@@ -2160,10 +2215,10 @@ mod tests {
         assert!(ask_text(false, 6, &six, 0, 1).starts_with("Move 6 files into 6 folders (2026-01, 2026-02, 2026-03, 2026-04, …)?"));
         assert!(ask_text(true, 6, &six, 2, 1).contains("날짜를 읽을 수 없는 파일 2개는 그대로 둡니다."));
         assert!(!ask_text(false, 6, &six, 0, 1).contains("readable"));
-        // the date wording, whole, as it was before the kind sort came
-        let date = "Move 37 files into 3 folders (2026-09, 2026-10, 2026-11)?\n\nPhotos go by the date taken, other files by the date modified.\n2 file(s) without a readable date stay where they are.";
+        // the date wording, whole
+        let date = "Move 37 files into 3 folders (2026-09, 2026-10, 2026-11)?\n\nPhotos and the files that go with them (same name: videos, XMP …) go by the date taken, other files by the date modified.\n2 file(s) without a readable date stay where they are.";
         assert_eq!(ask_text(false, 37, &three, 2, 1), date);
-        assert_eq!(ask_text(true, 37, &three, 0, 1), "파일 37개를 폴더 3개(2026-09, 2026-10, 2026-11)로 옮길까요?\n\n사진은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.");
+        assert_eq!(ask_text(true, 37, &three, 0, 1), "파일 37개를 폴더 3개(2026-09, 2026-10, 2026-11)로 옮길까요?\n\n사진과 그 짝 파일(이름이 같은 영상·XMP 등)은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.");
         // by kind: no word of dates
         let kinds = f(&["사진", "문서"]);
         let ko = "파일 5개를 폴더 2개(사진, 문서)로 옮길까요?\n\n확장명으로 종류를 나눕니다.\n어느 종류에도 들지 않는 파일 2개는 그대로 둡니다.";
