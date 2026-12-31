@@ -814,6 +814,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_TOUR => open_tour(),
                 ID_VIEW_RESET => reset_view(h),
                 ID_GATHER => gather_explorer(),
+                ID_COLS => cols_menu(app(|a| a.s.active)),
                 _ => {}
             },
             WM_INITMENUPOPUP => {
@@ -4152,7 +4153,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 15] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 16] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -4161,6 +4162,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 15] = [
     (ID_HIDDEN, "Show &hidden files\tCtrl+H", "숨김 파일 표시(&H)\tCtrl+H"),
     (ID_GATHER, "&Open folders from Explorer windows\tCtrl+Shift+O", "탐색기 창의 폴더 가져오기(&O)\tCtrl+Shift+O"),
     (ID_EXT, "Show file name e&xtensions", "파일 확장명 표시(&X)"),
+    (ID_COLS, "Colu&mns in this pane…\tCtrl+Shift+K", "이 패널의 열 고르기(&M)…\tCtrl+Shift+K"),
     (ID_KIND_INK, "Colori&ze file names by type", "파일 이름 종류별 색(&Z)"),
     (ID_DIM_IDLE, "Dim &background panes", "다른 패널 흐리게(&B)"),
     (ID_DBLUP, "Double-click &empty space: parent folder", "빈 곳 더블클릭: 위 폴더로(&E)"),

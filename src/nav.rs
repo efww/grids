@@ -4233,6 +4233,140 @@ pub(crate) unsafe fn sort_by(i: usize, kind: usize) {
     set_note(tr(n[0], n[1]).into());
 }
 
+// ---------- Ctrl+Shift+K: which columns pane i's list shows ----------
+// Windows 10 Explorer's View > Add columns, Directory Opus' columns menu, Finder's view options: from the keys.
+
+// Offered under the columns already shown.
+pub(crate) const MORE_COLS: [PROPERTYKEY; 12] = {
+    use windows::Win32::Storage::EnhancedStorage::*;
+    [
+        PKEY_ItemTypeText, PKEY_Size, PKEY_DateModified, PKEY_DateCreated, PKEY_FileExtension, PKEY_Image_Dimensions, PKEY_Photo_DateTaken, PKEY_Media_Duration, PKEY_Music_Artist,
+        PKEY_Title, PKEY_Author, PKEY_ItemFolderPathDisplay,
+    ]
+};
+
+// The menu's rows (column, its title, shown now): the shown ones in on-screen order, then the rest of MORE_COLS. One
+// the view has no title for is left out.
+pub(crate) fn col_rows(shown: &[PROPERTYKEY], title: impl Fn(&PROPERTYKEY) -> String) -> Vec<(PROPERTYKEY, String, bool)> {
+    let more = MORE_COLS.iter().filter(|k| !shown.contains(k)).map(|k| (k, false));
+    shown.iter().map(|k| (k, true)).chain(more).map(|(k, on)| (*k, title(k), on)).filter(|r| !r.1.is_empty()).collect()
+}
+
+// Row n's text: 1 … 9 pick the first nine, later ones have no key (a figure space, as up_rows).
+pub(crate) fn col_label(n: usize, title: &str) -> String {
+    let title = title.replace('&', "&&");
+    if n < 9 { format!("&{}  {title}", n + 1) } else { format!("\u{2007}  {title}") }
+}
+
+// A new column's width from the view's default for it: a hidden one may say 0, which would add a column nobody sees.
+pub(crate) fn new_col_w(w: u32, dpi: i32) -> u32 {
+    let s = |v: u32| v * dpi as u32 / 96;
+    if (s(40)..=s(400)).contains(&w) { w } else { s(120) }
+}
+
+// A column's title and default width.
+unsafe fn col_info(cm: &IColumnManager, k: &PROPERTYKEY) -> (String, u32) {
+    let mask = (CM_MASK_DEFAULTWIDTH.0 | CM_MASK_NAME.0) as u32;
+    let mut ci = CM_COLUMNINFO { cbSize: size_of::<CM_COLUMNINFO>() as u32, dwMask: mask, ..Default::default() };
+    if cm.GetColumnInfo(k, &mut ci).is_err() {
+        return (String::new(), 0);
+    }
+    (String::from_utf16_lossy(&ci.wszName[..ci.wszName.iter().position(|&c| c == 0).unwrap_or(0)]), ci.uDefaultWidth)
+}
+
+// Pane i's columns now. While they settle the list isn't read: the pane's kept ones, when those are what is being put
+// on (so a second column can be picked right after the first); anything else must settle first, also kept ones without
+// the name column (a sort alone, from with_sort on nothing): a pick would leave the list with that one column.
+unsafe fn cols_now(i: usize, fv: &IFolderView2) -> std::result::Result<String, Fail> {
+    let (pending, settle, kept) = app(|a| {
+        let p = a.panes[i].as_ref();
+        let kept = Some(a.s.cols[i].clone()).filter(|_| is_fs(&a.s.paths[i]));
+        (p.is_none_or(|p| p.pending.is_some()), p.and_then(|p| p.settle.clone()), kept)
+    });
+    match settle {
+        _ if pending => Err(Fail::ColsBusy),
+        Some((going_on, _)) => kept
+            .filter(|k| parse_cols(k).0 == parse_cols(&going_on).0 && parse_cols(k).0.iter().any(|c| c.0 == SORT_KEYS[0].0))
+            .ok_or(Fail::ColsBusy),
+        None => read_cols(fv, view_list(fv)).ok_or(Fail::ColsHere),
+    }
+}
+
+// The columns as a menu under pane i's address bar, the shown ones ticked: a pick shows or hides that one.
+pub(crate) unsafe fn cols_menu(i: usize) {
+    let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) else { return };
+    let Some((fv, cm)) = view_of::<IFolderView2>(i).and_then(|fv| fv.cast::<IColumnManager>().ok().map(|cm| (fv, cm))) else {
+        return fail(Fail::ColsHere, "");
+    };
+    let (mut m, mut z) = (FOLDERVIEWMODE(0), 0);
+    if fv.GetViewModeAndIconSize(&mut m, &mut z).is_ok() && m != FVM_DETAILS {
+        return fail(Fail::ColsDetails, "");
+    }
+    let now = match cols_now(i, &fv) {
+        Ok(now) => now,
+        Err(why) => return fail(why, ""),
+    };
+    let shown: Vec<PROPERTYKEY> = parse_cols(&now).0.iter().map(|c| c.0).collect();
+    let rows = col_rows(&shown, |k| col_info(&cm, k).0);
+    let Ok(menu) = CreatePopupMenu() else { return };
+    for (n, (key, title, on)) in rows.iter().enumerate() {
+        if n > 0 && !on && rows[n - 1].2 {
+            _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        let flags = match on {
+            true if *key == SORT_KEYS[0].0 => MF_STRING | MF_CHECKED | MF_GRAYED, // the name always stays
+            true => MF_STRING | MF_CHECKED,
+            false => MF_STRING,
+        };
+        _ = AppendMenuW(menu, flags, n + 1, &HSTRING::from(col_label(n, title)));
+    }
+    let mut rc = RECT::default();
+    if let Some(e) = pane_ctl(i, ID_EDIT) {
+        _ = GetWindowRect(e, &mut rc);
+    }
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0;
+    _ = DestroyMenu(menu);
+    focus_view(i);
+    let Some((key, title, on)) = rows.get((pick as usize).wrapping_sub(1)) else { return };
+    if let Err(why) = show_col(i, *key, !on) {
+        return fail(why, "");
+    }
+    let note = if *on {
+        tr("Column removed: {name} · Ctrl+Shift+K to put it back", "열 뺌: {name} · Ctrl+Shift+K로 다시 넣기")
+    } else {
+        tr("Column added: {name} · Ctrl+Shift+K to take it out", "열 추가: {name} · Ctrl+Shift+K로 다시 빼기")
+    };
+    set_note(note.replace("{name}", title));
+}
+
+// Shows or hides one column of pane i's list. Kept as the pane's only when the view really took it, and only in a
+// folder on disk (as save_view); then held as on arrival, while the view builds its columns at its own floor.
+unsafe fn show_col(i: usize, key: PROPERTYKEY, on: bool) -> std::result::Result<(), Fail> {
+    // asked again: the pane may have moved on while the menu was up
+    let fv = view_of::<IFolderView2>(i).ok_or(Fail::ColsHere)?;
+    let now = cols_now(i, &fv)?;
+    let cm = fv.cast::<IColumnManager>().map_err(|_| Fail::ColsHere)?;
+    let text = with_col(&now, key, on.then(|| new_col_w(col_info(&cm, &key).1, app(|a| a.dpi))));
+    let lv = view_list(&fv);
+    apply_cols(&fv, &text, lv);
+    if !read_cols(&fv, lv).is_some_and(|t| parse_cols(&t).0.iter().any(|c| c.0 == key) == on) {
+        return Err(Fail::ColsHere);
+    }
+    let h = app(|a| {
+        if !is_fs(&a.s.paths[i]) {
+            return None;
+        }
+        a.s.cols[i] = text.clone();
+        let p = a.panes[i].as_mut()?;
+        p.settle = Some((text, 4));
+        Some(p.hwnd)
+    });
+    if let Some(h) = h {
+        SetTimer(Some(h), TIMER_SETTLE, 50, None);
+    }
+    Ok(())
+}
+
 // Ctrl+Shift+1 … 8 (Explorer's own keys): view mode, icon size, status note.
 pub(crate) const VIEW_KEYS: [(FOLDERVIEWMODE, i32, [&str; 2]); 8] = [
     (FVM_ICON, 256, ["View: Extra large icons", "보기: 아주 큰 아이콘"]),

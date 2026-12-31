@@ -88,6 +88,7 @@ pub(crate) const ID_STAR: usize = 1151; // view menu: star on GitHub
 pub(crate) const ID_TOUR: usize = 1152; // view menu: the getting started tour again
 pub(crate) const ID_VIEW_RESET: usize = 1191; // view menu: the view settings back as on a new install (window_ui.rs reset_view; 1190 is ID_COMPOSE)
 pub(crate) const ID_NEWS: usize = 1193; // view menu: this version's release page (window_ui.rs open_news; 1192 is ID_DOCCMP)
+pub(crate) const ID_COLS: usize = 1209; // view menu: which columns the pane's list shows (nav.rs cols_menu; 1208 is ID_COPIES)
 pub(crate) const ID_TRAY: usize = 1153; // view menu: minimize to the notification area (tray.rs)
 pub(crate) const HOME: &str = "https://github.com/efww/grids";
 pub(crate) const ID_ACCENT: usize = 1400; // + preset index
@@ -624,6 +625,7 @@ Ctrl+Shift+X\tShow only the selected items, the rest hidden for now, to see at a
 Ctrl+Shift+Del\tDelete the selected items for good, without the Recycle Bin: much faster than Explorer for folders of many thousand files such as node_modules (asks first; press again to stop; can't be undone)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\tSort by name / date modified / size (again: reverse; the pane keeps it)\n\
 Ctrl+Shift+1 … Ctrl+Shift+8\tView as extra large / large / medium / small icons, list, details, tiles, content (Explorer's numbers; the pane keeps it)\n\
+Ctrl+Shift+K\tColumns in this pane: a menu to show or hide date created, photo size, length and other columns in Details view (the pane keeps them)\n\
 F7\tNew folder\n\
 Shift+F7\tNew text file (named, selected and ready to rename)\n\
 Ctrl+F7\tMove the selected items into a new folder named after them, ready to rename (Ctrl+Z moves them back)\n\
@@ -740,6 +742,7 @@ Ctrl+Shift+X\t선택한 항목만 남기고 나머지는 잠시 숨기기: 비�
 Ctrl+Shift+Del\t선택한 항목을 휴지통 없이 영구 삭제: node_modules처럼 파일이 수만 개인 폴더를 탐색기보다 훨씬 빨리 지움 (먼저 물어봄, 다시 누르면 중지, 되돌릴 수 없음)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\t이름 / 수정한 날짜 / 크기순 정렬 (다시 누르면 반대 순서, 패널이 기억)\n\
 Ctrl+Shift+1 … Ctrl+Shift+8\t보기 바꾸기: 아주 큰 / 큰 / 보통 / 작은 아이콘, 목록, 자세히, 타일, 내용 (탐색기와 같은 번호, 패널이 기억)\n\
+Ctrl+Shift+K\t이 패널의 열 고르기: 자세히 보기에서 만든 날짜, 사진 크기, 재생 시간 같은 열을 메뉴에서 켜고 끄기 (패널이 기억)\n\
 F7\t새 폴더\n\
 Shift+F7\t새 텍스트 파일 (이름 짓기 바로 시작)\n\
 Ctrl+F7\t선택한 항목을 공통 이름의 새 폴더로 묶고 이름 짓기 바로 시작 (Ctrl+Z로 이동 되돌리기)\n\

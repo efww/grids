@@ -133,6 +133,9 @@ pub(crate) enum Fail {
     DriveLocked,
     SortHere,
     ViewHere,
+    ColsHere,
+    ColsDetails,
+    ColsBusy,
     PaneMin,
     NoBorder,
     GroupEmpty,
@@ -181,7 +184,7 @@ pub(crate) enum Fail {
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 56] = {
+pub(crate) const FAILS: [Fail; 59] = {
     use Fail::*;
     [
         AddrNotFound, AddrMake, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, DriveLocked, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
@@ -189,6 +192,7 @@ pub(crate) const FAILS: [Fail; 56] = {
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, NoClosedPane, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
         RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing, TabSamePane, CloudNotSynced, CloudNoPlace,
+        ColsHere, ColsDetails, ColsBusy,
     ]
 };
 
@@ -208,6 +212,9 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::DriveLocked => ("Drive {name} is locked by BitLocker · unlock it in File Explorer first", "{name} 드라이브가 BitLocker로 잠겨 있음 · 파일 탐색기에서 먼저 잠금을 푸세요"),
         Fail::SortHere => ("This sort isn't available here", "여기서는 이 정렬을 쓸 수 없음"),
         Fail::ViewHere => ("This view isn't available here", "여기서는 이 보기를 쓸 수 없음"),
+        Fail::ColsHere => ("This column can't be changed here", "여기서는 이 열을 바꿀 수 없음"),
+        Fail::ColsDetails => ("Columns show only in Details view · Ctrl+Shift+6 switches to it", "열은 자세히 보기에서만 보임 · Ctrl+Shift+6으로 바꾸기"),
+        Fail::ColsBusy => ("The columns are still settling · try again in a moment", "열이 아직 자리 잡는 중 · 잠시 뒤 다시 해 보세요"),
         Fail::PaneMin => ("The pane on that side is already at its smallest", "그쪽 패널이 이미 최소 크기임"),
         Fail::NoBorder => ("No pane border to move that way", "그 방향으로는 옮길 패널 경계가 없음"),
         Fail::GroupEmpty => ("Select the items to group first", "묶을 항목을 먼저 고르세요"),

@@ -620,8 +620,8 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
         }
         // a key of the user's own (grids-keys.txt): in the list or the tree only, never an Edit box (renaming in
         // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once.
-        // It comes before Ctrl+Shift+1 … 8's view change, Ctrl+J and Ctrl+Shift+G (user_key_skip lets those be a user's).
-        KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
+        // It comes before Ctrl+Shift+1 … 8's view change, Ctrl+J, Ctrl+Shift+G and Ctrl+Shift+K (user_key_skip lets those be a user's).
+        KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
             (Some(u), _) if !repeat => user_run(a, &u, list()),
             (Some(_), _) => {}
             (None, KeyRoute::View(n)) => {
@@ -634,6 +634,11 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
                     show_arrived(a);
                     pane_said(a, false);
                 }
+            }
+            // opened when the keys are let go; held, it opens once
+            (None, KeyRoute::Columns) => {
+                app(|x| x.held = Some(vk.0));
+                COLS_KEY.set(Some(a));
             }
             // held, it opens once; where a user's own Ctrl+Shift+G doesn't act (the boxes), neither does this one
             (None, KeyRoute::SubFolder) => {
@@ -856,9 +861,9 @@ pub(crate) fn user_key_skip(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Opti
     if (k == VK_F10 && !ctrl && !alt) || (k == VK_F4 && alt) {
         return Some(KeySkip::Taken);
     }
-    // Ctrl+Shift+1 … 8 (View), Ctrl+J and Ctrl+Shift+G could be a user's before Grids had them: a user's still comes
+    // Ctrl+Shift+1 … 8 (View), Ctrl+J, Ctrl+Shift+G and Ctrl+Shift+K could be a user's before Grids had them: a user's still comes
     // first (key())
-    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder)).then_some(KeySkip::Taken)
+    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns)).then_some(KeySkip::Taken)
 }
 
 // The file's keys, and the lines left out as (line number, the key or line, why). A UTF-8 BOM, blank lines and
@@ -1111,6 +1116,7 @@ pub(crate) enum KeyRoute {
     PasteGo,
     LinkTarget,
     Arrived,
+    Columns,
     Shell,
 }
 
@@ -1337,6 +1343,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_J if ctrl && shift && !alt && list() => LinkTarget,
         // Ctrl+J: to what the last copy or move brought (a browser's downloads)
         VK_J if ctrl && !shift && !alt && list() => Arrived,
+        // Ctrl+Shift+K: which columns the list shows; Ctrl+K stays the tab's
+        VK_K if ctrl && shift && !alt && list() => Columns,
         _ => Shell,
     }
 }
@@ -1641,6 +1649,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         DIFF_KEY.set(None);
         LOCK_KEY.set(None);
         UP_KEY.set(None);
+        COLS_KEY.set(None);
         ctrl_hint_off(); // Ctrl+click, Ctrl+drag, Ctrl+wheel: no keycaps, and the input goes on as ever
         kbd_tip_hide(); // nor the tooltip of a toolbar button picked from the keys
     }
@@ -1708,6 +1717,10 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             // and Ctrl+\'s menu of the folders above
             if !((vk == VK_OEM_5.0 && (repeat || mods[0])) || (vk == VK_CONTROL.0 && repeat)) {
                 UP_KEY.set(None);
+            }
+            // and Ctrl+Shift+K's menu of columns
+            if !((vk == VK_K.0 && (repeat || mods[0] || mods[1])) || ((vk == VK_SHIFT.0 || vk == VK_CONTROL.0) && repeat)) {
+                COLS_KEY.set(None);
             }
             let (armed, _) = menu_key_step(MENU_ARM.get(), true, vk, repeat, mods);
             MENU_ARM.set(armed.filter(|_| in_main));
@@ -1814,6 +1827,14 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
                     return up == VK_OEM_5;
                 }
             }
+            // Ctrl+Shift+K: the columns once Ctrl, Shift and K are all up, so K's repeats don't beep in the menu and a
+            // digit picked there isn't Ctrl+digit
+            if matches!(up, VK_K | VK_CONTROL | VK_SHIFT) && ![VK_K, VK_CONTROL, VK_SHIFT].into_iter().any(down) {
+                if let Some(i) = COLS_KEY.take().filter(|&i| app(|a| i < a.s.panes() && a.panes[i].is_some())) {
+                    cols_menu(i);
+                    return up == VK_K;
+                }
+            }
             // Ctrl+Alt+arrow: the panes take the moved splitter once the arrow, Ctrl or Alt is let go
             if matches!(VIRTUAL_KEY(m.wParam.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_CONTROL | VK_MENU) {
                 end_nudge();
@@ -1864,6 +1885,8 @@ thread_local! {
     pub(crate) static PLACE_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // the pane Ctrl+\ was pressed in: its menu of the folders above opens once Ctrl and \ are both up
     pub(crate) static UP_KEY: Cell<Option<usize>> = const { Cell::new(None) };
+    // the pane Ctrl+Shift+K was pressed in: its menu of columns opens once Ctrl, Shift and K are all up
+    pub(crate) static COLS_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // Alt or F10 pressed alone: the view menu opens when it is let go (menu_key_step)
     pub(crate) static MENU_ARM: Cell<Option<u16>> = const { Cell::new(None) };
 }
@@ -1996,9 +2019,9 @@ mod tests {
             assert_eq!(parse_user_keys(ex).0.len(), 1, "{ex}");
         }
         assert_eq!(parse_user_keys("").0, vec![]);
-        // the view keys, Ctrl+J and Ctrl+Shift+G stay a user's to take
-        let (keys, skipped) = parse_user_keys("Ctrl+Shift+1 = ..\nCtrl+Shift+8 = wt\nCtrl+Shift+9 = cmd\nCtrl+J = wt\nCtrl+Shift+G = wt");
-        assert_eq!((keys.len(), skipped), (5, vec![]));
+        // the view keys, Ctrl+J, Ctrl+Shift+G and Ctrl+Shift+K stay a user's to take
+        let (keys, skipped) = parse_user_keys("Ctrl+Shift+1 = ..\nCtrl+Shift+8 = wt\nCtrl+Shift+9 = cmd\nCtrl+J = wt\nCtrl+Shift+G = wt\nCtrl+Shift+K = wt");
+        assert_eq!((keys.len(), skipped), (6, vec![]));
     }
 
     // "copy > folder" / "move > folder": what reads as one, which folders are taken, and when the key sends.

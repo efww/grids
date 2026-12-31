@@ -1995,6 +1995,28 @@ mod tests {
         assert_eq!(nav::SORT_KEYS.map(|s| s.1), [1, -1, -1]);
     }
 
+    // Ctrl+Shift+K: one column put last or taken out, everything else as it was; the menu's rows and a new one's width.
+    #[test]
+    fn pick_columns() {
+        let k = |pid| PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid };
+        let (name, kind, size, date, made) = (k(10), k(4), k(12), k(14), k(15));
+        let text = cols_text(&[(size, 60), (name, 220), (date, 130)], &[(size, -1), (name, 1)]);
+        let sort = vec![(size, -1), (name, 1)];
+        let more = with_col(&text, made, Some(120));
+        assert_eq!(parse_cols(&more), (vec![(size, 60), (name, 220), (date, 130), (made, 120)], sort.clone()));
+        assert_eq!(with_col(&more, made, Some(90)), more); // there already: not twice, its width kept
+        assert_eq!(with_col(&more, made, None), text);
+        assert_eq!(parse_cols(&with_col(&text, size, None)), (vec![(name, 220), (date, 130)], sort)); // the sort stays
+        assert_eq!((with_col(&text, name, None), with_col(&text, made, None)), (text.clone(), text.clone()));
+        // the rows: shown ones first in their order, each column once, none without a title
+        let rows = col_rows(&[size, name, date], |c| if *c == kind { String::new() } else { format!("t{}", c.pid) });
+        assert_eq!(rows[..4].iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(), [(size, true), (name, true), (date, true), (made, false)]);
+        assert_eq!(rows.len(), MORE_COLS.len()); // the name more, the untitled one less
+        assert!(rows.iter().enumerate().all(|(n, r)| r.0 != kind && rows[..n].iter().all(|q| q.0 != r.0)));
+        assert_eq!([col_label(0, "R&D"), col_label(8, "x"), col_label(9, "x")], ["&1  R&&D", "&9  x", "\u{2007}  x"]);
+        assert_eq!([(0, 96), (39, 96), (150, 96), (5000, 96), (0, 144), (150, 144)].map(|(w, dpi)| new_col_w(w, dpi)), [120, 120, 150, 120, 180, 150]);
+    }
+
     #[test]
     fn columns() {
         let k = |pid| PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid };
@@ -5171,7 +5193,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC];
+        let quiet = [ID_GATHER, ID_COLS, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -5260,7 +5282,7 @@ mod tests {
                 assert_eq!(text.split("\n\n").next().unwrap().lines().count(), 1, "{text}");
             }
         }
-        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_EXT, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
+        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_EXT, ID_TOUR, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
         for (id, en, _) in VIEW_TOP.iter().chain(&VIEW_END) {
             assert!(left.contains(id) != VIEW_RESET.iter().any(|r| r.0 == *id), "{en}: put back or left out?");
         }
@@ -9924,6 +9946,9 @@ mod tests { tr("in", "안") }
         // Ctrl+J: the list's, to what the last copy brought; the boxes and a rename box keep theirs
         assert_eq!((l("Ctrl+J"), route("addr", "Ctrl+J"), route("filter", "Ctrl+J"), route("rename", "Ctrl+J")), (Arrived, BoxKey, BoxKey, Shell));
         assert_eq!((l("Ctrl+Alt+J"), l("Ctrl+Alt+Shift+J")), (Typing, Typing));
+        // Ctrl+Shift+K: the list's columns; the boxes and a rename box keep theirs, Ctrl+K stays the tab's, AltGr+Shift+K types
+        assert_eq!((l("Ctrl+Shift+K"), route("addr", "Ctrl+Shift+K"), route("filter", "Ctrl+Shift+K"), route("rename", "Ctrl+Shift+K")), (Columns, BoxKey, BoxKey, Shell));
+        assert_eq!((l("Ctrl+K"), l("Ctrl+Alt+Shift+K")), (DupTab, Typing));
         // Ctrl+Shift+Y: navigate together, from the list and both boxes; Ctrl+Y stays the view's redo, AltGr+Shift+Y types
         assert_eq!((l("Ctrl+Shift+Y"), route("addr", "Ctrl+Shift+Y"), route("filter", "Ctrl+Shift+Y")), (Lock, Lock, Lock));
         assert_eq!((l("Ctrl+Y"), l("Ctrl+Alt+Shift+Y")), (Shell, Typing));

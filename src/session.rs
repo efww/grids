@@ -1034,6 +1034,18 @@ pub(crate) fn with_sort(text: &str, key: PROPERTYKEY, dir: i32) -> String {
     format!("{cols}{}", cols_text(&[], &[(key, dir)]))
 }
 
+// `text` (cols_text) with column `key` put last, that many pixels wide (one already there stays as it is), or with None
+// taken out (never the name's); the other columns' order and widths and the sort stay.
+pub(crate) fn with_col(text: &str, key: PROPERTYKEY, add: Option<u32>) -> String {
+    let (mut cols, sort) = parse_cols(text);
+    match add {
+        Some(w) if cols.iter().all(|c| c.0 != key) => cols.push((key, w)),
+        None if key != SORT_KEYS[0].0 => cols.retain(|c| c.0 != key),
+        _ => {}
+    }
+    cols_text(&cols, &sort)
+}
+
 // Existing relative paths become absolute; shell names like ::{GUID} pass through.
 pub(crate) fn resolve(p: String) -> String {
     match Path::new(&p).exists() {
