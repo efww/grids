@@ -4161,7 +4161,7 @@ pub(crate) const VIEW_WIN: [(usize, &str, &str); 15] = [
     (ID_AUTOSTART, "&Start with Windows (minimized)", "Windows 시작 시 실행 (최소화)(&S)"),
     (ID_STARTMENU, "Find Grids from the Start menu and &Run box", "시작 메뉴·실행 창에서 Grids 찾기(&R)"),
     (ID_TRAY, "Minimize to the &notification area", "최소화하면 알림 영역으로(&N)"),
-    (ID_DLGJUMP, "&Jump to Grids folders from file dialogs\tCtrl+Alt+G", "파일 대화 상자에서 Grids 폴더로 이동(&J)\tCtrl+Alt+G"),
+    (ID_DLGJUMP, "&Jump to Grids folders and files from file dialogs\tCtrl+Alt+G", "파일 대화 상자에서 Grids 폴더 이동·파일 넣기(&J)\tCtrl+Alt+G"),
     (ID_EXPLORER_GRAB, "Move the Explorer &window in front to Grids\tCtrl+Alt+G", "앞에 있는 탐색기 창을 Grids로 옮기기(&W)\tCtrl+Alt+G"),
     (ID_CTXMENU, "&Add \"Open in Grids\" to Explorer's right-click menu", "탐색기 오른쪽 클릭 메뉴에 \"Grids에서 열기\" 추가(&A)"),
     (ID_SENDTO, "Add Grids to Explorer's 'Send &to' menu", "탐색기 '보내기' 메뉴에 Grids 추가(&T)"),

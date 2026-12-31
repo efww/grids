@@ -7,6 +7,8 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 // so everywhere else Ctrl+Alt+G stays with its app. Off in the View menu: no hook, no hotkey.
 // Navigation types the folder into the dialog's file name box and presses Enter: the only way both the
 // old and the new (IFileDialog) dialogs move and stay open. WM_SETTEXT alone leaves their state stale.
+// In an Open dialog the menu also offers the one file selected in the active pane: its path goes into the box,
+// without Enter, so the user looks at it and presses Open.
 
 pub(crate) const DLG_HOTKEY_ID: i32 = 2; // 1 is Win+Alt+E
 const FILENAME_ID: i32 = 0x47C; // cmb13: the new dialog's file name combo (its Edit has the same id)
@@ -96,6 +98,26 @@ pub(crate) fn jump_list(paths: &[String], active: usize) -> Vec<(usize, String)>
     out
 }
 
+/// The selection the menu offers as a file: exactly one item, not a folder (a ZIP counts as a file).
+pub(crate) fn one_file(count: u32, attr: u32) -> bool {
+    count == 1 && !real_folder(attr)
+}
+
+/// Not the new Save dialog's box (name_box_rank 1): saving over the selected file is not what this is for.
+pub(crate) fn takes_file(rank: u8) -> bool {
+    rank != 1
+}
+
+/// What goes into the file name box for a file: its whole path in quotes.
+pub(crate) fn fill_text(path: &str) -> String {
+    format!("\"{path}\"")
+}
+
+pub(crate) fn fill_label(path: &str, ko: bool) -> String {
+    let what = if ko { "Grids에서 선택한 파일 넣기(&F)" } else { "Fill in the &file selected in Grids" };
+    format!("{what}: {}", mid_cut(&short_name(path), 60).replace('&', "&&"))
+}
+
 /// "Pane &2   docs<TAB>C:\work\docs" ('&' in names doubled so it isn't a mnemonic)
 pub(crate) fn jump_label(k: usize, path: &str) -> String {
     let full: String = path.chars().take(120).collect();
@@ -147,13 +169,16 @@ unsafe fn children(h: HWND) -> Vec<HWND> {
 
 /// The file name box: the Open dialog's Edit, the Save dialog's, or an older dialog's.
 unsafe fn name_box(dlg: HWND) -> Option<HWND> {
+    ranked_box(dlg).map(|(_, c)| c)
+}
+
+unsafe fn ranked_box(dlg: HWND) -> Option<(u8, HWND)> {
     let up = |c: HWND| GetParent(c).map(|p| class_of(p)).unwrap_or_default();
     let grand = |c: HWND| GetParent(c).ok().and_then(|p| GetParent(p).ok()).map(|g| class_of(g)).unwrap_or_default();
     children(dlg)
         .into_iter()
         .filter_map(|c| name_box_rank(&class_of(c), GetDlgCtrlID(c), &up(c), &grand(c)).map(|r| (r, c)))
         .min_by_key(|&(r, _)| r)
-        .map(|(_, c)| c)
 }
 
 unsafe fn file_dialog(h: HWND) -> Option<HWND> {
@@ -274,12 +299,25 @@ pub(crate) unsafe fn on_hotkey() {
     let types = altgr_g(dialog_layout(fg)).is_some();
     if grab && !types && explorer_window(fg) {
         grab_explorer(fg);
-    } else if let (true, Some(dlg), false, false) = (on, file_dialog(fg), list.is_empty(), types) {
-        if let Some(path) = pick(dlg, &list) {
-            go(dlg, &path);
+    } else if let (true, Some(dlg), false) = (on, file_dialog(fg), types) {
+        let file = ranked_box(dlg).filter(|b| takes_file(b.0)).and_then(|_| picked_file(app(|a| a.s.active)));
+        match pick(dlg, file, &list) {
+            Some(Target::Folder(path)) => go(dlg, &path),
+            Some(Target::File(path)) => fill(dlg, &path),
+            None => {}
         }
     }
     sync();
+}
+
+// Pane i's selection when it is one file. Asks the view, so outside app(); the disk isn't read.
+unsafe fn picked_file(i: usize) -> Option<String> {
+    let arr = view_of::<IFolderView2>(i)?.GetSelection(false).ok()?;
+    let attr = arr.GetItemAt(0).ok()?.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).ok()?;
+    if !one_file(arr.GetCount().ok()?, attr.0) {
+        return None;
+    }
+    sel_paths(Some(&arr)).ok()?.pop()
 }
 
 /// Of the shell windows' tabs, as (in the window in front, the tab in front): the one to take and whether the
@@ -372,14 +410,30 @@ unsafe fn grab_explorer(fg: HWND) {
     GRABBING.store(false, Ordering::Relaxed);
 }
 
-unsafe fn pick(dlg: HWND, list: &[(usize, String)]) -> Option<String> {
+enum Target {
+    Folder(String),
+    File(String),
+}
+
+unsafe fn pick(dlg: HWND, file: Option<String>, list: &[(usize, String)]) -> Option<Target> {
+    if file.is_none() && list.is_empty() {
+        return None;
+    }
     let mut r = RECT::default();
     _ = GetWindowRect(dlg, &mut r);
     let dpi = GetDpiForWindow(dlg).max(96) as i32;
     let (x, y) = (r.left + 16 * dpi / 96, r.top + 48 * dpi / 96);
     let menu = CreatePopupMenu().ok()?;
-    _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("Go to a folder open in Grids:", "Grids에 열린 폴더로 이동:")));
-    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    if let Some(f) = &file {
+        _ = AppendMenuW(menu, MF_STRING, list.len() + 1, &HSTRING::from(fill_label(f, KO.load(Ordering::Relaxed))));
+    }
+    if !list.is_empty() {
+        if file.is_some() {
+            _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("Go to a folder open in Grids:", "Grids에 열린 폴더로 이동:")));
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
     for (n, (k, p)) in list.iter().enumerate() {
         _ = AppendMenuW(menu, MF_STRING, n + 1, &HSTRING::from(jump_label(*k, p)));
     }
@@ -394,8 +448,11 @@ unsafe fn pick(dlg: HWND, list: &[(usize, String)]) -> Option<String> {
         n
     });
     _ = DestroyMenu(menu);
-    let n = got.unwrap_or(0) as usize;
-    (n > 0).then(|| list.get(n - 1).map(|(_, p)| p.clone())).flatten()
+    let k = (got.unwrap_or(0) as usize).checked_sub(1)?;
+    match list.get(k) {
+        Some((_, p)) => Some(Target::Folder(p.clone())),
+        None => file.map(Target::File),
+    }
 }
 
 fn key(vk: u16, unit: u16, up: bool) -> INPUT {
@@ -444,6 +501,36 @@ unsafe fn go(dlg: HWND, path: &str) {
     } else if should_restore(&prev) {
         with(|w| w.restore = Some((dlg, prev, text, RESTORE_TICKS, RESTORE_WAITS)));
         SetTimer(Some(app(|a| a.main)), TIMER_DLG_RESTORE, TICK_MS, None);
+    }
+}
+
+/// The file's path into the file name box, no Enter: the user checks it and presses Open.
+unsafe fn fill(dlg: HWND, path: &str) {
+    let Some(edit) = name_box(dlg).filter(|_| IsWindow(Some(dlg)).as_bool()) else { return };
+    let text = HSTRING::from(fill_text(path));
+    // asked first, as in go: joining and focusing wait on the dialog's thread without a limit
+    if send_timeout(dlg, WM_NULL, 0, 0).is_none() || send_timeout(edit, WM_SETTEXT, 0, text.as_ptr() as isize).is_none() {
+        if refused() {
+            _ = MessageBeep(MB_ICONWARNING); // an administrator's app: Windows lets nothing in
+        } else {
+            fail(Fail::DlgBusy, "");
+        }
+        return;
+    }
+    // focus in the box, or Enter would open what is selected in the dialog's list
+    let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(dlg, None));
+    let joined = AttachThreadInput(me, them, true).as_bool();
+    _ = SetForegroundWindow(dlg);
+    _ = SetFocus(Some(edit));
+    // the caret to the end, so a long path shows the file's name
+    _ = send_timeout(edit, EM_SETSEL, 0, -1);
+    _ = send_timeout(edit, EM_SCROLLCARET, 0, 0);
+    let ok = GetForegroundWindow() == dlg;
+    if joined {
+        _ = AttachThreadInput(me, them, false);
+    }
+    if !ok {
+        _ = MessageBeep(MB_ICONWARNING);
     }
 }
 
@@ -497,6 +584,20 @@ mod tests {
         assert_eq!(jump_text(r"\\srv\share\"), r"\\srv\share");
         assert!(should_restore("notes.txt") && should_restore("*.txt"));
         assert!(!should_restore("  ") && !should_restore(r"C:\work") && !should_restore(r"\\srv\share"));
+    }
+
+    #[test]
+    fn file_fill() {
+        assert_eq!(fill_text(r"C:\a b\보고서 1.pdf"), "\"C:\\a b\\보고서 1.pdf\"");
+        assert_eq!(fill_text(r"\\nas\share\x.txt"), "\"\\\\nas\\share\\x.txt\"");
+        assert_eq!(fill_label(r"C:\d\A & B.pdf", false), "Fill in the &file selected in Grids: A && B.pdf");
+        assert_eq!(fill_label(r"C:\d\보고서.pdf", true), "Grids에서 선택한 파일 넣기(&F): 보고서.pdf");
+        let (dir, zip) = (SFGAO_FOLDER.0, SFGAO_FOLDER.0 | SFGAO_STREAM.0);
+        assert!(one_file(1, SFGAO_STREAM.0) && one_file(1, zip));
+        assert!(!one_file(1, dir) && !one_file(2, SFGAO_STREAM.0) && !one_file(0, 0));
+        // the Open dialog's box takes a file, the Save dialog's doesn't
+        assert!(takes_file(name_box_rank("Edit", 0x47C, "ComboBox", "ComboBoxEx32").unwrap()));
+        assert!(!takes_file(name_box_rank("Edit", 0x3E9, "ComboBox", "FloatNotifySink").unwrap()));
     }
 
     #[test]
