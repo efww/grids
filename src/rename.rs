@@ -3,6 +3,7 @@ use crate::rename_rules::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::os::windows::fs::MetadataExt;
+use windows::Win32::Storage::EnhancedStorage::{PKEY_Music_Artist, PKEY_Music_TrackNumber, PKEY_Title};
 use windows::Win32::Storage::FileSystem::{CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Controls::{
@@ -59,8 +60,8 @@ struct Rn {
     running: Option<Run>,           // a batch (or its undo) on the worker thread: the window is locked
     desc: String,                   // the counts line as last given to screen readers (Rename's, the preview's description)
     said: String,                   // the one last read out (or not to be: at opening, after an outcome)
-    taken_read: bool,               // this batch's dates taken are read, or being read (once per batch: start_taken)
-    reading: Option<(usize, usize)>, // dates taken being read: files done, of; Rename and Undo stay off meanwhile
+    taken_read: [bool; 2],          // this batch's dates taken, song info: read, or being read (once per batch: start_taken)
+    reading: Option<(usize, usize, bool)>, // being read: files done, of, songs (else dates taken); Rename and Undo stay off meanwhile
     list_why: Option<String>,       // why a copied list was not put in the "From a list" rule (the hint line says it)
 }
 
@@ -68,7 +69,7 @@ thread_local! {
     static RN: RefCell<Rn> = RefCell::new(Rn {
         h: HWND::default(), pane: 0, rules: vec![Rule::new(Kind::Replace)], cur: 0, ext: false, dirs: Vec::new(), items: Vec::new(),
         existing: Vec::new(), rows: Vec::new(), err: None, note: String::new(), undo: Vec::new(), loading: false, focus: HWND::default(),
-        running: None, desc: String::new(), said: String::new(), taken_read: false, reading: None, list_why: None,
+        running: None, desc: String::new(), said: String::new(), taken_read: [false; 2], reading: None, list_why: None,
     });
 }
 
@@ -118,6 +119,7 @@ fn kind_name_in(kd: Kind, ko: bool) -> &'static str {
         Kind::Subs => tr("Match subtitles to videos", "자막을 영상에 맞추기"),
         Kind::Pad => tr("Pad numbers", "번호 자릿수 맞추기"),
         Kind::Unique => tr("Number the clashes", "겹치면 번호 붙이기"),
+        Kind::Song => tr("From song info", "곡 정보로"),
     }
 }
 
@@ -191,6 +193,13 @@ fn spec_in(k: Kind, ko: bool) -> Spec {
             hint: tr("Only names that clash get a number; the first keeps its name", "겹치는 이름에만 번호를 붙이고 첫 파일은 그대로 둡니다"),
             ..none
         },
+        // once the info is read the hint counts the files (song_hint)
+        Kind::Song => Spec {
+            mode: tr("Format", "형식"),
+            modes: vec![tr("number title", "번호 제목"), tr("artist - title", "가수 - 제목"), tr("number artist - title", "번호 가수 - 제목")],
+            hint: tr("Music files without the info keep their names", "정보가 없는 음악은 이름을 그대로 둡니다"),
+            ..none
+        },
     }
 }
 
@@ -224,6 +233,14 @@ fn subs_hint(items: &[Src], ko: bool) -> String {
     if ko { format!("영상 {v}개 · 자막 {s}개 · 짝지은 자막 {paired}개") } else { format!("{v} {vw} · {s} {sw} · {paired} matched") }
 }
 
+// The song rule's hint once the info is read.
+fn song_hint(mode: u8, items: &[Src], ko: bool) -> String {
+    let [n, without] = song_counts(mode, items);
+    let files = if n == 1 { "music file" } else { "music files" };
+    let (n, without) = (group_digits(n as u64), group_digits(without as u64));
+    if ko { format!("음악 {n}개 · 정보가 없어 그대로 두는 것 {without}개") } else { format!("{n} {files} · {without} left as is, without the info") }
+}
+
 // One line in the rule list.
 fn summary(r: &Rule) -> String {
     summary_in(r, ko_now())
@@ -251,7 +268,7 @@ fn summary_in(r: &Rule, ko: bool) -> String {
         Kind::Date if r.x => format!("{} · {mode} · {}", r.f[0], lang(ko, "date taken", "찍은 날짜")),
         Kind::Date => format!("{} · {mode}", r.f[0]),
         Kind::Pad if !r.f[0].trim().is_empty() => format!("{} {} · {mode}", sp.fields[0], r.f[0].trim()),
-        Kind::Case | Kind::Pad | Kind::Unique => mode.to_string(),
+        Kind::Case | Kind::Pad | Kind::Unique | Kind::Song => mode.to_string(),
         Kind::Trim | Kind::Subs => String::new(),
         Kind::List => {
             let n = list_count(&r.f[0]);
@@ -617,7 +634,7 @@ unsafe fn gather(i: usize) -> Option<(Vec<String>, Vec<(usize, Src)>, Vec<HashSe
             dirs.push(dir);
             dirs.len() - 1
         });
-        items.push((d, Src { name: name.to_string_lossy().into_owned(), is_dir, date: [0; 6], taken: None, path }));
+        items.push((d, Src { name: name.to_string_lossy().into_owned(), is_dir, date: [0; 6], taken: None, song: None, path }));
     }
     let (existing, listed): (Vec<_>, Vec<_>) = dirs.iter().map(|d| read_folder(d)).unzip();
     dates_from_listing(&mut items, &listed, file_date);
@@ -815,9 +832,9 @@ unsafe fn name_summary(h: HWND, settle: bool) {
     let ko = ko_now();
     let (sum, fresh, quiet) = rn(|r| {
         let (n, changed, bad) = counts(r);
-        // while dates taken are read, that is why Rename is off: said instead of the counts
+        // while dates taken or song info are read, that is why Rename is off: said instead of the counts
         let s = match r.reading {
-            Some((done, total)) => taken_text(done, total, ko),
+            Some((done, total, songs)) => taken_text(done, total, songs, ko),
             None => sum_text(n, changed, bad, r.err.as_deref(), ko),
         };
         let fresh = r.desc != s;
@@ -953,8 +970,8 @@ unsafe fn update_preview() {
             }
         }
         let ok = r.err.is_none() && !r.rows.iter().any(|(_, s)| s.blocks()) && r.rows.iter().any(|(_, s)| *s == Status::Ok);
-        // both stay off while a batch runs, whoever calls this, and while dates taken are read (the names wait for
-        // them; a file renamed meanwhile would lose its date taken)
+        // both stay off while a batch runs, whoever calls this, and while dates taken or song info are read (the
+        // names wait for them; a file renamed meanwhile would lose its own)
         let idle = r.running.is_none() && r.reading.is_none();
         (r.h, r.rows.len(), ok && idle, undo_here(&r.undo, &r.dirs) && idle)
     });
@@ -968,29 +985,42 @@ unsafe fn update_preview() {
     name_summary(h, false);
 }
 
-// ---------- dates taken: read on a worker thread, once per batch, only when a date rule asks for them ----------
+// ---------- dates taken and song info: read on a worker thread, once per batch, only when a rule asks for them ----------
+// One of the two at a time: the photos, then the music (taken_msg's update_preview starts what is left).
 // Not when the window opens: most batches have no use for them, and a NAS full of photos takes a while.
 // Only reading, so no Busy: closing Grids doesn't wait for it, and closing the window stops it at the next file.
 
 const WM_TAKEN: u32 = WM_APP + 69; // to the rename window: wParam = gen; lParam = files read so far, or -1 when over
 static TAKEN_GEN: AtomicUsize = AtomicUsize::new(0); // up with every new batch (or none): a reading of another stops
-static TAKEN: Mutex<Option<(usize, Vec<(usize, [u16; 6])>)>> = Mutex::new(None); // gen, (item, date taken)
+static TAKEN: Mutex<Option<(usize, Vec<(usize, Found)>)>> = Mutex::new(None); // gen, (item, what was read of it)
 
-// The window's files were replaced (or let go), or a reading is no longer wanted: what was read for the old ones
-// is dropped, a reading stops.
+enum Found {
+    Taken([u16; 6]),
+    Song(Song),
+}
+
+// The window's files were replaced (or let go): what was read for the old ones is dropped, a reading stops.
 fn new_batch(r: &mut Rn) {
     TAKEN_GEN.fetch_add(1, Ordering::SeqCst);
-    (r.taken_read, r.reading) = (false, None);
+    (r.taken_read, r.reading) = ([false; 2], None);
 }
 
-// A date rule that is on with "Photos: date taken" ticked.
-fn wants_taken(rules: &[Rule]) -> bool {
-    rules.iter().any(|r| r.on && r.kind == Kind::Date && r.x)
+// What the rules that are on need read: dates taken (a date rule with "Photos: date taken" ticked), song info.
+fn wants_taken(rules: &[Rule]) -> [bool; 2] {
+    [rules.iter().any(|r| r.on && r.kind == Kind::Date && r.x), rules.iter().any(|r| r.on && r.kind == Kind::Song)]
 }
 
-fn taken_text(done: usize, total: usize, ko: bool) -> String {
+fn taken_text(done: usize, total: usize, songs: bool, ko: bool) -> String {
     let (d, t) = (group_digits(done.min(total) as u64), group_digits(total as u64));
-    if ko { format!("찍은 날짜 읽는 중… {d} / {t}") } else { format!("Reading dates taken… {d} / {t}") }
+    let what = if songs { lang(ko, "Reading song info…", "곡 정보 읽는 중…") } else { lang(ko, "Reading dates taken…", "찍은 날짜 읽는 중…") };
+    format!("{what} {d} / {t}")
+}
+
+// The number, artist and title Explorer's columns show (several artists: "A; B"). None: the file can't be asked.
+unsafe fn song_info(path: &str) -> Option<Song> {
+    let it: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+    let text = |key| it.GetString(key).map(|p| pwstr(p)).unwrap_or_default();
+    Some(Song { track: it.GetUInt32(&PKEY_Music_TrackNumber).unwrap_or(0), artist: text(&PKEY_Music_Artist), title: text(&PKEY_Title) })
 }
 
 // Over (also after a panic): the window always hears it and switches Rename back on.
@@ -1005,34 +1035,40 @@ impl Drop for TakenPost {
 }
 
 // The one place that decides (from update_preview, so a tick, a preset, a rule switched on again, a reopened
-// window and a new batch all come here): a date rule wants the dates taken and this batch's aren't read yet.
-// Photos only (by extension, not folders); an online-only file keeps its date modified, as nothing is downloaded.
+// window and a new batch all come here): a rule wants the dates taken or song info, and this batch's aren't read yet.
+// Photos or music only (by extension, not folders); an online-only file is left out, as nothing is downloaded.
 unsafe fn start_taken() {
     let job = rn(|r| {
+        let wants = wants_taken(&r.rules);
         // unticked (or the rule off or gone) while reading: the reading stops, so Rename isn't held off for a
         // NAS full of photos nobody asks the dates of any more; ticking again reads afresh
-        if r.reading.is_some() && !wants_taken(&r.rules) {
-            new_batch(r);
+        if let Some((_, _, songs)) = r.reading.filter(|x| !wants[x.2 as usize]) {
+            TAKEN_GEN.fetch_add(1, Ordering::SeqCst);
+            (r.taken_read[songs as usize], r.reading) = (false, None);
         }
-        if r.taken_read || r.running.is_some() || r.h.0.is_null() || !wants_taken(&r.rules) {
+        if r.reading.is_some() || r.running.is_some() || r.h.0.is_null() {
             return None;
         }
-        r.taken_read = true;
-        let dirs = &r.dirs;
-        let files: Vec<(usize, String)> = r
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, s))| !s.is_dir && photo_ext(&s.name))
-            .filter_map(|(k, (d, s))| Some((k, join_path(dirs.get(*d)?, &s.name))))
-            .collect();
-        if files.is_empty() {
-            return None;
+        for songs in [false, true] {
+            if !wants[songs as usize] || std::mem::replace(&mut r.taken_read[songs as usize], true) {
+                continue;
+            }
+            let dirs = &r.dirs;
+            let files: Vec<(usize, String)> = r
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, s))| if songs { is_music(s) } else { !s.is_dir && photo_ext(&s.name) })
+                .filter_map(|(k, (d, s))| Some((k, join_path(dirs.get(*d)?, &s.name))))
+                .collect();
+            if !files.is_empty() {
+                r.reading = Some((0, files.len(), songs));
+                return Some((r.h.0 as isize, TAKEN_GEN.load(Ordering::SeqCst), files, songs));
+            }
         }
-        r.reading = Some((0, files.len()));
-        Some((r.h.0 as isize, TAKEN_GEN.load(Ordering::SeqCst), files))
+        None
     });
-    let Some((hw, gen, files)) = job else { return };
+    let Some((hw, gen, files, songs)) = job else { return };
     let spawned = std::thread::Builder::new().spawn(move || {
         let _post = TakenPost(hw, gen);
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -1041,9 +1077,10 @@ unsafe fn start_taken() {
             if TAKEN_GEN.load(Ordering::SeqCst) != gen {
                 break; // the window closed or took other files
             }
-            let photo = std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && !held_cloud_only(m.file_attributes()));
-            if let Some(d) = photo.then(|| date_taken(path)).flatten() {
-                got.push((*k, d));
+            let here = std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && !held_cloud_only(m.file_attributes()));
+            let read = || if songs { song_info(path).map(Found::Song) } else { date_taken(path).map(Found::Taken) };
+            if let Some(x) = here.then(read).flatten() {
+                got.push((*k, x));
             }
             if n % 16 == 15 {
                 _ = PostMessageW(Some(HWND(hw as _)), WM_TAKEN, WPARAM(gen), LPARAM(n as isize + 1));
@@ -1057,11 +1094,11 @@ unsafe fn start_taken() {
         }
     });
     if spawned.is_err() {
-        rn(|r| r.reading = None); // no thread: the dates modified stand in
+        rn(|r| r.reading = None); // no thread: the dates modified stand in, music keeps its names
     }
 }
 
-// WM_TAKEN: progress, or the dates for this batch (by item, which a rename meanwhile can't reorder).
+// WM_TAKEN: progress, or the dates or song info for this batch (by item, which a rename meanwhile can't reorder).
 unsafe fn taken_msg(h: HWND, gen: usize, l: isize) {
     if gen != TAKEN_GEN.load(Ordering::SeqCst) {
         return; // another batch's, or the window's before it closed
@@ -1080,9 +1117,12 @@ unsafe fn taken_msg(h: HWND, gen: usize, l: isize) {
         _ => Vec::new(),
     };
     rn(|r| {
-        for (k, d) in got {
+        for (k, x) in got {
             if let Some((_, s)) = r.items.get_mut(k) {
-                s.taken = Some(d);
+                match x {
+                    Found::Taken(d) => s.taken = Some(d),
+                    Found::Song(x) => s.song = Some(x),
+                }
             }
         }
         r.reading = None;
@@ -1105,10 +1145,15 @@ unsafe fn paint(h: HWND) {
     let run = rn(|r| r.running.as_ref().map(|x| (x.undo, x.prog.done.load(Ordering::Relaxed), x.prog.total.load(Ordering::Relaxed))));
     let reading = rn(|r| r.reading);
     let ko = KO.load(Ordering::Relaxed);
-    let live_hint = rn(|r| r.rules.get(r.cur).filter(|x| matches!(x.kind, Kind::List | Kind::Subs)).map(|x| {
+    // a song rule's counts only once its info is read: before, every file would count as one without
+    let songs_read = rn(|r| r.taken_read[1]) && !reading.is_some_and(|x| x.2);
+    let live_hint = rn(|r| r.rules.get(r.cur).filter(|x| matches!(x.kind, Kind::List | Kind::Subs) || (x.kind == Kind::Song && songs_read)).map(|x| {
         let srcs: Vec<Src> = r.items.iter().map(|(_, s)| s.clone()).collect();
         if x.kind == Kind::Subs {
             return subs_hint(&srcs, ko);
+        }
+        if x.kind == Kind::Song {
+            return song_hint(x.mode, &srcs, ko);
         }
         let hint = list_hint(&x.f[0], &srcs, ko);
         match &r.list_why {
@@ -1125,7 +1170,7 @@ unsafe fn paint(h: HWND) {
         }
         let sum = match (run, reading) {
             (Some((undo, done, total)), _) => progress_text(undo, done, total, ko),
-            (None, Some((done, total))) => taken_text(done, total, ko),
+            (None, Some((done, total, songs))) => taken_text(done, total, songs, ko),
             (None, None) => sum_text(n, changed, bad, err.as_deref(), ko),
         };
         let warn = run.is_none() && reading.is_none() && (err.is_some() || bad > 0);
@@ -1589,7 +1634,7 @@ unsafe fn do_rename(h: HWND) {
 
 // Last batch back to the old names (what is skipped and why: run_job).
 unsafe fn do_undo(h: HWND) {
-    // not while dates taken are read (a file renamed meanwhile would lose its date taken), nor from a window opened
+    // not while dates taken or song info are read (a file renamed meanwhile would lose its own), nor from a window opened
     // on other folders (the batch's files aren't the ones shown); the list stays for when it is opened there again
     let undo = rn(|r| if r.reading.is_some() || !undo_here(&r.undo, &r.dirs) { Vec::new() } else { std::mem::take(&mut r.undo) });
     if undo.is_empty() {
@@ -2586,7 +2631,7 @@ mod tests {
 
     #[test]
     fn dates_come_from_the_listing_and_fall_back_per_file() {
-        let src = |name: &str| Src { name: name.into(), is_dir: false, date: [0; 6], taken: None, path: format!("C:\\x\\{name}") };
+        let src = |name: &str| Src { name: name.into(), is_dir: false, date: [0; 6], taken: None, song: None, path: format!("C:\\x\\{name}") };
         let ft = ft_utc(2026, 7, 15, 12, 0);
         let listed = vec![HashMap::from([("A.jpg".to_string(), ft)]), HashMap::new()];
         // listed / other case (a case-sensitive folder's other file) / not listed / a folder that wasn't listed
@@ -2777,8 +2822,10 @@ mod tests {
         assert_eq!(progress_text(false, 1234, 5000, true), "이름 바꾸는 중… 1,234 / 5,000");
         assert_eq!(progress_text(true, 0, 12, false), "Putting back… 0 / 12");
         assert_eq!(progress_text(true, 9, 3, true), "되돌리는 중… 3 / 3");
-        assert_eq!(taken_text(16, 1200, false), "Reading dates taken… 16 / 1,200");
-        assert_eq!(taken_text(5, 3, true), "찍은 날짜 읽는 중… 3 / 3");
+        assert_eq!(taken_text(16, 1200, false, false), "Reading dates taken… 16 / 1,200");
+        assert_eq!(taken_text(5, 3, false, true), "찍은 날짜 읽는 중… 3 / 3");
+        assert_eq!(taken_text(16, 1200, true, false), "Reading song info… 16 / 1,200");
+        assert_eq!(taken_text(16, 1200, true, true), "곡 정보 읽는 중… 16 / 1,200");
     }
 
     #[test]
@@ -2786,9 +2833,14 @@ mod tests {
         // only a date rule that is on, with the box ticked, asks for the dates taken
         let date = Rule::new(Kind::Date);
         let ticked = Rule { x: true, ..date.clone() };
-        assert!(!wants_taken(&[date.clone(), Rule { x: true, ..Rule::new(Kind::Replace) }]));
-        assert!(wants_taken(&[date.clone(), ticked.clone()]));
-        assert!(!wants_taken(&[Rule { on: false, ..ticked.clone() }]));
+        assert_eq!(wants_taken(&[date.clone(), Rule { x: true, ..Rule::new(Kind::Replace) }]), [false, false]);
+        assert_eq!(wants_taken(&[date.clone(), ticked.clone()]), [true, false]);
+        assert_eq!(wants_taken(&[Rule { on: false, ..ticked.clone() }]), [false, false]);
+        // a song rule that is on asks for the song info, each by itself
+        let song = Rule::new(Kind::Song);
+        assert_eq!(wants_taken(&[date.clone(), song.clone()]), [false, true]);
+        assert_eq!(wants_taken(&[song.clone(), ticked.clone()]), [true, true]);
+        assert_eq!(wants_taken(&[Rule { on: false, ..song }, ticked.clone()]), [true, false]);
         // its box, the row's words (no picture glyph: screen readers read them) and the hint, in both languages
         for ko in [false, true] {
             assert!(!spec_in(Kind::Date, ko).flags[0].is_empty() && spec_in(Kind::Date, ko).flags[1].is_empty());
@@ -2828,6 +2880,13 @@ mod tests {
         assert_eq!(summary_in(&pad, true), "번호 자릿수 맞추기: 모든 번호");
         assert_eq!(summary_in(&Rule { f: ["3".into(), String::new(), String::new(), String::new()], mode: 1, ..pad }, false), "Pad numbers: Digits 3 · First number only");
         assert_eq!(summary_in(&Rule::new(Kind::Unique), true), "겹치면 번호 붙이기: 이름 (2)");
+        // the song rule's: its format, and the counts
+        assert_eq!(summary_in(&Rule::new(Kind::Song), false), "From song info: number artist - title");
+        assert_eq!(summary_in(&Rule::new(Kind::Song), true), "곡 정보로: 번호 가수 - 제목");
+        let info = Song { track: 0, artist: "A".into(), title: "T".into() };
+        let music = [Src { name: "a.mp3".into(), song: Some(info), ..Default::default() }, Src { name: "b.mp3".into(), ..Default::default() }];
+        assert_eq!(song_hint(1, &music, true), "음악 2개 · 정보가 없어 그대로 두는 것 1개");
+        assert_eq!(song_hint(2, &music[..1], false), "1 music file · 1 left as is, without the info");
     }
 
     #[test]

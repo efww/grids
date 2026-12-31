@@ -21,11 +21,12 @@ pub(crate) enum Kind {
     Subs,    // no fields: a subtitle takes its video's new name, wherever the rule is in the stack; see sub_pairs
     Pad,     // f0 digits (empty: as many as the longest number has); mode every number / first / last; see pad_numbers
     Unique,  // no fields: a number only where names clash, wherever the rule is in the stack; mode " (2)" / "_2" / "-2"; see number_clashes
+    Song,    // no fields: a music file's own number, artist and title instead of the name; mode the format; see song_name
 }
 
-pub(crate) const KINDS: [Kind; 11] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad, Kind::Unique];
+pub(crate) const KINDS: [Kind; 12] = [Kind::Replace, Kind::Insert, Kind::Remove, Kind::Number, Kind::Date, Kind::Case, Kind::Trim, Kind::List, Kind::Subs, Kind::Pad, Kind::Unique, Kind::Song];
 
-const WORDS: [&str; 11] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad", "unique"];
+const WORDS: [&str; 12] = ["replace", "insert", "remove", "number", "date", "case", "trim", "list", "subs", "pad", "unique", "song"];
 
 // One rule. The fields are kept as typed, so the editor shows what the user wrote; numbers are read when applied.
 #[derive(Clone, PartialEq, Debug)]
@@ -48,8 +49,17 @@ impl Rule {
             Kind::Insert => f("", "0", "", ""),
             _ => f("", "", "", ""),
         };
-        Rule { kind, on: true, f, mode: 0, x: false, y: false }
+        // a song: number, artist and title at first
+        Rule { kind, on: true, f, mode: if kind == Kind::Song { 2 } else { 0 }, x: false, y: false }
     }
+}
+
+// What a music file says of itself, as stored ("" or 0: it doesn't say).
+#[derive(Clone, PartialEq, Debug, Default)]
+pub(crate) struct Song {
+    pub(crate) track: u32,
+    pub(crate) artist: String,
+    pub(crate) title: String,
 }
 
 // What a rule needs of each file besides its name.
@@ -59,6 +69,7 @@ pub(crate) struct Src {
     pub(crate) is_dir: bool,
     pub(crate) date: [u16; 6], // modified, local: year, month, day, hour, minute, second
     pub(crate) taken: Option<[u16; 6]>, // a photo's date taken, once read (only when a date rule asks for it)
+    pub(crate) song: Option<Song>, // a music file's info, once read (only when a song rule asks for it)
     pub(crate) path: String, // full path ("" when not known): a "From a list" table is matched by it
 }
 
@@ -157,6 +168,37 @@ pub(crate) fn number_text(r: &Rule, k: usize, count: usize) -> String {
     };
     let digits = format!("{:0width$}", v.unsigned_abs());
     if v < 0 { format!("-{digits}") } else { digits }
+}
+
+/// A song's title or artist as part of a file name: '_' for what a name can't have, no spaces at the ends or doubled.
+fn song_part(s: &str) -> String {
+    let s: String = s.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The name without its extension: mode 0 "01 Title", 1 "Artist - Title", 2 "01 Artist - Title". None when the file
+/// lacks any part of it.
+fn song_name(mode: u8, song: &Song) -> Option<String> {
+    let (no, artist, title) = (song.track, song_part(&song.artist), song_part(&song.title));
+    if title.is_empty() || (mode != 0 && artist.is_empty()) || (mode != 1 && no == 0) {
+        return None;
+    }
+    Some(match mode {
+        0 => format!("{no:02} {title}"),
+        1 => format!("{artist} - {title}"),
+        _ => format!("{no:02} {artist} - {title}"),
+    })
+}
+
+pub(crate) fn is_music(it: &Src) -> bool {
+    let ext = split_ext(&it.name, it.is_dir).1.trim_start_matches('.').to_ascii_lowercase();
+    crate::preview::AUDIO.contains(&ext.as_str())
+}
+
+/// Music files, and those of them without the info this mode needs, for the rule's hint.
+pub(crate) fn song_counts(mode: u8, items: &[Src]) -> [usize; 2] {
+    let music = || items.iter().filter(|it| is_music(it));
+    [music().count(), music().filter(|it| it.song.as_ref().and_then(|s| song_name(mode, s)).is_none()).count()]
 }
 
 fn chars_at(s: &str, k: usize) -> usize {
@@ -689,6 +731,12 @@ fn apply_one(r: &Rule, pre: &Pre, s: &str, src: &Src, k: usize, count: usize, ex
             _ => title_case(s),
         },
         Kind::Trim => s.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "),
+        Kind::Song => match src.song.as_ref().and_then(|x| song_name(r.mode, x)) {
+            // the extension is never part of it: put back here when it isn't kept apart
+            Some(n) if ext.is_empty() => n + split_ext(&src.name, src.is_dir).1,
+            Some(n) => n,
+            None => s.to_string(),
+        },
         Kind::Subs | Kind::Pad | Kind::Unique => s.to_string(), // not name by name: see new_names
     }
 }
@@ -1117,7 +1165,7 @@ mod tests {
     use super::*;
 
     fn src(n: &str) -> Src {
-        Src { name: n.into(), is_dir: false, date: [2024, 3, 7, 9, 5, 2], taken: None, path: String::new() }
+        Src { name: n.into(), is_dir: false, date: [2024, 3, 7, 9, 5, 2], taken: None, song: None, path: String::new() }
     }
     fn rule(kind: Kind, f: [&str; 4], mode: u8) -> Rule {
         Rule { kind, on: true, f: f.map(String::from), mode, x: false, y: false }
@@ -1544,6 +1592,55 @@ mod tests {
             let t = preset_text("p", false, &[uni(mode)]);
             assert_eq!(t, format!("p|0|unique,1,{mode},0,0,,,,"));
             assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![uni(mode)])));
+        }
+    }
+
+    #[test]
+    fn names_from_songs() {
+        let song = |n: &str, track: u32, artist: &str, title: &str| Src { song: Some(Song { track, artist: artist.into(), title: title.into() }), ..src(n) };
+        let by = |mode| rule(Kind::Song, [""; 4], mode);
+        let one = |mode, ext, it: &Src| new_names(&[by(mode)], ext, std::slice::from_ref(it)).unwrap().swap_remove(0);
+        // the three formats; the extension stays, once, included or not
+        let a = song("Track01.MP3", 1, "가수", "제목");
+        for (mode, want) in [(0, "01 제목.MP3"), (1, "가수 - 제목.MP3"), (2, "01 가수 - 제목.MP3")] {
+            for ext in [false, true] {
+                assert_eq!(one(mode, ext, &a), want, "{mode} {ext}");
+            }
+        }
+        assert_eq!(Rule::new(Kind::Song), by(2));
+        // two digits at least
+        for (no, want) in [(9, "09 T.mp3"), (10, "10 T.mp3"), (100, "100 T.mp3"), (1234, "1234 T.mp3")] {
+            assert_eq!(one(0, false, &song("a.mp3", no, "", "T")), want);
+        }
+        // a part the format needs is missing (blank counts as missing, and number 0): the name stays
+        let kept = |mode, it: Src| assert_eq!(one(mode, false, &it), it.name, "{mode} {it:?}");
+        for mode in 0..3 {
+            kept(mode, song("a.mp3", 1, "A", " "));
+            kept(mode, src("a.mp3"));
+        }
+        for mode in [0, 2] {
+            kept(mode, song("a.mp3", 0, "A", "T"));
+        }
+        for mode in [1, 2] {
+            kept(mode, song("a.mp3", 1, "", "T"));
+        }
+        assert_eq!(one(1, false, &song("a.mp3", 0, "A", "T")), "A - T.mp3");
+        // what a name can't have, spaces at the ends and doubled: a name Windows takes
+        let odd = song("a.mp3", 3, " AC/DC ", "What?  \"Is\":\t<it>|*\\ ");
+        assert_eq!(one(2, false, &odd), "03 AC_DC - What_ _Is____it____.mp3");
+        assert_eq!(invalid(&one(2, false, &odd)), None);
+        // rules after it go on from the new name; a file without info goes through the others alone
+        let items = [a, src("b.mp3")];
+        assert_eq!(new_names(&[by(0), rule(Kind::Insert, ["x", "", "", ""], 1)], false, &items).unwrap(), ["01 제목x.MP3", "bx.mp3"]);
+        assert_eq!(new_names(&[Rule { on: false, ..by(0) }], false, &items).unwrap(), ["Track01.MP3", "b.mp3"]);
+        // music only, by extension; how many lack the info depends on the format
+        let items = [song("a.flac", 0, "A", "T"), src("b.MP3"), src("c.txt"), Src { is_dir: true, ..src("d.mp3") }];
+        assert_eq!([song_counts(1, &items), song_counts(2, &items)], [[2, 1], [2, 2]]);
+        // through a preset and back
+        for mode in 0..3 {
+            let t = preset_text("p", false, &[by(mode)]);
+            assert_eq!(t, format!("p|0|song,1,{mode},0,0,,,,"));
+            assert_eq!(parse_preset(&t), Some(("p".into(), false, vec![by(mode)])));
         }
     }
 
