@@ -9,7 +9,7 @@ pub(crate) unsafe fn paint_main(h: HWND) {
         let g = geo(a);
         let hot = a.gap_hot.filter(|_| a.drag.is_none() && a.nudge.is_none()).and_then(|d| gap_line(&g, d, 2 * a.dpi / 96));
         // with its own control (draw_status) the line is not painted here
-        let status = a.status_hwnd.0.is_null().then(|| a.status.clone());
+        let status = a.status_hwnd.0.is_null().then(|| (a.status.clone(), a.status_job));
         (g, status, a.font, a.icon_font, a.dpi, hot.map(|r| (r, a.s.accent_now())), a.s.accent_now())
     });
     buffered(h, |dc, rc| {
@@ -23,21 +23,21 @@ pub(crate) unsafe fn paint_main(h: HWND) {
         if let Some((r, c)) = hot {
             fill(dc, r, c); // where to grab; dragging swaps it for the guide bar in the same colour
         }
-        if let Some(st) = &status {
-            paint_status(dc, &g, status_rect(&g), st, (font, icon_font), dpi, accent);
+        if let Some((st, job)) = &status {
+            paint_status(dc, &g, status_rect(&g), (st, *job), (font, icon_font), dpi, accent);
         }
     });
 }
 
 // WM_DRAWITEM for the status line control, which sits on status_rect: the same zones, from its own top.
 pub(crate) unsafe fn draw_status(d: &DRAWITEMSTRUCT) {
-    let (g, status, font, icon_font, dpi, accent) = app(|a| (geo(a), a.status.clone(), a.font, a.icon_font, a.dpi, a.s.accent_now()));
+    let (g, status, job, font, icon_font, dpi, accent) = app(|a| (geo(a), a.status.clone(), a.status_job, a.font, a.icon_font, a.dpi, a.s.accent_now()));
     let rc = d.rcItem;
     let mut mem = HDC::default();
     let pb = BeginBufferedPaint(d.hDC, &rc, BPBF_TOPDOWNDIB, None, &mut mem);
     let dc = if pb == 0 { d.hDC } else { mem };
     fill(dc, rc, pal().bg);
-    paint_status(dc, &g, RECT { left: 0, right: g.w, ..rc }, &status, (font, icon_font), dpi, accent);
+    paint_status(dc, &g, RECT { left: 0, right: g.w, ..rc }, (&status, job), (font, icon_font), dpi, accent);
     if pb != 0 {
         _ = EndBufferedPaint(pb, true);
     }
@@ -45,7 +45,8 @@ pub(crate) unsafe fn draw_status(d: &DRAWITEMSTRUCT) {
 
 // The status line in zones (status_fit): the note in an accent-tinted chip (a failure's: red-tinted, with ⚠),
 // items and selection, a thin line, filter / copying / maximized, and the drive with its usage bar at the right end.
-unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, st: &StatusLine, (font, icon_font): (HFONT, HFONT), dpi: i32, accent: u32) {
+// While long jobs run (`job`, jobs_progress), their bar goes along the bottom edge, under all of these.
+unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, (st, job): (&StatusLine, Option<Option<u64>>), (font, icon_font): (HFONT, HFONT), dpi: i32, accent: u32) {
     let s = |v: i32| v * dpi / 96;
     let p = pal();
     let (left, right) = (g.pad + s(4), g.w - g.pad - s(4));
@@ -108,6 +109,29 @@ unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, st: &StatusLine, (font, ico
         if x < r {
             text(dc, RECT { left: x, right: r, ..line }, words, font, p.sub, DT_LEFT);
         }
+    }
+    if let Some(v) = job {
+        paint_job_bar(dc, &p, accent, job_bar(line, left, right, dpi, v.unwrap_or(0)), v.is_some());
+    }
+}
+
+/// The long jobs' bar at `v` out of 1000: (track, fill), 2 dip along the line's bottom edge, clear of the note
+/// chip, which ends 3 dip above it.
+pub(crate) fn job_bar(line: RECT, left: i32, right: i32, dpi: i32, v: u64) -> (RECT, RECT) {
+    let track = RECT { left, right: right.max(left), top: line.bottom - (2 * dpi / 96).max(2), bottom: line.bottom };
+    (track, RECT { right: left + bar_len(right - left, v as f64 / 1000.0), ..track })
+}
+
+// The whole bar while the jobs' total isn't known yet: a colour that shows on the frame, half faded, so it
+// reads as working but not as full.
+pub(crate) fn job_busy_color(p: &Palette, accent: u32) -> u32 {
+    blend(p.bg, bar_fill_on(p, p.bg, accent, false), 0.5)
+}
+
+unsafe fn paint_job_bar(dc: HDC, p: &Palette, accent: u32, (track, done): (RECT, RECT), known: bool) {
+    fill(dc, track, if known { p.line } else { job_busy_color(p, accent) });
+    if known {
+        fill(dc, done, bar_fill(p, accent, false));
     }
 }
 
@@ -1401,6 +1425,55 @@ mod tests {
         _ = DeleteDC(dc);
         _ = DeleteObject(bmp.into());
         out
+    }
+
+    #[test]
+    fn job_bar_place_and_length() {
+        for dpi in [96, 120, 144, 192] {
+            let line = RECT { left: 0, top: 500, right: 1000, bottom: 500 + 24 * dpi / 96 };
+            let len = |w: i32, v: u64| {
+                let (track, done) = job_bar(line, 12, 12 + w, dpi, v);
+                assert!(track.top >= line.bottom - 3 * dpi / 96 && track.bottom == line.bottom, "{dpi}: over the note chip");
+                assert!(track.bottom - track.top >= 2 && track.right >= track.left && done.right <= track.right, "{dpi} {w} {v}");
+                assert_eq!((done.left, done.top, done.bottom), (track.left, track.top, track.bottom));
+                done.right - done.left
+            };
+            assert_eq!([0, 1, 500, 1000].map(|v| len(800, v)), [0, 1, 400, 800]);
+            assert_eq!([0, 1, 500, 1000].map(|v| len(1, v)), [0, 1, 1, 1]);
+            assert_eq!([len(0, 500), len(-9, 1000)], [0, 0]); // no room: nothing
+        }
+    }
+
+    // The fill reads on its track, and the bar of an unknown total on the frame, in every theme and colour.
+    #[test]
+    fn job_bar_colors() {
+        let hc = |face, face_text, gray, hl, hl_text| hc_palette(&SysColors { face, face_text, window: face, window_text: face_text, gray, hl, hl_text });
+        let black = hc(0x000000, 0xFFFFFF, 0x3FF23F, 0x1AEBFF, 0x000000);
+        let white = hc(0xFFFFFF, 0x000000, 0x600000, 0x37006E, 0xFFFFFF);
+        for (k, p) in [LIGHT, DARK, black, white].iter().enumerate() {
+            for (name, c) in p.accents {
+                assert!(contrast(bar_fill(p, c, false), p.line) >= 1.5, "{k} {name}: fill on track");
+                let busy = job_busy_color(p, c);
+                assert!(contrast(busy, p.bg) >= 1.2, "{k} {name}: busy {busy:06X} on the frame");
+                assert_ne!(busy, bar_fill(p, c, false), "{k} {name}: busy reads as full");
+            }
+        }
+    }
+
+    // Half done, as painted: the left half of the bottom 2 px in the fill, the rest of them the track, nothing above.
+    #[test]
+    fn job_bar_drawn() {
+        let (p, accent) = (LIGHT, LIGHT.accents[0].1);
+        let got = unsafe { drawn(40, |dc, r| paint_job_bar(dc, &p, accent, job_bar(r, 0, 40, 96, 500), true)) };
+        let bgr = |c: u32| [c as u8, (c >> 8) as u8, (c >> 16) as u8];
+        for (i, px) in got.iter().enumerate() {
+            let want = match (i % 40, i / 40) {
+                (_, ..38) => BG,
+                (..20, _) => bgr(bar_fill(&p, accent, false)),
+                _ => bgr(p.line),
+            };
+            assert_eq!(*px, want, "{}, {}", i % 40, i / 40);
+        }
     }
 
     // Premultiplied pixels laid over BG from the top-left, as shell_icon places them.

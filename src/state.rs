@@ -254,6 +254,7 @@ pub(crate) struct App {
     pub(crate) ini_seq: u64, // its number: only that write's result counts
     pub(crate) save_after: Option<Instant>, // a failed write: autosave waits until then
     pub(crate) status: StatusLine,
+    pub(crate) status_job: Option<Option<u64>>, // the long jobs' bar on the status line (jobs_progress); not in StatusLine: it has no words
     pub(crate) status_key: String,
     // the selection paths last gathered and whose they are (status::selection_size), and a big selection's
     // key first seen changed with when (it's gathered once it stays for SEL_REST)
@@ -425,6 +426,7 @@ thread_local! {
         ini_seq: 0,
         save_after: None,
         status: StatusLine::default(),
+        status_job: None,
         status_key: String::new(),
         sel_cache: None,
         sel_seen: None,

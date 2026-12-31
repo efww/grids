@@ -968,6 +968,11 @@ pub(crate) unsafe fn update_status() {
     mark_drive();
     relay_tick();
     taskbar_progress(); // a checksum's or duplicate search's progress comes through here at once
+    // the same value as a bar on the line; apart from the words below, so a screen reader isn't told of every step
+    let job = jobs_progress(); // outside app(): it takes the jobs' locks
+    if app(|a| std::mem::replace(&mut a.status_job, job) != job) {
+        status_dirty();
+    }
     let (i, path, main) = app(|a| (a.s.active, a.s.paths[a.s.active].clone(), a.main));
     // no list yet (a folder still opening): the counts wait, a new note still shows and is read out
     let mut seen = None; // the list's count and whether the name filter is on, for say_dir_tick
@@ -2435,9 +2440,14 @@ pub(crate) unsafe fn taskbar_button_created() {
     taskbar_progress();
 }
 
+/// All of Grids' long jobs in one value (combine), for the taskbar button and the status line's bar. Outside app().
+pub(crate) fn jobs_progress() -> Option<Option<u64>> {
+    combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress(), fastdel_progress()])
+}
+
 /// The status line's updates and every TIMER_STATUS tick (minimized too): the jobs' progress onto the button.
 pub(crate) unsafe fn taskbar_progress() {
-    let now = combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress(), fastdel_progress()]);
+    let now = jobs_progress();
     let main = app(|a| a.main);
     let (tb, try_it) = TASKBAR.with(|t| {
         let t = t.borrow();
