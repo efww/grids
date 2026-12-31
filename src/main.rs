@@ -4800,7 +4800,7 @@ mod tests {
             .iter()
             .map(|r| {
                 let k = r.keys.join(" / ");
-                let ctx = if r.desc.starts_with("In the preview:") || r.desc.starts_with("미리보기에서:") {
+                let ctx = if r.desc.starts_with("In the preview:") || r.desc.starts_with("미리보기에서:") || k.contains(" in the preview") || k.contains("미리보기에서 ") {
                     "preview"
                 } else if r.desc.starts_with("While renaming in a pane:") || r.desc.starts_with("패널에서 이름 바꾸는 중:") {
                     "rename"
@@ -4809,7 +4809,8 @@ mod tests {
                 } else {
                     ""
                 };
-                doc_caps(ctx, &k.replace(" in the filter", "").replace("필터 칸에서 ", ""))
+                let bare = [" in the filter", "필터 칸에서 ", " in the preview", "미리보기에서 "].iter().fold(k, |k, at| k.replace(at, ""));
+                doc_caps(ctx, &bare)
             })
             .collect();
         rows.extend(mouse.iter().filter_map(|r| r.keys[0].split_once(" (Ctrl+")).map(|(_, k)| doc_caps("", &format!("Ctrl+{}", k.trim_end_matches(')')))));
@@ -9709,6 +9710,36 @@ mod tests { tr("in", "안") }
             assert!(!has_text(&b));
             assert_eq!(read_text(&b, false), None);
         }
+    }
+
+    // Ctrl+F in the preview: from match to match, and what is said beside the box.
+    #[test]
+    fn peek_find() {
+        let hits = [(2, 4), (7, 9), (12, 14)];
+        assert_eq!([0, 2, 3, 12, 13].map(|from| find_first(&hits, from)), [Some(0), Some(0), Some(1), Some(2), Some(0)]);
+        assert_eq!(find_first(&[], 0), None);
+        assert_eq!([0, 1, 2].map(|k| find_step(k, 3, false)), [1, 2, 0]);
+        assert_eq!([0, 1, 2].map(|k| find_step(k, 3, true)), [2, 0, 1]);
+        assert_eq!((find_step(0, 1, false), find_step(0, 1, true)), (0, 0));
+        assert_eq!(find_label(Some(2), 12, Part::Whole, true), "3/12");
+        assert_eq!(find_label(Some(0), FIND_MAX, Part::Whole, false), "1/9,999+");
+        assert_eq!([true, false].map(|ko| find_label(None, 0, Part::Whole, ko)), ["없음", "No match"]);
+        assert_eq!(find_label(Some(0), 1, Part::Front, true), "1/1   ·   앞부분만 찾음");
+        assert_eq!(find_label(None, 0, Part::End, false), "No match   ·   only the last part searched");
+        // read_text's own note is no match, and moves nothing
+        for ko in [false, true] {
+            let body = |kind| Body::Text { text: "part 부분\nb".into(), kind, cut: true };
+            let front = read_text(&body(TextKind::Plain), ko).unwrap();
+            assert_eq!(find_text(front), ("part 부분\r\nb\r\n".into(), Part::Front));
+            let end = read_text(&body(TextKind::Tail { code: false }), ko).unwrap();
+            let (text, part) = find_text(end.clone());
+            assert_eq!((part, text.encode_utf16().count()), (Part::End, end.encode_utf16().count()));
+            assert_eq!((find_all(&text, "part").len(), find_all(&text, "부분").len()), (1, 1));
+            assert_eq!(find_all(&text, "b"), find_all(&end, "b"));
+        }
+        assert_eq!(find_text("a".into()), ("a".into(), Part::Whole));
+        assert_eq!(find_line("one\r\n😀 two\tthree\r\nfour", 8), "😀 two three");
+        assert_eq!((find_line("one", 0).as_str(), find_line(&"가".repeat(500), 250).chars().count()), ("one", 180));
     }
 
     #[test]

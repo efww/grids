@@ -546,6 +546,8 @@ pub(crate) struct PeekView {
     pub(crate) drag: Option<Drag>,
     pub(crate) rename: Option<(HWND, Option<&'static str>)>, // the name box in the header, its complaint
     pub(crate) reader: Option<HWND>, // Tab's read-only box over the content, see open_reader
+    pub(crate) find: Option<Find>, // Ctrl+F's box in the header, over the reader
+    pub(crate) found: String, // the last word typed in it; kept for the next file and the next preview
     pub(crate) busy: bool, // the shell's own dialogs are up: going inactive doesn't close the preview
     pub(crate) settle: i32, // timer ticks waited for the shell's progress window to go
     pub(crate) said: Option<String>, // what a screen reader was last told for the item shown (None: a new item)
@@ -553,6 +555,17 @@ pub(crate) struct PeekView {
     pub(crate) ahead: usize, // generation whose neighbours were asked for
     pub(crate) note: Option<String>, // why nothing is read aloud: in the header in place of the facts, for a moment
     pub(crate) picking: bool, // Insert / Ctrl+Space was used: moving on keeps the pane's selection, which is the picks
+}
+
+/// Ctrl+F in the preview: the box, the reader's text and where the word typed is in it (UTF-16 units).
+pub(crate) struct Find {
+    edit: HWND,
+    text: String,
+    part: Part,
+    from: usize, // typing looks from here on: the caret when the box opened, then the match last gone to
+    hits: Vec<(usize, usize)>,
+    at: Option<usize>, // the one of hits selected
+    typed: bool,
 }
 
 /// What a screen reader says for the file on screen: its name first (so held arrows say what differs first),
@@ -651,7 +664,7 @@ pub(crate) unsafe fn open_peek(i: usize) {
     load_peek(false);
     // the keys, read on opening only: show_item takes them off for the next file
     a11y_role(h, ROLE_SYSTEM_DIALOG);
-    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Tab: read and copy the text · Ctrl+R: read aloud, stop · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Tab: 글 읽기·복사 · Ctrl+R: 소리 내어 읽기·중지 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
+    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Tab: read and copy the text · Ctrl+F: find in the text · Ctrl+R: read aloud, stop · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Tab: 글 읽기·복사 · Ctrl+F: 글에서 찾기 · Ctrl+R: 소리 내어 읽기·중지 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
     _ = ShowWindow(h, SW_SHOW);
 }
 
@@ -1070,6 +1083,10 @@ unsafe fn apply_rename(h: HWND) {
 // shortcut: longer text is cut here, as an edit wraps one endless line slowly; raise it if longer reads are missed
 pub(crate) const READ_MAX: usize = 256 * 1024;
 
+// Said in the text itself when it isn't the whole file: after the front, before the end.
+const FRONT_ONLY: (&str, &str) = ("… only the first part", "… 앞부분만");
+const END_ONLY: (&str, &str) = ("… only the last part", "… 끝부분만");
+
 /// Whether Tab has any words to show, without building them: the header's hint asks on every paint.
 pub(crate) fn has_text(body: &Body) -> bool {
     match body {
@@ -1098,7 +1115,7 @@ pub(crate) fn read_text(body: &Body, ko: bool) -> Option<String> {
         if let Some((at, _)) = text.char_indices().rev().nth(READ_MAX - 1) {
             text.drain(..at);
         }
-        text.insert_str(0, if ko { "… 끝부분만\n" } else { "… only the last part\n" });
+        text.insert_str(0, &format!("{}\n", if ko { END_ONLY.1 } else { END_ONLY.0 }));
         return Some(text.replace('\n', "\r\n"));
     }
     if let Some((at, _)) = text.char_indices().nth(READ_MAX) {
@@ -1106,7 +1123,7 @@ pub(crate) fn read_text(body: &Body, ko: bool) -> Option<String> {
         cut = true;
     }
     if cut {
-        text += if ko { "\n… 앞부분만" } else { "\n… only the first part" };
+        text += &format!("\n{}", if ko { FRONT_ONLY.1 } else { FRONT_ONLY.0 });
     }
     Some(text.replace('\n', "\r\n"))
 }
@@ -1132,7 +1149,8 @@ unsafe fn open_reader(h: HWND) {
     let b = body_fonts(dc, dpi, font);
     ReleaseDC(Some(h), dc);
     let r = geo_of(h).inner;
-    let mut style = WS_CHILD | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32);
+    // ES_NOHIDESEL: the match shows while Ctrl+F's box has the focus
+    let mut style = WS_CHILD | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL) as u32);
     if wide {
         style |= WS_HSCROLL | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
     }
@@ -1157,9 +1175,179 @@ unsafe fn open_reader(h: HWND) {
 unsafe fn close_reader() {
     let Some(edit) = view(|v| v.reader.take()) else { return };
     let h = app(|a| a.peek);
-    if GetFocus() == edit {
+    let boxes = [Some(edit), view(|v| v.find.take()).map(|f| f.edit)];
+    if boxes.contains(&Some(GetFocus())) {
         _ = SetFocus(Some(h));
     }
+    for b in boxes.into_iter().flatten() {
+        a11y_clear(b);
+        _ = DestroyWindow(b);
+    }
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+// ---------- Ctrl+F: find in the text shown ----------
+
+const FIND_ID: i32 = 2; // the name box is 1, the reader 0
+
+/// How much of the file the text is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Part {
+    Whole,
+    Front,
+    End,
+}
+
+/// The reader's text as Ctrl+F searches it: read_text's own "only the first / last part" is never a match, and
+/// every other place stays where it is.
+pub(crate) fn find_text(mut text: String) -> (String, Part) {
+    for note in [END_ONLY.0, END_ONLY.1] {
+        if text.starts_with(note) {
+            text.replace_range(..note.len(), &"\0".repeat(note.encode_utf16().count()));
+            return (text, Part::End);
+        }
+    }
+    for note in [FRONT_ONLY.0, FRONT_ONLY.1] {
+        if text.ends_with(note) {
+            text.truncate(text.len() - note.len());
+            return (text, Part::Front);
+        }
+    }
+    (text, Part::Whole)
+}
+
+/// The first match at or after `from`, else the first of all.
+pub(crate) fn find_first(hits: &[(usize, usize)], from: usize) -> Option<usize> {
+    (!hits.is_empty()).then(|| hits.iter().position(|h| h.0 >= from).unwrap_or(0))
+}
+
+/// The match after (before) number `at` of `n`, round the ends.
+pub(crate) fn find_step(at: usize, n: usize, back: bool) -> usize {
+    (at + if back { n - 1 } else { 1 }) % n
+}
+
+/// Beside the box: "3/12", or that there is none, and that only a part of the file was searched.
+pub(crate) fn find_label(at: Option<usize>, n: usize, part: Part, ko: bool) -> String {
+    let count = match at {
+        Some(k) => format!("{}/{}{}", group_digits(k as u64 + 1), group_digits(n as u64), if n == FIND_MAX { "+" } else { "" }),
+        None => if ko { "없음" } else { "No match" }.into(),
+    };
+    let part = match (part, ko) {
+        (Part::Whole, _) => return count,
+        (Part::Front, false) => "only the first part searched",
+        (Part::Front, true) => "앞부분만 찾음",
+        (Part::End, false) => "only the last part searched",
+        (Part::End, true) => "끝부분만 찾음",
+    };
+    format!("{count}   ·   {part}")
+}
+
+/// The line a match is on, for a screen reader: at most 60 units before it and 120 from its start on.
+pub(crate) fn find_line(text: &str, at: usize) -> String {
+    let lead = at.min(60);
+    let u: Vec<u16> = text.encode_utf16().skip(at - lead).take(lead + 120).collect();
+    let (before, after) = u.split_at(lead);
+    let end = |c: &u16| *c == 13 || *c == 10;
+    let from = before.iter().rposition(end).map_or(0, |i| i + 1);
+    let to = after.iter().position(end).unwrap_or(after.len());
+    String::from_utf16_lossy(&u[from..lead + to]).replace('\t', " ").trim().to_string()
+}
+
+// The box where the name is, over Tab's box with the text. The last word comes back selected, its match shown.
+// Again while it is open: back to it, looking on from the caret in the text.
+unsafe fn start_find(h: HWND) {
+    let words = peek_job().done.as_ref().map(|d| has_text(&d.body));
+    match words {
+        None => return, // still loading
+        Some(false) => return note_peek(h, tr("There is no text to search in this preview", "이 미리보기에서는 글을 찾을 수 없음").into()),
+        Some(true) => {}
+    }
+    close_rename();
+    // already open: a focus passing through the reader would be read out
+    if view(|v| v.find.is_none()) {
+        open_reader(h);
+    }
+    let Some(reader) = view(|v| v.reader) else { return };
+    let mut caret = 0u32;
+    SendMessageW(reader, EM_GETSEL, Some(WPARAM(&mut caret as *mut u32 as usize)), None);
+    let from = caret as usize;
+    let open = view(|v| {
+        v.note = None;
+        v.find.as_mut().map(|f| {
+            f.from = from;
+            f.edit
+        })
+    });
+    let edit = open.unwrap_or_else(|| {
+        let (font, fh, dpi) = app(|a| (a.font, a.fh, a.dpi));
+        let (_, r) = rename_rects(geo_of(h).title, fh, dpi);
+        let word = Some(view(|v| v.found.clone())).filter(|w| !w.is_empty()).or_else(grep_word).unwrap_or_default();
+        let edit = child(h, w!("EDIT"), PCWSTR(HSTRING::from(word).as_ptr()), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), FIND_ID, font);
+        _ = SetWindowPos(edit, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
+        a11y_name(edit, Some(tr("Find in the text", "글에서 찾기")));
+        a11y_desc(edit, Some(tr("Enter: next · Shift+Enter: previous · Esc: to the match in the text", "Enter: 다음 · Shift+Enter: 이전 · Esc: 글의 찾은 자리로")));
+        let (text, part) = find_text(text_of(reader));
+        view(|v| v.find = Some(Find { edit, text, part, from, hits: Vec::new(), at: None, typed: false }));
+        edit
+    });
+    run_find(h); // a word filled in sends no EN_CHANGE
+    SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+    _ = SetFocus(Some(edit));
+}
+
+// The word changed: to its first match from where the search began. Quiet when there is none: a Korean syllable
+// half typed comes here too.
+unsafe fn run_find(h: HWND) {
+    let Some(edit) = view(|v| v.find.as_ref().map(|f| f.edit)) else { return };
+    let word = text_of(edit);
+    view(|v| {
+        let Some(f) = &mut v.find else { return };
+        f.hits = find_all(&f.text, &word);
+        f.at = find_first(&f.hits, f.from);
+        f.typed = !word.is_empty();
+        if f.typed {
+            v.found = word;
+        }
+    });
+    show_found(h);
+}
+
+// Enter, F3 or ↓ (back: with Shift, or ↑): the only time a screen reader is told where it went.
+unsafe fn step_find(h: HWND, back: bool) {
+    let said = view(|v| {
+        let f = v.find.as_mut().filter(|f| f.typed)?;
+        f.at = f.at.map(|k| find_step(k, f.hits.len(), back));
+        let mut say = find_label(f.at, f.hits.len(), f.part, KO.load(Ordering::Relaxed));
+        if let Some(k) = f.at {
+            f.from = f.hits[k].0;
+            say = format!("{say}, {}", find_line(&f.text, f.from));
+        }
+        Some((f.edit, say, f.at.is_some()))
+    });
+    let Some((edit, say, hit)) = said else { return };
+    if !hit {
+        _ = MessageBeep(MB_ICONWARNING);
+    }
+    show_found(h);
+    a11y_say(edit, &say, true);
+}
+
+// The match selected and scrolled to in the reader; none: only the caret, where the search began.
+unsafe fn show_found(h: HWND) {
+    let place = view(|v| {
+        let f = v.find.as_ref()?;
+        Some((v.reader?, f.at.map_or((f.from, f.from), |k| f.hits[k])))
+    });
+    let Some((reader, (a, b))) = place else { return };
+    SendMessageW(reader, EM_SETSEL, Some(WPARAM(a)), Some(LPARAM(b as isize)));
+    SendMessageW(reader, EM_SCROLLCARET, None, None);
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+// Back to the reader, the match still selected: Ctrl+C copies it.
+unsafe fn close_find(h: HWND) {
+    let Some(edit) = view(|v| v.find.take()).map(|f| f.edit) else { return };
+    _ = SetFocus(Some(view(|v| v.reader).unwrap_or(h)));
     a11y_clear(edit);
     _ = DestroyWindow(edit);
     _ = InvalidateRect(Some(h), None, false);
@@ -1209,8 +1397,25 @@ pub(crate) unsafe fn peek_key(m: &MSG) -> Option<bool> {
     if m.hwnd == peek {
         return Some(false);
     }
+    let held = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+    // Ctrl+F's box first: its F3 is the next match, the reader's closes it
+    if view(|v| v.find.as_ref().map(|f| f.edit)) == Some(m.hwnd) {
+        match VIRTUAL_KEY(m.wParam.0 as u16) {
+            _ if m.message != WM_KEYDOWN => return Some(false),
+            VK_RETURN | VK_F3 => step_find(peek, held(VK_SHIFT)),
+            k @ (VK_UP | VK_DOWN) => step_find(peek, k == VK_UP),
+            VK_ESCAPE | VK_TAB => close_find(peek),
+            // not with Alt: AltGr+F types '[' on some keyboards
+            VK_F if held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) => {
+                if m.lParam.0 & (1 << 30) == 0 {
+                    start_find(peek);
+                }
+            }
+            _ => return Some(false),
+        }
+        return Some(true);
+    }
     if view(|v| v.reader) == Some(m.hwnd) {
-        let held = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
         match VIRTUAL_KEY(m.wParam.0 as u16) {
             // the Tab that opened it, still held down, must not close it again
             VK_TAB | VK_ESCAPE | VK_F3 => {
@@ -1221,6 +1426,11 @@ pub(crate) unsafe fn peek_key(m: &MSG) -> Option<bool> {
             VK_R if held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) => {
                 if m.lParam.0 & (1 << 30) == 0 {
                     speak_peek(peek);
+                }
+            }
+            VK_F if held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) => {
+                if m.lParam.0 & (1 << 30) == 0 {
+                    start_find(peek);
                 }
             }
             // not every Windows does this in a box of several lines
@@ -2673,6 +2883,8 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
     let (dpi, font, icon_font, name, fh, accent) = app(|a| (a.dpi, a.font, a.icon_font, a.peek_name.clone(), a.fh, a.s.accent_now()));
     let (hosted, hover, hot, steps, pct, renaming, reading) = view(|v| (v.hosted, v.hover, v.hot, v.zoom, text_pct(v.text), v.rename.map(|r| r.1), v.reader.is_some()));
     let note = view(|v| v.note.clone());
+    // Ctrl+F's box is open: the count beside it (None: nothing typed), and whether there is a match
+    let finding = view(|v| v.find.as_ref().map(|f| (f.typed.then(|| find_label(f.at, f.hits.len(), f.part, KO.load(Ordering::Relaxed))), f.at.is_some())));
     let k = zoom_k(steps);
     let mut want = None;
     // each body says again what it scrolls: loading or a preview handler never shows the last file's bars
@@ -2681,6 +2893,7 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
     buffered(h, |dc, rc| {
         let s = |v: i32| v * dpi / 96;
         let mut g = peek_geo(rc, dpi);
+        let (field, _) = rename_rects(g.title, fh, dpi); // where the box is, before the picks' count narrows the title
         let f = fonts(dpi, font);
         fill(dc, rc, pal().bg);
         frame(dc, rc, 1, pal().line);
@@ -2711,13 +2924,20 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
         let room = g.title.right - g.title.left;
         if let Some(problem) = renaming {
             // F2: the name box on a field, its complaint (or how to finish) after it
-            let (field, _) = rename_rects(g.title, fh, dpi);
             fill(dc, field, pal().pill);
             frame(dc, field, 1, accent);
             let after = RECT { left: field.right + s(16), ..g.title };
             match problem {
                 Some(p) => text(dc, after, p, f[1], pal().text, DT_LEFT),
                 None => text(dc, after, tr("Enter: rename   Esc: cancel", "Enter: 바꾸기   Esc: 취소"), font, pal().sub, DT_LEFT),
+            }
+        } else if let Some((label, hit)) = &finding {
+            fill(dc, field, pal().pill);
+            frame(dc, field, 1, accent);
+            let after = RECT { left: field.right + s(16), ..g.title };
+            match note.as_ref().or(label.as_ref()) {
+                Some(t) => text(dc, after, t, font, if *hit || note.is_some() { pal().text } else { pal().warn }, DT_LEFT),
+                None => text(dc, after, tr("Enter: next   Shift+Enter: previous   Esc: back", "Enter: 다음   Shift+Enter: 이전   Esc: 돌아가기"), font, pal().sub, DT_LEFT),
             }
         } else {
             // a note is a whole sentence: a long name makes room for it
@@ -2959,6 +3179,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 view(|v| v.note = None);
                 _ = InvalidateRect(Some(h), None, false);
             }
+            WM_COMMAND if (wp.0 & 0xffff) as i32 == FIND_ID && (wp.0 >> 16 & 0xffff) as u32 == EN_CHANGE => run_find(h),
             WM_CTLCOLOREDIT => return edit_colors(wp),
             // Tab's read-only box: on the plate, not on a field
             WM_CTLCOLORSTATIC => {
@@ -3037,6 +3258,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     VK_OEM_MINUS | VK_SUBTRACT => zoom_peek(h, Some(-1), None),
                     VK_0 | VK_NUMPAD0 => zoom_peek(h, None, None),
                     VK_R if lp.0 & (1 << 30) == 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 => speak_peek(h),
+                    VK_F if lp.0 & (1 << 30) == 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 => start_find(h),
                     _ => {}
                 },
                 k @ (VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN) => _ = step_peek(k == VK_LEFT || k == VK_UP),
@@ -3055,8 +3277,9 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 _ = KillTimer(Some(h), ZOOM_TIMER);
                 _ = KillTimer(Some(h), SETTLE_TIMER);
                 view(|v| (v.rename, v.drag, v.zoom, v.zwant, v.zsent, v.busy, v.settle, v.picking) = (None, None, 0, None, None, false, 0, false));
-                if let Some(edit) = view(|v| v.reader.take()) {
-                    a11y_clear(edit); // the box itself goes with the popup
+                // the boxes themselves go with the popup
+                for edit in view(|v| [v.reader.take(), v.find.take().map(|f| f.edit)]).into_iter().flatten() {
+                    a11y_clear(edit);
                 }
                 unload_handler();
                 speak_stop();

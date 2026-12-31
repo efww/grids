@@ -95,6 +95,11 @@ pub(crate) fn gr_find(line: &str, q: &str) -> Option<(usize, usize)> {
     if !line.to_lowercase().contains(&want.iter().collect::<String>()) {
         return None;
     }
+    find_lower(line, &want)
+}
+
+/// The first place `want` (lower case) is in `line`, by to_lowercase a character at a time.
+fn find_lower(line: &str, want: &[char]) -> Option<(usize, usize)> {
     line.char_indices().find_map(|(at, _)| {
         let mut k = 0;
         for (off, c) in line[at..].char_indices() {
@@ -139,6 +144,29 @@ fn gr_find_loose(line: &str, q: &str) -> Option<(usize, usize)> {
     let byte = |end: usize| line.char_indices().nth(copy[..end].chars().count()).map_or(line.len(), |(i, _)| i);
     let from = byte(at);
     Some((from, byte(at + len) - from))
+}
+
+pub(crate) const FIND_MAX: usize = 9999; // matches counted in the preview's text
+
+/// Every place `q` is in `text`, as gr_find_loose compares, from and to in UTF-16 units (an edit's own count), at
+/// most FIND_MAX. One pass over the whole text: gr_find would lower-case the rest of an endless line for every match.
+pub(crate) fn find_all(text: &str, q: &str) -> Vec<(usize, usize)> {
+    // plain_char changes no character's UTF-16 length, so the places are the text's own
+    let plain = |s: &str| s.chars().map(plain_char).collect::<String>();
+    let (text, q) = (plain(text), plain(q));
+    let want: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
+    let units = |s: &str| s.encode_utf16().count();
+    let (mut hits, mut from, mut unit) = (Vec::new(), 0, 0);
+    while !q.is_empty() && hits.len() < FIND_MAX {
+        let rest = &text[from..];
+        let hit = if q.is_ascii() { find_ci(rest, &q).map(|at| (at, q.len())) } else { find_lower(rest, &want) };
+        let Some((at, len)) = hit else { break };
+        let a = unit + units(&rest[..at]);
+        unit = a + units(&rest[at..at + len]);
+        hits.push((a, unit));
+        from += at + len;
+    }
+    hits
 }
 
 /// Every place one of `words` is in `text` (gr_find), as byte ranges in order; ones that overlap or touch are one.
@@ -523,6 +551,9 @@ thread_local! {
 }
 fn gr<R>(f: impl FnOnce(&mut Gr) -> R) -> R { GR.with(|s| f(&mut s.borrow_mut())) }
 pub(crate) fn grep_hwnd() -> HWND { gr(|s| s.h) }
+
+/// The text the last Alt+F7 whose results are kept was for.
+pub(crate) fn grep_word() -> Option<String> { KEPT.with(|k| k.borrow().as_ref().map(|k| k.q.clone())) }
 
 /// Whether the results of search `gen` in `root` come back over a pane showing `here`: that folder, or `at`, the one
 /// the pane was left in (Enter took it there), and the job still that search's, ended. Any other folder under `root`
@@ -943,6 +974,25 @@ mod tests {
         let ko = format!("{}오류{}", "가".repeat(40), "나".repeat(80));
         let [b, _, a] = gr_excerpt(&ko, "가".len() * 40, "오류".len(), 60);
         assert_eq!((b.chars().count(), a.chars().count()), (21, 38));
+    }
+
+    // Ctrl+F in the preview: every match, where the edit counts it.
+    #[test]
+    fn find_all_in_utf16() {
+        assert_eq!(find_all("가나 😀 Log\r\nLOG log", "log"), [(6, 9), (11, 14), (15, 18)]);
+        assert_eq!(find_all("😀한글\r\n한글", "한글"), [(2, 4), (6, 8)]);
+        assert_eq!(find_all("ÄRGER ärger", "Ärger"), [(0, 5), (6, 11)]);
+        assert_eq!(find_all("ㅋㅋㅋ", "ㅋ"), [(0, 1), (1, 2), (2, 3)]);
+        assert_eq!(find_all("aaaaa", "aa"), [(0, 2), (2, 4)]);
+        // both shapes on one line, typed in either
+        for q in ["don't", "don\u{2019}t"] {
+            assert_eq!(find_all("don\u{2019}t DON'T", q), [(0, 5), (6, 11)]);
+        }
+        assert_eq!(find_all("제\u{A0}3조", "제 3"), [(0, 3)]);
+        assert!(find_all("abc", "").is_empty() && find_all("", "a").is_empty() && find_all("a\r\nb", "ab").is_empty());
+        // one endless line of matches ends at the limit
+        assert_eq!(find_all(&"가".repeat(FIND_MAX + 5), "가").len(), FIND_MAX);
+        assert_eq!(find_all(&"a".repeat(FIND_MAX + 5), "A").last(), Some(&(FIND_MAX - 1, FIND_MAX)));
     }
 
     #[test]
