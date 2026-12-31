@@ -969,15 +969,41 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
         let skip = ["w:tabs", "a:tabLst", "mc:Fallback", "w:del", "w:moveFrom", "text:tracked-changes", "office:annotation"];
         xml_text(&xml, t, p, &["w:tab", "a:tab", "text:tab"], &["w:br", "a:br", "text:line-break"], &skip)
     };
+    // The words of the SmartArt in the part `name`, which itself holds only links to them. unread: some couldn't be
+    // read; it joins `lost` at the end, as `part` holds that until then.
+    let mut unread = false;
+    let mut smart_art = |part: &mut dyn FnMut(&str) -> Option<String>, name: &str, xml: &str| {
+        let mut out = String::new();
+        if !xml.contains("relIds") {
+            return out; // most files: no .rels to read
+        }
+        let (dir, file) = name.rsplit_once('/').unwrap_or(("", name));
+        let (paths, unsure) = diagram_parts(xml, &part(&format!("{dir}/_rels/{file}.rels")).unwrap_or_default(), dir);
+        unread |= unsure;
+        for path in paths {
+            let Some(data) = part(&path) else {
+                unread = true;
+                continue;
+            };
+            for l in text(data, &["a:t"], &["a:p"]).lines().map(str::trim).filter(|l| !l.is_empty()) {
+                out += l;
+                out.push('\n');
+            }
+        }
+        out
+    };
     // a tab in front stays: a table's first row whose first cell is empty starts with one
     let trim = |s: &str| s.trim_end().trim_start_matches(|c: char| c != '\t' && c.is_whitespace()).to_string();
     let body = match ext {
         "docx" | "docm" | "dotx" => {
-            let mut out = text(part("word/document.xml")?, &["w:t"], &["w:p"]);
+            let xml = part("word/document.xml")?;
+            let art = smart_art(&mut part, "word/document.xml", &xml);
+            let mut out = text(xml, &["w:t"], &["w:p"]);
+            let mut notes = |name: &str| text(part(name).unwrap_or_default(), &["w:t"], &["w:p"]);
+            let (foot, end) = (notes("word/footnotes.xml"), notes("word/endnotes.xml"));
             // files of their own; the separator lines among the notes have no text and leave blank lines only
-            for (name, label) in [("word/footnotes.xml", tr("Footnotes", "각주")), ("word/endnotes.xml", tr("Endnotes", "미주"))] {
-                let notes = text(part(name).unwrap_or_default(), &["w:t"], &["w:p"]);
-                let mut lines = notes.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+            for (more, label) in [(art, "SmartArt"), (foot, tr("Footnotes", "각주")), (end, tr("Endnotes", "미주"))] {
+                let mut lines = more.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
                 if lines.peek().is_none() {
                     continue;
                 }
@@ -1037,7 +1063,9 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
             let label = tr("Slide", "슬라이드");
             let mut out = String::new();
             for (n, name) in slides.iter().take(300) {
-                let t = text(part(name).unwrap_or_default(), &["a:t"], &["a:p"]);
+                let xml = part(name).unwrap_or_default();
+                let art = smart_art(&mut part, name, &xml);
+                let t = text(xml, &["a:t"], &["a:p"]) + &art;
                 if heads {
                     out += &format!("── {label} {n} ──\n");
                 }
@@ -1048,6 +1076,7 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
         }
         _ => text(part("content.xml")?, &["text:p", "text:h"], &["text:p", "text:h"]),
     };
+    *lost |= unread;
     Some(Body::Text { text: trim(&body), kind: TextKind::Plain, cut: false })
 }
 
@@ -1882,6 +1911,56 @@ mod tests {
         both[at] = 0;
         assert_eq!(read("damaged", &both).1, Ok(("본문\n끝\n출처".to_string(), true)));
         assert!(read_as("notesonly", "docx", &zip(&[("word/footnotes.xml", &one)])).is_none());
+    }
+
+    // SmartArt's words are in files of their own: after their slide's text, and after a Word body before its notes.
+    #[test]
+    fn office_smart_art() {
+        // an empty paragraph after each, as the lines between the boxes have
+        let data = |words: &[&str]| {
+            let points: String = words.iter().map(|w| format!("<dgm:pt><dgm:prSet/><dgm:t><a:bodyPr/><a:p><a:r><a:t>{w}</a:t></a:r></a:p></dgm:t></dgm:pt><dgm:pt><dgm:t><a:p><a:endParaRPr/></a:p></dgm:t></dgm:pt>")).collect();
+            format!("<dgm:dataModel><dgm:ptLst>{points}</dgm:ptLst></dgm:dataModel>")
+        };
+        let rels = |target: &str| format!(r#"<Relationships><Relationship Id="r2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="{target}"/></Relationships>"#);
+        let zip = |parts: &[(&str, &str)]| zip_bytes(&parts.iter().map(|(n, x)| (n.as_bytes(), x.as_bytes(), false, 0x800)).collect::<Vec<_>>());
+        // for find in files, and for the comparison
+        let read = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("grids_smartart_{}_{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let got = (office_words(path.to_str().unwrap()), unsafe { doc_text(path.to_str().unwrap()) });
+            let _ = std::fs::remove_file(&path);
+            got
+        };
+        let both = |t: &str| (Some(t.to_string()), Ok((t.to_string(), false)));
+        let graphic = r#"<a:graphicData><dgm:relIds r:dm="r2" r:lo="r3"/></a:graphicData>"#;
+
+        let one = format!("<p:sld><a:p><a:r><a:t>조직도</a:t></a:r></a:p>{graphic}</p:sld>");
+        let slides = [("ppt/slides/slide1.xml", one.as_str()), ("ppt/slides/slide2.xml", "<p:sld><a:p><a:r><a:t>끝</a:t></a:r></a:p></p:sld>")];
+        let link = rels("../diagrams/data1.xml");
+        let linked = [&slides[..], &[("ppt/slides/_rels/slide1.xml.rels", &link), ("ppt/diagrams/drawing1.xml", "<a:p><a:r><a:t>사본</a:t></a:r></a:p>")]].concat();
+        let deck = |words: &[&str]| zip(&[&linked[..], &[("ppt/diagrams/data1.xml", &data(words))]].concat());
+        let mut z = deck(&["대표", "팀장 가"]);
+        let label = tr("Slide", "슬라이드");
+        assert_eq!(text_of("smartart", "pptx", &z), format!("── {label} 1 ──\n조직도\n대표\n팀장 가\n\n── {label} 2 ──\n끝"));
+        assert_eq!(read("a.pptx", &z), both("조직도\n대표\n팀장 가\n\n끝"));
+        // another version, with only the SmartArt changed
+        assert_eq!(read("b.pptx", &deck(&["대표", "팀장 나"])), both("조직도\n대표\n팀장 나\n\n끝"));
+        // the data file's local header damaged, the file gone, its link gone: the rest is read, and it says so
+        let at = (0..z.len()).rfind(|&i| z[i..].starts_with(b"PK\x03\x04")).unwrap();
+        z[at] = 0;
+        for (name, z) in [("c.pptx", z), ("d.pptx", zip(&linked)), ("e.pptx", zip(&slides))] {
+            assert_eq!(read(name, &z).1, Ok(("조직도\n\n끝".to_string(), true)), "{name}");
+        }
+
+        let doc = format!("<w:document><w:body><w:p><w:r><w:drawing>{graphic}</w:drawing></w:r></w:p><w:p><w:r><w:t>본문</w:t></w:r></w:p></w:body></w:document>");
+        let z = zip(&[
+            ("word/document.xml", &doc),
+            ("word/_rels/document.xml.rels", &rels("diagrams/data1.xml")),
+            ("word/diagrams/data1.xml", &data(&["접수", "검토"])),
+            ("word/footnotes.xml", "<w:footnotes><w:p><w:r><w:t>단서</w:t></w:r></w:p></w:footnotes>"),
+        ]);
+        assert_eq!(text_of("smartart", "docx", &z), format!("본문\n\n── SmartArt ──\n접수\n검토\n\n── {} ──\n단서", tr("Footnotes", "각주")));
+        assert_eq!(read("a.docx", &z), both("본문\n접수\n검토\n단서"));
     }
 
     #[test]

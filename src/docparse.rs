@@ -983,6 +983,42 @@ pub(crate) fn pptx_slides(presentation: &str, rels: &str) -> Option<Vec<String>>
     None
 }
 
+/// The files holding the words of the SmartArt in a slide or a Word body, in its order and each once, as paths in the
+/// ZIP; and whether the file of one couldn't be told. `rels` is that part's .rels, `dir` its folder ("ppt/slides").
+pub(crate) fn diagram_parts(xml: &str, rels: &str, dir: &str) -> (Vec<String>, bool) {
+    let links = rel_links(rels);
+    let path_of = |tag: &str| {
+        let link = *links.get(attr(tag, "r:dm")?)?;
+        // by the type, as strict files have another address before the same ending
+        if !attr(link, "Type")?.ends_with("/diagramData") || attr(link, "TargetMode") == Some("External") {
+            return None;
+        }
+        let target = unescape(attr(link, "Target")?);
+        let mut path: Vec<&str> = if target.starts_with('/') { Vec::new() } else { dir.split('/').collect() };
+        for step in target.split('/') {
+            match step {
+                "" | "." => {}
+                ".." => _ = path.pop()?,
+                _ => path.push(step),
+            }
+        }
+        Some(path.join("/"))
+    };
+    let mut out = Vec::new();
+    let mut unsure = false;
+    for (_, tag, _) in tags(xml) {
+        if !matches!(tag_name(tag), ("relIds", false, _)) {
+            continue;
+        }
+        match path_of(tag) {
+            Some(path) if out.contains(&path) => {}
+            Some(path) => out.push(path),
+            None => unsure = true,
+        }
+    }
+    (out, unsure)
+}
+
 /// What a cell's number format shows of the serial number Excel keeps a date or time as; all false: a plain number.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct DateFmt {
@@ -1727,6 +1763,49 @@ mod pptx_slides_tests {
         assert_eq!(pptx_slides(r#"<p:sldIdLst><p:sldId id="256"/></p:sldIdLst>"#, RELS), None);
         // cut off before the list ends
         assert_eq!(pptx_slides(r#"<p:sldIdLst><p:sldId id="256" r:id="rId2"/>"#, RELS), None);
+    }
+}
+
+#[cfg(test)]
+mod diagram_parts_tests {
+    use super::diagram_parts;
+
+    #[test]
+    fn order_paths_and_unsure() {
+        const MS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+        let rel = |id: &str, ty: &str, target: &str| format!(r#"<Relationship Id="{id}" Type="{ty}" Target="{target}"/>"#);
+        let rels = [
+            rel("r1", &format!("{MS}/diagramData"), "../diagrams/data1.xml"),
+            rel("r2", &format!("{STRICT}/diagramData"), "/ppt/diagrams/data2.xml"),
+            rel("r3", &format!("{MS}/diagramData"), "diagrams/a&amp;b.xml"),
+            rel("r4", &format!("{MS}/diagramLayout"), "../diagrams/layout1.xml"),
+            rel("r5", &format!("{MS}/diagramData"), "../../../data1.xml"),
+            rel("r6", &format!("{MS}/diagramData"), "http://x/data1.xml").replace("/>", r#" TargetMode="External"/>"#),
+        ]
+        .concat();
+        let (one, two) = ("ppt/diagrams/data1.xml", "ppt/diagrams/data2.xml");
+        for (ids, want, unsure) in [
+            (&["r1"][..], &[one][..], false),
+            (&["r2", "r1"], &[two, one], false), // as in the slide, not as in the links
+            (&["r3"], &["ppt/slides/diagrams/a&b.xml"], false),
+            (&["r1", "r1"], &[one], false),
+            // another kind of file, above the ZIP's root, outside it, no such link: only that one is passed over
+            (&["r4", "r1"], &[one], true),
+            (&["r5", "r1"], &[one], true),
+            (&["r6", "r1"], &[one], true),
+            (&["gone", "r1"], &[one], true),
+            (&[], &[], false),
+        ] {
+            for p in ["dgm:", "x:", ""] {
+                let xml: String = ids.iter().map(|id| format!(r#"<a:graphicData><{p}relIds r:dm="{id}" r:lo="r4"/></a:graphicData>"#)).collect();
+                assert_eq!(diagram_parts(&xml, &rels, "ppt/slides"), (want.iter().map(|s| s.to_string()).collect(), unsure), "{ids:?} {p:?}");
+            }
+        }
+        let word = rel("r1", &format!("{MS}/diagramData"), "diagrams/data1.xml");
+        let body = r#"<dgm:relIds r:dm="r1"></dgm:relIds>"#;
+        assert_eq!(diagram_parts(body, &word, "word"), (vec!["word/diagrams/data1.xml".to_string()], false));
+        assert_eq!(diagram_parts(body, "", "word"), (vec![], true)); // no .rels
     }
 }
 
