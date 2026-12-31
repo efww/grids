@@ -1891,6 +1891,9 @@ pub(crate) const M_FREEUP: (&str, &str) = ("Make old cloud files online-only to 
 // '$' in a tail: '~' is taken too
 pub(crate) const M_CHANGED: (&str, &str) = ("Show recently changed files, subfolders too…  (&$)", "최근에 바뀐 파일 보기 (하위 폴더까지)…(&$)");
 pub(crate) const M_CHANGED_STOP: (&str, &str) = ("Stop looking for recently changed files  (&$)", "최근에 바뀐 파일 찾기 중지(&$)");
+// '<' in a tail: '>' is M_MERGE's
+pub(crate) const M_LONGPATH: (&str, &str) = ("Find files whose path is too long…  (&<)", "경로가 너무 긴 파일 찾기…(&<)");
+pub(crate) const M_LONGPATH_STOP: (&str, &str) = ("Stop looking for files whose path is too long  (&<)", "경로가 너무 긴 파일 찾기 중지(&<)");
 pub(crate) const M_DUPES: (&str, &str) = ("Select duplicate &files in this folder (same content)", "이 폴더의 중복 파일 찾아 선택(&F) (내용 기준)");
 pub(crate) const M_DUPES_STOP: (&str, &str) = ("Stop finding duplicate &files ({p}%)", "중복 찾기 중지(&F) ({p}%)");
 // '?' in a tail: '$' is taken too
@@ -2019,6 +2022,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_CONFLICTS => MI_CONFLICTS,
             ID_FREEUP => MI_FREEUP,
             ID_CHANGED => MI_STAMP, // Recent
+            ID_LONGPATH => MI_COMPOSE, // Rename
             ID_DUPES => MI_DUPES,
             ID_OLDVER => MI_STAMP, // Recent
             ID_GREP => ICON_SEARCH,

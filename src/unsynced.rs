@@ -299,7 +299,7 @@ pub(crate) struct CloudWalk {
     pub(crate) partial: bool,   // stopped at the cap
 }
 
-// `top` and its subfolders by their listings alone, by up_dir's rules (also conflicts.rs, recent_changes.rs, freeup.rs).
+// `top` and its subfolders by their listings alone, by up_dir's rules (also conflicts.rs, recent_changes.rs, long_paths.rs, freeup.rs).
 // `each` gets a folder and its files once it is read, also one cut short by the cap or an error. `state` comes from up_api, on
 // this thread. `enter` is asked right before a subfolder is read, not when it is found: a no to all ends the walk soon.
 pub(crate) unsafe fn cloud_walk(top: &str, cap: usize, state: StateFn, enter: impl Fn(&Path) -> bool, mut each: impl FnMut(&Path, &[Listed])) -> CloudWalk {

@@ -95,7 +95,7 @@ pub(crate) unsafe fn changed_menu(menu: HMENU, here: &str) {
 }
 
 // up_api's state where this Windows has none: up_dir still goes by the attributes and the reparse tag.
-unsafe extern "system" fn no_state(_: *const WIN32_FIND_DATAW) -> u32 {
+pub(crate) unsafe extern "system" fn no_state(_: *const WIN32_FIND_DATAW) -> u32 {
     0
 }
 

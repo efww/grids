@@ -512,6 +512,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_UNSYNCED => unsynced_msg(wp.0),
             WM_CONFLICTS => conflicts_msg(wp.0),
             WM_CHANGED => changed_msg(wp.0, lp.0 as usize),
+            WM_LONGPATH => long_msg(wp.0, lp.0 as usize),
             WM_IMAGE => open_image(h),
             WM_IMAGE_DONE => image_done(h, lp),
             WM_QUICK_PINS => quick_pins_msg(),
