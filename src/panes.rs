@@ -1,7 +1,8 @@
 use crate::*;
 use std::rc::Rc;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_Size};
-use windows::Win32::UI::Controls::{LVIR_LABEL, LVM_GETVIEW, LV_VIEW_DETAILS};
+use windows::Win32::System::SystemServices::SFGAO_GHOSTED;
+use windows::Win32::UI::Controls::{LVIR_LABEL, LVIS_CUT, LVM_GETVIEW, LV_VIEW_DETAILS};
 
 // ---------- panes ----------
 
@@ -1661,7 +1662,8 @@ pub(crate) unsafe fn children_of(pane: HWND, class: &str) -> Vec<HWND> {
 // a paler shade (hover_tint) in every pane, a selected one a deeper one (sel_hot_tint). Only the classic list (SysListView32)
 // sends these; Windows 11's newer one keeps its own colours. With Dim background panes on, a list outside the
 // active pane is veiled once it is all drawn (dim_list). In Details, the letters a pane's name filter matched are
-// marked under the name (paint_marks).
+// marked under the name (paint_marks). A hidden or cut (Ctrl+X) item's name is faint like its icon (ghost_ink),
+// selected or not.
 pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     let r = DefSubclassProc(h, msg, wp, lp);
     if msg != WM_NOTIFY || (*(lp.0 as *const NMHDR)).code != NM_CUSTOMDRAW {
@@ -1696,12 +1698,20 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
         if dark {
             (cd.clrText, cd.clrTextBk) = (cref(pal().text), cref(pal().card));
         }
+        let sel = list_sel(cd);
+        let hot = list_hot(cd);
+        let fill = match sel {
+            Some((accent, _)) => Some(row_tint(accent, hot, dark)),
+            None if hot && unmarked(cd) => cur_accent().map(|a| hover_tint(a, pal().card, pal().text, dark)),
+            None => None,
+        };
         // the kind's colour on the name only, today's green on the date only, a big file's colour on the size only:
         // the other cells get back the colour they had (looked up once a row)
         let (lv, n) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.dwItemSpec);
         let ink = match sub {
             false => {
-                let (name, cells) = row_ink(cd);
+                let (kind, cells, ghost) = row_ink(cd);
+                let name = if ghost { Some(cref(ghost_ink(ghost_ground(cd, fill), &pal()))) } else { kind };
                 let ink = (name.is_some() || cells.iter().any(Option::is_some)).then_some((lv, n, name, cells, cd.clrText));
                 INKED.set(ink);
                 ink
@@ -1715,13 +1725,6 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
                 cells.iter().flatten().find(|c| c.0 == cd.iSubItem).map_or(was, |c| c.1)
             };
         }
-        let sel = list_sel(cd);
-        let hot = list_hot(cd);
-        let fill = match sel {
-            Some((accent, _)) => Some(row_tint(accent, hot, dark)),
-            None if hot && unmarked(cd) => cur_accent().map(|a| hover_tint(a, pal().card, pal().text, dark)),
-            None => None,
-        };
         if let Some(tint) = fill {
             if !sub {
                 paint_sel(cd, tint);
@@ -1883,21 +1886,32 @@ unsafe fn ink_cols(lv: HWND) -> Option<[Option<i32>; 2]> {
 }
 
 // An unselected row's colours: its name's by kind (kind_ink), the date cell's if the file or folder was modified
-// today, and the size cell's if it is a big file (size_ink). None for a selected or drop-target row (the name being
-// edited is selected), in high contrast, with the setting off, or for a row the view can't give.
-unsafe fn row_ink(cd: &NMLVCUSTOMDRAW) -> (Option<COLORREF>, CellInks) {
-    const NONE: (Option<COLORREF>, CellInks) = (None, [None; 2]);
-    if !KIND_ON.load(Ordering::Relaxed) || HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM {
-        return NONE;
+// today, and the size cell's if it is a big file (size_ink). None for a selected row (the name being edited is
+// selected) or with the setting off. Then whether the row is a ghost, cut or hidden, which takes no kind's colour:
+// told for a selected row and with the setting off too. Nothing at all for a drop target, in high contrast, or for a
+// row the view can't give (a cut one is still a ghost).
+unsafe fn row_ink(cd: &NMLVCUSTOMDRAW) -> (Option<COLORREF>, CellInks, bool) {
+    let mut cells: CellInks = [None; 2];
+    if HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM {
+        return (None, cells, false);
     }
     let lv = cd.nmcd.hdr.hwndFrom;
-    let mask = LVIS_SELECTED.0 | LVIS_DROPHILITED.0;
-    if SendMessageW(lv, LVM_GETITEMSTATE, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(mask as isize))).0 as u32 & mask != 0 {
-        return NONE;
+    let mask = LVIS_SELECTED.0 | LVIS_DROPHILITED.0 | LVIS_CUT.0;
+    let st = SendMessageW(lv, LVM_GETITEMSTATE, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(mask as isize))).0 as u32;
+    if st & LVIS_DROPHILITED.0 != 0 || cd.nmcd.uItemState.0 & CDIS_DROPHILITED.0 != 0 {
+        return (None, cells, false);
     }
-    let (Some(fv), Ok(n)) = (list_view(lv), i32::try_from(cd.nmcd.dwItemSpec)) else { return NONE };
-    let Ok(it) = fv.GetItem::<IShellItem>(n) else { return NONE };
-    let mut cells = NONE.1;
+    let cut = st & LVIS_CUT.0 != 0;
+    let coloured = KIND_ON.load(Ordering::Relaxed) && st & LVIS_SELECTED.0 == 0;
+    if cut && !coloured {
+        return (None, cells, true); // nothing left to ask the item
+    }
+    let (Some(fv), Ok(n)) = (list_view(lv), i32::try_from(cd.nmcd.dwItemSpec)) else { return (None, cells, cut) };
+    let Ok(it) = fv.GetItem::<IShellItem>(n) else { return (None, cells, cut) };
+    let ghost = cut || ghosted(&it);
+    if !coloured {
+        return (None, cells, ghost);
+    }
     if let (Some((_, date, size, today)), Ok(it2)) = (INK_COLS.get().filter(|c| c.0 == lv), it.cast::<IShellItem2>()) {
         let dark = DARK_ON.load(Ordering::Relaxed);
         let new = |_: &i32| it2.GetFileTime(&PKEY_DateModified).is_ok_and(|ft| same_day(local_date(filetime_u64(ft)), today));
@@ -1909,7 +1923,28 @@ unsafe fn row_ink(cd: &NMLVCUSTOMDRAW) -> (Option<COLORREF>, CellInks) {
         };
         cells = [date.filter(new).map(|c| (c, cref(KIND_INK[dark as usize][5]))), size.and_then(big)];
     }
-    (kind_ink(&it), cells)
+    (if ghost { None } else { kind_ink(&it) }, cells, ghost)
+}
+
+// Whether the shell shows an item faint: a hidden file or folder.
+unsafe fn ghosted(it: &IShellItem) -> bool {
+    it.GetAttributes(SFGAO_GHOSTED).is_ok_and(|a| a.0 & SFGAO_GHOSTED.0 != 0)
+}
+
+// What a ghost row's name is drawn on: the row's `fill`, about Windows' own grey for a selection without the
+// keyboard, else the filter's chip (paint_marks), which may lie under part of a plain row's name.
+unsafe fn ghost_ground(cd: &NMLVCUSTOMDRAW, fill: Option<u32>) -> u32 {
+    let p = pal();
+    match fill {
+        Some(tint) => tint,
+        None if !unmarked(cd) => blend(p.card, p.text, 0.2),
+        None => cur_accent().map_or(p.card, |a| hover_tint(a, p.card, p.text, DARK_ON.load(Ordering::Relaxed))),
+    }
+}
+
+// A ghost row's name: the secondary text colour, nearer the text only as far as reading at 4.5:1 on `ground` takes.
+fn ghost_ink(ground: u32, p: &Palette) -> u32 {
+    accent_ink(p.sub, ground, p.text)
 }
 
 // A big file's size colour, two of the names' (they read on the list, plain or under the mouse): orange from
@@ -3457,6 +3492,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    // A hidden or cut item's name reads at 4.5:1 on every ground its row can have (a plain row's also on the bare
+    // plate), and on a plain row stands well back from the usual text
+    #[test]
+    fn ghost_ink_reads_and_recedes() {
+        for (theme, p, dark) in THEMES {
+            for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
+                let plain = hover_tint(c, p.card, p.text, dark);
+                let picked = [sel_tint(c, p.card, p.text, dark), sel_hot_tint(c, p.card, p.text, dark), blend(p.card, p.text, 0.2)];
+                for ground in picked.into_iter().chain([plain]) {
+                    let ink = ghost_ink(ground, p);
+                    assert!(contrast(ink, ground) >= 4.5, "{theme} {name}: {ink:06X} on {ground:06X} {:.2}", contrast(ink, ground));
+                }
+                let (ghost, usual) = (contrast(ghost_ink(plain, p), p.card), contrast(p.text, p.card));
+                assert!(ghost >= 4.5 && ghost <= usual * 0.75, "{theme} {name}: {ghost:.2} against {usual:.2}");
+            }
+        }
+    }
+
+    // The shell itself tells a hidden file and folder from a plain file
+    #[test]
+    fn hidden_items_are_ghosts() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        let root = std::env::temp_dir().join(format!("grids-ghost-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("hidden folder")).unwrap();
+        for f in ["plain.txt", "hidden.txt"] {
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        let got = unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            for f in ["hidden.txt", "hidden folder"] {
+                SetFileAttributesW(&HSTRING::from(root.join(f).as_os_str()), FILE_ATTRIBUTE_HIDDEN).unwrap();
+            }
+            ["plain.txt", "hidden.txt", "hidden folder"].map(|f| {
+                let it: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(root.join(f).as_os_str()), None).unwrap();
+                ghosted(&it)
+            })
+        };
+        _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, [false, true, true]);
     }
 
     // Windows itself says where the caret is; a window without the focus never touches it
