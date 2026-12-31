@@ -16,7 +16,7 @@ const BOM: &[u8] = b"\xEF\xBB\xBF";
 
 // a run is under way: the menu entry is grey meanwhile
 static RECODING: AtomicBool = AtomicBool::new(false);
-// Grids is closing, or Windows asks to restart / sign out: the worker stops before its next file.
+// Grids is closing, or Windows asks to restart / sign out: the worker stops before its next file (merge.rs's too).
 pub(crate) static RECODE_STOP: AtomicBool = AtomicBool::new(false);
 
 struct RecodingDone;
@@ -32,14 +32,14 @@ fn recode_ext(path: &str) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-enum Recoded {
+pub(crate) enum Recoded {
     Made { bytes: Vec<u8>, old: bool }, // the copy's bytes; old: read in the old code page, which is a guess
     Fine,                               // a UTF-8 BOM already, or plain ASCII: reads right everywhere
     Bad,                                // not text, cut off, or bytes that fit no encoding tried
 }
 
 // decode_text_cp's order, but nothing is replaced or dropped on the way: this gets saved.
-fn recode(b: &[u8], cp: u32) -> Recoded {
+pub(crate) fn recode(b: &[u8], cp: u32) -> Recoded {
     if b.starts_with(BOM) {
         return Recoded::Fine;
     }

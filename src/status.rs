@@ -1846,6 +1846,7 @@ pub(crate) struct OpenInState {
     pub(crate) alone: bool,      // no other pane
     pub(crate) busy: bool,       // a checksum or a search for the same content runs
     pub(crate) no_unblock: bool, // hidden by an administrator's policy
+    pub(crate) merge: bool,      // merge_ok: CSV or text files of one type
 }
 
 thread_local! {
@@ -2107,6 +2108,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_WM_PAIR => ("Compares the 2 selected items side by side in WinMerge", "선택한 2개를 WinMerge로 나란히 비교합니다"),
             ID_DOCCMP => ("What changed between two HWP, Word, PowerPoint or text files, in the browser", "한글·워드·파워포인트·텍스트 파일 2개의 바뀐 글을 나란히 봅니다"),
             ID_RECODE => ("UTF-8 copies beside them that Excel and other devices read right; originals stay", "엑셀·다른 기기에서도 글자가 제대로 보이는 사본을 옆에 만듭니다 (원본 그대로)"),
+            ID_MERGE => ("In name order into one new file, a CSV's header only once; originals stay", "이름순으로 새 파일 하나에 잇고 CSV 제목 줄은 한 번만 넣습니다 (원본 그대로)"),
             ID_PRINT => ("Up to 200 files to the default printer in list order; asks first, again stops", "200개까지 목록 순서대로 기본 프린터로 보냅니다 (먼저 물어봄, 다시 누르면 중지)"),
             ID_HASH => ("SHA-256 of up to 50 selected files, no folders; again stops it", "파일 50개까지 SHA-256 (폴더 제외, 다시 누르면 중지)"),
             ID_GROUP => ("Puts the selected items in a new folder to name; Ctrl+Z undoes it", "선택한 항목을 새 폴더에 넣고 이름을 정합니다 (Ctrl+Z로 되돌림)"),
@@ -2205,6 +2207,11 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
             // the selection, in a folder on disk
             ID_UNBLOCK if s.no_unblock => None,
             p if p == ID_TOUCH + 2 => None, // undo: needs no selection, only a change to undo
+            ID_MERGE => when(!s.on_disk, off_disk)
+                .or(unpicked)
+                .or(when(!s.no_dirs, ("A folder is selected too: select only files", "폴더가 섞여 있음: 파일만 고르세요")))
+                .or(when(n < 2, ("Only one file is selected: select 2 or more", "파일을 하나만 골랐음: 2개 이상 고르세요")))
+                .or(when(!s.merge, ("Select up to 1,000 files of one type in one folder: CSV, TSV, TXT or LOG", "한 폴더의 같은 종류 파일만 1,000개까지: CSV·TSV·TXT·LOG 중 하나"))),
             ID_UNBLOCK | ID_RECODE | ID_GROUP | ID_UNGROUP | ID_STAMP => when(!s.on_disk, off_disk).or(unpicked),
             p if is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || is_touch_pick(p) => when(!s.on_disk, off_disk).or(unpicked),
             _ => None,

@@ -254,7 +254,7 @@ fn pdf_text(ko: bool, res: &std::result::Result<PdfMade, PdfFail>) -> (String, b
 }
 
 // In Explorer's name order: the selection comes in none (pane_picked).
-fn by_name(photos: Vec<String>) -> Vec<String> {
+pub(crate) fn by_name(photos: Vec<String>) -> Vec<String> {
     let mut v: Vec<(HSTRING, String)> = photos.into_iter().map(|p| (HSTRING::from(base_name(&p)), p)).collect();
     v.sort_by(|a, b| unsafe { StrCmpLogicalW(&a.0, &b.0) }.cmp(&0));
     v.into_iter().map(|(_, p)| p).collect()

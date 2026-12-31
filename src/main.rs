@@ -93,6 +93,7 @@ mod subfolder;
 mod photos;
 mod photopdf;
 mod recode;
+mod merge;
 mod print;
 mod dupes;
 mod touch;
@@ -158,6 +159,7 @@ use subfolder::*;
 use photos::*;
 use photopdf::*;
 use recode::*;
+use merge::*;
 use print::*;
 use dupes::*;
 use touch::*;
@@ -834,7 +836,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_HAVE_TO + k), OpenPick::Shell);
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_KEEP_TO + k, ID_HAVE_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_SAME, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FREEUP, ID_CHANGED, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_ORG, ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_SAME, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FREEUP, ID_CHANGED, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
         }
@@ -4883,7 +4885,7 @@ mod tests {
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_EMPTY, M_EMPTY), (ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE), (ID_COMPOSE, M_COMPOSE_STOP), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_DUPES, M_SAME_STOP), (ID_SAME, M_SAME), (ID_OLDVER, M_OLDVER), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_PAIRS, M_PAIRS), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
             (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE), (ID_UNSYNCED, M_UNSYNCED), (ID_CONFLICTS, M_CONFLICTS), (ID_FREEUP, M_FREEUP), (ID_CHANGED, M_CHANGED), (ID_CHANGED, M_CHANGED_STOP),
-            (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP), (ID_RECODE, M_RECODE), (ID_PRINT, M_PRINT), (ID_PRINT, M_PRINT_STOP),
+            (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP), (ID_RECODE, M_RECODE), (ID_MERGE, M_MERGE), (ID_PRINT, M_PRINT), (ID_PRINT, M_PRINT_STOP),
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
         open.extend((0..3).flat_map(|k| [(ID_ORG + k, M_ORG, true), (ID_PHOTO + k, M_PHOTO, true), (ID_TOUCH + k, M_TOUCH, true)]));
@@ -4905,12 +4907,12 @@ mod tests {
     // sure it says nothing (open_in_help's line stays). Every line keeps the menu help's rules.
     #[test]
     fn grey_reasons() {
-        let fine = OpenInState { picked: Ok(1), no_dirs: true, archive: true, on_disk: true, alone: false, busy: false, no_unblock: false };
+        let fine = OpenInState { picked: Ok(1), no_dirs: true, archive: true, on_disk: true, alone: false, busy: false, no_unblock: false, merge: true };
         let none = OpenInState { picked: Err(Pick::Empty), no_dirs: false, archive: false, ..fine };
         let ko = |id: usize, head: bool, s: OpenInState| grey_why(id, head, &s, true).unwrap_or("");
         // nothing selected: every item that needs a selection says so, headings too
         let needs = [
-            (ID_INUSE, false), (ID_CLIPADD, false), (ID_PRINT, false), (ID_HASH, false), (ID_DOCCMP, false), (ID_UNBLOCK, false), (ID_RECODE, false),
+            (ID_INUSE, false), (ID_CLIPADD, false), (ID_PRINT, false), (ID_HASH, false), (ID_DOCCMP, false), (ID_UNBLOCK, false), (ID_RECODE, false), (ID_MERGE, false),
             (ID_GROUP, false), (ID_UNGROUP, false), (ID_STAMP, false), (ID_PACK_TO, true), (ID_UNPACK_TO, true), (ID_SKEL_CHOOSE, true), (ID_NEWER_CHOOSE, true),
             (ID_SPLIT, true), (ID_ORG, true), (ID_TOUCH, true), (ID_TOUCH, false), (ID_TOUCH_DIRS, false), (ID_PHOTO, false), (ID_PHOTO_PDF, false),
         ];
@@ -4919,7 +4921,7 @@ mod tests {
             assert!(ko(id, head, OpenInState { picked: Err(Pick::TooMany), ..none }).contains("1만 개"), "{id}");
             assert!(ko(id, head, OpenInState { picked: Err(Pick::Unreadable), ..none }).contains("디스크 파일이 아닌"), "{id}");
             // grey for a reason the state doesn't hold
-            if ![ID_DOCCMP, ID_SKEL_CHOOSE].contains(&id) {
+            if ![ID_DOCCMP, ID_SKEL_CHOOSE, ID_MERGE].contains(&id) {
                 assert_eq!(ko(id, head, fine), "", "{id}");
             }
         }
@@ -4932,6 +4934,12 @@ mod tests {
         // 2 documents: with 2 selected it is their kind, or a comparison under way
         assert!(ko(ID_DOCCMP, false, OpenInState { picked: Ok(3), ..fine }).contains("정확히 2개"));
         assert_eq!(ko(ID_DOCCMP, false, OpenInState { picked: Ok(2), ..fine }), "");
+        // files to combine: a folder among them, one alone, then other types; with nothing wrong a run is under way
+        let two = OpenInState { picked: Ok(2), ..fine };
+        assert!(ko(ID_MERGE, false, OpenInState { no_dirs: false, merge: false, ..two }).starts_with("폴더가 섞여"));
+        assert!(ko(ID_MERGE, false, OpenInState { merge: false, ..fine }).contains("2개 이상"));
+        assert!(ko(ID_MERGE, false, OpenInState { merge: false, ..two }).contains(&format!("{}개까지", group_digits(MERGE_MAX as u64))));
+        assert_eq!(ko(ID_MERGE, false, two), "");
         assert!(ko(ID_UNPACK_TO, true, OpenInState { archive: false, ..fine }).contains("ZIP·7z·RAR"));
         assert!(ko(ID_SPLIT, true, OpenInState { picked: Ok(2), ..fine }).contains("하나만"));
         assert!(ko(ID_SPLIT, true, OpenInState { no_dirs: false, ..fine }).contains("하나만"));
@@ -4964,9 +4972,9 @@ mod tests {
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let mut seen = std::collections::BTreeSet::new();
         for picked in [Err(Pick::Empty), Err(Pick::TooMany), Err(Pick::Unreadable), Ok(1), Ok(HASH_MAX + 1)] {
-            for bits in 0..32 {
+            for bits in 0..64 {
                 let on = |b: usize| bits >> b & 1 == 1;
-                let s = OpenInState { picked, no_dirs: on(0), archive: on(1), on_disk: on(2), alone: on(3), busy: on(4), no_unblock: false };
+                let s = OpenInState { picked, no_dirs: on(0), archive: on(1), on_disk: on(2), alone: on(3), busy: on(4), no_unblock: false, merge: on(5) };
                 for (id, head) in (0..2000).flat_map(|id| [(id, false), (id, true)]) {
                     let (en, ko) = (grey_why(id, head, &s, false), grey_why(id, head, &s, true));
                     assert_eq!(en.is_some(), ko.is_some(), "{id}");
@@ -4974,7 +4982,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 14);
         for (en, ko) in seen {
             assert!(!en.chars().any(hangul) && ko.chars().any(hangul), "{en} / {ko}");
             for text in [en, ko] {
@@ -5499,6 +5507,8 @@ mod tests {
             (format!("UNSYNCED_SHOWN={UNSYNCED_SHOWN}"), "- **Recently changed files**", format!("the {UNSYNCED_SHOWN} changed last"), "- **최근에 바뀐 파일 보기**", format!("최신순으로 {UNSYNCED_SHOWN}개까지")),
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Recently changed files**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **최근에 바뀐 파일 보기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
             (format!("RECODE_MAX={RECODE_MAX}"), "- **Fix garbled text files**", format!("files over {} MB", exact(RECODE_MAX, 1 << 20, "RECODE_MAX")), "- **글자 깨지는 텍스트 파일 고치기**", format!("{}MB가 넘는 파일", RECODE_MAX >> 20)),
+            (format!("MERGE_MAX={MERGE_MAX}"), "- **Combine CSV or text files**", format!("up to {} files", commas(MERGE_MAX as u64)), "- **CSV·텍스트 파일 하나로 합치기**", format!("파일 {}개까지", commas(MERGE_MAX as u64))),
+            (format!("RECODE_MAX={RECODE_MAX}, MERGE_TOTAL={MERGE_TOTAL}"), "- **Combine CSV or text files**", format!("over {} MB, or {} MB together", RECODE_MAX >> 20, exact(MERGE_TOTAL, 1 << 20, "MERGE_TOTAL")), "- **CSV·텍스트 파일 하나로 합치기**", format!("하나가 {}MB, 합계 {}MB를 넘으면", RECODE_MAX >> 20, MERGE_TOTAL >> 20)),
             (format!("PRINT_MAX={PRINT_MAX}"), "- **Print many documents at once**", format!("up to {PRINT_MAX} files"), "- **문서 여러 개 한 번에 인쇄**", format!("파일을 {PRINT_MAX}개까지")),
             (format!("UNDELETE_SCAN={UNDELETE_SCAN}"), undel_en, format!("Up to the first {} items of the bin", commas(UNDELETE_SCAN as u64)), undel_ko, format!("휴지통 앞 {}개까지", commas(UNDELETE_SCAN as u64))),
         ];
@@ -5744,7 +5754,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 66] = [
+    const SOURCES: [(&str, &str); 67] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5775,6 +5785,7 @@ mod tests {
         ("photos.rs", include_str!("photos.rs")),
         ("photopdf.rs", include_str!("photopdf.rs")),
         ("recode.rs", include_str!("recode.rs")),
+        ("merge.rs", include_str!("merge.rs")),
         ("print.rs", include_str!("print.rs")),
         ("preview.rs", include_str!("preview.rs")),
         ("quickfind.rs", include_str!("quickfind.rs")),
@@ -6427,8 +6438,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 47] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 48] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // X is Explorer's own letter: no other ⇄ item (nor the title, a pane row or a digit) takes it

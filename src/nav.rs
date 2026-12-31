@@ -1839,6 +1839,8 @@ pub(crate) const M_PHOTO_PDF: (&str, &str) = ("Combine into one &PDF — one pho
 pub(crate) const M_SAME: (&str, &str) = ("&Find the same photo in other sizes and select the smaller ones", "크기·화질만 다른 같은 사진 찾아 선택(&F)");
 // '!' in a tail: every letter and the signs the other rows use are taken
 pub(crate) const M_RECODE: (&str, &str) = ("Fix garbled text files (UTF-8 copies)  (&!)", "글자 깨지는 텍스트 파일 고치기(&!) (UTF-8 사본)");
+// '>' in a tail: every letter and most signs are taken. "CSV" first, to tell it from M_SPLIT, which joins one file's pieces
+pub(crate) const M_MERGE: (&str, &str) = ("CSV or text files: combine the selected ones into one  (&>)", "CSV·텍스트 파일 여러 개를 하나로 합치기(&>)");
 // Z, in a tail as Korean does: every letter of its words is taken (O and P by the unmarked title and pane rows)
 pub(crate) const M_TOUCH: (&str, &str) = ("Change the date modified of the selected items  (&Z)", "선택한 항목의 수정한 날짜 바꾸기(&Z)");
 // '@' in a tail: every letter and the other signs are taken
@@ -2020,7 +2022,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             ID_OLDVER => MI_STAMP, // Recent
             ID_GREP => ICON_SEARCH,
             ID_USAGE => MI_USAGE,
-            ID_LIST => MI_LIST,
+            ID_LIST | ID_MERGE => MI_LIST,
             ID_CLIPADD => MI_CLIPADD,
             ID_RESTORE => MI_RESTORE,
             ID_PAIRS => ICON_LINK,
@@ -2295,6 +2297,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool) {
         alone: items.is_empty(),
         busy: hash_busy().is_some() || dupes_busy().is_some(),
         no_unblock: zone_policy_hidden(),
+        merge: merge_ok(&picked, no_dirs, &here),
     };
     let pick = with_menu_help(HelpMenu::OpenIn(state), || TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0);
     // picked with Enter: its auto-repeats would open a file in the list that gets the focus next
