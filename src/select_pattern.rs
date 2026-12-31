@@ -123,6 +123,7 @@ pub(crate) unsafe fn set_progress_note(note: String) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Fail {
     AddrNotFound,
+    AddrMake,
     AddrQuotes,
     AddrCantOpen,
     AddrElevateCancelled,
@@ -178,10 +179,10 @@ pub(crate) enum Fail {
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 53] = {
+pub(crate) const FAILS: [Fail; 54] = {
     use Fail::*;
     [
-        AddrNotFound, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, DriveLocked, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
+        AddrNotFound, AddrMake, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, DriveLocked, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
         GroupCant, GroupBusy, UngroupEmpty, UngroupCant, UngroupBusy, NewFileHere, NewFolder, SendChanged, SendCant, PatternEmpty, StampEmpty, StampTooMany, StampCant, StampBusy,
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, NoClosedPane, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
@@ -193,6 +194,7 @@ pub(crate) const FAILS: [Fail; 53] = {
 pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
     match kind {
         Fail::AddrNotFound => ("No folder, file or command named '{name}' · check the spelling", "'{name}' 폴더·파일·명령을 찾을 수 없음 · 철자를 확인하세요"),
+        Fail::AddrMake => ("No folder '{name}' yet · press Enter again to make it and go there", "'{name}' 폴더 없음 · Enter를 한 번 더 누르면 만들고 엶"),
         Fail::AddrQuotes => ("The quotes in the address don't pair up", "주소의 따옴표 짝이 맞지 않음"),
         Fail::AddrCantOpen => ("Can't open '{name}'", "'{name}'을(를) 열 수 없음"),
         Fail::AddrElevateCancelled => ("Not run: administrator permission was declined", "실행 안 함: 관리자 권한 요청을 거절함"),

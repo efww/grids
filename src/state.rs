@@ -320,6 +320,7 @@ pub(crate) struct App {
     pub(crate) field_help: Option<(HWND, i32)>, // the address / filter edit (and its ID) being typed in: its hint after the note
     pub(crate) tab_fill: Option<TabFill>,        // the address bar's last Tab completion: Tab again on its text steps on
     pub(crate) recall: Option<CmdRecall>,       // the command (or filter) ↑ brought back to its box: the arrows on it step on
+    pub(crate) make_ask: Option<(MakeAsk, Instant)>, // the folder Enter in an address bar offered to make, and until when Enter again makes it (runtime only)
     pub(crate) first: Option<FirstWait>,        // ↓ in a filter: its first match not settled yet (runtime only)
     pub(crate) ini_nag: IniNag,                 // "settings won't be kept" warnings waiting / shown (runtime only)
     pub(crate) status_hwnd: HWND,               // the status line control (screen readers); null = the main window paints it
@@ -483,6 +484,7 @@ thread_local! {
         field_help: None,
         tab_fill: None,
         recall: None,
+        make_ask: None,
         first: None,
         ini_nag: IniNag::default(),
         status_hwnd: HWND::default(),

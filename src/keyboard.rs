@@ -336,7 +336,7 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
         // held, Ctrl+Shift+Enter runs once: after it the address is this folder again, and a repeat would ask again
         KeyRoute::AddrGo(up) => {
             if !(up && repeat) {
-                go_edit(a, up, false);
+                go_edit(a, up, false, !repeat);
             }
         }
         // Alt+Enter: a folder in a new tab, gone to (a browser's); held, it opens once and the Enter still down
@@ -344,7 +344,7 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
         KeyRoute::AddrTab => {
             if !repeat {
                 app(|x| x.held = Some(VK_RETURN.0));
-                go_edit(a, false, true);
+                go_edit(a, false, true, true);
             }
         }
         // Ctrl+Enter: the typed command on the selected files; held, it runs once, and the Enter still down never
@@ -640,7 +640,7 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
 pub(crate) unsafe fn user_run(i: usize, u: &UserKey, in_list: bool) {
     match send_action(&u.what) {
         Some((mv, dst)) => send_key(i, &u.cap, dst, mv, in_list),
-        None => go_text(i, &u.what, false, &u.cap),
+        None => go_text(i, &u.what, false, &u.cap, false),
     }
 }
 

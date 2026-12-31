@@ -1354,7 +1354,10 @@ pub(crate) fn is_rel(p: &str) -> bool {
 }
 
 pub(crate) unsafe fn addr_reset(i: usize, e: HWND) {
-    app(|x| x.recall = None); // the same text typed again starts a new ↑ search
+    app(|x| {
+        x.recall = None; // the same text typed again starts a new ↑ search
+        x.make_ask = None;
+    });
     let disp = app(|x| x.panes[i].as_ref().map(|p| p.disp.clone())).unwrap_or_default();
     _ = SetWindowTextW(e, &HSTRING::from(disp.as_str()));
     focus_view(i);
@@ -1447,19 +1450,20 @@ unsafe fn go_elevated(i: usize, e: HWND) {
 // Enter in the address bar: a folder (relative to this pane's) is browsed to, a file opened, else a command
 // (cmd, wt, powershell ...) runs in this pane's folder. Ctrl+Shift+Enter (`elevated`): go_elevated.
 // Alt+Enter (`tab`): a folder (or a recent / favourite one by part of its name) opens in a new tab, gone to;
-// a file or a command is run as Enter runs it.
-pub(crate) unsafe fn go_edit(i: usize, elevated: bool, tab: bool) {
+// a file or a command is run as Enter runs it. `fresh`: Enter or Alt+Enter just pressed, not a held key's repeat nor
+// Ctrl+Enter: only that offers to make a folder that isn't there, or makes it (make_or_ask).
+pub(crate) unsafe fn go_edit(i: usize, elevated: bool, tab: bool, fresh: bool) {
     let Some(e) = pane_ctl(i, ID_EDIT) else { return };
     if elevated {
         go_elevated(i, e);
         return;
     }
-    go_text(i, &text_of(e), tab, "");
+    go_text(i, &text_of(e), tab, "", fresh);
 }
 
 // go_edit's Enter on `raw`: the address bar's words, or a user shortcut's action (grids-keys.txt, tab false;
-// `key` its name, put before a failure's note).
-pub(crate) unsafe fn go_text(i: usize, raw: &str, tab: bool, key: &str) {
+// `key` its name, put before a failure's note, `fresh` false).
+pub(crate) unsafe fn go_text(i: usize, raw: &str, tab: bool, key: &str, fresh: bool) {
     let Some(e) = pane_ctl(i, ID_EDIT) else { return };
     let fail = |kind, arg: &str| match key {
         "" => fail(kind, arg),
@@ -1547,7 +1551,10 @@ pub(crate) unsafe fn go_text(i: usize, raw: &str, tab: bool, key: &str) {
                     addr_reset(i, e);
                 }
             }
-            None => fail(if ran_bad { Fail::AddrCantOpen } else { Fail::AddrNotFound }, name),
+            None => match path.filter(|_| fresh && !ran_bad && !stale(i)).and_then(|p| make_target(cur.as_deref(), p, look_dir)) {
+                Some(to) => make_or_ask(i, e, raw, to, new_tab),
+                None => fail(if ran_bad { Fail::AddrCantOpen } else { Fail::AddrNotFound }, name),
+            },
         },
         // a path that resolved but wouldn't browse or open
         None => fail(Fail::AddrCantOpen, name),
@@ -1616,7 +1623,7 @@ pub(crate) unsafe fn go_edit_sel(i: usize) {
     let raw = text_of(e);
     let disp = app(|a| a.panes[i].as_ref().map(|p| p.disp.clone())).unwrap_or_default();
     if raw.trim() == disp.trim() {
-        return go_edit(i, false, false);
+        return go_edit(i, false, false, false);
     }
     let Some((path, cmd)) = addr_parts(raw.trim()) else {
         fail(Fail::AddrQuotes, "");
@@ -1635,7 +1642,7 @@ pub(crate) unsafe fn go_edit_sel(i: usize) {
     let (file, typed, shown) = if let Some((p, full, args)) = cmd.and_then(|(p, a)| find_prog(p, &dirs, &exts, prog_file).map(|f| (p, f, a))) {
         (full, args, last(p))
     } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
-        return go_edit(i, false, false);
+        return go_edit(i, false, false, false);
     } else if let Some(t) = target.filter(|_| meta.is_some()) {
         let f = t.to_string_lossy().into_owned();
         let shown = last(&f);
@@ -1656,7 +1663,7 @@ pub(crate) unsafe fn go_edit_sel(i: usize) {
             CoTaskMemFree(Some(pidl as _));
         }
         if ok && sfgao & SFGAO_FOLDER.0 != 0 {
-            return go_edit(i, false, false);
+            return go_edit(i, false, false, false);
         }
         fail(if ok { Fail::RunSelNotProg } else { Fail::AddrNotFound }, p);
         return;

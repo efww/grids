@@ -494,6 +494,14 @@ struct Made {
     skipped: usize,
     why: String,
     tops: Vec<String>, // the top folders this run made (never one that was there before): selected once listed
+    go: Option<MadeGo>, // asked for in the address bar: gone to
+}
+
+// The address bar's new folder (below Made's dir), how it opens, and the pane's folder when it was asked for.
+struct MadeGo {
+    name: String,
+    how: Open,
+    from: String,
 }
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
@@ -535,47 +543,58 @@ pub(crate) unsafe fn make_from_list(i: usize) {
             return;
         }
     }
-    if MAKING.swap(true, Ordering::SeqCst) {
-        _ = MessageBeep(MB_ICONWARNING); // the last list is still being made
-        return;
-    }
-    let done = MakingDone;
-    let (view, main) = (view_id(i), main.0 as usize);
-    let busy = Busy::new();
-    let job = std::thread::Builder::new().spawn(move || {
-        let (_busy, _done) = (busy, done);
-        let mut r = Made { pane: i, view, made: 0, there: 0, skipped: skipped.len(), why, tops: Vec::new(), dir };
-        for name in &names {
-            let mut p = PathBuf::from(&r.dir);
-            let mut last = Ok(true); // the last piece: made now / there already / the error
-            for (k, piece) in name.split('\\').enumerate() {
-                p.push(piece);
-                last = match std::fs::create_dir(&p) {
-                    Ok(()) => {
-                        SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, Some(HSTRING::from(p.as_os_str()).as_ptr() as _), None);
-                        if k == 0 {
-                            r.tops.push(p.to_string_lossy().into_owned());
-                        }
-                        Ok(true)
+    make_folders(i, dir, names, skipped.len(), why, None);
+}
+
+// Worker thread: the folders of each name, outermost first, counted in `r`.
+unsafe fn make_work(r: &mut Made, names: &[String]) {
+    for name in names {
+        let mut p = PathBuf::from(&r.dir);
+        let mut last = Ok(true); // the last piece: made now / there already / the error
+        for (k, piece) in name.split('\\').enumerate() {
+            p.push(piece);
+            last = match std::fs::create_dir(&p) {
+                Ok(()) => {
+                    SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, Some(HSTRING::from(p.as_os_str()).as_ptr() as _), None);
+                    if k == 0 {
+                        r.tops.push(p.to_string_lossy().into_owned());
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(false),
-                    Err(e) => Err(e),
-                };
-                if last.is_err() {
-                    break;
+                    Ok(true)
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(false),
+                Err(e) => Err(e),
+            };
+            if last.is_err() {
+                break;
             }
-            match last {
-                Ok(true) => r.made += 1,
-                Ok(false) => r.there += 1,
-                Err(e) => {
-                    r.skipped += 1;
-                    if r.why.is_empty() {
-                        r.why = format!("{}: {e}", cut40(name));
-                    }
+        }
+        match last {
+            Ok(true) => r.made += 1,
+            Ok(false) => r.there += 1,
+            Err(e) => {
+                r.skipped += 1;
+                if r.why.is_empty() {
+                    r.why = format!("{}: {e}", cut40(name));
                 }
             }
         }
+    }
+}
+
+// Makes `names` (as folder_list writes them) below `dir` on a worker thread; made_msg says how it went and, for the
+// address bar (`go`), goes there. The copied list and the address bar both end up here.
+unsafe fn make_folders(i: usize, dir: String, names: Vec<String>, skipped: usize, why: String, go: Option<MadeGo>) {
+    if MAKING.swap(true, Ordering::SeqCst) {
+        _ = MessageBeep(MB_ICONWARNING); // the last ones are still being made
+        return;
+    }
+    let done = MakingDone;
+    let (view, main) = (view_id(i), app(|a| a.main.0 as usize));
+    let busy = Busy::new();
+    let job = std::thread::Builder::new().spawn(move || {
+        let (_busy, _done) = (busy, done);
+        let mut r = Made { pane: i, view, made: 0, there: 0, skipped, why, tops: Vec::new(), dir, go };
+        make_work(&mut r, &names);
         *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         _ = PostMessageW(Some(HWND(main as _)), WM_MADE, WPARAM(0), LPARAM(0));
     });
@@ -597,7 +616,10 @@ thread_local! {
 // WM_MADE on the main window: said on the status line (a warning when none was made), then the new folders
 // selected, only while that pane still shows the same view of that folder and nothing else has the keyboard.
 pub(crate) unsafe fn made_msg() {
-    let Some(r) = MADE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let Some(mut r) = MADE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    if let Some(go) = r.go.take().filter(|_| r.skipped == 0) {
+        return made_go(&r, go);
+    }
     let note = made_note(KO.load(Ordering::Relaxed), r.made, r.there, r.skipped, &r.why);
     if r.made == 0 {
         return warn(note);
@@ -609,6 +631,112 @@ pub(crate) unsafe fn made_msg() {
         MADE_SEL.with(|m| *m.borrow_mut() = Some((r.pane, r.dir, r.view, tops, 30, false)));
         SetTimer(None, 0, 100, Some(made_sel_tick));
     }
+}
+
+// The address bar's folder is there now (made, or by someone else meanwhile): gone to while the pane still shows what
+// it did when asked, else only told. The keyboard goes to the list only from that address bar.
+unsafe fn made_go(r: &Made, go: MadeGo) {
+    if r.made > 0 {
+        let name = mid_cut(&go.name, 80);
+        set_note(if KO.load(Ordering::Relaxed) { format!("'{name}' 폴더 만듦") } else { format!("Made folder '{name}'") });
+    }
+    let i = r.pane;
+    if !app(|a| i < a.s.panes() && same_dir(&a.s.paths[i], &go.from)) || view_id(i) != r.view {
+        return;
+    }
+    let edit = pane_ctl(i, ID_EDIT).filter(|&e| e == GetFocus());
+    let ok = open_folder_as(i, &Path::new(&r.dir).join(&go.name).to_string_lossy(), go.how, false);
+    match edit {
+        Some(_) if go.how == Open::Here => focus_view(i),
+        Some(e) if ok => addr_reset(i, e),
+        _ => {}
+    }
+}
+
+// ---------- the address bar: a folder path that isn't there yet, made on a second Enter ----------
+// (Total Commander's F7 takes a\b\c; mkdir -p, then cd)
+
+// The folder an Enter offered to make: the address bar, its text, and make_target's answer.
+#[derive(Clone, PartialEq)]
+pub(crate) struct MakeAsk {
+    pub(crate) edit: HWND,
+    pub(crate) typed: String,
+    pub(crate) to: (String, String),
+}
+
+// make_target's look at the disk: Some(true) a folder, None nothing there, Some(false) anything else (a file, a broken
+// link, no permission, no answer from a server).
+pub(crate) fn look_dir(p: &Path) -> Option<bool> {
+    match std::fs::metadata(p) {
+        Ok(m) => Some(m.is_dir()),
+        // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+        Err(e) if matches!(e.raw_os_error(), Some(2 | 3)) && std::fs::symlink_metadata(p).is_err() => None,
+        Err(_) => Some(false),
+    }
+}
+
+// The new folders a typed path asks for: (the deepest folder there already, what is missing below it, "a\b\c").
+// None: no '\' or '/' typed, a shell place, a path Windows would take from Grids' own folder or drive ("\x", "C:x"),
+// a name it refuses, a drive or share that isn't there, or a last name that looks like a file's ("report.pdf": a slip;
+// "report.pdf\" is a folder).
+pub(crate) fn make_target(cur: Option<&str>, typed: &str, look: impl Fn(&Path) -> Option<bool>) -> Option<(String, String)> {
+    let typed = typed.trim();
+    let whole = |p: &str| {
+        let drive = p.starts_with(|c: char| c.is_ascii_alphabetic()) && matches!(p.get(1..3), Some(":\\" | ":/"));
+        drive || p.starts_with(r"\\") && !p.starts_with(r"\\?") && !p.starts_with(r"\\.")
+    };
+    // %TEMP%\x isn't expanded here: never a folder named %TEMP%
+    if !typed.contains(['\\', '/']) || typed.starts_with('%') {
+        return None;
+    }
+    let path = if is_rel(typed) {
+        Path::new(cur?).join(typed)
+    } else if whole(typed) {
+        typed.into()
+    } else {
+        return None;
+    };
+    let full = std::path::absolute(path).ok()?;
+    if !whole(full.to_str()?) {
+        return None; // a device: a\NUL can come back as \\.\NUL
+    }
+    let (stem, ext) = full.file_name()?.to_str()?.rsplit_once('.').unwrap_or_default();
+    let file = !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.bytes().all(|c| c.is_ascii_alphanumeric()) && ext.bytes().any(|c| c.is_ascii_alphabetic());
+    if file && !typed.ends_with(['\\', '/']) {
+        return None;
+    }
+    let (mut dir, mut names) = (full.as_path(), Vec::new());
+    loop {
+        match look(dir) {
+            Some(true) => break,
+            Some(false) => return None,
+            None => names.push(dir.file_name()?.to_str()?),
+        }
+        dir = dir.parent()?;
+    }
+    names.reverse();
+    let (mut ok, bad) = folder_list(&names.join("\\"));
+    (ok.len() == 1 && bad.is_empty()).then(|| (dir.to_string_lossy().into_owned(), ok.remove(0)))
+}
+
+// Enter again on the same words in the same address bar, for the same new folders, in time.
+pub(crate) fn make_sure(asked: Option<&(MakeAsk, Instant)>, ask: &MakeAsk, now: Instant) -> bool {
+    asked.is_some_and(|(a, until)| a == ask && now < *until)
+}
+
+// Enter on a path make_target can make: the first only says what a second one within 10 s makes and opens.
+pub(crate) unsafe fn make_or_ask(i: usize, edit: HWND, typed: &str, to: (String, String), how: Open) {
+    app(|x| x.held = Some(VK_RETURN.0)); // the Enter still down is no second one, nor reaches the list gone to
+    let ask = MakeAsk { edit, typed: typed.to_string(), to };
+    let now = Instant::now();
+    if make_sure(app(|a| a.make_ask.take()).as_ref(), &ask, now) {
+        let ((dir, name), from) = (ask.to, app(|a| a.s.paths[i].clone()));
+        return make_folders(i, dir, vec![name.clone()], 0, String::new(), Some(MadeGo { name, how, from }));
+    }
+    let note = fail_text(Fail::AddrMake, &mid_cut(&ask.to.1, 80), KO.load(Ordering::Relaxed));
+    app(|a| a.make_ask = Some((ask, now + Duration::from_secs(10))));
+    _ = MessageBeep(MB_ICONWARNING);
+    warn_note(note, 10);
 }
 
 // Selects the new folders the view lists by now; stops once each was selected, after 3 s, or when the pane
@@ -2484,6 +2612,88 @@ mod tests {
         assert_eq!(ungrouped_note(false, 1, 12, 0, "Data"), "Took 12 items out of “Data”");
         assert_eq!(ungrouped_note(true, 2, 5, 1, "Data"), "폴더 2개를 풀어 5개를 꺼냄 · 폴더 1개는 남음 (건너뛴 항목이 있거나 지울 수 없음)");
         assert!(is_shell_pick(ID_UNGROUP) && open_in_pick(ID_UNGROUP) == OpenPick::Shell);
+    }
+
+    // A path typed in the address bar: what a second Enter would make, below which folder
+    #[test]
+    fn typed_path_to_make() {
+        // there: C:\w (the pane's), C:\w\docs, C:\Users, \\srv\share and the file C:\w\a.txt; no drive Z:
+        let look = |p: &Path| match p.to_string_lossy().trim_end_matches('\\').to_lowercase().as_str() {
+            r"c:" | r"c:\w" | r"c:\w\docs" | r"c:\users" | r"\\srv\share" => Some(true),
+            r"c:\w\a.txt" | r"\\srv\none" => Some(false),
+            _ => None,
+        };
+        let at = |t: &str| make_target(Some(r"C:\w"), t, look);
+        for (typed, dir, name) in [
+            (r"2027\01\영수증", r"C:\w", r"2027\01\영수증"),
+            ("2027/01", r"C:\w", r"2027\01"),
+            (r"docs\new\", r"C:\w\docs", "new"),
+            (r"new\", r"C:\w", "new"),
+            (r"a\\b", r"C:\w", r"a\b"),
+            (r"..\x\y", r"C:\", r"x\y"),
+            (r"a\..\b\c", r"C:\w", r"b\c"),
+            (r"C:\Usres\me\Docs", r"C:\", r"Usres\me\Docs"), // a slip in the middle shows
+            ("C:/Users/me", r"C:\Users", "me"),
+            (r"\\srv\share\a\b", r"\\srv\share\", r"a\b"),
+            (r"docs\2027.01", r"C:\w\docs", "2027.01"),
+            (r"docs\v1.2", r"C:\w\docs", "v1.2"),
+            (r"docs\report.pdf\", r"C:\w\docs", "report.pdf"),
+        ] {
+            let got = at(typed).unwrap_or_else(|| panic!("{typed}: nothing to make"));
+            assert!(same_dir(&got.0, dir) && got.1 == name, "{typed}: {got:?}");
+        }
+        for typed in [
+            "new", "", r"docs\", r"a\..", r"docs\report.pdf", r"a.txt\x", r"a\CON\b", r"a\NUL", r"a\b*c", r"a\b:c", "a\tb\\c", r"Z:\x\y", r"\\srv\none\x",
+            r"\x\y", "/x/y", "C:x", r"C:x\y", r"\\?\C:\x\y", r"\\.\C:\x\y", r"shell:Downloads\x", r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\x", "https://a.b/c", r"%TEMP%\x",
+        ] {
+            assert_eq!(at(typed), None, "{typed:?}");
+        }
+        // This PC, inside a ZIP …: only a whole path
+        assert_eq!(make_target(None, r"a\b", look), None);
+        assert_eq!(make_target(None, r"C:\w\n", look).map(|t| t.1).as_deref(), Some("n"));
+    }
+
+    // Only a second Enter on the same thing makes it
+    #[test]
+    fn make_on_second_enter() {
+        let now = Instant::now();
+        let ask = |edit: usize, typed: &str, dir: &str| MakeAsk { edit: HWND(edit as _), typed: typed.into(), to: (dir.into(), r"a\b".into()) };
+        let first = (ask(1, r"a\b", r"C:\w"), now + Duration::from_secs(10));
+        let sure = |a: &MakeAsk, s: u64| make_sure(Some(&first), a, now + Duration::from_secs(s));
+        assert!(sure(&first.0, 0) && sure(&first.0, 9));
+        assert!(!sure(&first.0, 10) && !make_sure(None, &first.0, now)); // too late; never offered
+        assert!(!sure(&ask(2, r"a\b", r"C:\w"), 1)); // another pane's address bar
+        assert!(!sure(&ask(1, r"a\b\", r"C:\w"), 1)); // the text changed
+        assert!(!sure(&ask(1, r"a\b", r"C:\x"), 1)); // the folder changed
+        // the first Enter still down (held by make_or_ask) never gets this far; pressed anew it does
+        assert!(held_key(Some(VK_RETURN.0), VK_RETURN.0, true).0 && !held_key(Some(VK_RETURN.0), VK_RETURN.0, false).0);
+    }
+
+    #[test]
+    fn typed_path_made() {
+        let root = std::env::temp_dir().join(format!("grids-make-test-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+        let cur = root.to_str().unwrap();
+        let make = |dir: &str, name: &str| {
+            let mut r = Made { pane: 0, dir: dir.into(), view: 0, made: 0, there: 0, skipped: 0, why: String::new(), tops: Vec::new(), go: None };
+            unsafe { make_work(&mut r, &[name.to_string()]) };
+            r
+        };
+        let (dir, name) = make_target(Some(cur), r"docs\2027\01\영수증", look_dir).unwrap();
+        assert!(same_dir(&dir, root.join("docs").to_str().unwrap()) && name == r"2027\01\영수증", "{dir} {name}");
+        let r = make(&dir, &name);
+        assert_eq!((r.made, r.there, r.skipped), (1, 0, 0));
+        assert!(root.join(r"docs\2027\01\영수증").is_dir());
+        assert_eq!(make_target(Some(cur), r"docs\2027\01\영수증", look_dir), None); // there now: Enter just opens it
+        let r = make(&dir, &name);
+        assert_eq!((r.made, r.there, r.skipped), (0, 1, 0));
+        // a file in the way: not offered, and the worker says why
+        assert_eq!(make_target(Some(cur), r"file\x", look_dir), None);
+        let r = make(cur, r"file\x");
+        assert!(r.skipped == 1 && r.why.starts_with(r"file\x: "), "{}", r.why);
+        _ = std::fs::remove_dir_all(&root);
     }
 
     // Ctrl+M, +: what becomes a folder, and that nothing can point outside this one
