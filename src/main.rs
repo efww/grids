@@ -62,6 +62,7 @@ mod layout_picker;
 mod load_popup;
 mod favourites;
 mod docparse;
+mod pdftext;
 mod preview;
 mod hwpdoc;
 mod peek;
@@ -5818,8 +5819,10 @@ mod tests {
                 "- **크기·화질만 다른 같은 사진 찾기**", "크기·화질만 다른 사진 12장 선택 (9묶음, 38.1 MB) · 묶음마다 가장 큰 사진은 남김 · 지우기 전에 F8로 확인", photos::same_note(true, 12, 9, 40_000_000, 0, false), START),
             ("session_foreign_note", "- **Session files open with Grids**", "isn't a Grids session file — nothing changed", sessions_ui::session_foreign_note(false, Path::new(r"C:\Notes\todo.grids")),
                 "- **세션 파일을 Grids로 열기**", "Grids 세션 파일이 아님 — 아무것도 바꾸지 않음", sessions_ui::session_foreign_note(true, Path::new(r"C:\Notes\todo.grids")), IN),
-            ("gr_status", "- **Find text in files**", "Done · 17 files · skipped: 3 large, 2 online-only", grep::gr_status(grep::GrState::Done, [900, 3, 2, 0, 0], 17, false),
-                "- **파일 내용에서 찾기**", "끝 · 17개 파일 · 건너뜀: 큰 파일 3, 온라인 전용 2", grep::gr_status(grep::GrState::Done, [900, 3, 2, 0, 0], 17, true), START),
+            ("gr_status", "- **Find text in files**", "Done · 17 files · skipped: 3 large, 2 online-only", grep::gr_status(grep::GrState::Done, [900, 3, 2, 0, 0, 0], 17, false),
+                "- **파일 내용에서 찾기**", "끝 · 17개 파일 · 건너뜀: 큰 파일 3, 온라인 전용 2", grep::gr_status(grep::GrState::Done, [900, 3, 2, 0, 0, 0], 17, true), START),
+            ("gr_status", "- **Find text in files**", "Done · 0 files · skipped: 2 PDFs with no readable text", grep::gr_status(grep::GrState::Done, [9, 0, 0, 0, 0, 2], 0, false),
+                "- **파일 내용에서 찾기**", "끝 · 0개 파일 · 건너뜀: 글을 읽을 수 없는 PDF 2", grep::gr_status(grep::GrState::Done, [9, 0, 0, 0, 0, 2], 0, true), START),
             ("gr_reading", "- **Find text in files**", "Checking large files 2/3 · 45% · 12 found · app.log", grep::gr_reading(&(2, 3, "app.log".into(), 45), 12, false),
                 "- **파일 내용에서 찾기**", "큰 파일 확인 중 2/3 · 45% · 12개 찾음 · app.log", grep::gr_reading(&(2, 3, "app.log".into(), 45), 12, true), START),
             ("sibling_note", "| Alt+PgDn / Alt+PgUp |", "Folder 4/12", paint::sibling_note(false, 3, 12, false, r"C:\Users\me\Photos"),
@@ -5972,7 +5975,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 76] = [
+    const SOURCES: [(&str, &str); 77] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5980,6 +5983,7 @@ mod tests {
         ("dialog_jump.rs", include_str!("dialog_jump.rs")),
         ("dupes.rs", include_str!("dupes.rs")),
         ("docparse.rs", include_str!("docparse.rs")),
+        ("pdftext.rs", include_str!("pdftext.rs")),
         ("draw.rs", include_str!("draw.rs")),
         ("envsync.rs", include_str!("envsync.rs")),
         ("everything.rs", include_str!("everything.rs")),

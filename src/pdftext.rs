@@ -1,0 +1,475 @@
+use crate::{ansi, utf16};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+// ---------- the words of a PDF, for find in files (grep.rs): read only, no Windows UI here ----------
+// Objects are found by going through the file, not by its cross-reference table: a slightly damaged one reads too. Only
+// what holds text is unpacked: object streams, pages, their forms, the fonts' ToUnicode maps. A code no map explains is
+// left out, never guessed. A stack overflow or running out of memory would close the window (catch_unwind stops
+// neither), so depth, counts and sizes all have a limit.
+
+const STREAM_MAX: usize = 32 << 20; // one stream, or one page's together, unpacked; the words of one file
+const PACKS_MAX: usize = 128 << 20; // the object streams together, unpacked
+const WORK_MAX: usize = 1 << 30; // bytes gone through in all: ends a file that points at the same things over and over
+const COUNT_MAX: usize = 1 << 20; // objects; values in one object, or before one operator
+const DEEP: usize = 32; // values in values, page folders in page folders
+
+/// The words of the PDF `b`, a line for each page, so a line's number is the page's. "" or blank lines: nothing in it can
+/// be read as text (a scan, a password, no PDF at all). `lost` is set when not all of it was read: a limit, or `live`
+/// said to stop.
+pub(crate) fn pdf_words(b: &[u8], lost: &mut bool, live: &dyn Fn() -> bool) -> String {
+    let mut pdf = Pdf { file: b, packs: Vec::new(), objs: BTreeMap::new(), root: None, locked: false, left: Cell::new(WORK_MAX), lost: Cell::new(false), live, fonts: RefCell::default() };
+    let mut out = String::new();
+    pdf.scan();
+    // no trailer: the file was cut off, or its trailer is damaged
+    let root = pdf.root.or_else(|| pdf.objs.keys().copied().find(|&n| pdf.at(&pdf.get(n), "Type").is("Catalog"))).filter(|_| !pdf.locked);
+    if let Some(V::Ref(n)) = root.and_then(|n| pdf.get(n).key("Pages").cloned()) { pdf.pages(n, &V::Null, 0, &mut BTreeSet::new(), &mut out); }
+    *lost |= pdf.lost.get();
+    out
+}
+
+#[derive(Clone)]
+enum V<'a> { Null, Num(f64), Name(&'a [u8]), Str(Vec<u8>), Arr(Vec<V<'a>>), Dict(Vec<(&'a [u8], V<'a>)>), Ref(u32), Op(&'a [u8]) }
+
+impl<'a> V<'a> {
+    fn key(&self, k: &str) -> Option<&V<'a>> { if let V::Dict(d) = self { d.iter().find(|(n, _)| *n == k.as_bytes()).map(|(_, v)| v) } else { None } }
+    fn num(&self) -> usize { if let V::Num(n) = self { *n as usize } else { 0 } }
+    fn is(&self, name: &str) -> bool { matches!(self, V::Name(n) if *n == name.as_bytes()) }
+    fn or(self, other: &V<'a>) -> V<'a> { if let V::Null = self { other.clone() } else { self } }
+}
+
+fn blank(c: &u8) -> bool { matches!(c, 0 | 9 | 10 | 12 | 13 | 32) }
+
+struct Lex<'a> { b: &'a [u8], i: usize, n: usize }
+
+impl<'a> Lex<'a> {
+    fn new(b: &'a [u8], i: usize) -> Lex<'a> { Lex { b, i: i.min(b.len()), n: 0 } }
+
+    // The next value, or operator, which takes the values before it. None: the end, or nothing that can be read on from.
+    fn next(&mut self) -> Option<V<'a>> { self.value(0).inspect(|v| if let V::Op(_) = v { self.n = 0; }) }
+
+    // What is left once blanks and comments are passed over.
+    fn rest(&mut self) -> &'a [u8] {
+        let mut note = false;
+        while let Some(c) = self.b.get(self.i).filter(|c| note || blank(c) || **c == b'%') {
+            note = (note || *c == b'%') && !matches!(c, b'\r' | b'\n');
+            self.i += 1;
+        }
+        &self.b[self.i..]
+    }
+
+    fn word(&mut self) -> &'a [u8] {
+        let rest = &self.b[self.i..];
+        let n = rest.iter().position(|c| blank(c) || b"()<>[]{}/%".contains(c)).unwrap_or(rest.len());
+        self.i += n;
+        &rest[..n]
+    }
+
+    fn value(&mut self, depth: usize) -> Option<V<'a>> {
+        let rest = self.rest();
+        self.n += 1;
+        if self.n > COUNT_MAX || depth > DEEP { return None; }
+        let c = *rest.first()?;
+        let mark = &rest[..if rest.starts_with(b"<<") || rest.starts_with(b">>") { 2 } else { 1 }];
+        if b"()<>[]{}/".contains(&c) { self.i += mark.len(); }
+        Some(match c {
+            b'/' => V::Name(self.word()),
+            b'(' => V::Str(self.string()),
+            b'[' => V::Arr(self.items(depth, b"]")?),
+            b'<' if mark.len() == 2 => {
+                let (mut kv, mut d) = (self.items(depth, b">>")?.into_iter(), Vec::new());
+                while let (Some(V::Name(k)), Some(v)) = (kv.next(), kv.next()) { d.push((k, v)); }
+                V::Dict(d)
+            }
+            b'<' => {
+                let n = rest.iter().position(|&c| c == b'>').unwrap_or(rest.len());
+                self.i = (self.i + n).min(self.b.len());
+                let digits: Vec<u32> = rest[1..n].iter().filter_map(|&c| (c as char).to_digit(16)).collect();
+                V::Str(digits.chunks(2).map(|d| (d[0] << 4 | d.get(1).unwrap_or(&0)) as u8).collect())
+            }
+            b'>' | b']' | b'{' | b'}' | b')' => V::Op(mark),
+            b'+' | b'-' | b'.' | b'0'..=b'9' => V::Num(std::str::from_utf8(self.word()).ok().and_then(|w| w.parse().ok()).unwrap_or(0.0)),
+            _ => match self.word() { b"null" => V::Null, w => V::Op(w) },
+        })
+    }
+
+    // What an array or a dictionary holds, up to its end; "12 0 R" becomes one value.
+    fn items(&mut self, depth: usize, end: &[u8]) -> Option<Vec<V<'a>>> {
+        let mut out = Vec::new();
+        loop { match self.value(depth + 1)? {
+            V::Op(o) if o == end => return Some(out),
+            V::Op(b"endobj") => return None, // never closed
+            V::Op(b"R") => if let (Some(_), Some(V::Num(n))) = (out.pop(), out.pop()) { out.push(V::Ref(n as u32)); },
+            v => out.push(v),
+        } }
+    }
+
+    fn string(&mut self) -> Vec<u8> {
+        let (mut out, mut open) = (Vec::new(), 1);
+        while let Some(&c) = self.b.get(self.i) {
+            self.i += 1;
+            if c == b'\\' {
+                let rest = &self.b[self.i..];
+                let octal = rest.iter().take(3).take_while(|c| matches!(c, b'0'..=b'7')).count();
+                self.i += if rest.starts_with(b"\r\n") { 2 } else { octal.max(1) };
+                match rest.first() {
+                    None | Some(b'\r' | b'\n') => {} // the line goes on in the next one
+                    _ if octal > 0 => out.push(rest[..octal].iter().fold(0, |n, c| n * 8 + (c - b'0') as u32) as u8),
+                    Some(e) => out.push(match e { b'n' => b'\n', b'r' => b'\r', b't' => b'\t', b'b' => 8, b'f' => 12, e => *e }),
+                }
+                continue;
+            }
+            open += (c == b'(') as i32 - (c == b')') as i32;
+            if open == 0 { break; }
+            out.push(c);
+        }
+        self.i = self.i.min(self.b.len());
+        out
+    }
+}
+
+// objs: where each object's value starts, in the file (0) or an unpacked object stream (its number in `packs` + 1).
+// left: how much more may be gone through (WORK_MAX).
+struct Pdf<'f> { file: &'f [u8], packs: Vec<Vec<u8>>, objs: BTreeMap<u32, (usize, usize)>, root: Option<u32>, locked: bool, left: Cell<usize>, lost: Cell<bool>, live: &'f dyn Fn() -> bool, fonts: RefCell<BTreeMap<u32, Rc<Font>>> }
+
+// The number of the object whose "obj" comes right after `b`: "12 0 ".
+fn obj_no(b: &[u8]) -> Option<u32> {
+    let cut = |b: &[u8], of: fn(&u8) -> bool| b.iter().rposition(|c| !of(c)).map_or(0, |k| k + 1);
+    let b = &b[..cut(b, blank)];
+    let gen = cut(b, u8::is_ascii_digit);
+    let end = cut(&b[..gen], blank);
+    if gen == b.len() || end == gen { return None; }
+    std::str::from_utf8(&b[cut(&b[..end], u8::is_ascii_digit)..end]).ok()?.parse().ok()
+}
+
+// Where the stream whose dictionary `d` ends at `at` is; None: it has none. /Length counts only where the stream does end.
+fn body(b: &[u8], at: usize, d: &V) -> Option<(usize, usize)> {
+    let rest = Lex::new(b, at).rest().strip_prefix(b"stream")?;
+    let rest = rest.strip_prefix(b"\r").unwrap_or(rest);
+    let from = b.len() - rest.strip_prefix(b"\n").unwrap_or(rest).len();
+    let said = from.saturating_add(d.key("Length").map_or(0, V::num));
+    // looked for just there: a long run of blanks isn't gone through for every stream
+    if said <= b.len() && Lex::new(&b[..b.len().min(said + 16)], said).rest().starts_with(b"endstream") { return Some((from, said)); }
+    Some((from, b[from..].windows(9).position(|w| w == b"endstream").map_or(b.len(), |k| from + k)))
+}
+
+impl<'f> Pdf<'f> {
+    // Whether to go on: `n` more bytes of work, and nobody said stop.
+    fn work(&self, n: usize) -> bool {
+        self.left.set(self.left.get().saturating_sub(n));
+        let go = self.left.get() > 0 && (self.live)();
+        self.lost.set(self.lost.get() || !go);
+        go
+    }
+
+    // Finds the objects, those in object streams too, in the file's order: a later one of the same number wins.
+    fn scan(&mut self) {
+        let (b, mut i) = (self.file, 0);
+        while let Some(k) = b[i..].iter().position(|c| matches!(c, b'o' | b't')) {
+            i += k + 1;
+            if b[i - 1..].starts_with(b"trailer") {
+                let mut l = Lex::new(b, i + 6);
+                if let Some(d) = l.next() { self.tail(&d); }
+                if !self.work(l.i - i) { return; }
+            }
+            let Some(n) = b[i - 1..].starts_with(b"obj").then(|| obj_no(&b[..i - 1])).flatten() else { continue };
+            let mut l = Lex::new(b, i + 2);
+            let v = l.next();
+            if !self.work(l.i - i) { return; }
+            self.add(n, (0, i + 2));
+            let Some(v) = v else { continue };
+            i = l.i;
+            let Some((from, end)) = body(b, i, &v) else { continue };
+            i = end; // a stream may hold anything, "1 0 obj" too
+            let is = |t: &str| v.key("Type").is_some_and(|k| k.is(t));
+            if is("XRef") { self.tail(&v); }
+            if is("ObjStm") { self.pack(&v, &b[from..end]); }
+        }
+    }
+
+    fn add(&mut self, n: u32, at: (usize, usize)) {
+        if self.objs.len() < COUNT_MAX { self.objs.insert(n, at); } else { self.lost.set(true); }
+    }
+
+    fn tail(&mut self, d: &V) {
+        self.locked |= d.key("Encrypt").is_some_and(|v| !matches!(v, V::Null));
+        if let Some(V::Ref(n)) = d.key("Root") { self.root = Some(*n); }
+    }
+
+    // An object stream: the numbers and places of its objects, then the objects.
+    fn pack(&mut self, d: &V, raw: &[u8]) {
+        let Some(b) = self.unpack(d, raw) else { return };
+        if self.packs.iter().map(Vec::len).sum::<usize>() + b.len() > PACKS_MAX { return self.lost.set(true); }
+        let (mut l, first) = (Lex::new(&b, 0), d.key("First").map_or(0, V::num));
+        for _ in 0..d.key("N").map_or(0, V::num) {
+            let (Some(V::Num(n)), Some(at)) = (l.next(), l.next()) else { break };
+            self.add(n as u32, (self.packs.len() + 1, first.saturating_add(at.num())));
+        }
+        self.packs.push(b);
+    }
+
+    // shortcut: only FlateDecode without a predictor, ASCII85 and LZW if old Ghostscript or reportlab files turn out common
+    fn unpack(&self, d: &V, raw: &[u8]) -> Option<Vec<u8>> {
+        let one = |k: &str| match self.at(d, k) { V::Arr(a) if a.len() < 2 => a.into_iter().next().map_or(V::Null, |v| self.res(v)), v => v };
+        let filter = one("Filter");
+        if self.at(&one("DecodeParms"), "Predictor").num() > 1 { return None; }
+        let out = match filter {
+            V::Null if raw.len() <= STREAM_MAX => raw.to_vec(),
+            _ if filter.is("FlateDecode") => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, STREAM_MAX).map_err(|e| self.work(e.output.len())).ok()?,
+            _ => return None,
+        };
+        self.work(out.len().max(1024)).then_some(out)
+    }
+
+    fn get(&self, n: u32) -> V<'_> {
+        let Some(&(k, at)) = self.objs.get(&n) else { return V::Null };
+        let mut l = Lex::new(if k == 0 { self.file } else { &self.packs[k - 1] }, at);
+        let v = l.next();
+        v.filter(|_| self.work(l.i.saturating_sub(at).max(64))).unwrap_or(V::Null)
+    }
+
+    fn res<'a>(&'a self, mut v: V<'a>) -> V<'a> {
+        for _ in 0..8 { if let V::Ref(n) = v { v = self.get(n); } }
+        if let V::Ref(_) = v { V::Null } else { v }
+    }
+
+    fn at<'a>(&'a self, d: &V<'a>, k: &str) -> V<'a> { d.key(k).map_or(V::Null, |v| self.res(v.clone())) }
+
+    fn stream(&self, n: u32) -> Option<Vec<u8>> {
+        let &(0, at) = self.objs.get(&n)? else { return None };
+        let mut l = Lex::new(self.file, at);
+        let d = l.next()?;
+        let (from, end) = body(self.file, l.i, &d)?;
+        self.work(end - from).then(|| self.unpack(&d, &self.file[from..end]))?
+    }
+
+    // Page `n`, or the pages of the folder `n`; `res`: the resources of the folders over it.
+    fn pages<'a>(&'a self, n: u32, res: &V<'a>, depth: usize, seen: &mut BTreeSet<u32>, out: &mut String) {
+        if depth > DEEP || !seen.insert(n) || !self.work(0) { return; }
+        let d = self.get(n);
+        let res = self.at(&d, "Resources").or(res);
+        if let V::Arr(kids) = self.at(&d, "Kids") {
+            return kids.into_iter().for_each(|k| if let V::Ref(k) = k { self.pages(k, &res, depth + 1, seen, out) });
+        }
+        let parts = match self.at(&d, "Contents") { V::Arr(a) => a, _ => d.key("Contents").cloned().into_iter().collect() };
+        let mut code = Vec::new();
+        for s in parts.iter().filter_map(|p| if let V::Ref(p) = p { self.stream(*p) } else { None }) {
+            if code.len() + s.len() > STREAM_MAX { self.lost.set(true); break; }
+            code.extend([s, vec![b'\n']].concat());
+        }
+        self.run(&code, &res, &mut Vec::new(), out);
+        out.push('\n');
+    }
+
+    // The text a page's or a form's operators show; `forms`: the forms this one is in, itself last.
+    fn run<'a>(&'a self, code: &[u8], res: &V<'a>, forms: &mut Vec<u32>, out: &mut String) {
+        let (fonts, xobjs) = (self.at(res, "Font"), self.at(res, "XObject"));
+        let of = |d: &V<'a>, v: Option<&V>| if let Some(V::Name(n)) = v { d.key(std::str::from_utf8(n).ok()?).cloned() } else { None };
+        let (mut font, mut saved, mut args, mut l) = (None, Vec::new(), Vec::new(), Lex::new(code, 0));
+        while let Some(v) = l.next() {
+            let V::Op(op) = v else { args.push(v); continue };
+            if !self.work(16) { return; }
+            // moved: another line, column or word; which one isn't known without the letters' widths
+            if matches!(op, b"BT" | b"Td" | b"TD" | b"T*" | b"Tm" | b"'" | b"\"" | b"Do") { gap(out); }
+            match (op, args.last()) {
+                (b"Tj" | b"'" | b"\"", Some(V::Str(s))) => self.show(&font, s, out),
+                (b"TJ", Some(V::Arr(a))) => for v in a { match v {
+                    V::Str(s) => self.show(&font, s, out),
+                    V::Num(n) if *n < -180.0 => gap(out), // thousandths of the font's size: a space is 220 or more
+                    _ => {}
+                } },
+                (b"Tf", _) => font = of(&fonts, args.first()).map(|f| self.font(f)),
+                (b"q", _) if saved.len() < 256 => saved.push(font.clone()),
+                (b"Q", _) => font = saved.pop().unwrap_or(font),
+                (b"Do", v) => if let Some(V::Ref(n)) = of(&xobjs, v).filter(|_| forms.len() < 8) {
+                    let d = self.get(n);
+                    let form = !forms.contains(&n) && self.at(&d, "Subtype").is("Form"); // a picture is never unpacked
+                    forms.push(n);
+                    if let Some(code) = form.then(|| self.stream(n)).flatten() { self.run(&code, &self.at(&d, "Resources").or(res), forms, out); }
+                    forms.pop();
+                },
+                // a small picture's bytes, in the page itself
+                (b"ID", _) => l.i = code[l.i..].windows(4).position(|w| blank(&w[0]) && w[1..3] == *b"EI" && blank(&w[3])).map_or(code.len(), |k| l.i + k + 3),
+                _ => {}
+            }
+            args.clear();
+        }
+        gap(out);
+    }
+
+    // No line break may get into `out` from a page itself: a line is a page.
+    fn show(&self, font: &Option<Rc<Font>>, s: &[u8], out: &mut String) {
+        let Some(font) = font else { return };
+        for c in s.chunks(if font.wide { 2 } else { 1 }) {
+            let code = c.iter().fold(0, |n, &b| n << 8 | b as u16);
+            for ch in font.map.get(&code).into_iter().flat_map(|t| t.chars()) { match ch {
+                _ if out.len() > STREAM_MAX => return self.lost.set(true),
+                '\u{FB00}'..='\u{FB04}' => out.push_str(LIGATURES[ch as usize - 0xFB00]),
+                _ if ch.is_whitespace() => gap(out),
+                _ if ch.is_control() || ch == '\u{FFFD}' => {}
+                _ => out.push(ch),
+            } }
+        }
+    }
+
+    fn font(&self, v: V) -> Rc<Font> {
+        let V::Ref(n) = v else { return Rc::new(self.load_font(&v)) };
+        self.fonts.borrow_mut().entry(n).or_insert_with(|| Rc::new(self.load_font(&self.get(n)))).clone()
+    }
+
+    fn load_font(&self, d: &V) -> Font {
+        let kind = |k: &str| d.key("Subtype").is_some_and(|t| t.is(k));
+        let wide = kind("Type0");
+        let mut map = if let Some(V::Ref(n)) = d.key("ToUnicode") { self.stream(*n).map(|b| self.to_unicode(&b)).unwrap_or_default() } else { BTreeMap::new() };
+        let face = if let V::Name(n) = self.at(d, "BaseFont") { String::from_utf8_lossy(n).into_owned() } else { String::new() };
+        let enc = self.at(d, "Encoding");
+        let none = matches!(enc, V::Null);
+        // signs under letters' codes, or codes numbered as the letters came
+        let odd = ["Symbol", "Dingbats", "Wingdings"].iter().any(|s| face.contains(s)) || none && kind("TrueType") && face.contains('+');
+        if !map.is_empty() || wide || odd { return Font { wide, map }; }
+        let cp = if enc.is("MacRomanEncoding") || self.at(&enc, "BaseEncoding").is("MacRomanEncoding") { 10000 } else { 1252 };
+        map.extend((32..=255u8).map(|c| (c as u16, ansi(&[c], cp))));
+        if none { map.extend((11..).zip(LIGATURES.map(String::from))); } // TeX's own fonts
+        let mut code = 0u16;
+        for v in if let V::Arr(names) = self.at(&enc, "Differences") { names } else { Vec::new() } {
+            let V::Name(n) = v else { code = v.num() as u16; continue };
+            match glyph(n) { Some(t) => map.insert(code, t), None => map.remove(&code) };
+            code = code.wrapping_add(1);
+        }
+        Font { wide, map }
+    }
+
+    // A ToUnicode map: <code> <text> (bfchar), <first> <last> <text> or <first> <last> [<text> …] (bfrange).
+    fn to_unicode(&self, b: &[u8]) -> BTreeMap<u16, String> {
+        let code = |v: &V| if let V::Str(s) = v { s.iter().try_fold(0u16, |n, &c| n.checked_mul(256)?.checked_add(c as u16)) } else { None };
+        let (mut map, mut args, mut l) = (BTreeMap::new(), Vec::new(), Lex::new(b, 0));
+        while let Some(v) = l.next() {
+            let V::Op(op) = v else { args.push(v); continue };
+            let size = match op { b"endbfchar" => 2, b"endbfrange" => 3, _ => usize::MAX };
+            for p in args.chunks_exact(size) {
+                let (Some(a), Some(z)) = (code(&p[0]), code(&p[size - 2])) else { continue };
+                for (k, c) in (a..=z).enumerate() {
+                    let (t, up) = match &p[size - 1] { V::Arr(all) => (all.get(k), 0), t => (Some(t), k as u16) };
+                    let Some(V::Str(t)) = t else { break };
+                    if !self.work(256 + 8 * t.len()) { return map; } // counts for its memory
+                    let mut t = t.clone();
+                    if let Some(last) = t.last_chunk_mut::<2>() { *last = u16::from_be_bytes(*last).wrapping_add(up).to_be_bytes(); }
+                    map.insert(c, utf16(&t, true));
+                }
+            }
+            args.clear();
+        }
+        map
+    }
+}
+
+// One space between words, none at a page's start.
+fn gap(out: &mut String) {
+    if !out.is_empty() && !out.ends_with([' ', '\n']) { out.push(' '); }
+}
+
+// What each code of a font reads as; one that isn't in it is left out. wide: codes of two bytes.
+struct Font { wide: bool, map: BTreeMap<u16, String> }
+const LIGATURES: [&str; 5] = ["ff", "fi", "fl", "ffi", "ffl"]; // U+FB00 on, and 11 on in TeX's fonts
+// the names of ' ' to '@'
+const GLYPHS: &str = "space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at";
+
+// shortcut: the names of accented letters aren't known, add them if old Western PDFs without a ToUnicode map matter
+fn glyph(name: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(name).ok()?;
+    if name.len() == 1 || LIGATURES.contains(&name) { return Some(name.into()); }
+    if let Some(k) = GLYPHS.split(' ').position(|g| g == name) { return Some(((32 + k as u8) as char).into()); }
+    char::from_u32(u32::from_str_radix(name.strip_prefix("uni").filter(|h| h.len() == 4)?, 16).ok()?).map(String::from)
+}
+
+/// A PDF of these objects, numbered from 1 (the catalog first).
+#[cfg(test)]
+pub(crate) fn pdf_bytes(objs: &[&[u8]]) -> Vec<u8> {
+    let all: Vec<u8> = objs.iter().enumerate().flat_map(|(k, o)| [format!("{} 0 obj\n", k + 1).as_bytes(), o, b"\nendobj\n"].concat()).collect();
+    [b"%PDF-1.7\n", &all[..], b"trailer\n<</Root 1 0 R>>\n%%EOF"].concat()
+}
+
+/// A stream object, packed or not; `dict`: more for its dictionary.
+#[cfg(test)]
+pub(crate) fn pdf_stream(dict: &str, data: &[u8], flate: bool) -> Vec<u8> {
+    let (data, filter) = if flate { (miniz_oxide::deflate::compress_to_vec_zlib(data, 6), "/Filter /FlateDecode") } else { (data.to_vec(), "") };
+    [format!("<<{dict} {filter} /Length {}>>\nstream\r\n", data.len()).as_bytes(), &data, b"\nendstream"].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &[u8] = b"<</Type /Catalog /Pages 2 0 R>>";
+    const LATIN: &[u8] = b"<</Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding>>";
+
+    fn text(b: &[u8]) -> String { pdf_words(b, &mut false, &|| true) }
+
+    // One page in the font `font` (object 4), showing `code`; `more`: object 6.
+    fn page(font: &[u8], code: &[u8], more: &[u8]) -> String {
+        text(&pdf_bytes(&[HEAD, b"<</Kids [3 0 R] /Resources <</Font <</F 4 0 R>> /XObject <</X 6 0 R>>>>>>", b"<</Contents 5 0 R>>", font, &pdf_stream("", code, true), more]))
+    }
+
+    #[test]
+    fn pdf_pages_and_words() {
+        // three pages, in the order of Kids, a folder among them, the middle one empty; streams packed and not
+        for (a, b) in [(true, true), (false, false), (true, false)] {
+            let mut pdf = pdf_bytes(&[HEAD, b"<</Kids [7 0 R 8 0 R]>>", b"<</Font <</F 4 0 R>>>>", LATIN, &pdf_stream("", b"BT /F 12 Tf 72 700 Td (Third) Tj ET", a),
+                &pdf_stream("", b"BT /F 12 Tf (1 0 obj \\(on\\145\\)) Tj 0 -14 Td (next) Tj ET", b), b"<</Kids [9 0 R 10 0 R] /Resources 3 0 R>>", b"<</Contents [5 0 R] /Resources 3 0 R>>", b"<</Contents 6 0 R>>", b"<<>>"]);
+            assert_eq!(text(&pdf), "1 0 obj (one) next \n\nThird \n");
+            // the later object of a number is the one that counts
+            pdf.extend(b"\n5 0 obj <</Length 0>> stream\n/F 1 Tf (New) Tj\nendstream endobj");
+            assert_eq!(text(&pdf), "1 0 obj (one) next \n\nNew \n");
+        }
+        // moves and wide gaps part words, kerning doesn't; a small picture's bytes are passed over
+        assert_eq!(page(LATIN, b"/F 9 Tf [(W) 80 (or) -20 (d) -333 (two)] TJ T* (three) Tj (four) ' 1 2 (five) \" BI /W 1 ID (x) Tj\xFF\n EI (!) Tj", b""), "Word two three four five! \n");
+    }
+
+    #[test]
+    fn pdf_fonts() {
+        // Hangul by codes of two bytes: one by one, in a range, a range with a list; a code that isn't there is left out
+        let map = b"1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <ACC4> <0002> <C57D0020> endbfchar 2 beginbfrange <0010> <0012> <AC00> <0020> <0021> [<BC14> <B298>] endbfrange";
+        assert_eq!(page(b"<</Subtype /Type0 /ToUnicode 6 0 R>>", b"/F 9 Tf <00010002> Tj <001000110012> Tj <0077> Tj [<0020> <0021>] TJ", &pdf_stream("", map, true)), "계약 가각갂바늘 \n");
+        // ligatures, and line breaks in a map, don't cut words or pages
+        assert_eq!(page(b"<</Subtype /TrueType /ToUnicode 6 0 R>>", b"/F 9 Tf (AndBC) Tj", &pdf_stream("", b"3 beginbfchar <41> <FB01> <42> <000A> <43> <0078> endbfchar 1 beginbfrange <64> <6E> <0064> endbfrange", false)), "find x \n");
+        // no map: nothing made up; by the names of its letters, one nobody knows left out; TeX's own fi
+        for (font, code, want) in [(&b"<</Subtype /Type0 /Encoding /Identity-H>>"[..], &b"/F 9 Tf (abcd) Tj"[..], "\n"), (b"<</Subtype /TrueType /BaseFont /ABCDEF+Arial>>", b"/F 9 Tf (abcd) Tj", "\n"),
+            (b"<</Subtype /Type1 /Encoding <</Differences [1 /H /i /exclam /fi /g77 65 /uniAC00]>>>>", b"/F 9 Tf (\\001\\002\\003 \\004\\005nd A) Tj", "Hi! find 가 \n"), (b"<</Subtype /Type1 /BaseFont /ABCDEF+CMR10>>", b"/F 9 Tf (\\014nd) Tj", "find \n")] {
+            assert_eq!(page(font, code, b""), want);
+        }
+    }
+
+    #[test]
+    fn pdf_object_streams_and_passwords() {
+        let objs = ["<</Type /Catalog /Pages 12 0 R>> ", "<</Kids [13 0 R]>> ", "<</Contents 2 0 R /Resources <</Font <</F 14 0 R>>>>>> ", std::str::from_utf8(LATIN).unwrap()];
+        let head: String = (0..4).map(|k| format!("{} {} ", k + 11, objs[..k].concat().len())).collect();
+        let pack = pdf_stream(&format!("/Type /ObjStm /N 4 /First {}", head.len()), (head + &objs.concat()).as_bytes(), true);
+        let with = |xref: &str, trailer: &str| {
+            let b = pdf_bytes(&[&pack, &pdf_stream("", b"/F 9 Tf (packed) Tj", true), &pdf_stream(xref, b"", false)]);
+            text(&[b.strip_suffix(b"trailer\n<</Root 1 0 R>>\n%%EOF").unwrap(), trailer.as_bytes()].concat())
+        };
+        // no trailer: the catalog is named by the cross-reference stream, or found by its type
+        assert_eq!([with("/Type /XRef /Root 11 0 R", ""), with("", ""), with("", "trailer <</Root 11 0 R /Encrypt null>>")], ["packed \n"; 3]);
+        assert_eq!([with("", "trailer <</Root 11 0 R /Encrypt 9 0 R>>"), with("/Type /XRef /Root 11 0 R /Encrypt 9 0 R", "")], [""; 2]);
+    }
+
+    #[test]
+    fn pdf_that_never_ends_or_is_no_pdf() {
+        // a form that shows itself; a picture is left alone
+        let form = |d: &str| page(LATIN, b"/F 9 Tf (a) Tj /X Do (b) Tj", &pdf_stream(d, b"/F 9 Tf (in) Tj /X Do", true));
+        assert_eq!((form("/Subtype /Form"), form("/Subtype /Image")), ("a in b \n".into(), "a b \n".into()));
+        // folders of pages in themselves; values very deep in each other; a page without text (a scan); no PDF at all
+        assert_eq!(text(&pdf_bytes(&[HEAD, b"<</Kids [2 0 R 3 0 R 3 0 R 4 0 R]>>", b"<</Kids [2 0 R 3 0 R]>>", b"<</Contents 5 0 R>>", b"5 0 R"])), "\n");
+        for deep in ["[", "<<", "("] { assert_eq!(page(LATIN, format!("/F 9 Tf (a) Tj {}", deep.repeat(100_000)).as_bytes(), b""), "a \n"); }
+        assert_eq!([text(b""), text(b"needle"), text(b"%PDF-1.4\n1 0 obj <<")], [""; 3]);
+        // cut off or damaged anywhere: no panic, no endless loop
+        let whole = pdf_bytes(&[HEAD, b"<</Kids [3 0 R]>>", b"<</Contents 5 0 R /Resources <</Font <</F 4 0 R>>>>>>", LATIN, &pdf_stream("", b"/F 9 Tf (whole \\101) Tj <41> Tj", true)]);
+        for n in 0..whole.len() { for c in [b'(', b'<', b'9', 0] { text(&[&whole[..n], &[c], &whole[n + 1..]].concat()); text(&whole[..n]); } }
+        // stopped by a newer search: told, so half a file isn't kept as the whole
+        for (live, want) in [(true, "whole AA \n"), (false, "")] {
+            let mut lost = false;
+            assert_eq!((pdf_words(&whole, &mut lost, &|| live), lost), (want.into(), !live));
+        }
+    }
+}
