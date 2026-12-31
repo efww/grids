@@ -471,6 +471,7 @@ pub(crate) struct PeekGeo {
     pub(crate) icon: RECT,  // file icon in the header
     pub(crate) title: RECT, // name, then the facts
     pub(crate) close: RECT,
+    pub(crate) speak: RECT, // read aloud / stop: drawn and pressed only where there is text (can_say)
     pub(crate) stage: RECT, // pictures and pages sit here; everything else on a plate filling it
     pub(crate) inner: RECT, // the plate's content box
     pub(crate) prev: RECT,  // ‹ and › in the side margins
@@ -482,12 +483,13 @@ pub(crate) fn peek_geo(rc: RECT, dpi: i32) -> PeekGeo {
     let (head, side, b, ic, pad) = (s(48), s(56), s(32), s(16), s(20));
     let close = RECT { left: rc.right - s(12) - b, top: (head - b) / 2, right: rc.right - s(12), bottom: (head + b) / 2 };
     let icon = RECT { left: side, top: (head - ic) / 2, right: side + ic, bottom: (head + ic) / 2 };
-    let title = RECT { left: icon.right + s(10), top: 0, right: close.left - s(12), bottom: head };
+    let speak = RECT { left: close.left - s(4) - b, right: close.left - s(4), ..close };
+    let title = RECT { left: icon.right + s(10), top: 0, right: speak.left - s(12), bottom: head };
     let stage = RECT { left: side, top: head, right: rc.right - side, bottom: rc.bottom - s(24) };
     let inner = RECT { left: stage.left + pad, top: stage.top + pad, right: stage.right - pad, bottom: stage.bottom - pad };
     let mid = (stage.top + stage.bottom) / 2;
     let arrow = |x: i32| RECT { left: x, top: mid - b / 2, right: x + b, bottom: mid + b / 2 };
-    PeekGeo { icon, title, close, stage, inner, prev: arrow((side - b) / 2), next: arrow(rc.right - side + (side - b) / 2) }
+    PeekGeo { icon, title, close, speak, stage, inner, prev: arrow((side - b) / 2), next: arrow(rc.right - side + (side - b) / 2) }
 }
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -497,11 +499,13 @@ pub(crate) enum Hot {
     Prev,
     Next,
     Close,
+    Speak,
 }
 
 pub(crate) fn peek_hit(g: &PeekGeo, x: i32, y: i32) -> Hot {
     match () {
         _ if inside(g.close, x, y) => Hot::Close,
+        _ if inside(g.speak, x, y) => Hot::Speak,
         _ if inside(g.prev, x, y) => Hot::Prev,
         _ if inside(g.next, x, y) => Hot::Next,
         _ => Hot::None,
@@ -547,6 +551,7 @@ pub(crate) struct PeekView {
     pub(crate) said: Option<String>, // what a screen reader was last told for the item shown (None: a new item)
     pub(crate) back: bool,   // the last step went to the previous file: that side is made ahead first
     pub(crate) ahead: usize, // generation whose neighbours were asked for
+    pub(crate) note: Option<String>, // why nothing is read aloud: in the header in place of the facts, for a moment
     pub(crate) picking: bool, // Insert / Ctrl+Space was used: moving on keeps the pane's selection, which is the picks
 }
 
@@ -646,7 +651,7 @@ pub(crate) unsafe fn open_peek(i: usize) {
     load_peek(false);
     // the keys, read on opening only: show_item takes them off for the next file
     a11y_role(h, ROLE_SYSTEM_DIALOG);
-    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Tab: read and copy the text · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Tab: 글 읽기·복사 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
+    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Tab: read and copy the text · Ctrl+R: read aloud, stop · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Tab: 글 읽기·복사 · Ctrl+R: 소리 내어 읽기·중지 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
     _ = ShowWindow(h, SW_SHOW);
 }
 
@@ -710,11 +715,12 @@ unsafe fn jump_peek(end: bool) -> bool {
 unsafe fn ask(req: Option<PeekReq>) {
     let (h, dpi) = app(|a| (a.peek, a.dpi));
     close_reader(); // it holds the last file's words
+    speak_stop();
     unload_handler();
     view(|v| {
         (v.y, v.x, v.layout, v.max_y, v.total, v.edge_at, v.wheel) = (0, 0, None, 0, 0, None, 0);
         (v.zoom, v.zwheel, v.zwant, v.zsent, v.drag) = (0, 0, None, None, None);
-        (v.content, v.page, v.to_end) = ((0, 0), (0, 0), false);
+        (v.content, v.page, v.to_end, v.note) = ((0, 0), (0, 0), false, None);
     });
     let mut rc = RECT::default();
     _ = GetClientRect(h, &mut rc);
@@ -1159,6 +1165,40 @@ unsafe fn close_reader() {
     _ = InvalidateRect(Some(h), None, false);
 }
 
+const NOTE_TIMER: usize = 3;
+
+// Ctrl+R and the speaker button: reads aloud, or stops. In Tab's box: the selection, else from the caret on.
+unsafe fn speak_peek(h: HWND) {
+    if !speak_stop() {
+        let say = if let Some(edit) = view(|v| v.reader) {
+            let mut text = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
+            let n = GetWindowTextW(edit, &mut text) as usize;
+            let (mut s, mut e) = (0u32, 0u32);
+            SendMessageW(edit, EM_GETSEL, Some(WPARAM(&mut s as *mut u32 as usize)), Some(LPARAM(&mut e as *mut u32 as isize)));
+            Some(Say::Words(said_part(&text[..n], s as usize, e as usize).to_vec()))
+        } else {
+            let j = peek_job();
+            let Some(d) = &j.done else { return }; // still loading
+            j.req.as_ref().and_then(|r| what_to_say(&d.body, &r.path, KO.load(Ordering::Relaxed)))
+        };
+        match say {
+            Some(say) => speak(h, say),
+            None => return note_peek(h, tr("No text to read in this preview", "이 미리보기에는 읽을 글이 없음").into()),
+        }
+    }
+    view(|v| v.note = None);
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+// Only what went wrong is said to a screen reader: "reading" would talk over the voice.
+unsafe fn note_peek(h: HWND, note: String) {
+    _ = MessageBeep(MB_ICONWARNING);
+    a11y_say(view(|v| v.reader).unwrap_or(h), &note, true); // where the focus is
+    view(|v| v.note = Some(note));
+    _ = SetTimer(Some(h), NOTE_TIMER, 8000, None);
+    _ = InvalidateRect(Some(h), None, false);
+}
+
 // Keys for the preview: false sends them on to it (none of the panes' shortcuts act behind it); the name box
 // takes Enter and Esc here, as a one-line edit would only beep at them.
 pub(crate) unsafe fn peek_key(m: &MSG) -> Option<bool> {
@@ -1176,6 +1216,11 @@ pub(crate) unsafe fn peek_key(m: &MSG) -> Option<bool> {
             VK_TAB | VK_ESCAPE | VK_F3 => {
                 if m.message == WM_KEYDOWN && m.lParam.0 & (1 << 30) == 0 {
                     close_reader();
+                }
+            }
+            VK_R if held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) => {
+                if m.lParam.0 & (1 << 30) == 0 {
+                    speak_peek(peek);
                 }
             }
             // not every Windows does this in a box of several lines
@@ -2619,10 +2664,15 @@ unsafe fn paint_pages(dc: HDC, area: RECT, pages: &[Pix], sharp: &[(u32, Pix)], 
     sharp_size(p.w, p.h, aw, area.bottom - area.top, k).map(|(w, h)| Sharp { gen: 0, pdf: true, pages: shown, w, h })
 }
 
+fn can_speak(j: &PeekJob) -> bool {
+    matches!((&j.done, &j.req), (Some(d), Some(r)) if can_say(&d.body, &r.path))
+}
+
 pub(crate) unsafe fn paint_peek(h: HWND) {
     let ilist = small_ilist(); // before peek_job is held and outside app(..): the shell may send messages back
     let (dpi, font, icon_font, name, fh, accent) = app(|a| (a.dpi, a.font, a.icon_font, a.peek_name.clone(), a.fh, a.s.accent_now()));
     let (hosted, hover, hot, steps, pct, renaming, reading) = view(|v| (v.hosted, v.hover, v.hot, v.zoom, text_pct(v.text), v.rename.map(|r| r.1), v.reader.is_some()));
+    let note = view(|v| v.note.clone());
     let k = zoom_k(steps);
     let mut want = None;
     // each body says again what it scrolls: loading or a preview handler never shows the last file's bars
@@ -2670,10 +2720,13 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
                 None => text(dc, after, tr("Enter: rename   Esc: cancel", "Enter: 바꾸기   Esc: 취소"), font, pal().sub, DT_LEFT),
             }
         } else {
-            let name_w = text_w(dc, &name, f[1]).min(room * 6 / 10);
+            // a note is a whole sentence: a long name makes room for it
+            let name_w = text_w(dc, &name, f[1]).min(room * if note.is_some() { 3 } else { 6 } / 10);
             text(dc, RECT { right: g.title.left + name_w, ..g.title }, &name, f[1], pal().text, DT_LEFT);
-            if let Some(p) = &j.done {
-                let facts = RECT { left: g.title.left + name_w + s(16), ..g.title };
+            let facts = RECT { left: g.title.left + name_w + s(16), ..g.title };
+            if let Some(note) = &note {
+                text(dc, facts, note, font, pal().text, DT_LEFT);
+            } else if let Some(p) = &j.done {
                 let mut meta = p.meta.clone();
                 match zoom_of(Some(&p.body)) {
                     ZoomOf::Picture if steps != 0 => meta.push(format!("{:.0}%", k * 100.0)),
@@ -2696,6 +2749,13 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
             fill(dc, g.close, blend(pal().bg, pal().text, 0.08));
         }
         text(dc, g.close, ICON_CLOSE, icon_font, if hot == Hot::Close { pal().text } else { pal().sub }, DT_CENTER);
+        if can_speak(&j) {
+            let (on, hot) = (speaking(), hot == Hot::Speak);
+            if hot {
+                fill(dc, g.speak, blend(pal().bg, pal().text, 0.08));
+            }
+            text(dc, g.speak, if on { ICON_STOP } else { ICON_SPEAK }, icon_font, if on || hot { pal().text } else { pal().sub }, DT_CENTER);
+        }
         // content: pictures and pages on the stage; everything else on a plate, as panes are
         let plate = || {
             fill(dc, g.stage, pal().card);
@@ -2884,12 +2944,21 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 look_ahead(wp.0);
             }
             WM_PEEK_HOSTED => handler_ready(h, wp.0, lp.0 != 0),
+            WM_SPEAK_DONE => match speak_note(wp.0) {
+                Some(note) => note_peek(h, note),
+                None => _ = InvalidateRect(Some(h), None, false),
+            },
             WM_MOUSEMOVE if view(|v| v.drag.is_some()) => drag_to(h, lp),
             WM_LBUTTONDOWN => press(h, lp),
             WM_CAPTURECHANGED => view(|v| v.drag = None),
             WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT && pannable(h) => _ = SetCursor(LoadCursorW(None, IDC_SIZEALL).ok()),
             WM_TIMER if wp.0 == ZOOM_TIMER => want_sharper(h),
             WM_TIMER if wp.0 == SETTLE_TIMER => settle(h),
+            WM_TIMER if wp.0 == NOTE_TIMER => {
+                _ = KillTimer(Some(h), NOTE_TIMER);
+                view(|v| v.note = None);
+                _ = InvalidateRect(Some(h), None, false);
+            }
             WM_CTLCOLOREDIT => return edit_colors(wp),
             // Tab's read-only box: on the plate, not on a field
             WM_CTLCOLORSTATIC => {
@@ -2899,7 +2968,10 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return brush;
             }
             WM_MOUSEMOVE => {
-                let hot = peek_hit(&geo_of(h), (lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+                let mut hot = peek_hit(&geo_of(h), (lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+                if hot == Hot::Speak && !can_speak(&peek_job()) {
+                    hot = Hot::None;
+                }
                 let (first, changed) = view(|v| {
                     let r = (!v.hover, !v.hover || v.hot != hot);
                     (v.hover, v.hot) = (true, hot);
@@ -2917,13 +2989,16 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 view(|v| (v.hover, v.hot) = (false, Hot::None));
                 _ = InvalidateRect(Some(h), None, false);
             }
-            // only × and ‹ › act on a click; the content itself never closes the preview
+            // only ×, the speaker and ‹ › act on a click; the content itself never closes the preview
             // the capture, not v.drag: stepping to another file mid-drag drops that one
             WM_LBUTTONUP if GetCapture() == h => _ = ReleaseCapture(),
             WM_LBUTTONUP => match view(|v| v.hot) {
                 Hot::Close => close_peek(h),
                 Hot::Prev => _ = step_peek(true),
                 Hot::Next => _ = step_peek(false),
+                // stepped to a picture with the mouse at rest: no button there any more
+                Hot::Speak if !can_speak(&peek_job()) => {}
+                Hot::Speak => speak_peek(h),
                 Hot::None => {}
             },
             WM_MOUSEWHEEL if (wp.0 & 0xffff) as u32 & MK_CONTROL.0 != 0 => {
@@ -2961,6 +3036,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     VK_OEM_PLUS | VK_ADD => zoom_peek(h, Some(1), None),
                     VK_OEM_MINUS | VK_SUBTRACT => zoom_peek(h, Some(-1), None),
                     VK_0 | VK_NUMPAD0 => zoom_peek(h, None, None),
+                    VK_R if lp.0 & (1 << 30) == 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 => speak_peek(h),
                     _ => {}
                 },
                 k @ (VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN) => _ = step_peek(k == VK_LEFT || k == VK_UP),
@@ -2983,8 +3059,9 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     a11y_clear(edit); // the box itself goes with the popup
                 }
                 unload_handler();
+                speak_stop();
                 want_peek(None);
-                view(|v| (v.layout, v.y, v.x, v.said, v.back) = (None, 0, 0, None, false));
+                view(|v| (v.layout, v.y, v.x, v.said, v.back, v.note) = (None, 0, 0, None, false, None));
                 let key = app(|a| {
                     a.peek = HWND::default();
                     a.peek_key.take()

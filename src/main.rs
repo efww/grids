@@ -117,6 +117,7 @@ mod guide;
 mod envsync;
 mod openatlogin;
 mod desk_icons;
+mod speak;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -187,6 +188,7 @@ use guide::*;
 use envsync::*;
 use openatlogin::*;
 use desk_icons::*;
+use speak::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -5921,7 +5923,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 72] = [
+    const SOURCES: [(&str, &str); 73] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -5966,6 +5968,7 @@ mod tests {
         ("session.rs", include_str!("session.rs")),
         ("sessions_ui.rs", include_str!("sessions_ui.rs")),
         ("shellx.rs", include_str!("shellx.rs")),
+        ("speak.rs", include_str!("speak.rs")),
         ("star.rs", include_str!("star.rs")),
         ("subfolder.rs", include_str!("subfolder.rs")),
         ("switcher.rs", include_str!("switcher.rs")),
@@ -9553,6 +9556,14 @@ mod tests { tr("in", "안") }
         assert_eq!(peek_hit(&g, g.prev.left + 4, g.prev.top + 4), Hot::Prev);
         assert_eq!(peek_hit(&g, g.close.left + 4, g.close.top + 4), Hot::Close);
         assert_eq!(peek_hit(&g, 500, 400), Hot::None); // content: no action
+        // the speaker: the size of the ×, left of it, in room the name and facts never take, at any scaling and width
+        for (dpi, w) in [(96, 1120), (96, 420), (144, 900), (240, 1100)] {
+            let g = peek_geo(RECT { right: w, ..rc }, dpi);
+            assert!(g.title.right < g.speak.left && g.speak.right < g.close.left, "{dpi} {w}");
+            assert_eq!((g.speak.right - g.speak.left, g.speak.top, g.speak.bottom), (g.close.right - g.close.left, g.close.top, g.close.bottom));
+            assert_eq!(peek_hit(&g, g.speak.right - 1, g.speak.top), Hot::Speak);
+            assert_eq!([peek_hit(&g, g.speak.right, g.speak.top), peek_hit(&g, g.speak.left - 1, g.speak.top)], [Hot::None; 2]);
+        }
         assert_eq!(group_digits(30360942), "30,360,942");
         assert_eq!(group_digits(999), "999");
     }

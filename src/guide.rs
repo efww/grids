@@ -106,6 +106,10 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 14] = [
                 "The arrow keys go to the previous or next file. So does the mouse wheel, in a long text once you've scrolled to its end.",
                 "방향키로 이전·다음 파일을 봅니다. 마우스 휠로도 넘어가며, 긴 글에서는 끝까지 내린 뒤에 넘어갑니다.",
             ),
+            (
+                "To have its text read aloud, click the speaker at the top right or press `Ctrl+R`. Do it again to stop.",
+                "글을 소리로 들으려면 오른쪽 위의 스피커를 누르거나 `Ctrl+R`을 누릅니다. 다시 누르면 멈춥니다.",
+            ),
             ("Click × or press `Esc` to close it.", "×를 누르거나 `Esc`를 누르면 닫힙니다."),
         ],
     ),

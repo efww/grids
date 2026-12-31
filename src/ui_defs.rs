@@ -483,6 +483,8 @@ pub(crate) const ICON_PREV: &str = "\u{E76B}";
 pub(crate) const ICON_NEXT: &str = "\u{E76C}";
 pub(crate) const ICON_LINK: &str = "\u{E71B}"; // two panes navigating together, by their numbers
 pub(crate) const ICON_EYE: &str = "\u{E7B3}"; // RedEye: a quick view's two panes, by their numbers
+pub(crate) const ICON_SPEAK: &str = "\u{E767}"; // Volume: the preview's text read aloud
+pub(crate) const ICON_STOP: &str = "\u{E71A}";
 pub(crate) const ICON_CHECK: &str = "\u{E73E}"; // CheckMark: a pane's selected count chip, a ticked row
 
 // The ⇄ menu's row icons (nav.rs menu_glyph): all from the E7xx–E8xx set the first Windows 10 MDL2 already had
@@ -660,6 +662,7 @@ Del / Shift+Del, F2\tIn the preview: the file shown to the Recycle Bin / deleted
 Insert / Ctrl+Space\tIn the preview: select or deselect the file shown and go to the next / stay on it; the header shows how many are selected, and they stay selected in the pane when the preview closes, ready to copy or move\n\
 Ctrl+wheel, Ctrl+= / Ctrl+- / Ctrl+0\tIn the preview: zoom a picture or PDF in / out (the wheel zooms on the cursor) / back to fit; zoomed in, drag it to move around; text, code, tables and lists: bigger / smaller letters / 100%\n\
 Tab\tIn the preview: a caret in the text, code, table or list shown: arrow keys read it line by line (screen readers too), Shift+arrows or dragging selects, Ctrl+A all, Ctrl+C copies (table cells paste into Excel as cells); Tab, Esc or F3 goes back to the preview\n\
+Ctrl+R\tIn the preview: read the text aloud with Windows' voice (also Word, PowerPoint and Hangul documents shown as pages), again: stop; after Tab only the selection, or from the caret on. The speaker button left of the × does the same; going to another file stops it. Hangul text needs a Korean voice in Windows; pictures and PDF have no text to read\n\
 # Grids and help\n\
 Ctrl+O\tSaved sessions, the one you're in picked (arrow keys or Home/End to choose, Enter to switch, 1 … 9 opens the numbered card at once, F2 to rename, Del to delete, Esc or Ctrl+O to close)\n\
 Ctrl+/\tKeyboard shortcuts (this list; Enter or a double-click on a row marked ▶ runs it in the active pane; Ctrl+F or Tab: find box, in English or Korean words, for the ⇄ menu's items and the View menu's settings too (at the end of this list: type duplicate files or checksum, then Enter, Enter runs that ⇄ item; each switch shows whether it is on, Enter switches it); Ctrl+↑/↓: previous / next group; Ctrl+P or the print button: all of them as a printable page in the browser)\n\
@@ -779,6 +782,7 @@ Del / Shift+Del, F2\t미리보기에서: 보고 있는 파일을 휴지통으로
 Insert / Ctrl+Space\t미리보기에서: 보고 있는 파일을 선택·해제하고 다음 파일로 / 그대로 머물기. 머리줄에 고른 개수가 보이고, 미리보기를 닫아도 패널에 선택된 채 남아 바로 복사하거나 옮길 수 있음\n\
 Ctrl+휠, Ctrl+= / Ctrl+- / Ctrl+0\t미리보기에서: 사진·PDF 확대 / 축소 (휠은 커서 위치 기준) / 화면에 맞춤, 확대한 상태에서는 끌어서 이동. 글·코드·표·목록은 글자 크게 / 작게 / 100%\n\
 Tab\t미리보기에서: 보이는 글·코드·표·목록에 커서를 놓기. 방향키로 한 줄씩 읽고(화면 낭독기도), Shift+방향키나 끌기로 선택, Ctrl+A 전체 선택, Ctrl+C 복사(표는 엑셀에 칸대로 붙음). Tab·Esc·F3은 미리보기로 돌아가기\n\
+Ctrl+R\t미리보기에서: 글을 Windows 음성으로 소리 내어 읽기(쪽 그림으로 보이는 워드·파워포인트·한글 문서도), 다시 누르면 중지. Tab을 누른 뒤에는 선택한 부분만, 선택이 없으면 커서부터 끝까지. × 왼쪽의 스피커 버튼도 같음, 다른 파일로 넘기면 멈춤. 한글이 든 글은 Windows에 한국어 음성이 있어야 하고, 사진·PDF에는 읽을 글이 없음\n\
 # Grids·도움말\n\
 Ctrl+O\t저장한 세션 (지금 세션이 골라진 채 열림, 방향키·Home/End 고르기, Enter 바꾸기, 1 … 9는 번호가 붙은 카드 바로 열기, F2 이름 바꾸기, Del 삭제, Esc 또는 Ctrl+O 닫기)\n\
 Ctrl+/\t단축키 목록 (이 창, ▶가 붙은 줄은 Enter나 더블클릭으로 지금 패널에서 바로 실행, Ctrl+F 또는 Tab: 찾기 칸, 영어·한국어 낱말 모두, ⇄ 메뉴 기능도 이름으로 찾아 바로 실행(중복·체크섬처럼 치고 Enter, Enter), 보기 메뉴 설정도 찾아 Enter로 켜고 끔(둘 다 이 목록 맨 끝에, 설정은 지금 켬/끔과 함께), Ctrl+↑/↓: 이전·다음 묶음, Ctrl+P 또는 인쇄 버튼: 전체를 인쇄용 표로 브라우저에서 열기)\n\
