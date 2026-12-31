@@ -18,6 +18,7 @@ pub(crate) enum TextKind {
     Code(Lang), // fixed-width, not wrapped, coloured by its language
     Markdown,   // headings, bullets and code blocks styled
     Document,   // wrapped body with table rows
+    Tail { code: bool }, // only the end of a file, as it is: its line numbers aren't known. code: fixed-width, not wrapped
 }
 
 pub(crate) enum Body {
@@ -198,7 +199,65 @@ fn read_head(path: &str, max: usize) -> Option<(Vec<u8>, bool)> {
     Some((b, len > max as u64))
 }
 
-fn text_body(path: &str, kind: TextKind) -> Option<Body> {
+/// The end of a file, at most `max` bytes, as decode_text takes it; and whether anything before it was left out.
+fn read_tail(path: &str, max: usize) -> Option<(Vec<u8>, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max as u64).next_multiple_of(2); // even: between two UTF-16 units
+    if start == 0 {
+        return read_head(path, max);
+    }
+    let mut head = Vec::new();
+    (&mut f).take(3).read_to_end(&mut head).ok()?;
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut b = Vec::with_capacity(max);
+    f.take(max as u64).read_to_end(&mut b).ok()?;
+    Some((whole_lines(&head, &b), true))
+}
+
+/// `b`, cut from the middle of a file that starts with `head`: from its first whole line, the file's BOM in front.
+fn whole_lines(head: &[u8], b: &[u8]) -> Vec<u8> {
+    let boms: [&[u8]; 3] = [&[0xEF, 0xBB, 0xBF], &[0xFF, 0xFE], &[0xFE, 0xFF]];
+    let bom = boms.into_iter().find(|m| head.starts_with(m)).unwrap_or_default();
+    // in UTF-16 a lone 0x0A byte may be half of another character
+    let wide = |nl: [u8; 2]| b.chunks_exact(2).position(|c| c == nl).map(|i| i * 2 + 2);
+    let next = match bom {
+        [0xFF, 0xFE] => wide([b'\n', 0]),
+        [0xFE, 0xFF] => wide([0, b'\n']),
+        _ => b.iter().position(|&c| c == b'\n').map(|i| i + 1),
+    };
+    // one endless line (its own line end may be the last byte): all of it, less the rest of a UTF-8 character cut in two
+    let from = next.filter(|&i| i < b.len()).unwrap_or_else(|| {
+        let rest = b.iter().take(3).take_while(|&&c| c & 0xC0 == 0x80).count();
+        if bom.len() != 2 && std::str::from_utf8(&b[rest..]).is_ok() { rest } else { 0 }
+    });
+    [bom, &b[from..]].concat()
+}
+
+/// The last `max` lines of a text.
+fn last_lines(text: &str, max: usize) -> &str {
+    let extra = text.lines().count().saturating_sub(max);
+    let from = if extra == 0 { 0 } else { text.match_indices('\n').nth(extra - 1).map_or(0, |(i, _)| i + 1) };
+    &text[from..]
+}
+
+/// Whether End can read the end of this file when only its front is shown: its text comes as it is in the file.
+pub(crate) fn has_tail(path: &str) -> bool {
+    matches!(plan_of(&ext_of(path)).reader, Reader::Markdown | Reader::Plain | Reader::Code | Reader::None)
+}
+
+/// tail: the end of the file. One that fits whole, or whose end isn't text, comes from its front all the same.
+fn text_body(path: &str, kind: TextKind, tail: bool) -> Option<Body> {
+    if tail {
+        if let Some((b, cut)) = read_tail(path, TEXT_MAX).filter(|(b, _)| !b.is_empty() && looks_text(b)) {
+            let all = decode_text(&b);
+            let text = last_lines(&all, TEXT_LINES);
+            if cut || text.len() < all.len() {
+                return Some(Body::Text { text: text.to_string(), kind: TextKind::Tail { code: matches!(kind, TextKind::Code(_)) }, cut: true });
+            }
+        }
+    }
     let (b, cut) = read_head(path, TEXT_MAX)?;
     looks_text(&b).then(|| Body::Text { text: decode_text(&b), kind, cut })
 }
@@ -418,9 +477,9 @@ pub(crate) unsafe fn content_of(req: &PeekReq, online: Option<&WIN32_FIND_DATAW>
             let (rows, more) = csv_rows(body, sep, 2000);
             Body::Table { rows, cut: cut || more, note: String::new() }
         }),
-        Reader::Markdown => text_body(path, TextKind::Markdown),
-        Reader::Plain => text_body(path, TextKind::Plain),
-        Reader::Code => text_body(path, TextKind::Code(lang_of(e))),
+        Reader::Markdown => text_body(path, TextKind::Markdown, req.tail),
+        Reader::Plain => text_body(path, TextKind::Plain, req.tail),
+        Reader::Code => text_body(path, TextKind::Code(lang_of(e)), req.tail),
         Reader::Html => read_head(path, TEXT_MAX).map(|(b, cut)| Body::Text { text: html_text(&decode_text(&b)), kind: TextKind::Plain, cut }),
         Reader::Eml => read_head(path, 4 << 20).map(|(b, cut)| Body::Text { text: eml_text(&b, KO.load(Ordering::Relaxed)), kind: TextKind::Plain, cut }),
         Reader::Url => url_card(path),
@@ -442,7 +501,7 @@ pub(crate) unsafe fn content_of(req: &PeekReq, online: Option<&WIN32_FIND_DATAW>
         return Body::Pic(p);
     }
     if plan.text_fallback && meta.as_ref().is_some_and(|m| m.len() > 0) {
-        if let Some(b) = text_body(path, TextKind::Plain) {
+        if let Some(b) = text_body(path, TextKind::Plain, req.tail) {
             return b;
         }
     }
@@ -793,6 +852,7 @@ pub(crate) unsafe fn meta(path: &str, body: &Body, online: Option<&WIN32_FIND_DA
         }
         Body::Pic(_) => out.extend(ps.as_ref().and_then(|ps| prop(ps, &PKEY_Image_Dimensions)).map(|d| d.replace(" x ", " × "))),
         Body::Pages { total, all, .. } => out.push(pages_label(*total, *all, ko)),
+        Body::Text { text, kind: TextKind::Tail { .. }, .. } => out.push(tail_label(text.lines().count(), ko)),
         Body::Text { text, cut, .. } => out.push(lines_label(text.lines().count(), *cut, ko)),
         Body::Table { rows, cut, note } => {
             out.push(rows_label(rows.len(), *cut, ko));
@@ -836,14 +896,37 @@ pub(crate) fn lines_label(n: usize, cut: bool, ko: bool) -> String {
     }
 }
 
+/// The end of a file only (TextKind::Tail).
+pub(crate) fn tail_label(n: usize, ko: bool) -> String {
+    if ko { format!("끝부분 {n}줄") } else { format!("last {n} lines") }
+}
+
 /// Under the last page drawn of a document with more pages than the preview draws.
 pub(crate) fn pages_note(total: u32, all: u32, ko: bool) -> String {
     if ko { format!("앞 {total}쪽까지만 미리보기 (전체 {all}쪽)") } else { format!("Only the first {total} pages are previewed ({all} in all)") }
 }
 
-/// Under the last line of a text longer than TEXT_LINES lines.
-pub(crate) fn lines_note(ko: bool) -> String {
-    if ko { format!("… 앞 {TEXT_LINES}줄만 표시") } else { format!("… only the first {TEXT_LINES} lines are shown") }
+/// Under the last line of a text cut there, or over the first of a file's end (tail). lines: it is TEXT_LINES that
+/// cut it, not TEXT_MAX. key: End reads the file's end (Home always goes back from there).
+pub(crate) fn cut_note(tail: bool, lines: bool, key: bool, ko: bool) -> String {
+    let mut t = match (tail, lines, ko) {
+        (false, true, true) => format!("… 앞 {TEXT_LINES}줄만 표시"),
+        (false, true, false) => format!("… only the first {TEXT_LINES} lines are shown"),
+        (false, false, true) => "… 앞부분 512 KB만 표시".into(),
+        (false, false, false) => "… only the first 512 KB is shown".into(),
+        (true, true, true) => format!("… 끝 {TEXT_LINES}줄만 표시"),
+        (true, true, false) => format!("… only the last {TEXT_LINES} lines are shown"),
+        (true, false, true) => "… 끝부분 512 KB만 표시".into(),
+        (true, false, false) => "… only the last 512 KB is shown".into(),
+    };
+    t += match (tail, ko) {
+        (true, true) => " · Home: 처음부터",
+        (true, false) => " · Home: from the start",
+        (false, true) if key => " · End: 파일 끝 보기",
+        (false, false) if key => " · End: the end of the file",
+        _ => "",
+    };
+    t
 }
 
 pub(crate) fn rows_label(n: usize, cut: bool, ko: bool) -> String {
@@ -2301,6 +2384,59 @@ mod tests {
         for (names, ok) in [("a.HWP a.hwpx a.docm a.pptx a.txt a.rs a.csv a.md", true), ("a.xlsx a.doc a.pdf a.png a.zip", false)] {
             for name in names.split(' ') {
                 assert_eq!(has_doc_text(name), ok, "{name}");
+            }
+        }
+    }
+
+    // End in the preview: what is cut from the middle of a file starts at a whole line, in each encoding.
+    #[test]
+    fn tail_starts_at_a_line() {
+        let text = |head: &[u8], b: &[u8]| crate::docparse::decode_text_cp(&whole_lines(head, b), 949);
+        let utf8 = "첫 줄\r\n둘째 줄\r\n셋째".as_bytes();
+        assert_eq!(text(utf8, &utf8[1..]), "둘째 줄\r\n셋째"); // starts inside a character
+        assert_eq!(text(b"\xEF\xBB\xBFa", &utf8[1..]), "둘째 줄\r\n셋째");
+        assert_eq!(text(b"\xB0\xA1", b"\xA1\n\xB3\xAA\n\xB4\xD9"), "나\n다"); // CP949
+        // UTF-16: a line break's two bytes also stand across two characters, at an odd place
+        let units = |t: &str| t.encode_utf16().collect::<Vec<_>>();
+        let le: Vec<u8> = units("\u{0A41}\u{4100}가\n다\n라").iter().flat_map(|u| u.to_le_bytes()).collect();
+        let be: Vec<u8> = units("\u{4100}\u{0A41}가\n다\n라").iter().flat_map(|u| u.to_be_bytes()).collect();
+        assert_eq!(text(&[0xFF, 0xFE, 0], &le), "다\n라");
+        assert_eq!(text(&[0xFE, 0xFF, 0], &be), "다\n라");
+        // one endless line stays, also when its line end is all that follows; only the cut character goes
+        assert_eq!(text(b"a", &"가나다".as_bytes()[1..]), "나다");
+        assert_eq!(text(b"a", b"abc\n"), "abc\n");
+        assert_eq!(text(b"\xB0\xA1", b"\xB0\xA1\xB3\xAA"), "가나");
+
+        assert_eq!((last_lines("a\nb\nc", 2), last_lines("a\nb\nc\n", 2)), ("b\nc", "b\nc\n"));
+        assert_eq!((last_lines("a\nb", 2), last_lines("a\n\n\n", 1), last_lines("", 1)), ("a\nb", "\n", ""));
+    }
+
+    #[test]
+    fn tail_of_a_file() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("grids_tail_{}.log", std::process::id()));
+        let p = path.to_str().unwrap();
+        std::fs::write(&path, b"one\ntwo\nsix\n").unwrap();
+        let (fits, cut, odd) = (read_tail(p, 12), read_tail(p, 8), read_tail(p, 7));
+        // asked again after the log grew: the new line is there
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"new\n").unwrap();
+        let grown = read_tail(p, 8);
+        // more lines than are laid out, in a file read whole; then one all of which fits
+        std::fs::write(&path, "x\n".repeat(TEXT_LINES) + "end").unwrap();
+        let (end, code, front) = (text_body(p, TextKind::Plain, true), text_body(p, TextKind::Code(Lang::None), true), text_body(p, TextKind::Plain, false));
+        std::fs::write(&path, b"a\nb").unwrap();
+        let small = text_body(p, TextKind::Markdown, true);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(fits, Some((b"one\ntwo\nsix\n".to_vec(), false)));
+        assert_eq!((cut, odd), (Some((b"six\n".to_vec(), true)), Some((b"six\n".to_vec(), true))));
+        assert_eq!(grown, Some((b"new\n".to_vec(), true)));
+        assert!(matches!(end, Some(Body::Text { text, kind: TextKind::Tail { code: false }, cut: true }) if text.lines().count() == TEXT_LINES && text.ends_with("x\nend")));
+        assert!(matches!(code, Some(Body::Text { kind: TextKind::Tail { code: true }, .. })));
+        assert!(matches!(front, Some(Body::Text { kind: TextKind::Plain, cut: false, .. })));
+        assert!(matches!(small, Some(Body::Text { text, kind: TextKind::Markdown, cut: false }) if text == "a\nb"));
+        for (names, ok) in [("a.log a.sql a.md a.xyz LICENSE", true), ("a.html a.eml a.csv a.docx a.pdf", false)] {
+            for name in names.split(' ') {
+                assert_eq!(has_tail(name), ok, "{name}");
             }
         }
     }

@@ -3413,7 +3413,7 @@ mod tests {
 
     #[test]
     fn peek_newest_only() {
-        let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false });
+        let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false, tail: false });
         let pix = || Peeked { body: Body::Pic(Pix { w: 1, h: 1, bgra: vec![0; 4] }), icon: -1, meta: Vec::new(), cloud: false };
         let card = || Peeked { body: Body::Card { icon: None, rows: Vec::new() }, icon: -1, meta: Vec::new(), cloud: false };
         let mut j = PeekJob::new();
@@ -8764,7 +8764,17 @@ mod tests { tr("in", "안") }
         assert_eq!(lines_label(TEXT_LINES, false, true), "40000줄");
         assert_eq!(lines_label(60000, false, true), "60000줄 · 앞 40000줄만");
         assert_eq!(lines_label(60000, true, false), "60000+ lines · first 40000 shown");
-        assert_eq!((lines_note(true), lines_note(false)), ("… 앞 40000줄만 표시".into(), "… only the first 40000 lines are shown".into()));
+        assert_eq!((tail_label(812, true), tail_label(812, false)), ("끝부분 812줄".into(), "last 812 lines".into()));
+        for (tail, lines, key, en, ko) in [
+            (false, true, false, "… only the first 40000 lines are shown", "… 앞 40000줄만 표시"),
+            (false, true, true, "… only the first 40000 lines are shown · End: the end of the file", "… 앞 40000줄만 표시 · End: 파일 끝 보기"),
+            (false, false, false, "… only the first 512 KB is shown", "… 앞부분 512 KB만 표시"),
+            (false, false, true, "… only the first 512 KB is shown · End: the end of the file", "… 앞부분 512 KB만 표시 · End: 파일 끝 보기"),
+            (true, false, true, "… only the last 512 KB is shown · Home: from the start", "… 끝부분 512 KB만 표시 · Home: 처음부터"),
+            (true, true, true, "… only the last 40000 lines are shown · Home: from the start", "… 끝 40000줄만 표시 · Home: 처음부터"),
+        ] {
+            assert_eq!((cut_note(tail, lines, key, false), cut_note(tail, lines, key, true)), (en.into(), ko.into()));
+        }
         assert_eq!((rows_label(2000, true, true), rows_label(2000, true, false)), ("2000+행".into(), "2000+ rows".into()));
         assert_eq!((rows_label(1999, false, true), rows_label(1999, false, false)), ("1999행".into(), "1999 rows".into()));
     }
@@ -8835,7 +8845,7 @@ mod tests { tr("in", "안") }
 
     #[test]
     fn peek_fail_card() {
-        let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false });
+        let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false, tail: false });
         let card = || Peeked { body: Body::Card { icon: None, rows: Vec::new() }, icon: -1, meta: Vec::new(), cloud: false };
         let pages = || Peeked { body: Body::Pages { pages: Vec::new(), total: 3, all: 3 }, icon: -1, meta: Vec::new(), cloud: false };
         let mut j = PeekJob::new();
@@ -8872,7 +8882,7 @@ mod tests { tr("in", "안") }
     // F3's kept pictures: at most KEPT_MAX, the neighbours make room last, a step onto one shows it at once.
     #[test]
     fn peek_keeps_pictures() {
-        let req = |p: &str| PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false };
+        let req = |p: &str| PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false, tail: false };
         let made = |v: u8| Peeked { body: Body::Pic(Pix { w: 1, h: 1, bgra: vec![v; 4] }), icon: -1, meta: Vec::new(), cloud: false };
         let kept = |p: &str, v: u8| Kept { path: p.into(), w: 10, h: 10, stamp: (v as u64, 1), made: made(v) };
         let up = |j: &PeekJob| match &j.done {
@@ -8954,7 +8964,7 @@ mod tests { tr("in", "안") }
         static QUIT: AtomicBool = AtomicBool::new(false);
         static RELAY: WorkerRelay = WorkerRelay::new();
         fn nop(_: usize) {}
-        let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: true });
+        let req = |p: &str| Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: true, tail: false });
         let served = RefCell::new(Vec::new());
         assert!(RELAY.ensure_at(0, Some(None), nop));
         {
@@ -9013,7 +9023,7 @@ mod tests { tr("in", "안") }
         let f = d.join("note.txt");
         std::fs::write(&f, "hello cloud").unwrap();
         let path = f.to_string_lossy().into_owned();
-        let req = |fetch| PeekReq { path: path.clone(), w: 100, h: 100, hwnd: 0, plain: false, fetch };
+        let req = |fetch| PeekReq { path: path.clone(), w: 100, h: 100, hwnd: 0, plain: false, fetch, tail: false };
         let text = |b: &Body| matches!(b, Body::Text { text, .. } if text.contains("hello cloud"));
         unsafe {
             assert!(text(&content(&req(false))), "a local file is read as before");
@@ -9104,7 +9114,7 @@ mod tests { tr("in", "안") }
             peek_loop(&JOB, &WAKE, &QUIT, &RELAY, 1, serve, move |gen, _| _ = told.send(gen));
         })));
         let want = |p: &str| {
-            lock().want(Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false }));
+            lock().want(Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false, tail: false }));
             WAKE.notify_one();
         };
         want("boom");
@@ -9170,7 +9180,7 @@ mod tests { tr("in", "안") }
         }
         let _stop = Stop;
         let want = |p: &str| {
-            g(&JOB).want(Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false }));
+            g(&JOB).want(Some(PeekReq { path: p.into(), w: 10, h: 10, hwnd: 0, plain: false, fetch: false, tail: false }));
             WAKE.notify_all();
         };
         let until = |f: &dyn Fn() -> bool| (0..500).any(|_| f() || (std::thread::sleep(Duration::from_millis(10)), false).1);
@@ -9475,6 +9485,12 @@ mod tests { tr("in", "안") }
         assert_eq!(long.chars().filter(|&c| c == '가').count(), READ_MAX);
         assert!(long.ends_with("\r\n… only the first part"));
         assert!(!text(&"가".repeat(READ_MAX), false).unwrap().contains('…'));
+        // a file's end: said first, and what is too long loses its front
+        let tail = |t: String, ko| read_text(&Body::Text { text: t, kind: TextKind::Tail { code: false }, cut: true }, ko);
+        assert_eq!(tail(s("a\nb"), true), Some(s("… 끝부분만\r\na\r\nb")));
+        let long = tail("가".repeat(READ_MAX) + "나", false).unwrap();
+        assert!(long.starts_with("… only the last part\r\n가") && long.ends_with("가나"));
+        assert_eq!(long.chars().filter(|&c| c == '가').count(), READ_MAX - 1);
         let doc = Body::Document { pic: Some(Pix { w: 1, h: 1, bgra: vec![0; 4] }), text: s("제목\n| a | b |"), cut: true };
         assert_eq!(read_text(&doc, true), Some(s("제목\r\n| a | b |\r\n… 앞부분만")));
         // a tab or line break inside a cell would split it when pasted

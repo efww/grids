@@ -12,6 +12,7 @@ pub(crate) struct PeekReq {
     pub(crate) hwnd: isize, // popup told by WM_PEEK_DONE
     pub(crate) plain: bool, // the preview handler failed: read the file ourselves
     pub(crate) fetch: bool, // Enter on an online-only file's card: download it for the preview
+    pub(crate) tail: bool,  // End on a text too long to show whole: its end
 }
 
 pub(crate) struct Pix {
@@ -49,7 +50,7 @@ pub(crate) const KEPT_MAX: usize = 3; // about 15 MB each at 200 % scaling
 
 impl Kept {
     fn fits(&self, r: &PeekReq) -> bool {
-        !r.plain && !r.fetch && self.path == r.path && (self.w, self.h) == (r.w, r.h)
+        !r.plain && !r.fetch && !r.tail && self.path == r.path && (self.w, self.h) == (r.w, r.h)
     }
 }
 
@@ -276,7 +277,7 @@ pub(crate) fn peek_loop(
                         // off the list first: one that fails is not tried again
                         if !j.ahead.is_empty() {
                             let path = j.ahead.remove(0);
-                            break (None, PeekReq { path, plain: false, fetch: false, ..r }, None);
+                            break (None, PeekReq { path, plain: false, fetch: false, tail: false, ..r }, None);
                         }
                     }
                 }
@@ -518,6 +519,7 @@ unsafe fn geo_of(h: HWND) -> PeekGeo {
 pub(crate) struct PeekView {
     pub(crate) y: i32, // scrolled down, px
     pub(crate) x: i32, // scrolled right (tables, code), px
+    pub(crate) to_end: bool, // a file's end was asked for: the next text painted starts at its bottom
     pub(crate) max_y: i32, // how far it can scroll down, from the last paint; 0 = it all fits
     pub(crate) edge_at: Option<Instant>, // the wheel reached the top / bottom then
     pub(crate) wheel: i32, // wheel delta toward the next file step (120 a notch)
@@ -668,7 +670,7 @@ unsafe fn show_item(it: Option<IShellItem>, plain: bool) {
         a11y_desc(h, None);
     }
     view(|v| v.said = None);
-    ask(it.and_then(|it| item_path(&it)).map(|path| PeekReq { path, w: 0, h: 0, hwnd: 0, plain, fetch: false }));
+    ask(it.and_then(|it| item_path(&it)).map(|path| PeekReq { path, w: 0, h: 0, hwnd: 0, plain, fetch: false, tail: false }));
 }
 
 unsafe fn item_path(it: &IShellItem) -> Option<String> {
@@ -684,6 +686,26 @@ unsafe fn ask_again(plain: bool, fetch: bool) {
     }
 }
 
+// End on a text of which only the front is shown: the file's end, and there again: read anew, with the lines added
+// since. Home there: back to the front. false: nothing to read for it, the key only scrolls.
+unsafe fn jump_peek(end: bool) -> bool {
+    let req = {
+        let j = peek_job();
+        let go = |r: &PeekReq| match j.done.as_ref().map(|d| &d.body) {
+            Some(Body::Text { kind: TextKind::Tail { .. }, .. }) => true,
+            // the line limit as laid out, so End does what the note under the text says
+            Some(Body::Text { cut, .. }) => end && has_tail(&r.path) && (*cut || view(|v| v.layout.as_ref().is_some_and(|l| l.4))),
+            Some(_) => false,
+            None => !end && r.tail, // still loading
+        };
+        j.req.clone().filter(go)
+    };
+    let Some(r) = req else { return false };
+    ask(Some(PeekReq { tail: end, ..r }));
+    view(|v| v.to_end = end);
+    true
+}
+
 // From a clean view, at the picture area's size; None: nothing to show but an empty card.
 unsafe fn ask(req: Option<PeekReq>) {
     let (h, dpi) = app(|a| (a.peek, a.dpi));
@@ -692,7 +714,7 @@ unsafe fn ask(req: Option<PeekReq>) {
     view(|v| {
         (v.y, v.x, v.layout, v.max_y, v.total, v.edge_at, v.wheel) = (0, 0, None, 0, 0, None, 0);
         (v.zoom, v.zwheel, v.zwant, v.zsent, v.drag) = (0, 0, None, None, None);
-        (v.content, v.page) = ((0, 0), (0, 0));
+        (v.content, v.page, v.to_end) = ((0, 0), (0, 0), false);
     });
     let mut rc = RECT::default();
     _ = GetClientRect(h, &mut rc);
@@ -1066,6 +1088,13 @@ pub(crate) fn read_text(body: &Body, ko: bool) -> Option<String> {
         Body::Pic(_) | Body::Pages { .. } | Body::Handler(_) => return None,
     };
     let mut text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', " ");
+    if matches!(body, Body::Text { kind: TextKind::Tail { .. }, .. }) {
+        if let Some((at, _)) = text.char_indices().rev().nth(READ_MAX - 1) {
+            text.drain(..at);
+        }
+        text.insert_str(0, if ko { "… 끝부분만\n" } else { "… only the last part\n" });
+        return Some(text.replace('\n', "\r\n"));
+    }
     if let Some((at, _)) = text.char_indices().nth(READ_MAX) {
         text.truncate(at);
         cut = true;
@@ -1085,7 +1114,7 @@ unsafe fn open_reader(h: HWND) {
     }
     // code and tables: fixed-width and not wrapped. Only copied under the lock
     let words = peek_job().done.as_ref().and_then(|d| {
-        let wide = matches!(d.body, Body::Table { .. } | Body::Text { kind: TextKind::Code(_), .. });
+        let wide = matches!(d.body, Body::Table { .. } | Body::Text { kind: TextKind::Code(_) | TextKind::Tail { code: true }, .. });
         read_text(&d.body, KO.load(Ordering::Relaxed)).map(|t| (t, wide))
     });
     let Some((words, wide)) = words else {
@@ -1892,15 +1921,16 @@ unsafe fn layout(dc: HDC, gen: usize, width: i32, text: &str, kind: TextKind, b:
     }
     let src: Vec<(String, Style)> = match kind {
         TextKind::Markdown => md_lines(text),
-        TextKind::Code(_) => text.lines().map(|l| (l.to_string(), Style::Mono)).collect(),
-        TextKind::Plain => text.lines().map(|l| (l.to_string(), Style::Plain)).collect(),
+        TextKind::Code(_) | TextKind::Tail { code: true } => text.lines().map(|l| (l.to_string(), Style::Mono)).collect(),
+        TextKind::Plain | TextKind::Tail { code: false } => text.lines().map(|l| (l.to_string(), Style::Plain)).collect(),
         TextKind::Document => text.lines().map(|l| (l.to_string(), Style::Plain)).collect(),
     };
     let md = kind == TextKind::Markdown;
     let lang = if let TextKind::Code(lang) = kind { lang } else { Lang::None };
     let mut state = State::Code;
     let mut y = 0;
-    let capped = src.len() > TEXT_LINES;
+    // a file's end comes with the lines before its last TEXT_LINES already gone
+    let capped = src.len() > TEXT_LINES || matches!(kind, TextKind::Tail { .. }) && src.len() == TEXT_LINES;
     let mut lines = Vec::with_capacity(src.len().min(TEXT_LINES));
     let mut source = src.into_iter().take(TEXT_LINES).enumerate().peekable();
     while let Some((no, (mut t, mut st))) = source.next() {
@@ -2090,7 +2120,8 @@ unsafe fn clip(dc: HDC, r: RECT, draw: impl FnOnce()) {
     _ = DeleteObject(rgn.into());
 }
 
-unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind, cut: bool, font: HFONT, dpi: i32, pic: Option<&Pix>) {
+// end_key: End reads the file's end when this is only its front.
+unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind, cut: bool, end_key: bool, font: HFONT, dpi: i32, pic: Option<&Pix>) {
     let s = |v: i32| v * dpi / 96;
     let b = body_fonts(dc, dpi, font);
     let rh = b.fh + s(8); // a table's rows, as layout measured them
@@ -2101,9 +2132,10 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
             .min((area.bottom - area.top) as f32 / p.h as f32);
         ((p.w as f32 * k) as i32, (p.h as f32 * k) as i32)
     });
-    let offset = pic_size.map_or(0, |(_, h)| h + s(20));
+    let tail = matches!(kind, TextKind::Tail { .. }); // its note is on top, where the rest of the file is missing
+    let offset = pic_size.map_or(if tail { s(28) } else { 0 }, |(_, h)| h + s(20));
     let (height, capped) = layout(dc, gen, width, text, kind, &b, dpi);
-    let total = offset + height + if cut || capped { s(28) } else { 0 };
+    let total = offset + height + if !tail && (cut || capped) { s(28) } else { 0 };
     // only a document's tables have a width to scroll to
     let full = view(|v| {
         v.layout.as_ref().map_or(0, |(_, _, lines, ..)| {
@@ -2111,6 +2143,11 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
         })
     });
     clamp_scroll(offset, full, total, area);
+    view(|v| {
+        if std::mem::take(&mut v.to_end) {
+            v.y = v.max_y;
+        }
+    });
     if kind == TextKind::Document {
         view(|v| v.x = v.x.clamp(0, (full - (area.right - area.left)).max(0)));
     }
@@ -2179,10 +2216,10 @@ unsafe fn paint_text(dc: HDC, area: RECT, gen: usize, text: &str, kind: TextKind
             }
         });
         if cut || capped {
-            let y = area.top + total - offset - s(24) - sy;
+            let y = area.top - sy + if tail { -offset } else { total - offset - s(24) };
             let r = RECT { left: area.left, top: y, right: area.right, bottom: y + s(24) };
             // the line limit is where the text stops on screen, so it is the one said when both apply
-            let note = if capped { lines_note(KO.load(Ordering::Relaxed)) } else { tr("… only the first 512 KB is shown", "… 앞부분 512 KB만 표시").to_string() };
+            let note = cut_note(tail, capped, end_key, KO.load(Ordering::Relaxed));
             text_flags(dc, r, &note, font, pal().sub, DT_SINGLELINE);
         }
     });
@@ -2672,11 +2709,12 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
             }
             Some(Body::Text { text: t, kind, cut }) => {
                 plate();
-                paint_text(dc, g.inner, gen, t, *kind, *cut, font, dpi, None);
+                let end_key = j.req.as_ref().is_some_and(|r| has_tail(&r.path));
+                paint_text(dc, g.inner, gen, t, *kind, *cut, end_key, font, dpi, None);
             }
             Some(Body::Document { pic, text: t, cut }) => {
                 plate();
-                paint_text(dc, g.inner, gen, t, TextKind::Document, *cut, font, dpi, pic.as_ref());
+                paint_text(dc, g.inner, gen, t, TextKind::Document, *cut, false, font, dpi, pic.as_ref());
             }
             Some(Body::Table { rows, cut, .. }) => {
                 plate();
@@ -2928,6 +2966,8 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 k @ (VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN) => _ = step_peek(k == VK_LEFT || k == VK_UP),
                 VK_NEXT => scroll_peek(h, page(), 0),
                 VK_PRIOR => scroll_peek(h, -page(), 0),
+                // held down they only scroll: each repeat would read the file again
+                k @ (VK_HOME | VK_END) if lp.0 & (1 << 30) == 0 && jump_peek(k == VK_END) => {}
                 VK_HOME => scroll_peek(h, i32::MIN, i32::MIN),
                 VK_END => scroll_peek(h, i32::MAX, 0),
                 _ => {}
