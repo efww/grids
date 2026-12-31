@@ -4,6 +4,7 @@ use std::io::Read;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use windows::Win32::Globalization::{NormalizationC, NormalizeString};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Photo_DateTaken;
+use windows::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 // ---------- ⇄ menu: the selected files into year / month / day folders, kind folders, or one folder per name ----------
@@ -1394,6 +1395,7 @@ pub(crate) struct UpdItem {
     pub(crate) link: bool, // a symbolic link or junction (or a kind not read): never followed
     pub(crate) size: Option<u64>,
     pub(crate) time: Option<u64>,
+    pub(crate) made: Option<u64>, // date created: on a copy, when it was copied
 }
 
 #[derive(Debug, Default)]
@@ -1408,13 +1410,16 @@ pub(crate) struct UpdPlan {
     pub(crate) unread: usize,    // a folder not listed (that whole branch), a date not read: left
     pub(crate) seen: usize,
     pub(crate) over: bool, // past the cap: copy is empty
+    resume: bool,
+    last: (Option<u64>, Option<(PathBuf, PathBuf)>), // resume: the newest made file met in the target, and its copy if it looks whole
 }
 
 pub(crate) type Lister<'a> = &'a dyn Fn(&Path) -> std::io::Result<Vec<UpdItem>>;
 
-// `tops` (the selection, by path) against `dst`; `list` reads one folder.
-pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize) -> UpdPlan {
-    let mut plan = UpdPlan::default();
+// `tops` (the selection, by path) against `dst`; `list` reads one folder. `resume`: for a copy cut off, any file whose
+// size or date differs goes again, whichever side is newer, and the last one made in the target even if it looks whole.
+pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize, resume: bool) -> UpdPlan {
+    let mut plan = UpdPlan { resume, ..Default::default() };
     let mut by_dir: BTreeMap<PathBuf, std::collections::HashSet<String>> = BTreeMap::new();
     let mut taken = std::collections::HashSet::new();
     for t in tops {
@@ -1434,6 +1439,10 @@ pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize)
         let items: Vec<UpdItem> = all.into_iter().filter(|it| names.contains(&it.name.to_lowercase())).collect();
         plan.unread += names.len().saturating_sub(items.len()); // gone since they were picked
         upd_walk(&dir, items, dst, list, cap, &mut plan);
+    }
+    if let Some(last) = plan.last.1.take() {
+        plan.same -= 1;
+        plan.copy.push(last);
     }
     if plan.over {
         plan.copy.clear();
@@ -1469,6 +1478,19 @@ fn upd_walk(src: &Path, items: Vec<UpdItem>, dst: &Path, list: Lister, cap: usiz
                 Ok(sub) => upd_walk(&from, sub, &dst.join(&t.name), list, cap, plan),
                 Err(_) => plan.unread += 1,
             },
+            Some(t) if plan.resume => {
+                let near = matches!((it.time, t.time), (Some(a), Some(b)) if a.abs_diff(b) <= DIFF_SLACK);
+                let whole = near && it.size.is_some() && it.size == t.size;
+                let go = (from, dst.to_path_buf());
+                if t.made > plan.last.0 {
+                    plan.last = (t.made, whole.then(|| go.clone()));
+                }
+                if whole {
+                    plan.same += 1;
+                } else {
+                    plan.copy.push(go);
+                }
+            }
             Some(t) => match (it.time, t.time) {
                 (Some(a), Some(b)) if a.saturating_sub(b) > DIFF_SLACK => {
                     plan.newer += 1;
@@ -1490,7 +1512,7 @@ fn upd_list(dir: &Path) -> std::io::Result<Vec<UpdItem>> {
         let e = e?;
         let (link, dir) = e.file_type().map_or((true, false), |t| (t.is_symlink(), t.is_dir()));
         let m = e.metadata().ok();
-        out.push(UpdItem { name: e.file_name().to_string_lossy().into_owned(), dir, link, size: m.as_ref().map(|m| m.len()), time: m.map(|m| m.last_write_time()) });
+        out.push(UpdItem { name: e.file_name().to_string_lossy().into_owned(), dir, link, size: m.as_ref().map(|m| m.len()), made: m.as_ref().map(|m| m.creation_time()), time: m.map(|m| m.last_write_time()) });
     }
     Ok(out)
 }
@@ -1574,7 +1596,7 @@ pub(crate) unsafe fn newer_pick(src: usize, p: usize, picked: std::result::Resul
     let Some(dst) = folder_target(src, &app(|a| a.s.paths[src].clone()), p, (ID_NEWER_TO, ID_NEWER_CHOOSE), &srcs, others, copy_why()) else { return };
     let (ko, to, key) = (KO.load(Ordering::Relaxed), short_name(&dst), queue_key(&srcs, &dst, false));
     copy_job(key, tr("Comparing with the target folder…", "대상 폴더와 비교 중…"), move || {
-        let plan = update_plan(&srcs, Path::new(&dst), &upd_list, NEWER_CAP);
+        let plan = update_plan(&srcs, Path::new(&dst), &upd_list, NEWER_CAP, false);
         let (aborted, bad) = if plan.copy.is_empty() { (false, 0) } else { upd_copy(&plan.copy, false)? };
         Ok(newer_text(ko, &to, &plan, aborted, bad))
     });
@@ -1621,6 +1643,195 @@ unsafe fn copy_job(key: Option<String>, note: &str, work: impl FnOnce() -> Resul
         }
     }
     set_note(if waits > 0 { wait_text(waits) } else { note.to_string() });
+}
+
+// ---------- a copy cut off half-way (power gone, Grids killed): the rest of it, offered on the next start ----------
+// robocopy run again, a browser's interrupted download: queue_copy's worker keeps a record of each plain copy next to
+// grids.ini while it waits and runs, held unshared. One that can be opened later is a copy that never ended: once Grids
+// is in front it asks, then copies what is missing or not whole (update_plan's `resume`), Windows asking before a replace.
+
+// The records' file names: this, a number, ".txt" (README's "Removing Grids" names them).
+pub(crate) const COPY_JOURNAL: &str = "grids-copy-journal-";
+
+// A copy's record, held unshared; removed once let go, however the copy ended. (A plain File leaves it there.)
+pub(crate) struct CopyLog(std::fs::File);
+
+impl Drop for CopyLog {
+    fn drop(&mut self) {
+        // by its handle, before that closes: nobody can open it in between and ask about a copy that ended
+        let gone = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let h = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&self.0));
+        _ = unsafe { SetFileInformationByHandle(h, FileDispositionInfo, &gone as *const _ as _, size_of_val(&gone) as u32) };
+    }
+}
+
+// A version line, the target, the sources, an end line (a cut-off write has none). No path holds a tab or line break.
+pub(crate) fn copy_log_text(srcs: &[String], dst: &str) -> String {
+    let list: String = srcs.iter().map(|s| format!("S\t{s}\n")).collect();
+    format!("grids-copy 1\nD\t{dst}\n{list}E\n")
+}
+
+// (sources, target); None for anything not whole and of this version.
+pub(crate) fn parse_copy_log(t: &str) -> Option<(Vec<String>, String)> {
+    let mut lines = t.strip_prefix("grids-copy 1\n")?.strip_suffix("\nE\n")?.split('\n');
+    let dst = lines.next()?.strip_prefix("D\t")?.to_string();
+    let srcs = lines.map(|l| l.strip_prefix("S\t").map(String::from)).collect::<Option<Vec<_>>>()?;
+    (!srcs.is_empty() && is_fs(&dst) && srcs.iter().all(|s| is_fs(s))).then_some((srcs, dst))
+}
+
+fn hold_log(path: &Path, text: &str) -> Option<CopyLog> {
+    use std::io::Write;
+    let f = std::fs::OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_WRITE.0 | DELETE.0).share_mode(0).open(path).ok()?;
+    let mut log = CopyLog(f);
+    log.0.write_all(text.as_bytes()).and_then(|_| log.0.sync_all()).ok()?; // not written whole: removed again
+    Some(log)
+}
+
+// None while a copy still going holds it, here or in another Grids.
+fn open_log(path: &Path) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).access_mode(GENERIC_READ.0 | DELETE.0).share_mode(0).open(path).ok()
+}
+
+// On the copy's worker. None (the settings folder takes no new file, a shell place, a whole drive): it goes without.
+pub(crate) fn log_copy(srcs: &[String], dst: &str) -> Option<CopyLog> {
+    static NEXT: AtomicU32 = AtomicU32::new(0); // several copies can start at one instant (send_all)
+    if !is_fs(dst) || !srcs.iter().all(|s| is_fs(s) && Path::new(s).file_name().is_some()) {
+        return None;
+    }
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let name = format!("{COPY_JOURNAL}{at}-{}.txt", NEXT.fetch_add(1, Ordering::Relaxed));
+    hold_log(&ini_path().with_file_name(name), &copy_log_text(srcs, dst))
+}
+
+// Copies cut off, waiting for the question (record, sources, target): each record stays held from the find to the end
+// of the copy, so no other Grids and no later look asks about it too.
+static CUT: Mutex<Vec<(std::fs::File, Vec<String>, String)>> = Mutex::new(Vec::new());
+// A record may be there: not looked for yet this run, or its folders were away.
+static CUT_LOOK: AtomicBool = AtomicBool::new(true);
+
+// The target and the folders the sources are in all answer (a source itself may be gone for good).
+fn cut_in_reach(srcs: &[String], dst: &str) -> bool {
+    let from: std::collections::HashSet<&Path> = srcs.iter().filter_map(|s| Path::new(s).parent()).collect();
+    Path::new(dst).is_dir() && from.iter().all(|d| d.is_dir())
+}
+
+// At start and when a drive arrives. Not a JOBS job: closing Grids doesn't wait on a share that went away.
+pub(crate) fn find_cut_copies() {
+    if CUT_LOOK.swap(false, Ordering::Relaxed) && std::thread::Builder::new().spawn(look_cut_copies).is_err() {
+        CUT_LOOK.store(true, Ordering::Relaxed);
+    }
+}
+
+fn look_cut_copies() {
+    let Some(list) = ini_path().parent().and_then(|d| std::fs::read_dir(d).ok()) else { return };
+    let mut found = Vec::new();
+    for e in until_err(list, &mut false) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(COPY_JOURNAL) || !name.ends_with(".txt") {
+            continue;
+        }
+        let Some(mut f) = open_log(&e.path()) else {
+            CUT_LOOK.store(true, Ordering::Relaxed); // another Grids' copy, or a virus scan just now
+            continue;
+        };
+        let mut t = String::new();
+        let cut = f.read_to_string(&mut t).ok().and_then(|_| parse_copy_log(&t)).filter(|(srcs, dst)| cut_in_reach(srcs, dst));
+        let age = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        match cut {
+            Some((srcs, dst)) => found.push((f, srcs, dst)),
+            None if age.is_some_and(|a| a > Duration::from_secs(JOURNAL_DAYS * 24 * 3600)) => drop(CopyLog(f)),
+            None => CUT_LOOK.store(true, Ordering::Relaxed), // the drive or share still out: at the next chance
+        }
+    }
+    CUT.lock().unwrap_or_else(|e| e.into_inner()).append(&mut found);
+}
+
+// One cut-off copy in the question: "Trip and 2 more → E:\Backup".
+pub(crate) fn cut_line(ko: bool, srcs: &[String], dst: &str) -> String {
+    let more = match (ko, srcs.len()) {
+        (_, 0 | 1) => String::new(),
+        (true, n) => format!(" 등 {n}개"),
+        (false, n) => format!(" and {} more", n - 1),
+    };
+    format!("{}{more} → {}", mid_cut(&srcs.first().map_or(String::new(), |s| short_name(s)), 40), mid_cut(dst, 60))
+}
+
+// Every status tick: asks once about all that were found, when the main window is in front with nothing open or held
+// (a minimized or tray start: once it is shown). Stop removes the records only; the files stay as they are.
+pub(crate) unsafe fn cut_copies_tick(main: HWND) {
+    if CUT.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || !IsWindowVisible(main).as_bool()
+        || IsIconic(main).as_bool()
+        || GetActiveWindow() != main
+        || !app_in_front()
+        || net_held(main)
+        || !tour_hwnd().0.is_null()
+        || app(|a| !a.load_q.is_empty())
+    {
+        return;
+    }
+    const SHOWN: usize = 8;
+    let cut = std::mem::take(&mut *CUT.lock().unwrap_or_else(|e| e.into_inner()));
+    let ko = KO.load(Ordering::Relaxed);
+    let mut lines: Vec<String> = cut.iter().take(SHOWN).map(|(_, srcs, dst)| cut_line(ko, srcs, dst)).collect();
+    if cut.len() > SHOWN {
+        lines.push(tr("and {n} more", "외 {n}건").replace("{n}", &(cut.len() - SHOWN).to_string()));
+    }
+    let head = tr("Copying was cut off last time", "지난번 복사가 중간에 끊겼습니다");
+    let ask = tr(
+        "Copy only what is missing or not whole? Windows asks before a file already there is replaced.",
+        "빠졌거나 덜 복사된 것만 이어서 복사할까요? 이미 있는 파일을 바꿀 때는 Windows가 먼저 묻습니다.",
+    );
+    let stop = tr("Stop leaves the files as they are; Grids won't ask about this again.", "그만두면 파일은 그대로 두고 다시 묻지 않습니다.");
+    let text = format!("{head}\n\n{}\n\n{ask}\n{stop}", lines.join("\n"));
+    let go = ask_do(Some(main), "Grids", &text, tr("&Yes, resume", "이어서 복사(&Y)"), tr("&No, stop", "그만두기(&N)"), false, true);
+    for (f, srcs, dst) in cut {
+        if !go {
+            drop(CopyLog(f));
+            continue;
+        }
+        let (to, key) = (short_name(&dst), queue_key(&srcs, &dst, false));
+        copy_job(key, tr("Looking for what is missing…", "빠진 파일을 찾는 중…"), move || {
+            // no cap: past one, the record would go with nothing copied
+            let plan = update_plan(&srcs, Path::new(&dst), &upd_list, usize::MAX, true);
+            let done = if plan.copy.is_empty() { Ok((false, 0)) } else { upd_copy(&plan.copy, true) };
+            // the drive went away before the answer: nothing copied, so the record stays and it is asked again
+            // (by reach, not by what wasn't read: a folder denied or a source deleted would be asked about forever)
+            if matches!(done, Ok((false, bad)) if bad == plan.copy.len()) && !cut_in_reach(&srcs, &dst) {
+                drop(f); // closed, not removed; before CUT_LOOK, so the next look can open it
+                CUT_LOOK.store(true, Ordering::Relaxed);
+                let why = tr("not connected, nothing copied. Grids asks again once it is back", "연결되어 있지 않아 복사하지 못함. 다시 연결되면 또 묻습니다");
+                return Ok((format!("{} → {to}: {why}", tr("Resumed copy", "이어서 복사")), true));
+            }
+            drop(CopyLog(f)); // over, however it went: removed
+            let (aborted, bad) = done?;
+            Ok(resume_text(ko, &to, &plan, aborted, bad))
+        });
+    }
+}
+
+// The status line's words when it is over: (text, warn). newer_text's would claim files left that this copies.
+pub(crate) fn resume_text(ko: bool, to: &str, plan: &UpdPlan, aborted: bool, bad: usize) -> (String, bool) {
+    let n = plan.copy.len().saturating_sub(bad);
+    let mut s = match (ko, aborted, n) {
+        (true, true, _) => format!("이어서 복사 → {to}: 끝 (일부 건너뜀 또는 취소)"),
+        (false, true, _) => format!("Resumed copy → {to}: ended (some skipped or cancelled)"),
+        (true, _, 0) => format!("이어서 복사 → {to}: 복사한 것 없음"),
+        (false, _, 0) => format!("Resumed copy → {to}: nothing copied"),
+        (true, ..) => format!("이어서 복사 → {to}: {n}개 복사"),
+        (false, _, 1) => format!("Resumed copy → {to}: 1 item copied"),
+        (false, ..) => format!("Resumed copy → {to}: {n} items copied"),
+    };
+    let parts: [(usize, &str, &str); 3] = [
+        (plan.same, "{k} unchanged skipped", "같은 파일 {k}개 건너뜀"),
+        (plan.odd, "{k} links or file / folder clashes skipped", "링크·파일/폴더 충돌 {k}개 건너뜀"),
+        (plan.unread + bad, "{k} couldn't be read, skipped", "읽지 못한 {k}개 건너뜀"),
+    ];
+    for (k, en, kr) in parts.into_iter().filter(|p| p.0 > 0) {
+        s += " · ";
+        s += &if ko { kr } else { en }.replace("{k}", &k.to_string());
+    }
+    (s, aborted || plan.odd + plan.unread + bad > 0)
 }
 
 // ---------- ⇄ menu: the selection copied into the subfolders it sits in ----------
@@ -2369,6 +2580,91 @@ mod tests {
     }
 
     #[test]
+    fn copy_journal_round_trip() {
+        let srcs = strs(&[r"C:\사진\여행", r"\\nas\share\FILE"]); // the last name's own E isn't the end line
+        let t = copy_log_text(&srcs, r"E:\백업");
+        assert_eq!(parse_copy_log(&t), Some((srcs, r"E:\백업".to_string())));
+        // cut off anywhere: not used
+        for (i, _) in t.char_indices() {
+            assert_eq!(parse_copy_log(&t[..i]), None, "{i}");
+        }
+        assert_eq!(parse_copy_log(&t.replace("grids-copy 1", "grids-copy 2")), None);
+        assert_eq!(parse_copy_log(&t.replace("S\tC:", "X\tC:")), None);
+        assert_eq!(parse_copy_log("grids-copy 1\nD\tE:\\b\nE\n"), None);
+        assert_eq!(parse_copy_log("grids-copy 1\nD\t::{x}\nS\tC:\\a\nE\n"), None);
+    }
+
+    #[test]
+    fn copy_journal_held_then_gone() {
+        let path = std::env::temp_dir().join(format!("grids-copy-log-test-{}.txt", std::process::id()));
+        _ = std::fs::remove_file(&path);
+        let log = hold_log(&path, "x").unwrap();
+        assert!(open_log(&path).is_none() && hold_log(&path, "y").is_none()); // a copy still going: left alone
+        drop(log);
+        assert!(!path.exists());
+        // Grids killed: the record stays, also after a look that couldn't use it yet
+        std::fs::write(&path, "x").unwrap();
+        // a virus scan may have the new file open for a moment
+        let wait = || {
+            std::thread::sleep(Duration::from_millis(20));
+            None
+        };
+        let open = || (0..100).find_map(|_| open_log(&path).or_else(wait)).unwrap();
+        drop(open());
+        assert!(path.exists());
+        drop(CopyLog(open()));
+        assert!(!path.exists());
+    }
+
+    // a drive pulled before the answer keeps the record; a source deleted for good doesn't
+    #[test]
+    fn cut_copy_reach() {
+        let dir = std::env::temp_dir();
+        let at = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let (here, away) = (dir.to_string_lossy().into_owned(), at("grids-no-such-folder"));
+        let gone = [at("grids-no-such-file.txt")];
+        assert!(cut_in_reach(&gone, &here));
+        assert!(!cut_in_reach(&gone, &away));
+        assert!(!cut_in_reach(&[format!(r"{away}\a.txt")], &here));
+        assert!(update_plan(&gone, Path::new(&away), &upd_list, usize::MAX, true).copy.is_empty());
+    }
+
+    #[test]
+    fn resume_plan_rules() {
+        const T: u64 = 133_000_000_000_000_000;
+        let f = |n: &str, size: u64, time: u64, made: u64| UpdItem { name: n.into(), size: Some(size), time: Some(time), made: Some(made), ..Default::default() };
+        let d = |n: &str| UpdItem { name: n.into(), dir: true, ..Default::default() };
+        let run = |z_made: u64| {
+            let fake = |p: &Path| -> std::io::Result<Vec<UpdItem>> {
+                Ok(match p.to_str().unwrap() {
+                    r"C:\s" => vec![d("trip"), f("none.txt", 1, T, 0)],
+                    r"C:\s\trip" => vec![f("a.jpg", 9, T, 0), f("cut.jpg", 9, T, 0), f("half.jpg", 9, T, 0), f("old.jpg", 9, T, 0), f("z.jpg", 9, T, 0), d("deep")],
+                    r"E:\b" => vec![d("Trip")],
+                    // cut: full size but dated later; half: the same date, short; old: an older one; a and z: whole
+                    r"E:\b\Trip" => vec![f("a.jpg", 9, T + DIFF_SLACK, 1), f("cut.jpg", 9, T + 9 * DIFF_SLACK, 5), f("half.jpg", 4, T, 3), f("old.jpg", 9, T - 9 * DIFF_SLACK, 2), f("z.jpg", 9, T, z_made)],
+                    _ => return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                })
+            };
+            update_plan(&strs(&[r"C:\s\trip", r"C:\s\none.txt"]), Path::new(r"E:\b"), &fake, usize::MAX, true)
+        };
+        let names = |p: &UpdPlan| p.copy.iter().map(|(a, _)| a.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        // the last file made (cut) goes again anyway: the whole ones stay
+        let p = run(4);
+        assert_eq!(names(&p), ["cut.jpg", "half.jpg", "old.jpg", "deep", "none.txt"]);
+        assert_eq!((p.same, p.new, p.kept, p.size_only, p.unread), (2, 2, 0, 0, 0));
+        assert_eq!(p.copy[0].1, Path::new(r"E:\b\Trip"));
+        // the last one made looks whole: copied again all the same
+        let p = run(6);
+        assert_eq!(names(&p), ["cut.jpg", "half.jpg", "old.jpg", "deep", "none.txt", "z.jpg"]);
+        assert_eq!(p.same, 1);
+        // the words
+        assert_eq!(resume_text(true, "백업", &p, false, 0), ("이어서 복사 → 백업: 6개 복사 · 같은 파일 1개 건너뜀".to_string(), false));
+        assert_eq!(resume_text(false, "Backup", &p, false, 1), ("Resumed copy → Backup: 5 items copied · 1 unchanged skipped · 1 couldn't be read, skipped".to_string(), true));
+        assert_eq!(cut_line(true, &strs(&[r"C:\s\여행사진", r"C:\s\b", r"C:\s\c"]), r"E:\백업"), r"여행사진 등 3개 → E:\백업");
+        assert_eq!(cut_line(false, &strs(&[r"C:\s\Trip", r"C:\s\b", r"C:\s\c"]), r"E:\Backup"), r"Trip and 2 more → E:\Backup");
+    }
+
+    #[test]
     fn update_plan_rules() {
         const T: u64 = 133_000_000_000_000_000;
         let f = |n: &str, size: u64, time: Option<u64>| UpdItem { name: n.into(), size: Some(size), time, ..Default::default() };
@@ -2388,23 +2684,23 @@ mod tests {
         };
         let names = ["new.txt", "Report.txt", "slack.txt", "old.txt", "size.txt", "kind", "link", "sub", "denied", "nodate.txt", "missing.txt"];
         let tops: Vec<String> = names.iter().map(|n| format!(r"C:\s\{n}")).collect();
-        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 100);
+        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 100, false);
         let pb = |s: &str| PathBuf::from(s);
         let copy = [(pb(r"C:\s\new.txt"), pb(r"E:\b")), (pb(r"C:\s\Report.txt"), pb(r"E:\b")), (pb(r"C:\s\sub\deep.txt"), pb(r"E:\b\Sub")), (pb(r"C:\s\sub\more"), pb(r"E:\b\Sub"))];
         assert_eq!(p.copy, copy);
         // a target folder not read (denied) is a branch left, never a whole copy into it; a missing pick and a date not read too
         assert_eq!((p.new, p.newer, p.same, p.kept, p.size_only, p.odd, p.unread, p.over), (2, 2, 1, 1, 1, 2, 3, false));
         // past the cap: nothing at all
-        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 3);
+        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 3, false);
         assert!(p.over && p.copy.is_empty());
         // the target itself not read: nothing
-        let p = update_plan(&tops, Path::new(r"F:\x"), &fake, 100);
+        let p = update_plan(&tops, Path::new(r"F:\x"), &fake, 100, false);
         assert!(p.copy.is_empty() && p.unread == 2);
         // picks from two folders with one name (a search's results): the first picked only, the other left
-        let p = update_plan(&[r"C:\t\NEW.txt".into(), r"C:\s\new.txt".into()], Path::new(r"E:\b"), &fake, 100);
+        let p = update_plan(&[r"C:\t\NEW.txt".into(), r"C:\s\new.txt".into()], Path::new(r"E:\b"), &fake, 100, false);
         assert_eq!((p.copy, p.new, p.odd), (vec![(pb(r"C:\t\NEW.txt"), pb(r"E:\b"))], 1, 1));
         // the words: the same numbers in both languages
-        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 100);
+        let p = update_plan(&tops, Path::new(r"E:\b"), &fake, 100, false);
         let digits = |s: &str| s.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
         for (aborted, bad) in [(false, 0), (false, 1), (true, 0)] {
             let (en, warn) = newer_text(false, "Backup", &p, aborted, bad);

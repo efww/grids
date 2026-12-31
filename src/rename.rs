@@ -2003,7 +2003,7 @@ static MENDING: AtomicBool = AtomicBool::new(false);
 // only once its folders answered: a batch doesn't wait on a share that went away, only on the moves themselves.
 static MOVES: Mutex<()> = Mutex::new(());
 // A journal whose folders stay away this long (a drive never back) is dropped, not looked at forever.
-const JOURNAL_DAYS: u64 = 30;
+pub(crate) const JOURNAL_DAYS: u64 = 30;
 // What it did, for the main window: the status line note and the names it had to leave (temporary ← old).
 static MENDED: Mutex<Option<(String, Vec<String>)>> = Mutex::new(None);
 pub(crate) const WM_MENDED: u32 = WM_APP + 71; // to main: a tidy-up is over, its outcome is in MENDED

@@ -1211,6 +1211,11 @@ pub(crate) unsafe fn queue_copy(srcs: Srcs, dst: String, rename: bool, mv: bool,
             let _run = CopyRun::new(); // no idle sleep meanwhile (waiting too); let go before a failure waits on its message box
             // let go here too: a failure's unanswered message box must not hold up the next copy to this disk
             let _turn = turn;
+            // cut off from here on, waiting too (power gone, Grids killed): the next start asks to copy the rest
+            let _log = match &srcs {
+                Srcs::Paths(p) if !mv && !rename => log_copy(p, &dst),
+                _ => None,
+            };
             if let Some(t) = &_turn {
                 t.wait();
             }

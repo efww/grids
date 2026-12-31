@@ -396,6 +396,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 _ = KillTimer(Some(h), wp.0);
                 find_devices();
                 recover(h); // a drive back that a batch rename was cut off on: finished now (only if one was)
+                find_cut_copies(); // the same for a copy: asked about on a status tick
             }
             // asked to let a drive go: its panes step off to This PC (posted by eject_watch_msg)
             WM_EJECT_GO => _ = release_drive(wp.0 as u8, true),
@@ -565,6 +566,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if app(|a| a.nudge.is_some()) && (up(VK_CONTROL) || up(VK_MENU)) {
                     end_nudge();
                 }
+                cut_copies_tick(h); // last: its question holds this tick up
             }
             WM_SETCURSOR if wp.0 == h.0 as usize && (lp.0 & 0xffff) as u32 == HTCLIENT => {
                 // mid-nudge the splitters on screen aren't where a.s says yet, so no hit test then
