@@ -64,6 +64,7 @@ pub(crate) struct Unpacked {
     skipped: usize,     // not archives
     empty: usize,       // nothing inside
     failed: usize,      // couldn't be opened
+    cut: usize,         // the list of what is inside broke off: left alone
     aborted: bool,      // something skipped or cancelled in the copy
     // of each in `names`, its ZIP: unpacked from a copy with the names marked UTF-8; needed one and couldn't have it;
     // its __MACOSX folder left out; names inside whose letters are stored apart
@@ -99,6 +100,7 @@ pub(crate) fn unpack_text(ko: bool, c: &Unpacked) -> (String, bool) {
         (c.skipped, "{k} not archives, skipped", "압축 파일이 아닌 {k}개는 건너뜀"),
         (c.empty, "{k} empty", "빈 압축 파일 {k}개"),
         (c.failed, "{k} couldn't be opened", "열 수 없는 압축 파일 {k}개"),
+        (c.cut, "{k} couldn't be read to the end, not unpacked", "끝까지 읽지 못해 풀지 않은 압축 파일 {k}개"),
         (fixed, "ZIPs with names fixed: {k}", "이름을 바로잡은 ZIP {k}개"),
         (garbled, "ZIPs whose names may be garbled: {k}", "이름이 깨졌을 수 있는 ZIP {k}개"),
         (mac, "Mac-only __MACOSX folder left out", "맥 전용 __MACOSX 폴더는 뺌"),
@@ -109,7 +111,7 @@ pub(crate) fn unpack_text(ko: bool, c: &Unpacked) -> (String, bool) {
             s += &if ko { kr } else { en }.replace("{k}", &k.to_string());
         }
     }
-    (s, n == 0 || c.failed > 0 || c.empty > 0 || garbled > 0 || c.aborted)
+    (s, n == 0 || c.failed > 0 || c.cut > 0 || c.empty > 0 || garbled > 0 || c.aborted)
 }
 
 // Alt+F9 in a file list: the pane's whole selection into its own folder.
@@ -216,30 +218,43 @@ unsafe fn unpack_start(i: usize, dst: String, picked: std::result::Result<Vec<St
     }
 }
 
-// What the shell lists in a folder or archive: the items, and each one's (name, real folder). None: it can't be opened.
-#[allow(clippy::type_complexity)]
-unsafe fn listed(item: &IShellItem) -> Option<(Vec<IShellItem>, Vec<(String, bool)>)> {
-    let list: IEnumShellItems = item.BindToHandler(None, &BHID_EnumItems).ok()?;
-    let (mut kids, mut tops) = (Vec::new(), Vec::new());
+// Everything `next` gives until its end (None, or a "no more" error); any other error means the list broke off.
+fn read_all<T>(mut next: impl FnMut() -> Result<Option<T>>) -> Result<Vec<T>> {
+    let mut all = Vec::new();
     loop {
-        let (mut one, mut n) = ([None], 0u32);
-        if list.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
-            break;
+        match next() {
+            Ok(Some(one)) => all.push(one),
+            Ok(None) => return Ok(all),
+            Err(e) if [ERROR_NO_MORE_FILES.to_hresult(), ERROR_NO_MORE_ITEMS.to_hresult()].contains(&e.code()) => return Ok(all),
+            Err(e) => return Err(e),
         }
-        let Some(it) = one[0].take() else { break };
+    }
+}
+
+// What the shell lists in a folder or archive: the items, and each one's (name, real folder). None: it can't be opened;
+// Some(Err): the list broke off, so what came before is not the whole.
+#[allow(clippy::type_complexity)]
+unsafe fn listed(item: &IShellItem) -> Option<Result<(Vec<IShellItem>, Vec<(String, bool)>)>> {
+    let list: IEnumShellItems = item.BindToHandler(None, &BHID_EnumItems).ok()?;
+    let all = read_all(|| {
+        let (mut one, mut n) = ([None], 0u32);
+        list.Next(&mut one, Some(&mut n))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let it: IShellItem = one[0].take().ok_or_else(|| Error::from(E_FAIL))?; // counted but not there: broken off too
         let name = it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).map(|p| pwstr(p)).unwrap_or_default();
         let folder = real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).map_or(0, |f| f.0));
-        kids.push(it);
-        tops.push((name, folder));
-    }
-    Some((kids, tops))
+        Ok(Some((it, (name, folder))))
+    });
+    Some(all.map(|v| v.into_iter().unzip()))
 }
 
 // Whether the shell itself lists `path` (a/b.txt) in the archive under that very name: then nothing needs fixing.
 unsafe fn shell_lists(archive: &IShellItem, path: &str) -> bool {
     let mut at = archive.clone();
     path.trim_end_matches('/').split('/').all(|part| {
-        let Some((mut kids, names)) = listed(&at) else { return false };
+        let Some(Ok((mut kids, names))) = listed(&at) else { return false };
         names.iter().position(|n| n.0 == part).map(|k| at = kids.swap_remove(k)).is_some()
     })
 }
@@ -319,8 +334,12 @@ pub(crate) unsafe fn unpack_work(archives: &[String], dst: &str, fallback: &str)
             c.skipped += 1; // a kind this Windows doesn't open (7z / RAR before Windows 11 23H2)
             continue;
         }
-        let Some((mut kids, mut tops)) = listed(&item) else {
+        let Some(list) = listed(&item) else {
             c.failed += 1;
+            continue;
+        };
+        let Ok((mut kids, mut tops)) = list else {
+            c.cut += 1; // before anything is made or queued: a part must not pass for the whole
             continue;
         };
         let (mut fixed, mut garbled, mut mac, mut es) = (false, false, false, Vec::new());
@@ -333,7 +352,7 @@ pub(crate) unsafe fn unpack_work(archives: &[String], dst: &str, fallback: &str)
             if let Some((_, at)) = unmarked.filter(|(name, _)| !shell_lists(&item, name)) {
                 let size = std::fs::metadata(a).map_or(u64::MAX, |m| m.len());
                 let copy = (size <= FIX_ONE.min(room)).then(|| marked_copy(a, &at).ok()).flatten();
-                let open = |m: &Marked| listed(&SHCreateItemFromParsingName(&HSTRING::from(m.zip.as_os_str()), None).ok()?);
+                let open = |m: &Marked| listed(&SHCreateItemFromParsingName(&HSTRING::from(m.zip.as_os_str()), None).ok()?)?.ok();
                 match copy.and_then(|m| Some((open(&m).filter(|l| !l.0.is_empty())?, m))) {
                     Some((list, m)) => {
                         (kids, tops) = list;
@@ -470,6 +489,33 @@ mod tests {
         assert_eq!(unpack_text(true, &mac), ("압축을 풀지 않았습니다 · 열 수 없는 압축 파일 2개".into(), true));
         let bad = Unpacked { names: vec!["a".into()], notes: vec![[false, true, false, false]], ..Default::default() };
         assert_eq!(unpack_text(false, &bad), ("Unpacked 1 archive → a · ZIPs whose names may be garbled: 1".into(), true));
+        // one whose list broke off: a warning, alone or beside one that went well
+        let cut = |names: &[&str], cut| Unpacked { cut, ..c(names, 0, 0, 0, false) };
+        assert_eq!(unpack_text(true, &cut(&["a"], 1)), ("압축 파일 1개를 풀었습니다 → a · 끝까지 읽지 못해 풀지 않은 압축 파일 1개".into(), true));
+        assert_eq!(unpack_text(false, &cut(&["a"], 1)), ("Unpacked 1 archive → a · 1 couldn't be read to the end, not unpacked".into(), true));
+        assert_eq!(unpack_text(true, &cut(&[], 2)), ("압축을 풀지 않았습니다 · 끝까지 읽지 못해 풀지 않은 압축 파일 2개".into(), true));
+        assert_eq!(unpack_text(false, &cut(&[], 2)), ("Nothing unpacked · 2 couldn't be read to the end, not unpacked".into(), true));
+    }
+
+    #[test]
+    fn list_broken_off() {
+        // items 1..=good, then `end`; never asked again after it
+        let go = |good: i32, end: Result<Option<i32>>| {
+            let (mut k, mut end) = (0, Some(end));
+            read_all(|| {
+                k += 1;
+                if k <= good { Ok(Some(k)) } else { end.take().unwrap() }
+            })
+            .map_err(|e| e.code())
+        };
+        assert_eq!(go(2, Ok(None)), Ok(vec![1, 2]));
+        assert_eq!(go(0, Ok(None)), Ok(vec![]));
+        for end in [ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS] {
+            assert_eq!(go(2, Err(end.to_hresult().into())), Ok(vec![1, 2]));
+        }
+        let gone = ERROR_NETNAME_DELETED.to_hresult();
+        assert_eq!(go(0, Err(gone.into())), Err(gone));
+        assert_eq!(go(2, Err(gone.into())), Err(gone));
     }
 
     #[test]
