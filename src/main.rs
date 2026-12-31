@@ -2875,6 +2875,8 @@ mod tests {
         assert_eq!(session_arg(&["a.grids".into(), "b".into()]), None);
 
         assert_eq!(filter_spec(" pdf; *.TXT ;"), "*pdf*;*.TXT");
+        assert_eq!(filter_spec("*.pdf;!초안; ! old ;!*.tmp;!!x;!; ! "), "*.pdf;!*초안*;!*old*;!*.tmp;!*!x*");
+        assert_eq!((filter_spec("!"), filter_spec("a!;*!*")), (String::new(), "*a!*;*!*".to_string()));
         // filter / Num+: ZIPs (FOLDER|STREAM) match by name like files; an unreadable item stays in the filtered list
         let (f, s) = (SFGAO_FOLDER.0, SFGAO_STREAM.0);
         assert_eq!([real_folder(f), real_folder(f | s), real_folder(s), real_folder(0)], [true, false, false, false]);
@@ -10055,6 +10057,39 @@ mod tests { tr("in", "안") }
             let spec = filter_spec(typed);
             let fits = name_fits(name, &HSTRING::from(&spec), composed(&spec).map(HSTRING::from).as_ref());
             assert_eq!(fits, want && typed != "ㅂㄱㅅ", "{typed} / {name}");
+        }
+    }
+
+    // '!' pieces leave names out, in the filter and (without the initials) in Num+'s box.
+    #[test]
+    fn filter_leaves_out() {
+        let hwp = "\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}.hwp"; // 보고서.hwp as a Mac stores it
+        for (typed, name, want) in [
+            ("*.pdf;*.txt", "a.txt", true),
+            ("*.pdf;!초안", "계약.pdf", true),
+            ("*.pdf;!초안", "계약 초안.pdf", false),
+            ("*.pdf;!초안", "계약.hwp", false),
+            ("!초안;*.pdf;*.hwp", "계약.hwp", true), // in any order
+            ("!*.tmp", "a.txt", true),
+            ("!*.tmp", "a.TMP", false),
+            ("!Draft", "my dRAFT.txt", false),
+            ("!*.tmp;!old", "old.txt", false),
+            ("*.txt;!", "a.txt", true),
+            ("!보고서", hwp, false),
+            ("!사진", hwp, true),
+            ("*.hwp;!보고?.hwp", hwp, false),
+            ("*!*", "wow!.txt", true), // names with a '!' in them
+            ("*!*", "wow.txt", false),
+            ("!!", "wow!.txt", false),
+            ("!!wow", "wow.txt", true),
+        ] {
+            for initials in [false, true] {
+                assert_eq!(spec_takes(&filter_spec(typed), name, initials), want, "{typed} / {name}");
+            }
+        }
+        for (typed, name) in [("!ㅂㄱㅅ", "보고서.hwp"), ("*.hwp;!ㅂㄱㅅ", "보고서.hwp"), ("!ㅂㄱㅅ", hwp)] {
+            let spec = filter_spec(typed);
+            assert!(!spec_takes(&spec, name, true) && spec_takes(&spec, name, false) && spec_takes(&spec, "사진.hwp", true), "{typed}");
         }
     }
 

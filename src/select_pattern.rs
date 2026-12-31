@@ -87,7 +87,7 @@ pub(crate) unsafe fn open_match(i: usize, desel: bool) {
     _ = MoveWindow(edit, e.left, e.top, e.right - e.left, e.bottom - e.top, false);
     // Num+ and Num− sound different to a screen reader (taken off in WM_DESTROY, however the popup goes)
     a11y_name(edit, Some(if desel { tr("Deselect by pattern", "패턴으로 선택 해제") } else { tr("Select by pattern", "패턴으로 선택") }));
-    a11y_desc(edit, Some(tr("*.jpg;*.png, part of a name, >10MB or <7d · Enter apply · Shift+Enter the other way · Esc close", "*.jpg;*.png, 이름 일부, >10MB 또는 <7d · Enter 적용 · Shift+Enter 반대로 · Esc 닫기")));
+    a11y_desc(edit, Some(tr("*.jpg;*.png, part of a name, !draft to leave out, >10MB or <7d · Enter apply · Shift+Enter the other way · Esc close", "*.jpg;*.png, 이름 일부, !초안 = 빼고, >10MB 또는 <7d · Enter 적용 · Shift+Enter 반대로 · Esc 닫기")));
     let cue = HSTRING::from(tr("e.g. *.jpg; >5MB; <7d", "예: *.jpg; >5MB; <7d"));
     SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
     app(|a| a.matcher = Some(Matcher { h, edit, pane: i, path, desel }));
@@ -343,12 +343,14 @@ fn parse_cond(t: &str) -> Option<Cond> {
 
 // The select box's text: the name pattern (filter_spec of the pieces that aren't conditions) and the conditions,
 // pieces starting with '<' or '>' (neither can be in a Windows file name, so no pattern reads differently).
-// Err: the first condition that can't be read.
+// Err: the first condition that can't be read, or has a '!' before it (that leaves out names only).
 pub(crate) fn parse_match(text: &str) -> std::result::Result<(String, Vec<Cond>), String> {
     let (mut names, mut conds) = (Vec::new(), Vec::new());
     for part in text.split(';').map(str::trim) {
         if part.starts_with(['<', '>']) {
             conds.push(parse_cond(part).ok_or_else(|| part.to_string())?);
+        } else if part.trim_start_matches(['!', ' ']).starts_with(['<', '>']) {
+            return Err(part.to_string());
         } else {
             names.push(part);
         }
@@ -390,9 +392,6 @@ pub(crate) unsafe fn run_match(flip: bool) {
         return;
     }
     app(|a| a.match_last = text.clone());
-    // conditions only: every file; an empty spec would match nothing
-    let joined = composed(&spec).map(HSTRING::from);
-    let spec = (!spec.is_empty()).then(|| HSTRING::from(spec));
     let need_size = conds.iter().any(|c| matches!(c, Cond::Bigger(_) | Cond::Smaller(_)));
     let need_time = conds.iter().any(|c| matches!(c, Cond::Older(_) | Cond::Newer(_)));
     let ft = GetSystemTimeAsFileTime();
@@ -404,9 +403,10 @@ pub(crate) unsafe fn run_match(flip: bool) {
         if real_folder(attr) {
             return false;
         }
-        if let Some(spec) = &spec {
+        // conditions only: every file; an empty spec would match nothing
+        if !spec.is_empty() {
             let Ok(name) = it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).map(|p| pwstr(p)) else { return false };
-            if !name_fits(&name, spec, joined.as_ref()) {
+            if !spec_takes(&spec, &name, false) {
                 return false;
             }
         }
@@ -2024,11 +2024,12 @@ mod tests {
         // names and conditions mixed: the names make the same spec as before
         assert_eq!(parse_match("*.mp4; >500MB; holiday"), Ok(("*.mp4;*holiday*".to_string(), vec![Bigger(500 << 20)])));
         // what can't be read is said back as typed (no guessing what a bare m or no unit means)
-        for bad in [">abc", "<5XB", "<5m", ">10", ">", "<-5MB", ">1e3KB", ">infKB", ">1.2.3MB", "<7 days", ">=5MB"] {
+        for bad in [">abc", "<5XB", "<5m", ">10", ">", "<-5MB", ">1e3KB", ">infKB", ">1.2.3MB", "<7 days", ">=5MB", "!>10MB", "! <7d", "!!>10MB"] {
             assert_eq!(parse_match(&format!("*.jpg; {bad}")), Err(bad.to_string()), "{bad}");
         }
+        assert_eq!(parse_match("*.mp4;!샘플;>500MB;!"), Ok(("*.mp4;!*샘플*".to_string(), vec![Bigger(500 << 20)])));
         // no '<' or '>': exactly the spec it was before
-        for t in ["*.jpg;*.png", "pdf; *.txt", "a b", "", " ; ", "x?.doc"] {
+        for t in ["*.jpg;*.png", "pdf; *.txt", "a b", "", " ; ", "x?.doc", "!*.tmp"] {
             assert_eq!(parse_match(t), Ok((filter_spec(t), vec![])), "{t}");
         }
         // far too big: kept in u64

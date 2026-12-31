@@ -4527,14 +4527,20 @@ pub(crate) fn name_fits(name: &str, spec: &HSTRING, joined: Option<&HSTRING>) ->
     }
 }
 
-// Whether the name filter `spec` takes an item by its own name (child_name).
-fn spec_takes(spec: &str, name: &str) -> bool {
-    name_fits(name, &HSTRING::from(spec), composed(spec).map(HSTRING::from).as_ref()) || spec_initials(spec, name)
+// Whether `spec` (filter_spec's, not empty) takes an item by its own name (child_name): one of its pieces does, or it
+// has only '!' ones, and none of those does. `initials`: Korean initials count too (the filter; not Num+).
+pub(crate) fn spec_takes(spec: &str, name: &str, initials: bool) -> bool {
+    let fits = |spec: &str| name_fits(name, &HSTRING::from(spec), composed(spec).map(HSTRING::from).as_ref()) || (initials && spec_initials(spec, name));
+    if !spec.contains('!') {
+        return fits(spec);
+    }
+    let [any, not] = split_spec(spec);
+    (any.is_empty() || fits(&any.join(";"))) && (not.is_empty() || !fits(&not.join(";")))
 }
 
 // The first of `items` (index, own name; None: not read), in the list's order, that `spec` takes; SEND_MAX looked at.
 pub(crate) fn first_match(items: impl Iterator<Item = (i32, Option<String>)>, spec: &str) -> Option<(i32, String)> {
-    items.take(SEND_MAX as usize).find_map(|(k, name)| Some((k, name.filter(|n| spec_takes(spec, n))?)))
+    items.take(SEND_MAX as usize).find_map(|(k, name)| Some((k, name.filter(|n| spec_takes(spec, n, true))?)))
 }
 
 // ↓ in pane i's filter `e`: what is typed applies now, the list takes the focus and its first match is selected.
@@ -5354,7 +5360,7 @@ impl ICommDlgBrowser_Impl for Host_Impl {
                 return Ok(()); // folders stay, so a filtered pane can still be navigated
             }
             let name = child_name(&sf, pidl)?;
-            if spec_takes(&spec, &name) {
+            if spec_takes(&spec, &name, true) {
                 Ok(())
             } else {
                 Err(S_FALSE.into())

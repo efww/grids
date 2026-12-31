@@ -2281,8 +2281,8 @@ pub(crate) fn field_help_text(id: i32, ko: bool) -> &'static str {
     match (id == ID_EDIT, ko) {
         (true, false) => "Enter go  ·  ↑/↓ earlier commands  ·  Tab complete a name  ·  part of a folder name: recent or favourite  ·  cmd, wt, powershell: run here  ·  Ctrl+Enter run on the selected files  ·  Ctrl+Shift+Enter as administrator  ·  Esc cancel",
         (true, true) => "Enter 이동  ·  ↑/↓ 이전 명령  ·  Tab 이름 자동완성  ·  폴더 이름 일부 = 최근·즐겨찾기  ·  cmd·wt·powershell = 이 폴더에서 실행  ·  Ctrl+Enter 고른 파일로 실행  ·  Ctrl+Shift+Enter 관리자  ·  Esc 취소",
-        (false, false) => "*.pdf;*.txt or part of a name  ·  ↓ first match  ·  ↑ earlier filters  ·  Alt+↓ file types  ·  Enter apply now  ·  Ctrl+Enter in every pane  ·  Shift+Enter Windows Search in subfolders too  ·  Esc clear",
-        (false, true) => "*.pdf;*.txt 또는 이름 일부  ·  ↓ 맞는 첫 항목  ·  ↑ 이전 필터  ·  Alt+↓ 파일 종류  ·  Enter 바로 적용  ·  Ctrl+Enter 모든 패널에  ·  Shift+Enter 하위 폴더까지 Windows 검색  ·  Esc 지우기",
+        (false, false) => "*.pdf;*.txt or part of a name  ·  !draft leaves out  ·  ↓ first match  ·  ↑ earlier filters  ·  Alt+↓ file types  ·  Enter apply now  ·  Ctrl+Enter in every pane  ·  Shift+Enter Windows Search in subfolders too  ·  Esc clear",
+        (false, true) => "*.pdf;*.txt 또는 이름 일부  ·  !초안 = 빼고  ·  ↓ 맞는 첫 항목  ·  ↑ 이전 필터  ·  Alt+↓ 파일 종류  ·  Enter 바로 적용  ·  Ctrl+Enter 모든 패널에  ·  Shift+Enter 하위 폴더까지 Windows 검색  ·  Esc 지우기",
     }
 }
 
@@ -2291,8 +2291,8 @@ pub(crate) fn field_desc(id: i32, ko: bool) -> &'static str {
     match (id == ID_EDIT, ko) {
         (true, false) => "A path, part of a recent or favourite folder's name, or cmd, wt, powershell to run here. ↑/↓ earlier commands, Tab completes a name, Ctrl+Enter runs it on the selected files, Ctrl+Shift+Enter runs as administrator, Esc cancels",
         (true, true) => "경로, 최근·즐겨찾기 폴더 이름 일부, 또는 이 폴더에서 실행할 cmd·wt·powershell. ↑/↓ 이전 명령, Tab 이름 자동완성, Ctrl+Enter 고른 파일로 실행, Ctrl+Shift+Enter 관리자로 실행, Esc 취소",
-        (false, false) => "Names like *.pdf;*.txt or part of a name. ↓ goes to the first match, ↑ earlier filters, Alt+↓ file types, Enter applies now, Ctrl+Enter applies in every pane, Shift+Enter searches this folder and its subfolders with Windows Search, Esc clears",
-        (false, true) => "*.pdf;*.txt 같은 이름이나 이름 일부. ↓ 맞는 첫 항목으로, ↑ 이전 필터, Alt+↓ 파일 종류, Enter 바로 적용, Ctrl+Enter 모든 패널에 적용, Shift+Enter 이 폴더와 하위 폴더를 Windows 검색, Esc 지우기",
+        (false, false) => "Names like *.pdf;*.txt or part of a name, !draft to leave out. ↓ goes to the first match, ↑ earlier filters, Alt+↓ file types, Enter applies now, Ctrl+Enter applies in every pane, Shift+Enter searches this folder and its subfolders with Windows Search, Esc clears",
+        (false, true) => "*.pdf;*.txt 같은 이름이나 이름 일부, !초안은 빼고. ↓ 맞는 첫 항목으로, ↑ 이전 필터, Alt+↓ 파일 종류, Enter 바로 적용, Ctrl+Enter 모든 패널에 적용, Shift+Enter 이 폴더와 하위 폴더를 Windows 검색, Esc 지우기",
     }
 }
 

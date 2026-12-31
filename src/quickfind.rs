@@ -77,7 +77,8 @@ fn initial_spans<'a>(name: &'a str, word: &str) -> impl Iterator<Item = (usize, 
     })
 }
 
-/// The plain words of a filter's spec (filter_spec's "*word*"); a pattern with other wildcards is none.
+/// The plain words of a filter's spec (filter_spec's "*word*"); a pattern with other wildcards is none, nor is a word
+/// left out ("!*word*").
 fn spec_words(spec: &str) -> impl Iterator<Item = &str> {
     spec.split(';').filter_map(|t| t.strip_prefix('*')?.strip_suffix('*')).filter(|w| !w.is_empty() && !w.contains(['*', '?']))
 }
@@ -675,6 +676,8 @@ mod tests {
             ("견*적", &[]),
             ("*;**;***", &[]),
             ("", &[]),
+            ("견적;!초안", &["견적"]), // a word left out marks nothing
+            ("!초안", &[]),
         ] {
             assert_eq!(filter_words(&filter_spec(typed)), words, "{typed}");
         }

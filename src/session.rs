@@ -1356,11 +1356,26 @@ pub(crate) fn human(b: u64) -> String {
     }
 }
 
-/// "pdf; *.txt" -> "*pdf*;*.txt" for PathMatchSpec: plain words match anywhere in the name.
+/// The ';' pieces of a filter as typed, or of its spec: whether a '!' leads it (names left out, as in Everything and
+/// VS Code), and the rest. Only the first '!' counts ("!!x" leaves out "!x"); one with nothing after it yet is no piece.
+fn pieces(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    let parts = text.split(';').map(str::trim);
+    parts.map(|t| t.strip_prefix('!').map_or((false, t), |r| (true, r.trim_start()))).filter(|p| !p.1.is_empty())
+}
+
+/// "pdf; *.txt; !draft" -> "*pdf*;*.txt;!*draft*": plain words match anywhere in the name. PathMatchSpec knows no '!':
+/// spec_takes reads it.
 pub(crate) fn filter_spec(text: &str) -> String {
-    let parts = text.split(';').map(str::trim).filter(|t| !t.is_empty());
-    let parts = parts.map(|t| if t.contains(['*', '?']) { t.to_string() } else { format!("*{t}*") });
-    parts.collect::<Vec<_>>().join(";")
+    let spec = |(not, t): (bool, &str)| {
+        let t = if t.contains(['*', '?']) { t.to_string() } else { format!("*{t}*") };
+        if not { format!("!{t}") } else { t }
+    };
+    pieces(text).map(spec).collect::<Vec<_>>().join(";")
+}
+
+/// Those pieces apart: what a name must match one of (none: any name does), and what it must not, without the '!'.
+pub(crate) fn split_spec(text: &str) -> [Vec<&str>; 2] {
+    [false, true].map(|not| pieces(text).filter(|p| p.0 == not).map(|p| p.1).collect())
 }
 
 /// Longest filter the empty-list words show before '…': a kind's spec (*.jpg;*.jpeg;…) is far longer.
@@ -1526,11 +1541,20 @@ fn search_term(q: &str) -> Option<String> {
 }
 
 /// Shift+Enter in the filter: a Windows search (search-ms:) for what is typed, in `folder` and every folder under
-/// it, as Explorer's search box makes it; "*.jpg;*.png" (a kind's spec) finds either ("*.jpg OR *.png"). Everything
-/// but letters, digits and - _ . ~ is percent-encoded, as Windows writes it, so & # = + in the words stay words.
+/// it, as Explorer's search box makes it; "*.jpg;*.png" (a kind's spec) finds either ("*.jpg OR *.png"), and
+/// "*.jpg;*.png;!draft" leaves names out ("(*.jpg OR *.png) NOT draft"; several words quoted, or NOT takes only the
+/// first). Everything but letters, digits and - _ . ~ is percent-encoded, as Windows writes it, so & # = + in the words stay words.
 /// None when nothing is typed.
 pub(crate) fn search_ms_url(text: &str, folder: &str, ko: bool) -> Option<String> {
-    let term = text.split(';').map(str::trim).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" OR ");
+    let [any, not] = split_spec(text);
+    let either = any.join(" OR ");
+    let mut words = match any.len() {
+        0 => vec![],
+        n if n > 1 && !not.is_empty() => vec![format!("({either})")],
+        _ => vec![either],
+    };
+    words.extend(not.iter().map(|n| if n.contains(char::is_whitespace) { format!("NOT \"{n}\"") } else { format!("NOT {n}") }));
+    let term = words.join(" ");
     if term.is_empty() {
         return None;
     }
@@ -2530,6 +2554,7 @@ mod tests {
     #[test]
     fn search_ms_url_round_trips() {
         assert_eq!((search_ms_url("  ", r"C:\x", false), search_ms_url(" ; ;", r"C:\x", true)), (None, None));
+        assert_eq!(search_ms_url("!; ! ", r"C:\x", false), None); // as filter_spec: nothing typed yet
         let u = search_ms_url(" report ", r"C:\Users\Public", false).unwrap();
         assert!(u.starts_with("search-ms:displayname=Search%20results%20for%20%E2%80%9Creport%E2%80%9D%20%C2%B7%20Public&"), "{u}");
         assert!(u.ends_with("&crumb=System.Generic.String%3Areport&crumb=location:C%3A%5CUsers%5CPublic"), "{u}");
@@ -2541,6 +2566,9 @@ mod tests {
             ("보고 서", "Search: 보고 서", "검색: 보고 서"),
             ("R&D #2 = a+b 100%", "Search: R&D #2 = a+b 100%", "검색: R&D #2 = a+b 100%"),
             ("*.jpg;*.png", "Search: *.jpg OR *.png", "검색: *.jpg OR *.png"),
+            ("*.jpg;!초안;*.png", "Search: (*.jpg OR *.png) NOT 초안", "검색: (*.jpg OR *.png) NOT 초안"),
+            ("*.pdf;! draft;!", "Search: *.pdf NOT draft", "검색: *.pdf NOT draft"),
+            ("!*.tmp;!old copy", "Search: NOT *.tmp NOT \"old copy\"", "검색: NOT *.tmp NOT \"old copy\""),
         ] {
             for ko_ui in [false, true] {
                 let u = search_ms_url(typed, r"D:\자료 & 문서", ko_ui).unwrap();
