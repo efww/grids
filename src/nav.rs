@@ -1,4 +1,5 @@
 use crate::*;
+use windows::Win32::System::Memory::GlobalSize;
 use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
@@ -5311,25 +5312,91 @@ pub(crate) unsafe fn drag_folder_out(h: HWND, place: &str) {
 // "Preferred DropEffect" = link on a drag's data: targets that follow it (Explorer, the desktop) default to
 // a shortcut; others pick for themselves. Best effort: without it the drag still works.
 unsafe fn prefer_link(data: &IDataObject) {
-    let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, 4) else { return };
-    let p = GlobalLock(g) as *mut u32;
-    if p.is_null() {
-        _ = GlobalFree(Some(g));
-        return;
-    }
-    *p = DROPEFFECT_LINK.0;
-    _ = GlobalUnlock(g);
-    let fmt = FORMATETC {
-        cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16,
+    set_drag_data(data, w!("Preferred DropEffect"), DROPEFFECT_LINK.0);
+}
+
+unsafe fn drag_format(name: PCWSTR) -> FORMATETC {
+    FORMATETC {
+        cfFormat: RegisterClipboardFormatW(name) as u16,
         ptd: std::ptr::null_mut(),
         dwAspect: DVASPECT_CONTENT.0,
         lindex: -1,
         tymed: TYMED_HGLOBAL.0 as u32,
-    };
+    }
+}
+
+// Puts `v` (plain bytes) on a drag's data under the named format; a source that takes none is left as it was.
+unsafe fn set_drag_data<T: Copy>(data: &IDataObject, format: PCWSTR, v: T) {
+    let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, size_of::<T>()) else { return };
+    let p = GlobalLock(g) as *mut T;
+    if p.is_null() {
+        _ = GlobalFree(Some(g));
+        return;
+    }
+    p.write_unaligned(v);
+    _ = GlobalUnlock(g);
     let med = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: g }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
-    if data.SetData(&fmt, &med, true).is_err() {
+    if data.SetData(&drag_format(format), &med, true).is_err() {
         _ = GlobalFree(Some(g)); // taken only when it succeeds
     }
+}
+
+// The words by the pointer while dragging, as Explorer's "Move to Documents": (picture, text with %1, what %1 is).
+type DropLabel = (DROPIMAGETYPE, String, String);
+const DROP_TEXT: usize = 259; // DROPDESCRIPTION's texts hold 260 UTF-16 units, the last one 0
+
+// What a drop with `eff` does: opens a folder in pane `name` (`open`: a pane's header) or sends the files to `name`.
+// None: nothing would happen.
+fn drop_label(ko: bool, open: bool, name: &str, eff: DROPEFFECT) -> Option<DropLabel> {
+    let is = |e: DROPEFFECT| eff.0 & e.0 != 0;
+    let (image, en, k) = if !(is(DROPEFFECT_MOVE) || is(DROPEFFECT_COPY) || is(DROPEFFECT_LINK)) {
+        return None;
+    } else if open {
+        (DROPIMAGE_LINK, "Open folder in pane %1", "패널 %1에서 폴더 열기")
+    } else if is(DROPEFFECT_MOVE) {
+        (DROPIMAGE_MOVE, "Move to %1", "%1(으)로 이동")
+    } else if is(DROPEFFECT_COPY) {
+        (DROPIMAGE_COPY, "Copy to %1", "%1(으)로 복사")
+    } else {
+        (DROPIMAGE_LINK, "Create link in %1", "%1에 바로 가기 만들기")
+    };
+    let mut units = 0;
+    let cut = name.chars().take_while(|c| {
+        units += c.len_utf16();
+        units <= DROP_TEXT
+    });
+    Some((image, if ko { k } else { en }.into(), cut.collect()))
+}
+
+// None: back to Windows' own words.
+unsafe fn set_drop_label(data: &IDataObject, label: Option<&DropLabel>) {
+    let wide = |s: &str| {
+        let mut b = [0u16; DROP_TEXT + 1];
+        b[..DROP_TEXT].iter_mut().zip(s.encode_utf16()).for_each(|(to, c)| *to = c);
+        b
+    };
+    let (image, text, name) = label.map_or((DROPIMAGE_INVALID, "", ""), |l| (l.0, l.1.as_str(), l.2.as_str()));
+    set_drag_data(data, CFSTR_DROPDESCRIPTION, DROPDESCRIPTION { r#type: image, szMessage: wide(text), szInsert: wide(name) });
+}
+
+// The words now on the drag's data, whoever put them there (DROPIMAGE_INVALID: taken off again); None: never any.
+unsafe fn get_drop_label(data: &IDataObject) -> Option<DropLabel> {
+    let mut med = data.GetData(&drag_format(CFSTR_DROPDESCRIPTION)).ok()?;
+    let mut got = None;
+    if med.tymed == TYMED_HGLOBAL.0 as u32 {
+        let g = med.u.hGlobal;
+        let p = GlobalLock(g) as *const DROPDESCRIPTION;
+        if !p.is_null() {
+            if GlobalSize(g) >= size_of::<DROPDESCRIPTION>() {
+                let d = p.read_unaligned();
+                let text = |b: [u16; DROP_TEXT + 1]| String::from_utf16_lossy(b.split(|&c| c == 0).next().unwrap_or_default());
+                got = Some((d.r#type, text(d.szMessage), text(d.szInsert)));
+            }
+            _ = GlobalUnlock(g);
+        }
+    }
+    ReleaseStgMedium(&mut med);
+    got
 }
 
 // A drag passed on to one folder's shell drop target at a time. Its target is made once on entering that folder
@@ -5342,12 +5409,37 @@ pub(crate) struct Relay {
     to: RefCell<Option<(String, Option<IDropTarget>)>>, // the folder over, and its target (None: takes no drops)
     keys: Cell<MODIFIERKEYS_FLAGS>, // keys at the last DragEnter / DragOver: the drop's own have lost the mouse button
     eff: Cell<DROPEFFECT>,          // what the folder's target said at the last DragEnter / DragOver
+    said: RefCell<Option<DropLabel>>, // Grids' own words now on the data: taken off before the drag goes elsewhere
 }
 
 impl Relay {
     pub(crate) fn begin(&self, d: &Ref<IDataObject>, allowed: DROPEFFECT) {
         *self.data.borrow_mut() = d.cloned();
         self.allowed.set(allowed);
+        self.said.take(); // about the last drag's data, had its source died without a DragLeave
+    }
+    // Grids' words by the pointer (None: off), written only when they change. Before the drag image helper is called.
+    unsafe fn say(&self, label: Option<DropLabel>) {
+        if *self.said.borrow() == label {
+            return;
+        }
+        let data = self.data.borrow().clone();
+        if let Some(d) = data {
+            set_drop_label(&d, label.as_ref());
+        }
+        *self.said.borrow_mut() = label;
+    }
+    // After over(): the folder's own target may have put its words there, and those stay; if not, Grids' say it.
+    unsafe fn say_to(&self, place: &str, keys: MODIFIERKEYS_FLAGS, eff: DROPEFFECT) {
+        let data = self.data.borrow().clone();
+        let now = data.and_then(|d| get_drop_label(&d)).filter(|l| l.0 != DROPIMAGE_INVALID);
+        let shells = now.is_some() && now != *self.said.borrow();
+        *self.said.borrow_mut() = now.filter(|_| !shells);
+        if !shells {
+            // Shift on the Recycle Bin deletes for good: never "Move to Recycle Bin"
+            let for_good = place == RECYCLE_BIN && keys.0 & MK_SHIFT.0 != 0;
+            self.say(drop_label(KO.load(Ordering::Relaxed), false, &place_label(place), eff).filter(|_| !for_good));
+        }
     }
     // Over `place` now: the effect its target gives (NONE when it has none or says no).
     pub(crate) unsafe fn over(&self, place: &str, keys: MODIFIERKEYS_FLAGS, pt: &POINTL) -> DROPEFFECT {
@@ -5363,6 +5455,7 @@ impl Relay {
             return eff;
         }
         self.leave();
+        self.say(None); // the header's or the last folder's: this one's target starts clean
         let t = folder_drop_target(place);
         let data = self.data.borrow().clone();
         let entered = match (&t, &data) {
@@ -5400,6 +5493,7 @@ impl Relay {
     }
     pub(crate) unsafe fn end(&self) {
         self.leave();
+        self.say(None); // while the data is still here
         self.data.take();
     }
 }
@@ -5442,10 +5536,12 @@ impl PaneDrop {
             DropAt::Into(k, path) if self.ok.get() => {
                 self.hover(false);
                 *effect = self.relay.over(&path, keys, pt);
+                self.relay.say_to(&path, keys, *effect);
                 self.light((*effect != DROPEFFECT_NONE).then_some(k)); // a folder that says no isn't lit
             }
             DropAt::Into(..) | DropAt::Refuse => {
                 self.relay.leave();
+                self.relay.say(None);
                 self.hover(false);
                 self.light(None);
                 *effect = DROPEFFECT_NONE;
@@ -5454,6 +5550,8 @@ impl PaneDrop {
                 self.relay.leave();
                 self.light(None);
                 self.pick(effect);
+                let pane = (self.slot.load(Ordering::SeqCst) + 1).to_string();
+                self.relay.say(drop_label(KO.load(Ordering::Relaxed), true, &pane, *effect));
             }
         }
     }
@@ -5529,6 +5627,7 @@ impl IDropTarget_Impl for PaneDrop_Impl {
             *effect = DROPEFFECT_NONE;
             self.hover(false);
             self.light(None); // off before the shell's dialogs, if any
+            self.relay.say(None); // before the image goes, and before drop_on lets go of the data
             let image_off = |eff: DROPEFFECT| {
                 if let Some(hp) = &self.helper {
                     _ = hp.Drop(d.as_ref(), &POINT { x: pt.x, y: pt.y }, eff);
@@ -5591,6 +5690,7 @@ pub(crate) unsafe fn button_drop(h: HWND, place: String) {
 impl ButtonDrop {
     unsafe fn over(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) {
         *effect = self.relay.over(&self.place, keys, pt);
+        self.relay.say_to(&self.place, keys, *effect);
         press_drop_btn(self.hwnd, *effect != DROPEFFECT_NONE);
     }
 }
@@ -5628,6 +5728,7 @@ impl IDropTarget_Impl for ButtonDrop_Impl {
     fn Drop(&self, d: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         unsafe {
             let eff = self.relay.settle(&self.place, pt);
+            self.relay.say(None); // before the image goes, and before drop_on lets go of the data
             press_drop_btn(self.hwnd, false);
             if let Some(hp) = &self.helper {
                 _ = hp.Drop(d.as_ref(), &POINT { x: pt.x, y: pt.y }, eff); // before the shell's dialogs, if any
@@ -5653,6 +5754,64 @@ pub(crate) unsafe fn name(pidl: *const ITEMIDLIST, kind: SIGDN) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_label_words() {
+        let (n, c, m, l) = (DROPEFFECT_NONE, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_LINK);
+        for (open, eff, image, en, ko) in [
+            (true, l, DROPIMAGE_LINK, "Open folder in pane %1", "패널 %1에서 폴더 열기"),
+            (true, c, DROPIMAGE_LINK, "Open folder in pane %1", "패널 %1에서 폴더 열기"),
+            (false, m, DROPIMAGE_MOVE, "Move to %1", "%1(으)로 이동"),
+            (false, c, DROPIMAGE_COPY, "Copy to %1", "%1(으)로 복사"),
+            (false, l, DROPIMAGE_LINK, "Create link in %1", "%1에 바로 가기 만들기"),
+        ] {
+            assert_eq!(drop_label(false, open, "3", eff), Some((image, en.into(), "3".into())));
+            assert_eq!(drop_label(true, open, "3", eff), Some((image, ko.into(), "3".into())));
+        }
+        for open in [true, false] {
+            assert_eq!(drop_label(true, open, "3", n), None);
+            assert_eq!(drop_label(true, open, "3", DROPEFFECT_SCROLL), None);
+        }
+        // cut at 259 UTF-16 units, never through a surrogate pair
+        let name = |s: &str| drop_label(false, false, s, c).unwrap().2;
+        assert_eq!(name(&"가".repeat(300)), "가".repeat(259));
+        assert_eq!(name(&"😀".repeat(200)), "😀".repeat(129));
+    }
+
+    // On a real shell data object: written, read back, taken off; the shell's own words are left alone.
+    #[test]
+    fn drop_label_on_shell_data() {
+        unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let dir = std::env::temp_dir().to_string_lossy().into_owned();
+            let data: IDataObject = place_item(&dir).unwrap().BindToHandler(None, &BHID_DataObject).unwrap();
+            let off = Some((DROPIMAGE_INVALID, String::new(), String::new()));
+            let long = drop_label(true, false, &"가".repeat(300), DROPEFFECT_MOVE);
+            set_drop_label(&data, long.as_ref());
+            assert_eq!(get_drop_label(&data), long);
+            set_drop_label(&data, None);
+            assert_eq!(get_drop_label(&data), off);
+
+            let (r, none) = (Relay::default(), MODIFIERKEYS_FLAGS(0));
+            *r.data.borrow_mut() = Some(data.clone());
+            let now = || get_drop_label(&data).map(|l| (l.0, l.2)).unwrap();
+            r.say_to(r"C:\a", none, DROPEFFECT_MOVE);
+            assert_eq!(now(), (DROPIMAGE_MOVE, "a".into()));
+            r.say_to(r"C:\a", none, DROPEFFECT_COPY); // Ctrl pressed: Grids' own words follow
+            assert_eq!(now(), (DROPIMAGE_COPY, "a".into()));
+            r.say_to(RECYCLE_BIN, MK_SHIFT, DROPEFFECT_MOVE); // for good: not "Move to Recycle Bin"
+            assert_eq!(get_drop_label(&data), off);
+            let shells = Some((DROPIMAGE_WARNING, "shell %1".to_string(), "x".to_string()));
+            set_drop_label(&data, shells.as_ref());
+            r.say_to(r"C:\a", none, DROPEFFECT_MOVE);
+            r.say(None);
+            assert_eq!(get_drop_label(&data), shells);
+            r.say(drop_label(false, true, "2", DROPEFFECT_LINK));
+            assert_eq!(now(), (DROPIMAGE_LINK, "2".into()));
+            r.end();
+            assert_eq!(get_drop_label(&data), off);
+        }
+    }
 
     // Ctrl+G, E: a file registered as open (as Word does) is listed until it is taken back.
     #[test]
