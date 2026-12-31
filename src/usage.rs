@@ -1,13 +1,15 @@
 use crate::*;
 use std::collections::BTreeMap;
+use std::os::windows::fs::MetadataExt;
 use std::sync::atomic::AtomicU64;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 // ---------- folder usage: Ctrl+Shift+U, or the ⇄ menu ----------
 // What takes up the space in a folder (ncdu, WinDirStat, TreeSize): its items biggest first, with a bar and a share
 // of the whole, filled in while a worker and its helpers, up to 4 threads, sum the subfolders (usage_walk, by the
-// status line's rules). → goes into a folder, ← back up, Enter selects the item in the pane. Nothing is changed on
-// disk from here.
+// status line's rules). Online-only files take no space on this PC: their size is told apart (cloud), never in the
+// order, the bars or the shares. → goes into a folder, ← back up, Enter selects the item in the pane. Nothing is
+// changed on disk from here.
 
 pub(crate) const ID_USAGE: usize = 1139; // ⇄ menu
 pub(crate) const WM_USAGE: u32 = WM_APP + 57; // to main from the worker: wParam = gen; the rows stay in JOB
@@ -16,19 +18,22 @@ const USAGE_KNOWN: usize = 50_000; // sizes kept; past it only the rows' and tho
 const USAGE_EVERY: Duration = Duration::from_millis(150); // the window is told at most this often while counting
 const RH: i32 = 26; // row height at 96 dpi; 16 rows on screen, fewer on a short screen
 
-// bytes: so far while a folder is being summed; partial: some part unreadable; more > 0: the n smallest items together
+// bytes: on this PC, cloud: online-only, both so far while a folder is being summed; partial: some part unreadable;
+// more > 0: the n smallest items together
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct URow { name: String, folder: bool, bytes: u64, done: bool, partial: bool, more: usize }
+pub(crate) struct URow { name: String, folder: bool, bytes: u64, cloud: u64, done: bool, partial: bool, more: usize }
 
 // ---------- pure parts (tested) ----------
 
-/// Biggest first, the same size by name (any case); past `max` rows the smallest go into one "n more" row.
+/// Biggest first, the same size by what is online-only, then by name (any case); past `max` rows the smallest go
+/// into one "n more" row.
 pub(crate) fn usage_list(mut rows: Vec<URow>, max: usize) -> Vec<URow> {
-    rows.sort_by_cached_key(|r| (std::cmp::Reverse(r.bytes), r.name.to_lowercase())); // one lower-case name per row
+    rows.sort_by_cached_key(|r| (std::cmp::Reverse((r.bytes, r.cloud)), r.name.to_lowercase())); // one lower-case name per row
     if rows.len() > max {
         let rest = rows.split_off(max.saturating_sub(1));
         let (done, partial) = (rest.iter().all(|r| r.done), rest.iter().any(|r| r.partial));
-        rows.push(URow { bytes: rest.iter().map(|r| r.bytes).sum(), done, partial, more: rest.len(), ..Default::default() });
+        let (bytes, cloud) = (rest.iter().map(|r| r.bytes).sum(), rest.iter().map(|r| r.cloud).sum());
+        rows.push(URow { bytes, cloud, done, partial, more: rest.len(), ..Default::default() });
     }
     rows
 }
@@ -92,11 +97,14 @@ pub(crate) fn usage_child(dir: &str, name: &str) -> String {
     if dir.ends_with('\\') { format!("{dir}{name}") } else { format!("{dir}\\{name}") }
 }
 
-/// The line over the rows: the total, how far the folders are, and whether some part couldn't be read.
+/// The line over the rows: the total, what is online-only beside it (next to it, so that a cut-off end never takes
+/// it), how far the folders are, and whether some part couldn't be read.
 pub(crate) fn usage_head(ko: bool, rows: &[URow], done: bool) -> String {
     let dirs = rows.iter().filter(|r| r.folder).count();
     let counted = rows.iter().filter(|r| r.folder && r.done).count();
     let mut t = human(rows.iter().map(|r| r.bytes).sum());
+    let cloud: u64 = rows.iter().map(|r| r.cloud).sum();
+    if cloud > 0 { t += &if ko { format!(" · 온라인 전용 {} 별도", human(cloud)) } else { format!(" · {} online-only not counted", human(cloud)) } }
     t += &match (done, ko) {
         (true, true) => " · 다 계산함".to_string(),
         (true, false) => " · all counted".to_string(),
@@ -107,8 +115,20 @@ pub(crate) fn usage_head(ko: bool, rows: &[URow], done: bool) -> String {
     t
 }
 
+/// A row's note as drawn. "+ online": some of it is on this PC, some online-only (deleting it deletes that too).
+fn usage_note(r: &URow, ko: bool) -> &'static str {
+    let (en, kor) = match r {
+        URow { done: false, .. } => ("calculating…", "계산 중…"),
+        URow { partial: true, .. } => ("partial", "일부만"),
+        URow { cloud: 0, .. } => ("", ""),
+        URow { bytes: 0, .. } => ("online-only", "온라인 전용"),
+        _ => ("+ online", "+ 온라인"),
+    };
+    if ko { kor } else { en }
+}
+
 /// A row as a screen reader says it, with the same words and rules as drawn: "Downloads, folder, 12.3 GB, 42%, 2/18".
-/// Size and share once known; "calculating" / "partial" as the row's note; the "n more" row by its count.
+/// Size and share once known, then the size of what is online-only; "calculating" / "partial" as the row's note; the "n more" row by its count.
 pub(crate) fn usage_row_speech(r: &URow, total: u64, k: usize, n: usize, ko: bool) -> String {
     let mut t = match (r.more, ko) {
         (0, _) => r.name.clone(),
@@ -117,6 +137,7 @@ pub(crate) fn usage_row_speech(r: &URow, total: u64, k: usize, n: usize, ko: boo
     };
     if r.more == 0 && r.folder { t += if ko { ", 폴더" } else { ", folder" } }
     if r.done || r.bytes > 0 { t += &format!(", {}, {}", human(r.bytes), usage_pct(r.bytes, total)) }
+    if r.cloud > 0 { t += &if ko { format!(", 온라인 전용 {}", human(r.cloud)) } else { format!(", {} online-only", human(r.cloud)) } }
     if !r.done { t += if ko { ", 계산 중" } else { ", calculating" } } else if r.partial { t += if ko { ", 일부만" } else { ", partial" } }
     t + &format!(", {}/{n}", k + 1)
 }
@@ -164,6 +185,11 @@ pub(crate) fn usage_hung(blocked: bool, busy_ms: Option<u64>) -> bool {
     blocked || busy_ms.is_some_and(|t| t > STUCK_MS)
 }
 
+/// A file's size as (on this PC, online-only).
+fn here_or_cloud(len: u64, online: bool) -> (u64, u64) {
+    if online { (0, len) } else { (len, 0) }
+}
+
 /// A folder's own items: files with their size, folders to be summed, links and junctions as 0 bytes (not
 /// followed, as usage_walk). None: the folder can't be read, or `stop`.
 pub(crate) fn usage_entries(dir: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<URow>> {
@@ -171,56 +197,62 @@ pub(crate) fn usage_entries(dir: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<U
     for e in std::fs::read_dir(dir).ok()? {
         if stop() { return None }
         let e = e.ok()?; // cut off midway (until_err): never shown as the whole folder
-        let (folder, bytes, done, partial) = match e.file_type() {
-            Ok(t) if t.is_dir() => (true, 0, false, false),
-            Ok(t) if t.is_file() => e.metadata().map_or((false, 0, true, true), |m| (false, m.len(), true, false)),
-            Ok(_) => (false, 0, true, false),
-            Err(_) => (false, 0, true, true),
-        };
-        rows.push(URow { name: e.file_name().to_string_lossy().into_owned(), folder, bytes, done, partial, more: 0 });
+        let mut r = URow { name: e.file_name().to_string_lossy().into_owned(), done: true, ..Default::default() };
+        match e.file_type() {
+            Ok(t) if t.is_dir() => (r.folder, r.done) = (true, false),
+            Ok(t) if t.is_file() => match e.metadata() {
+                Ok(m) => (r.bytes, r.cloud) = here_or_cloud(m.len(), cloud_only(m.file_attributes())),
+                Err(_) => r.partial = true,
+            },
+            Ok(_) => {}
+            Err(_) => r.partial = true,
+        }
+        rows.push(r);
     }
     Some(rows)
 }
 
-// Sizes counted while the window is open: path (lower case, as usage_child makes it) -> (bytes, partial).
-type Known = BTreeMap<String, (u64, bool)>;
+// Sizes counted while the window is open: path (lower case, as usage_child makes it) -> (bytes, cloud, partial).
+type Known = BTreeMap<String, (u64, u64, bool)>;
 
 /// The folder rows whose size is known already are done.
 fn usage_recall(dir: &str, rows: &mut [URow], known: &Known) {
     for r in rows.iter_mut().filter(|r| r.folder) {
-        if let Some(&(b, p)) = known.get(&usage_child(dir, &r.name).to_lowercase()) {
-            (r.bytes, r.done, r.partial) = (b, true, p);
+        if let Some(&(b, c, p)) = known.get(&usage_child(dir, &r.name).to_lowercase()) {
+            (r.bytes, r.cloud, r.done, r.partial) = (b, c, true, p);
         }
     }
 }
 
 /// Keeps a deeper folder's size while there is room; one right in a row (`near`) always: → shows it next.
-fn usage_keep(known: &mut Known, key: String, bytes: u64, near: bool, max: usize) {
-    if near || known.len() < max { known.insert(key, (bytes, false)); }
+fn usage_keep(known: &mut Known, key: String, bytes: u64, cloud: u64, near: bool, max: usize) {
+    if near || known.len() < max { known.insert(key, (bytes, cloud, false)); }
 }
 
 // A folder being summed, somewhere in the row `row` (up: None = the row itself). The numbers change only under the
 // queue's lock. left: its subfolders not summed yet, and itself until it is read.
-struct Dir { up: Option<Arc<Dir>>, path: PathBuf, row: usize, bytes: AtomicU64, bad: AtomicUsize, left: AtomicUsize }
+struct Dir { up: Option<Arc<Dir>>, path: PathBuf, row: usize, bytes: AtomicU64, cloud: AtomicU64, bad: AtomicUsize, left: AtomicUsize }
 
 impl Dir {
     fn new(up: Option<Arc<Dir>>, path: PathBuf, row: usize) -> Arc<Dir> {
-        Arc::new(Dir { up, path, row, bytes: AtomicU64::new(0), bad: AtomicUsize::new(0), left: AtomicUsize::new(1) })
+        Arc::new(Dir { up, path, row, bytes: AtomicU64::new(0), cloud: AtomicU64::new(0), bad: AtomicUsize::new(0), left: AtomicUsize::new(1) })
     }
 }
 
 // What the threads share. busy: threads reading a folder, which may still add to `todo`.
-struct Queue<'a> { todo: Vec<Arc<Dir>>, busy: usize, stopped: bool, rows: &'a mut [URow], note: &'a mut (dyn FnMut(String, u64, bool) + Send), update: &'a mut (dyn FnMut(usize, u64, bool, bool) + Send) }
+struct Queue<'a> { todo: Vec<Arc<Dir>>, busy: usize, stopped: bool, rows: &'a mut [URow], note: &'a mut (dyn FnMut(String, u64, u64, bool) + Send), update: &'a mut (dyn FnMut(usize, &URow) + Send) }
 
 impl Queue<'_> {
     // Bytes and unread parts found right in `d`, shown in its row: not done yet, as `d` isn't.
-    fn add(&mut self, d: &Dir, bytes: u64, bad: usize) {
+    fn add(&mut self, d: &Dir, bytes: u64, cloud: u64, bad: usize) {
         d.bytes.fetch_add(bytes, Ordering::Relaxed);
+        d.cloud.fetch_add(cloud, Ordering::Relaxed);
         d.bad.fetch_add(bad, Ordering::Relaxed);
         let r = &mut self.rows[d.row];
         r.bytes += bytes;
+        r.cloud += cloud;
         r.partial |= bad > 0;
-        (self.update)(d.row, r.bytes, false, r.partial);
+        (self.update)(d.row, r);
     }
 
     // `d` is read: its subfolders come next (the last one first). A folder with nothing left goes into the one above.
@@ -229,10 +261,11 @@ impl Queue<'_> {
         self.todo.extend(subs.into_iter().map(|p| Dir::new(Some(d.clone()), p, d.row)));
         let mut at = Some(d);
         while let Some(d) = at.filter(|d| d.left.fetch_sub(1, Ordering::Relaxed) == 1) {
-            let (bytes, bad) = (d.bytes.load(Ordering::Relaxed), d.bad.load(Ordering::Relaxed));
+            let (bytes, cloud, bad) = (d.bytes.load(Ordering::Relaxed), d.cloud.load(Ordering::Relaxed), d.bad.load(Ordering::Relaxed));
             if let Some(up) = &d.up {
-                if bad == 0 { (self.note)(known_key(&d.path), bytes, up.up.is_none()) }
+                if bad == 0 { (self.note)(known_key(&d.path), bytes, cloud, up.up.is_none()) }
                 up.bytes.fetch_add(bytes, Ordering::Relaxed);
+                up.cloud.fetch_add(cloud, Ordering::Relaxed);
                 up.bad.fetch_add(bad, Ordering::Relaxed);
             } else {
                 self.end(d.row);
@@ -244,11 +277,11 @@ impl Queue<'_> {
     fn end(&mut self, row: usize) {
         let r = &mut self.rows[row];
         r.done = true;
-        (self.update)(row, r.bytes, true, r.partial);
+        (self.update)(row, r);
     }
 }
 
-struct Fill<'a> { q: Mutex<Queue<'a>>, wake: Condvar, stop: &'a (dyn Fn() -> bool + Sync), paused: &'a (dyn Fn() -> bool + Sync), known: &'a (dyn Fn(&str) -> Option<(u64, bool)> + Sync) }
+struct Fill<'a> { q: Mutex<Queue<'a>>, wake: Condvar, stop: &'a (dyn Fn() -> bool + Sync), paused: &'a (dyn Fn() -> bool + Sync), known: &'a (dyn Fn(&str) -> Option<(u64, u64, bool)> + Sync) }
 
 impl<'a> Fill<'a> {
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue<'a>> {
@@ -300,12 +333,14 @@ fn usage_read(f: &Fill, d: Arc<Dir>) -> bool {
         !(f.stop)()
     };
     if !go() { return false }
-    let (mut sum, mut bad, mut n, mut last, mut subs) = (0u64, 0usize, 0usize, Instant::now(), Vec::new()); // bad: parts not read
+    let (mut sum, mut cloud, mut bad, mut n, mut last, mut subs) = (0u64, 0u64, 0usize, 0usize, Instant::now(), Vec::new()); // bad: parts not read
     // a row may be gone, or a file by now
     let row = d.up.is_none().then(|| std::fs::symlink_metadata(&d.path));
     match row {
         Some(Err(_)) => bad += 1,
-        Some(Ok(m)) if !m.is_dir() => sum += if m.is_file() { m.len() } else { 0 },
+        Some(Ok(m)) if !m.is_dir() => {
+            if m.is_file() { (sum, cloud) = here_or_cloud(m.len(), held_cloud_only(m.file_attributes())) }
+        }
         _ => match std::fs::read_dir(&d.path) {
             Err(_) => bad += 1,
             Ok(rd) => {
@@ -318,7 +353,11 @@ fn usage_read(f: &Fill, d: Arc<Dir>) -> bool {
                     match e.file_type() {
                         Ok(t) if t.is_dir() => subs.push(e.path()),
                         Ok(t) if t.is_file() => match e.metadata() {
-                            Ok(m) => sum += m.len(),
+                            Ok(m) => {
+                                let (b, c) = here_or_cloud(m.len(), cloud_only(m.file_attributes()));
+                                sum += b;
+                                cloud += c;
+                            }
                             Err(_) => bad += 1,
                         },
                         Ok(_) => {} // a link or junction
@@ -326,7 +365,7 @@ fn usage_read(f: &Fill, d: Arc<Dir>) -> bool {
                     }
                     n += 1;
                     if n % 2000 == 0 || last.elapsed().as_millis() >= 200 {
-                        f.lock().add(&d, std::mem::take(&mut sum), std::mem::take(&mut bad));
+                        f.lock().add(&d, std::mem::take(&mut sum), std::mem::take(&mut cloud), std::mem::take(&mut bad));
                         last = Instant::now();
                     }
                 }
@@ -335,21 +374,22 @@ fn usage_read(f: &Fill, d: Arc<Dir>) -> bool {
     }
     let mut q = f.lock();
     subs.retain(|p| {
-        let Some((b, partial)) = (f.known)(&known_key(p)) else { return true };
+        let Some((b, c, partial)) = (f.known)(&known_key(p)) else { return true };
         sum += b;
+        cloud += c;
         bad += partial as usize;
         false
     });
-    q.add(&d, sum, bad);
+    q.add(&d, sum, cloud, bad);
     q.read(d, subs);
     true
 }
 
 /// Sums the folder rows not done yet on up to `workers` threads, this one among them, which share out the folders
-/// under all rows; `update(k, bytes, done, partial)` as each row goes. Each folder below a row read whole goes to
-/// `note(key, bytes, right in the row)` as it ends; one that `known` has is added without reading it. The three are
+/// under all rows; `update(k, row)` as each row goes. Each folder below a row read whole goes to
+/// `note(key, bytes, cloud, right in the row)` as it ends; one that `known` has is added without reading it. The three are
 /// called one at a time. False: `stop` turned true.
-fn usage_fill(dir: &str, rows: &mut [URow], workers: usize, stop: &(dyn Fn() -> bool + Sync), paused: &(dyn Fn() -> bool + Sync), known: &(dyn Fn(&str) -> Option<(u64, bool)> + Sync), note: &mut (dyn FnMut(String, u64, bool) + Send), update: &mut (dyn FnMut(usize, u64, bool, bool) + Send)) -> bool {
+fn usage_fill(dir: &str, rows: &mut [URow], workers: usize, stop: &(dyn Fn() -> bool + Sync), paused: &(dyn Fn() -> bool + Sync), known: &(dyn Fn(&str) -> Option<(u64, u64, bool)> + Sync), note: &mut (dyn FnMut(String, u64, u64, bool) + Send), update: &mut (dyn FnMut(usize, &URow) + Send)) -> bool {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     // the last is taken first: the rows go from the top
     let todo: Vec<Arc<Dir>> = (0..rows.len()).rev().filter(|&k| rows[k].folder && !rows[k].done).map(|k| Dir::new(None, usage_child(dir, &rows[k].name).into(), k)).collect();
@@ -473,21 +513,22 @@ pub(crate) fn usage_worker(me: usize) {
         publish(me, gen, true, |j| j.rows = rows.clone());
         // a copy only pauses the walk (usage_walk), as for the status line's folder size
         let paused = || COPYING.load(Ordering::Relaxed) > 0;
-        let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
-        let mut update = |k: usize, b, done, p| {
-            // shared with the status line, outside the job's lock; right even if another folder was opened meanwhile
-            if done { size_memo().put(&usage_child(&dir, &names[k]), b, p) }
+        let mut update = |k: usize, now: &URow| {
+            let (b, c, done, p) = (now.bytes, now.cloud, now.done, now.partial);
+            // shared with the status line, whose sizes include what is online-only; outside the job's lock; right even
+            // if another folder was opened meanwhile
+            if done { size_memo().put(&usage_child(&dir, &now.name), b + c, p) }
             publish(me, gen, false, |j| {
-                if let Some(r) = j.rows.get_mut(k) { (r.bytes, r.done, r.partial) = (b, done, p) }
-                if done { j.known.insert(key(&names[k]), (b, p)); }
+                if let Some(r) = j.rows.get_mut(k) { (r.bytes, r.cloud, r.done, r.partial) = (b, c, done, p) }
+                if done { j.known.insert(key(&now.name), (b, c, p)); }
             })
         };
         let known = |k: &str| job().known.get(k).copied();
         // publish's check: a folder ending late must not come back once the window closed and forgot the sizes.
         // No row changed, so the window isn't told.
-        let mut note = |k, b, near| {
+        let mut note = |k, b, c, near| {
             let mut j = job();
-            if j.gen == gen && USAGE_RELAY.alive(me) { usage_keep(&mut j.known, k, b, near, USAGE_KNOWN) }
+            if j.gen == gen && USAGE_RELAY.alive(me) { usage_keep(&mut j.known, k, b, c, near, USAGE_KNOWN) }
         };
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let filled = usage_fill(&dir, &mut rows, workers, &stop, &paused, &known, &mut note, &mut update);
@@ -558,7 +599,7 @@ fn geo(dpi: i32, n: usize, w: i32) -> Geo {
     Geo { h: foot.bottom + pad, head, strip, rows, foot }
 }
 
-// A row's cells: icon, name, note (calculating / partial), size, share, bar.
+// A row's cells: icon, name, note (usage_note), size, share, bar.
 fn cells(r: RECT, dpi: i32) -> [RECT; 6] {
     let s = |v: i32| v * dpi / 96;
     let cell = |l: i32, rt: i32| RECT { left: l, right: rt, ..r };
@@ -796,7 +837,9 @@ unsafe fn paint_usage(h: HWND) {
     buffered(h, |dc, rc| {
         fill(dc, rc, p.card);
         frame(dc, rc, 1, p.line);
-        let sum_w = s(300);
+        // as wide as its text needs, with room left for the path
+        let head_w = if head.is_empty() { 0 } else { text_w(dc, &head, small) }; // never an empty text to GDI
+        let sum_w = (head_w + s(16)).min(g.head.right - g.head.left - s(140)).max(s(300));
         text(dc, RECT { left: g.head.left + s(8), right: g.head.right - sum_w, ..g.head }, &dir, font, p.text, DT_LEFT | DT_PATH_ELLIPSIS);
         text(dc, RECT { left: g.head.right - sum_w + s(8), right: g.head.right - s(8), ..g.head }, &head, small, p.sub, DT_RIGHT);
         // the whole, shared out: the picked row's cell and the one under the mouse stand out
@@ -831,8 +874,7 @@ unsafe fn paint_usage(h: HWND) {
                 (k, false) => format!("{} more items", group_digits(k as u64)),
             };
             text(dc, name, &label, font, if r.more > 0 { sub } else { ink }, DT_LEFT);
-            let tag = if !r.done { tr("calculating…", "계산 중…") } else if r.partial { tr("partial", "일부만") } else { "" };
-            text(dc, note, tag, small, sub, DT_RIGHT);
+            text(dc, note, usage_note(r, KO.load(Ordering::Relaxed)), small, sub, DT_RIGHT);
             if r.done || r.bytes > 0 {
                 text(dc, size, &human(r.bytes), small, if r.done { ink } else { sub }, DT_RIGHT);
                 text(dc, pct, &usage_pct(r.bytes, total), small, sub, DT_RIGHT);
@@ -954,6 +996,21 @@ mod tests {
         assert_eq!(usage_head(true, &half, false), "2.0 KB · 하위 폴더 0/1 계산됨");
         (half[1].done, half[1].partial) = (true, true);
         assert_eq!(usage_head(false, &half, true), "2.0 KB · all counted · partial");
+        // online-only: told right after the total, never in it
+        half[1].cloud = 3 << 30;
+        assert_eq!(usage_head(false, &half, true), "2.0 KB · 3.0 GB online-only not counted · all counted · partial");
+        assert_eq!(usage_head(true, &half, true), "2.0 KB · 온라인 전용 3.0 GB 별도 · 다 계산함 · 일부만");
+        // it orders only rows of the same size here, and stays with the rows put together
+        let on = |name: &str, bytes, cloud| URow { cloud, ..row(name, bytes) };
+        let l = usage_list(vec![on("a", 0, 0), on("b", 0, 7), on("c", 0, 900), on("d", 1, 0)], 10);
+        assert_eq!(names(&l), ["d", "c", "b", "a"]);
+        let capped = usage_list(l, 2);
+        assert_eq!((capped[1].more, capped[1].bytes, capped[1].cloud), (3, 0, 907));
+        // the note: still counting and partial go first
+        let note = |r: &URow| [usage_note(r, false), usage_note(r, true)];
+        assert_eq!([note(&on("a", 5, 0)), note(&on("a", 0, 5)), note(&on("a", 5, 5))], [["", ""], ["online-only", "온라인 전용"], ["+ online", "+ 온라인"]]);
+        assert_eq!(note(&URow { partial: true, ..on("a", 0, 5) }), ["partial", "일부만"]);
+        assert_eq!(note(&URow { done: false, ..on("a", 0, 5) }), ["calculating…", "계산 중…"]);
     }
 
     #[test]
@@ -1033,7 +1090,7 @@ mod tests {
     // What a screen reader is given: the row as drawn, and the window's name with the folder and its total.
     #[test]
     fn usage_speech() {
-        let dir = |name: &str, bytes, done, partial| URow { name: name.into(), folder: true, bytes, done, partial, more: 0 };
+        let dir = |name: &str, bytes, done, partial| URow { name: name.into(), folder: true, bytes, done, partial, ..Default::default() };
         let gb = 1u64 << 30;
         assert_eq!(usage_row_speech(&dir("Downloads", 2 * gb, true, false), 8 * gb, 1, 18, false), "Downloads, folder, 2.0 GB, 25%, 2/18");
         assert_eq!(usage_row_speech(&dir("Downloads", 2 * gb, true, false), 8 * gb, 1, 18, true), "Downloads, 폴더, 2.0 GB, 25%, 2/18");
@@ -1045,6 +1102,11 @@ mod tests {
         let more = URow { bytes: 2048, done: true, more: 1234, ..Default::default() };
         assert_eq!(usage_row_speech(&more, 4096, 2, 3, false), "1,234 more items, 2.0 KB, 50%, 3/3");
         assert_eq!(usage_row_speech(&more, 4096, 2, 3, true), "그 밖의 항목 1,234개, 2.0 KB, 50%, 3/3");
+        // online-only files: their size after what is on this PC, on a row of both kinds too
+        let cloudy = URow { cloud: 3 * gb, ..dir("Videos", 2 * gb, true, false) };
+        assert_eq!(usage_row_speech(&cloudy, 8 * gb, 1, 18, false), "Videos, folder, 2.0 GB, 25%, 3.0 GB online-only, 2/18");
+        assert_eq!(usage_row_speech(&cloudy, 8 * gb, 1, 18, true), "Videos, 폴더, 2.0 GB, 25%, 온라인 전용 3.0 GB, 2/18");
+        assert_eq!(usage_row_speech(&URow { cloud: gb, ..dir("a", 0, false, false) }, 0, 0, 3, false), "a, folder, 1.0 GB online-only, calculating, 1/3");
         // the folder's name, never empty at a root
         assert_eq!([usage_dir_name(r"C:\Windows"), usage_dir_name("C:\\"), usage_dir_name(r"\\nas\share"), usage_dir_name(r"C:\a\")], ["Windows", "C:", "share", "a"]);
         // on opening, the first rows and the end: folder, total and pick; keys: the pick alone
@@ -1111,7 +1173,7 @@ mod tests {
         for w in [1, 4] {
             let mut rows = usage_entries(&root, &|| false).unwrap();
             let mut told = Vec::new();
-            assert!(usage_fill(dir, &mut rows, w, &|| false, &|| false, &|_| None, &mut |_, _, _| {}, &mut |k, b, done, _| told.push((k, b, done))));
+            assert!(usage_fill(dir, &mut rows, w, &|| false, &|| false, &|_| None, &mut |_, _, _, _| {}, &mut |k, r| told.push((k, r.bytes, r.done))));
             let l = usage_list(rows.clone(), USAGE_MAX);
             let got: Vec<(&str, u64, bool, bool)> = l.iter().map(|r| (r.name.as_str(), r.bytes, r.folder, r.done)).collect();
             assert_eq!(got, [("sub", 12, true, true), ("a.bin", 10, false, true), ("empty", 0, true, true)]);
@@ -1120,13 +1182,13 @@ mod tests {
                 let ends: Vec<_> = told.iter().filter(|t| t.0 == k).skip_while(|t| !t.2).collect();
                 assert_eq!(ends, [&(k, r.bytes, true)], "{w} threads");
             }
-            assert!(usage_fill(dir, &mut rows, w, &|| true, &|| false, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| panic!("done already")));
+            assert!(usage_fill(dir, &mut rows, w, &|| true, &|| false, &|_| None, &mut |_, _, _, _| {}, &mut |_, _| panic!("done already")));
             let mut fresh = usage_entries(&root, &|| false).unwrap();
-            assert!(!usage_fill(dir, &mut fresh, w, &|| true, &|| false, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| {})); // stopped
+            assert!(!usage_fill(dir, &mut fresh, w, &|| true, &|| false, &|_| None, &mut |_, _, _, _| {}, &mut |_, _| {})); // stopped
             // a folder that trips its reader: its row ends as partial, the other is summed
             let trip = |k: &str| if k.ends_with("deep") { panic!("this test's own") } else { None };
             let mut rows = usage_entries(&root, &|| false).unwrap();
-            assert!(usage_fill(dir, &mut rows, w, &|| false, &|| false, &trip, &mut |_, _, _| {}, &mut |_, _, _, _| {}));
+            assert!(usage_fill(dir, &mut rows, w, &|| false, &|| false, &trip, &mut |_, _, _, _| {}, &mut |_, _| {}));
             assert!(rows.iter().all(|r| r.done && r.partial == (r.name == "sub")), "{rows:?}");
         }
         assert!(usage_entries(&root.join("gone"), &|| false).is_none());
@@ -1159,7 +1221,7 @@ mod tests {
             false
         };
         let mut rows = usage_entries(&root, &|| false).unwrap();
-        assert!(usage_fill(root.to_str().unwrap(), &mut rows, 2, &stop, &|| false, &known, &mut |_, _, _| {}, &mut |_, _, _, _| {}), "never two at once");
+        assert!(usage_fill(root.to_str().unwrap(), &mut rows, 2, &stop, &|| false, &known, &mut |_, _, _, _| {}, &mut |_, _| {}), "never two at once");
         assert_eq!(held.load(Ordering::SeqCst), 1);
         _ = std::fs::remove_dir_all(root);
     }
@@ -1169,8 +1231,46 @@ mod tests {
         let (mut rows, dir) = (usage_entries(dir, &|| false).unwrap(), dir.to_str().unwrap());
         usage_recall(dir, &mut rows, &known.lock().unwrap());
         let look = |k: &str| known.lock().unwrap().get(k).copied();
-        let mut note = |k, b, near| usage_keep(&mut known.lock().unwrap(), k, b, near, max);
-        usage_fill(dir, &mut rows, w, stop, &|| false, &look, &mut note, &mut |_, _, _, _| {}).then_some(rows)
+        let mut note = |k, b, c, near| usage_keep(&mut known.lock().unwrap(), k, b, c, near, max);
+        usage_fill(dir, &mut rows, w, stop, &|| false, &look, &mut note, &mut |_, _| {}).then_some(rows)
+    }
+
+    // Online-only files, right in the folder and deep below, take no space here: a small local folder comes before a
+    // big one of theirs, whatever the threads, and their size is kept with the folders counted once.
+    #[test]
+    fn usage_online_only() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+        let root = std::env::temp_dir().join(format!("grids_usage_cloud_{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let top = root.join("Top");
+        for (p, n, online) in [(r"Big\cold.bin", 5000, true), (r"Big\In\Deep\cold.bin", 3000, true), (r"Mix\cold.bin", 400, true), (r"Mix\warm.bin", 5, false), (r"Small\warm.bin", 10, false), ("cold.bin", 700, true), ("warm.bin", 3, false)] {
+            let f = top.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, vec![0u8; n]).unwrap();
+            if online { unsafe { SetFileAttributesW(&HSTRING::from(f.as_os_str()), FILE_ATTRIBUTE_OFFLINE) }.unwrap() }
+        }
+        let never = || false;
+        let want = [("Small", 10, 0), ("Mix", 5, 400), ("warm.bin", 3, 0), ("Big", 0, 8000), ("cold.bin", 0, 700)].map(|(n, b, c)| (n.to_string(), b, c, true));
+        let shown = |rows: Vec<URow>| usage_list(rows, USAGE_MAX).into_iter().map(|r| (r.name, r.bytes, r.cloud, r.done)).collect::<Vec<_>>();
+        for w in [1, 4] {
+            assert_eq!(shown(count(&top, w, &Mutex::new(Known::new()), 100, &never).unwrap()), want, "{w} threads");
+            // from the folder above, then into it: known by then, not one folder left to read
+            let known = Mutex::new(Known::new());
+            let rows = count(&root, w, &known, 100, &never).unwrap();
+            assert_eq!((rows[0].bytes, rows[0].cloud), (18, 9100), "{w} threads");
+            let mut rows = usage_entries(&top, &never).unwrap();
+            usage_recall(top.to_str().unwrap(), &mut rows, &known.lock().unwrap());
+            assert_eq!(shown(rows), want, "{w} threads");
+            // and back up: the folders in it are added as known, without reading them
+            assert_eq!(count(&root, w, &known, 100, &never).unwrap()[0].cloud, 9100);
+        }
+        // the status line's sum has both
+        assert_eq!(dir_bytes_cloud(&top, &never, &never, &mut |_, _| {}), Some((18 + 9100, false, 9100)));
+        // a row that is an online-only file by now
+        let mut rows = [URow { name: "cold.bin".into(), folder: true, ..Default::default() }];
+        assert!(usage_fill(top.to_str().unwrap(), &mut rows, 1, &never, &never, &|_| None, &mut |_, _, _, _| {}, &mut |_, _| {}));
+        assert_eq!((rows[0].bytes, rows[0].cloud, rows[0].done), (0, 700, true));
+        _ = std::fs::remove_dir_all(root);
     }
 
     // Folders counted once aren't read again: going into one, after a stop midway, and past the cap.
@@ -1202,7 +1302,7 @@ mod tests {
         assert_eq!((rows.len(), rows[0].bytes, rows[0].done, rows[0].partial), (1, whole.0, true, false));
         let all: Known = [(r"Top\One", 320), (r"Top\One\Deep", 300), (r"Top\Two", 54000), (r"Top\Two\In", 50000), (r"Top\Two\In\More", 50000)]
             .into_iter()
-            .map(|(p, b)| (key(p), (b, false)))
+            .map(|(p, b)| (key(p), (b, 0, false)))
             .collect();
         assert_eq!(*known.lock().unwrap(), all);
         // into it: every folder is done before anything is walked
@@ -1229,7 +1329,7 @@ mod tests {
         assert_eq!(count(&root, w, &Mutex::new(Known::new()), 100, &never).unwrap()[0].bytes, whole.0 + 7);
 
         // a known size that was partial makes the sum partial too
-        let half = Mutex::new(Known::from([(key(r"Top\One"), (5, true))]));
+        let half = Mutex::new(Known::from([(key(r"Top\One"), (5, 0, true))]));
         assert!(count(&root, w, &half, 100, &never).unwrap()[0].partial);
         // a folder gone once it was listed can't be read: it and those above it are partial and not kept, the rest is
         let mut kept = Vec::new();
@@ -1238,13 +1338,13 @@ mod tests {
             None
         };
         let mut rows = usage_entries(&root, &never).unwrap();
-        assert!(usage_fill(root.to_str().unwrap(), &mut rows, w, &never, &never, &gone, &mut |k, _, _| kept.push(k), &mut |_, _, _, _| {}));
+        assert!(usage_fill(root.to_str().unwrap(), &mut rows, w, &never, &never, &gone, &mut |k, _, _, _| kept.push(k), &mut |_, _| {}));
         assert!(rows[0].done && rows[0].partial);
         kept.sort();
         assert_eq!(kept, [key(r"Top\One"), key(r"Top\One\Deep")]);
         // the row itself gone, or a file by now
         let mut rows = ["gone", "a.bin"].map(|n| URow { name: n.into(), folder: true, ..Default::default() });
-        assert!(usage_fill(top.to_str().unwrap(), &mut rows, w, &never, &never, &|_| None, &mut |_, _, _| {}, &mut |_, _, _, _| {}));
+        assert!(usage_fill(top.to_str().unwrap(), &mut rows, w, &never, &never, &|_| None, &mut |_, _, _, _| {}, &mut |_, _| {}));
         assert_eq!(rows.map(|r| (r.bytes, r.done, r.partial)), [(0, true, true), (1, true, false)]);
         _ = std::fs::remove_dir_all(root);
     }

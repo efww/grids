@@ -8790,7 +8790,7 @@ mod tests { tr("in", "안") }
         assert_eq!(dir_bytes_cloud(&d, &never, &never, &mut quiet), Some((320, false, 0)));
         set(&cold, FILE_ATTRIBUTE_OFFLINE);
         assert_eq!(dir_bytes_cloud(&d, &never, &never, &mut quiet), Some((320, false, 300)));
-        assert_eq!(dir_bytes(&d, &never, &never, &mut quiet), Some((320, false))); // the usage window's sum, as before
+        assert_eq!(dir_bytes(&d, &never, &never, &mut quiet), Some((320, false))); // all of it: what the usage window tells apart (URow's bytes + cloud)
         assert_eq!(dir_bytes_cloud(&cold, &never, &never, &mut quiet), Some((300, false, 300)));
         assert_eq!(sel_kind(&s(&cold)), SelKind::File(300, true));
         assert_eq!(sel_bytes(&[s(&cold), s(&warm)], &never, &never, &mut quiet3), Some((320, false, false, 300)));
