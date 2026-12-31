@@ -1075,17 +1075,34 @@ fn office_body(path: &str, ext: &str, heads: bool, lost: &mut bool) -> Option<Bo
                 }
             };
             let label = tr("Slide", "슬라이드");
+            let noted = es.iter().any(|e| find_ci(&e.name, "ppt/notesSlides/") == Some(0)); // else no .rels to read
+            let mut unread_notes = false; // apart from `unread`, which smart_art holds
+            let mut notes = |part: &mut dyn FnMut(&str) -> Option<String>, name: &str| {
+                let (dir, file) = name.rsplit_once('/')?;
+                let link = notes_part(&part(&format!("{dir}/_rels/{file}.rels"))?, dir)?;
+                let xml = link.and_then(|path| part(&path));
+                unread_notes |= xml.is_none();
+                Some(trim(&text(notes_own(&xml?), &["a:t"], &["a:p"]))).filter(|t| !t.is_empty())
+            };
             let mut out = String::new();
             for (n, name) in slides.iter().take(300) {
                 let xml = part(name).unwrap_or_default();
                 let art = smart_art(&mut part, name, &xml);
-                let t = text(xml, &["a:t"], &["a:p"]) + &art;
+                let mut t = text(xml, &["a:t"], &["a:p"]) + &art;
+                if let Some(more) = noted.then(|| notes(&mut part, name)).flatten() {
+                    t.truncate(t.trim_end().len());
+                    if heads {
+                        t += &format!("\n\n── {} ──", tr("Speaker notes", "발표자 노트"));
+                    }
+                    t.push('\n');
+                    t += &more;
+                }
                 if heads {
                     out += &format!("── {label} {n} ──\n");
                 }
                 out += &format!("{}\n\n", trim(&t));
             }
-            *lost |= slides.len() > 300;
+            *lost |= slides.len() > 300 || unread_notes;
             out
         }
         _ => text(part("content.xml")?, &["text:p", "text:h"], &["text:p", "text:h"]),
@@ -2050,6 +2067,51 @@ mod tests {
         ]);
         assert_eq!(text_of("smartart", "docx", &z), format!("본문\n\n── SmartArt ──\n접수\n검토\n\n── {} ──\n단서", tr("Footnotes", "각주")));
         assert_eq!(read("a.docx", &z), both("본문\n접수\n검토\n단서"));
+    }
+
+    // Speaker notes follow their slide's text, found by the slide's link and not by number; a head in F3 only.
+    #[test]
+    fn office_speaker_notes() {
+        let p = |t: &str| format!("<a:p><a:r><a:t>{t}</a:t></a:r></a:p>");
+        let page = |t: &str, n: usize| {
+            format!(r#"<p:notes><p:sp><p:nvPr><p:ph type="body" idx="1"/></p:nvPr>{}</p:sp><p:sp><p:nvPr><p:ph type="sldNum" idx="5"/></p:nvPr><a:p><a:fld type="slidenum"><a:t>{n}</a:t></a:fld></a:p></p:sp></p:notes>"#, p(t))
+        };
+        let rels = |n: usize| format!(r#"<Relationships><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide{n}.xml"/></Relationships>"#);
+        let zip = |parts: &[(&str, &str)]| zip_bytes(&parts.iter().map(|(n, x)| (n.as_bytes(), x.as_bytes(), false, 0x800)).collect::<Vec<_>>());
+        // for find in files, and for the comparison
+        let read = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("grids_speaker_{}_{name}.pptx", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let got = (office_words(path.to_str().unwrap()), unsafe { doc_text(path.to_str().unwrap()) });
+            let _ = std::fs::remove_file(&path);
+            got
+        };
+        let both = |t: &str, lost: bool| (Some(t.to_string()), Ok((t.to_string(), lost)));
+        let (one, two, to_two, to_one) = (p("매출"), p("끝"), rels(2), rels(1));
+        let slides = [
+            ("ppt/slides/slide1.xml", one.as_str()),
+            ("ppt/slides/slide2.xml", two.as_str()),
+            ("ppt/slides/_rels/slide1.xml.rels", to_two.as_str()),
+            ("ppt/slides/_rels/slide2.xml.rels", to_one.as_str()),
+        ];
+        // slide 2's notes are empty but for the page number; slide 1's come last in the ZIP
+        let empty = page("", 2);
+        let less = [&slides[..], &[("ppt/notesSlides/notesSlide1.xml", empty.as_str())]].concat();
+        let with = |first: &str| zip(&[&less[..], &[("ppt/notesSlides/notesSlide2.xml", first)]].concat());
+        let mut z = with(&page("근거 하나", 1));
+        let (label, head) = (tr("Slide", "슬라이드"), tr("Speaker notes", "발표자 노트"));
+        assert_eq!(text_of("speaker", "pptx", &z), format!("── {label} 1 ──\n매출\n\n── {head} ──\n근거 하나\n\n── {label} 2 ──\n끝"));
+        assert_eq!(read("a", &z), both("매출\n근거 하나\n\n끝", false));
+        // another version: only the notes changed, then only the page number
+        assert_eq!(read("b", &with(&page("근거 둘", 1))), both("매출\n근거 둘\n\n끝", false));
+        assert_eq!(read("c", &with(&page("근거 하나", 7))), both("매출\n근거 하나\n\n끝", false));
+        // the notes' local header damaged, the file gone: the rest is read, and it says so
+        let at = (0..z.len()).rfind(|&i| z[i..].starts_with(b"PK\x03\x04")).unwrap();
+        z[at] = 0;
+        assert_eq!(read("d", &z), both("매출\n\n끝", true));
+        assert_eq!(read("e", &zip(&less)), both("매출\n\n끝", true));
+        // no notes folder at all: the links aren't looked at, so nothing counts as missing
+        assert_eq!(read("f", &zip(&slides)), both("매출\n\n끝", false));
     }
 
     #[test]

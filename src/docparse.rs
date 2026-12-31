@@ -1092,6 +1092,54 @@ pub(crate) fn pptx_slides(presentation: &str, rels: &str) -> Option<Vec<String>>
     None
 }
 
+/// A link's Target as a path in the ZIP, `dir` being the folder of the part it is in; None: above the ZIP's root.
+fn rel_path(target: &str, dir: &str) -> Option<String> {
+    let target = unescape(target);
+    let mut path: Vec<&str> = if target.starts_with('/') { Vec::new() } else { dir.split('/').collect() };
+    for step in target.split('/') {
+        match step {
+            "" | "." => {}
+            ".." => _ = path.pop()?,
+            _ => path.push(step),
+        }
+    }
+    Some(path.join("/"))
+}
+
+/// The speaker notes a slide's .rels links to (the first, as a slide has one), as a path in the ZIP. None: no notes;
+/// Some(None): the link leads out of the file. `dir` is the slide's folder.
+pub(crate) fn notes_part(rels: &str, dir: &str) -> Option<Option<String>> {
+    // by the type, as strict files have another address before the same ending
+    let is_notes = |tag: &str| tag_name(tag).0 == "Relationship" && attr(tag, "Type").is_some_and(|t| t.ends_with("/notesSlide"));
+    let (_, link, _) = tags(rels).find(|(_, tag, _)| is_notes(tag))?;
+    let inside = attr(link, "TargetMode") != Some("External");
+    Some(attr(link, "Target").filter(|_| inside).and_then(|t| rel_path(t, dir)))
+}
+
+/// A notes page without its page number, date, header and footer: with the number in it, a slide only moved would
+/// read as changed. A shape that isn't closed stays.
+pub(crate) fn notes_own(xml: &str) -> String {
+    let mut out = String::new();
+    let mut kept = 0; // copied up to here
+    let mut shape = None; // where the open shape starts, and whether it is one of those
+    for (i, tag, after) in tags(xml) {
+        match tag_name(tag) {
+            ("sp", false, false) => shape = Some((i, false)),
+            ("ph", false, _) if matches!(attr(tag, "type"), Some("sldNum" | "dt" | "hdr" | "ftr")) => {
+                shape = shape.map(|(from, _)| (from, true));
+            }
+            ("sp", true, _) => {
+                if let Some((from, true)) = shape.take() {
+                    out += &xml[kept..from];
+                    kept = after;
+                }
+            }
+            _ => {}
+        }
+    }
+    out + &xml[kept..]
+}
+
 /// The files holding the words of the SmartArt in a slide or a Word body, in its order and each once, as paths in the
 /// ZIP; and whether the file of one couldn't be told. `rels` is that part's .rels, `dir` its folder ("ppt/slides").
 pub(crate) fn diagram_parts(xml: &str, rels: &str, dir: &str) -> (Vec<String>, bool) {
@@ -1102,16 +1150,7 @@ pub(crate) fn diagram_parts(xml: &str, rels: &str, dir: &str) -> (Vec<String>, b
         if !attr(link, "Type")?.ends_with("/diagramData") || attr(link, "TargetMode") == Some("External") {
             return None;
         }
-        let target = unescape(attr(link, "Target")?);
-        let mut path: Vec<&str> = if target.starts_with('/') { Vec::new() } else { dir.split('/').collect() };
-        for step in target.split('/') {
-            match step {
-                "" | "." => {}
-                ".." => _ = path.pop()?,
-                _ => path.push(step),
-            }
-        }
-        Some(path.join("/"))
+        rel_path(attr(link, "Target")?, dir)
     };
     let mut out = Vec::new();
     let mut unsure = false;
@@ -1951,6 +1990,58 @@ mod diagram_parts_tests {
         let body = r#"<dgm:relIds r:dm="r1"></dgm:relIds>"#;
         assert_eq!(diagram_parts(body, &word, "word"), (vec!["word/diagrams/data1.xml".to_string()], false));
         assert_eq!(diagram_parts(body, "", "word"), (vec![], true)); // no .rels
+    }
+}
+
+#[cfg(test)]
+mod notes_tests {
+    use super::{notes_own, notes_part};
+
+    #[test]
+    fn link_to_notes() {
+        const MS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+        let rel = |ty: &str, rest: &str| format!(r#"<Relationship Id="r1" Type="{ty}" {rest}/>"#);
+        let notes = format!("{MS}/notesSlide");
+        let one = rel(&notes, r#"Target="../notesSlides/notesSlide1.xml""#);
+        let layout = rel(&format!("{MS}/slideLayout"), r#"Target="../slideLayouts/slideLayout1.xml""#);
+        let found = |p: &str| Some(Some(p.to_string()));
+        for (rels, want) in [
+            (layout.clone() + &one, found("ppt/notesSlides/notesSlide1.xml")),
+            (rel(&format!("{STRICT}/notesSlide"), r#"Target="/ppt/notesSlides/a&amp;b.xml""#), found("ppt/notesSlides/a&b.xml")),
+            (one.replace("<Rel", "<p:Rel"), found("ppt/notesSlides/notesSlide1.xml")),
+            // two of them: the first
+            (one.clone() + &one.replace("Slide1.xml", "Slide2.xml"), found("ppt/notesSlides/notesSlide1.xml")),
+            // outside the file, above the ZIP's root, nowhere
+            (rel(&notes, r#"Target="http://x/n.xml" TargetMode="External""#), Some(None)),
+            (rel(&notes, r#"Target="../../../n.xml""#), Some(None)),
+            (rel(&notes, ""), Some(None)),
+            (layout + &rel(&format!("{MS}/notesMaster"), r#"Target="../notesMasters/notesMaster1.xml""#), None),
+            (String::new(), None),
+        ] {
+            assert_eq!(notes_part(&rels, "ppt/slides"), want, "{rels}");
+        }
+    }
+
+    #[test]
+    fn page_number_and_the_like_left_out() {
+        let sp = |ph: &str, t: &str| format!("<p:sp><p:nvSpPr><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:txBody></p:sp>");
+        let ph = |ty: &str| sp(&format!(r#"<p:ph type="{ty}" idx="5"/>"#), "빼기");
+        let (body, untyped, bare) = (sp(r#"<p:ph type="body" idx="1"/>"#, "노트"), sp(r#"<p:ph idx="1"/>"#, "글"), sp("", "상자"));
+        let page = |x: &str| format!("<p:notes><p:spTree>{x}</p:spTree></p:notes>");
+        let all = [ph("hdr"), body.clone(), ph("dt"), untyped.clone(), ph("ftr"), bare.clone(), ph("sldNum")].concat();
+        assert_eq!(notes_own(&page(&all)), page(&[body.clone(), untyped, bare].concat()));
+        assert_eq!(notes_own(&page(&body)), page(&body));
+        assert_eq!(notes_own(""), "");
+        // not closed: nothing is lost, not even with another shape after it
+        let open = ph("sldNum").replace("</p:sp>", "");
+        for x in [open.clone(), open + &body] {
+            assert_eq!(notes_own(&page(&x)), page(&x));
+        }
+        // cut anywhere: no panic
+        for i in (0..all.len()).filter(|&i| all.is_char_boundary(i)) {
+            notes_own(&all[..i]);
+        }
     }
 }
 
