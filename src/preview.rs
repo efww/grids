@@ -2098,6 +2098,9 @@ mod tests {
             words(at(name))
         };
         assert_eq!(zip("a.HWPX", "Contents/section0.xml", "<hs:sec><hp:p><hp:t>가나</hp:t></hp:p></hs:sec>"), Some("가나\n".into()));
+        // a footnote in the middle of a sentence doesn't break it
+        let noted = "<hs:sec><hp:p><hp:run><hp:t>계약 금액은 </hp:t><hp:ctrl><hp:footNote><hp:subList><hp:p><hp:run><hp:t>부가세 별도</hp:t></hp:run></hp:p></hp:subList></hp:footNote></hp:ctrl><hp:t>천만 원</hp:t></hp:run></hp:p></hs:sec>";
+        assert_eq!(zip("note.hwpx", "Contents/section0.xml", noted), Some("계약 금액은 천만 원\n부가세 별도\n".into()));
         assert!(!zip("b.hwpx", "Preview/PrvText.txt", "short").unwrap_or_default().contains("short"));
         for name in ["c.hwp", "c.hwpx"] {
             std::fs::write(at(name), b"not a document").unwrap();

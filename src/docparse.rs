@@ -504,6 +504,7 @@ fn join_row(out: &mut String, cells: &[usize]) {
 }
 
 // HWPX body in document order. Cells remain separate, including empty cells.
+// A footnote or endnote stands in the middle of its paragraph's text: its words follow that paragraph, as in HWP.
 pub(crate) fn hwpx_body(xml: &str) -> String {
     let mut out = String::new();
     let mut rest = xml;
@@ -511,9 +512,13 @@ pub(crate) fn hwpx_body(xml: &str) -> String {
     let mut table = 0usize;
     let mut cell = String::new();
     let mut row: Vec<String> = Vec::new();
+    // open notes, and the words of those whose paragraph is still open
+    let mut note_depth = 0usize;
+    let mut note = String::new();
     while let Some(i) = rest.find('<') {
         if text_depth > 0 {
-            if table > 0 { cell.push_str(&unescape(&rest[..i])); } else { out.push_str(&unescape(&rest[..i])); }
+            let to = if note_depth > 0 { &mut note } else if table > 0 { &mut cell } else { &mut out };
+            to.push_str(&unescape(&rest[..i]));
         }
         rest = &rest[i + 1..];
         let Some(j) = rest.find('>') else { break };
@@ -524,17 +529,43 @@ pub(crate) fn hwpx_body(xml: &str) -> String {
         match (name, close) {
             ("hp:t", false) if !empty => text_depth += 1,
             ("hp:t", true) => text_depth = text_depth.saturating_sub(1),
-            ("hp:tbl", false) => { if table == 0 { out.push('\n'); } table += 1; },
+            ("hp:footNote" | "hp:endNote", false) if !empty => note_depth += 1,
+            ("hp:footNote" | "hp:endNote", true) => note_depth = note_depth.saturating_sub(1),
+            // inside a note only its words count: a table there leaves the one around the note alone
+            _ if note_depth > 0 => match (name, close) {
+                ("hp:p", true) | ("hp:lineBreak", false) => note.push('\n'),
+                ("hp:tab", false) => note.push('\t'),
+                ("hp:nbSpace" | "hp:fwSpace", false) => note.push(' '),
+                _ => {}
+            },
+            // a table stands inside a paragraph: that one's notes so far go before it, not into its first cell
+            ("hp:tbl", false) => {
+                if table == 0 { out.push('\n'); out.push_str(&note); } else if !note.is_empty() { cell.push(' '); cell.push_str(&note); }
+                note.clear();
+                table += 1;
+            },
             ("hp:tbl", true) => { table = table.saturating_sub(1); if table == 0 { out.push('\n'); } },
             ("hp:tc", false) if table == 1 => cell.clear(),
-            ("hp:tc", true) if table == 1 => row.push(cell.trim().replace(['\n', '\t'], " ").replace('|', "\\|")),
+            ("hp:tc", true) if table == 1 => {
+                // left over only when the cell's paragraph never closed
+                if !note.is_empty() { cell.push(' '); cell.push_str(&note); note.clear(); }
+                row.push(cell.trim().replace(['\n', '\t'], " ").replace('|', "\\|"));
+            },
             ("hp:tr", true) if table == 1 => { out.push_str("| "); out.push_str(&row.join(" | ")); out.push_str(" |\n"); row.clear(); },
-            ("hp:p", true) => { if table > 0 { if !cell.is_empty() { cell.push(' '); } } else { out.push('\n'); } },
+            ("hp:p", true) => {
+                if table > 0 { if !cell.is_empty() { cell.push(' '); } cell.push_str(&note); } else { out.push('\n'); out.push_str(&note); }
+                note.clear();
+            },
             ("hp:tab", false) => { if table > 0 { cell.push(' '); } else { out.push('\t'); } },
             ("hp:lineBreak", false) => { if table > 0 { cell.push(' '); } else { out.push('\n'); } },
             ("hp:nbSpace" | "hp:fwSpace", false) => { if table > 0 { cell.push(' '); } else { out.push(' '); } },
             _ => {}
         }
+    }
+    // a file cut short, or a note never closed
+    if !note.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+        out.push_str(&note);
     }
     out
 }
@@ -754,6 +785,79 @@ mod hwp_tests {
         assert!(out.contains("홍 길 동\n"), "{out:?}");
         let rows: Vec<Vec<String>> = out.lines().filter(|l| l.starts_with("| ")).map(table_cells).collect();
         assert_eq!(rows, vec![cells_text(&["가 나 다", "a|b"])]);
+    }
+
+    fn hp(t: &str) -> String { format!("<hp:p><hp:run><hp:t>{t}</hp:t></hp:run></hp:p>") }
+    // a note where it stands in its paragraph: between two pieces of text
+    fn note(kind: &str, inside: &str) -> String {
+        format!(r#"</hp:t><hp:ctrl><hp:{kind} number="1"><hp:subList>{inside}</hp:subList></hp:{kind}></hp:ctrl><hp:t>"#)
+    }
+    fn hp_table(cells: &[&str]) -> String {
+        let cells: String = cells.iter().map(|c| format!("<hp:tc><hp:subList>{c}</hp:subList></hp:tc>")).collect();
+        format!("<hp:tbl><hp:tr>{cells}</hp:tr></hp:tbl>")
+    }
+
+    #[test]
+    fn hwpx_notes_follow_their_paragraph() {
+        let (one, two) = (note("footNote", &hp("하나")), note("endNote", &(hp("둘<hp:tab/>a<hp:lineBreak/>b<hp:nbSpace/>c") + &hp("셋"))));
+        let body = |t: &str| hwpx_body(&(hp(t) + &hp("뒤")));
+        assert_eq!(body(&format!("계약 금액은 {one}천만 원")), "계약 금액은 천만 원\n하나\n뒤\n");
+        assert_eq!(body(&format!("가{one}나{two}다")), "가나다\n하나\n둘\ta\nb c\n셋\n뒤\n");
+        assert_eq!(body("가</hp:t><hp:footNote/><hp:t>나"), "가나\n뒤\n");
+        // in a cell: the row stays one line, and the next cell is its own
+        let cell = hp(&format!("가{one}나")) + &hp("다");
+        assert_eq!(hwpx_body(&hp_table(&[&cell, &hp("라")])), "\n| 가나 하나 다 | 라 |\n\n");
+        // a table in a note: its words only, the table around the note untouched
+        let inner = note("footNote", &format!("<hp:p>{}</hp:p>", hp_table(&[&hp("1"), &hp("2")])));
+        assert_eq!(body(&format!("가{inner}나")), "가나\n1\n2\n\n뒤\n");
+        let rows = hwpx_body(&hp_table(&[&hp("앞"), &hp(&format!("가{inner}나")), &hp("끝")]));
+        assert_eq!(rows.lines().filter(|l| l.starts_with("| ")).map(table_cells).collect::<Vec<_>>(), vec![cells_text(&["앞", "가나 1 2", "끝"])]);
+        // a note and a table in one paragraph: the note goes before the table, not into its first cell
+        let x = format!("<hp:p><hp:t>가{one}</hp:t>{}</hp:p>", hp_table(&[&hp("칸")]));
+        assert_eq!(hwpx_body(&x), "가\n하나\n| 칸 |\n\n\n");
+        let nested = format!("<hp:p><hp:t>가{one}</hp:t>{}</hp:p>", hp_table(&[&hp("칸")]));
+        assert_eq!(hwpx_body(&hp_table(&[&nested])), "\n| 가 하나 칸 |\n\n");
+    }
+
+    #[test]
+    fn hwpx_broken_notes_keep_their_words() {
+        assert_eq!(hwpx_body("<hp:p><hp:t>가</hp:t><hp:footNote><hp:p><hp:t>하나</hp:t></hp:p><hp:t>나</hp:t></hp:p>"), "가\n하나\n나\n");
+        assert_eq!(hwpx_body(&format!("</hp:footNote>{}", hp("가"))), "가\n");
+        // the cell's paragraph never closes
+        let open = format!("<hp:t>가{}</hp:t>", note("footNote", &hp("하나")));
+        assert_eq!(hwpx_body(&hp_table(&[&open, &hp("나")])), "\n| 가 하나 | 나 |\n\n");
+        let text = format!("가{}나", note("footNote", &(hp("하나") + &hp_table(&[&hp("둘")]))));
+        let x = hp(&text) + &hp_table(&[&hp(&text), &hp("다")]) + &hp("뒤");
+        for n in (0..=x.len()).filter(|&n| x.is_char_boundary(n)) {
+            hwpx_body(&x[n..]);
+            let out = hwpx_body(&x[..n]);
+            assert!(out.lines().filter(|l| l.starts_with("| ")).all(|l| l.ends_with(" |")), "{n}: {out:?}");
+        }
+    }
+
+    // The same document saved as HWP and as HWPX compares as equal (blank lines round a table aside).
+    #[test]
+    fn notes_same_in_hwp_and_hwpx() {
+        // note control 17: 8 units inside the text; its list and words come deeper, after the paragraph
+        let with_note = |level: u32, a: &str, b: &str, words: &str| {
+            let u = [units(a), vec![17, 0x2020, 0x666e, 0, 0, 0, 0, 17], units(b)].concat();
+            [para(level, &u), rec(71, level + 1, b"  nf"), rec(72, level + 2, &[0; 34]), text(level + 3, words)].concat()
+        };
+        let hwp = [with_note(0, "금액은 ", "천만 원", "부가세 별도"), table(), cell(0), with_note(3, "가", "나", "칸 각주"), cell(0), text(3, "다"), text(0, "뒤")].concat();
+        let x = hp(&format!("금액은 {}천만 원", note("footNote", &hp("부가세 별도"))))
+            + &hp_table(&[&hp(&format!("가{}나", note("footNote", &hp("칸 각주")))), &hp("다")])
+            + &hp("뒤");
+        let lines = |t: String| t.lines().filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
+        assert_eq!(lines(hwp5_body(&hwp)), ["금액은 천만 원", "부가세 별도", "| 가나 칸 각주 | 다 |", "뒤"]);
+        assert_eq!(lines(hwpx_body(&x)), lines(hwp5_body(&hwp)));
+    }
+
+    // Hangul's optional hyphen (Hancom writes "hypen") shows only where a line breaks: it stays out of the text.
+    #[test]
+    fn optional_hyphens_stay_out() {
+        let u = [units("가"), vec![24], units("나-다")].concat();
+        assert_eq!(hwp5_body(&para(0, &u)), "가나-다\n");
+        assert_eq!(hwpx_body(&hp("가<hp:hypen/>나<hp:hyphen/>-다")), "가나-다\n");
     }
 
     #[test]
