@@ -1294,6 +1294,12 @@ pub(crate) unsafe fn paint_accent(c: u32) {
     }
     for &p in &panes {
         repaint_header(p); // all of them: inactive panes show the accent in their filter badge
+        for lv in children_of(p, "SysListView32") {
+            let header = HWND(SendMessageW(lv, LVM_GETHEADER, None, None).0 as _);
+            if !header.0.is_null() {
+                _ = InvalidateRect(Some(header), None, true); // the sorted column's bar
+            }
+        }
     }
     for h in app(|a| place_buttons(a)) {
         _ = InvalidateRect(Some(h), None, false); // the active drive's (or cloud folder's, or device's) underline
@@ -1352,15 +1358,19 @@ pub(crate) unsafe fn dark_list(pane: HWND) {
 
 // The view re-sets the sorted column through an internal interface (no window message to catch),
 // so it is cleared right before each paint instead. The column header is the list's child, so its
-// draw notifications come through here too.
+// draw notifications come through here too: dark draws each column itself, light only adds the sorted column's bar.
 pub(crate) unsafe extern "system" fn dark_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     let dark = DARK_ON.load(Ordering::Relaxed);
     if msg == WM_PAINT && dark && DefSubclassProc(h, LVM_GETSELECTEDCOLUMN, WPARAM(0), LPARAM(0)).0 as i32 != -1 {
         DefSubclassProc(h, LVM_SETSELECTEDCOLUMN, WPARAM(usize::MAX), LPARAM(0));
     }
-    if msg == WM_NOTIFY && dark && (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW {
+    if msg == WM_NOTIFY && (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW {
         let cd = &*(lp.0 as *const NMCUSTOMDRAW);
         if cd.hdr.hwndFrom.0 as isize == DefSubclassProc(h, LVM_GETHEADER, WPARAM(0), LPARAM(0)).0 {
+            if !dark {
+                let r = DefSubclassProc(h, msg, wp, lp);
+                return LRESULT(r.0 | light_header(cd, r.0));
+            }
             if cd.dwDrawStage == CDDS_PREPAINT {
                 return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
             }
@@ -1421,17 +1431,78 @@ unsafe extern "system" fn tree_name_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
     name_box(msg, wp, lp).unwrap_or_else(|| DefSubclassProc(h, msg, wp, lp))
 }
 
+// The light theme's column header stays as Windows draws it, with the bar added under the sorted column's title.
+// Returns the flags to add to `answer`, the default one.
+unsafe fn light_header(cd: &NMCUSTOMDRAW, answer: isize) -> isize {
+    if HC_ON.load(Ordering::Relaxed) || answer & CDRF_SKIPDEFAULT as isize != 0 {
+        return 0;
+    }
+    let stage = cd.dwDrawStage;
+    if stage == CDDS_PREPAINT {
+        return CDRF_NOTIFYITEMDRAW as isize;
+    }
+    if stage != CDDS_ITEMPREPAINT && stage != CDDS_ITEMPOSTPAINT {
+        return 0;
+    }
+    let mut item = HDITEMW { mask: HDI_FORMAT, ..Default::default() };
+    SendMessageW(cd.hdr.hwndFrom, HDM_GETITEMW, Some(WPARAM(cd.dwItemSpec)), Some(LPARAM(&mut item as *mut _ as isize)));
+    if item.fmt.0 & (HDF_SORTUP.0 | HDF_SORTDOWN.0) == 0 {
+        return 0;
+    }
+    if stage == CDDS_ITEMPREPAINT {
+        return CDRF_NOTIFYPOSTPAINT as isize;
+    }
+    if let Some(ink) = sort_ink(cref(GetSysColor(COLOR_WINDOW)).0) {
+        draw_sort_bar(cd, ink);
+    }
+    0
+}
+
+// The sorted column's colour on `ground`: the selection colour, as far as it reads there. None in high contrast.
+unsafe fn sort_ink(ground: u32) -> Option<u32> {
+    if HC_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    cur_accent().map(|a| accent_ink(a, ground, pal().text))
+}
+
+unsafe fn draw_sort_bar(cd: &NMCUSTOMDRAW, ink: u32) {
+    if let Some(bar) = sort_bar(cd.rc, GetDpiForWindow(cd.hdr.hwndFrom) as i32) {
+        fill(cd.hdc, bar, ink);
+    }
+}
+
+/// The bar along the bottom of the sorted column's title: in as far as the title's text, less in a narrow column.
+fn sort_bar(rc: RECT, dpi: i32) -> Option<RECT> {
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let pad = (7 * dpi / 96).min(w / 4);
+    let tall = (2 * dpi / 96).max(2).min(h);
+    Some(RECT { left: rc.left + pad, top: rc.bottom - tall, right: rc.right - pad, bottom: rc.bottom })
+}
+
+// A column title's background in dark mode, a shade lighter under the mouse.
+fn header_ground(p: &Palette, hot: bool) -> u32 {
+    if hot { blend(p.card, p.text, 0.08) } else { p.card }
+}
+
 // The column header's theme draws its labels in the light theme's dark grey whatever colour it is
-// given, so in dark mode each column is drawn here: flat background, label, divider, sort chevron.
+// given, so in dark mode each column is drawn here: flat background, label, divider, sort chevron and bar.
 pub(crate) unsafe fn draw_header_item(cd: &NMCUSTOMDRAW) {
     let (dc, rc, hdr) = (cd.hdc, cd.rc, cd.hdr.hwndFrom);
     let s = |v: i32| v * GetDpiForWindow(hdr) as i32 / 96;
     let hot = cd.uItemState.0 & (CDIS_HOT.0 | CDIS_SELECTED.0) != 0;
-    fill(dc, rc, if hot { blend(pal().card, pal().text, 0.08) } else { pal().card });
+    let ground = header_ground(&pal(), hot);
+    fill(dc, rc, ground);
     fill(dc, RECT { left: rc.right - 1, ..rc }, pal().line);
     let mut text = [0u16; 260];
     let mut item = HDITEMW { mask: HDI_TEXT | HDI_FORMAT, pszText: PWSTR(text.as_mut_ptr()), cchTextMax: text.len() as i32, ..Default::default() };
     SendMessageW(hdr, HDM_GETITEMW, Some(WPARAM(cd.dwItemSpec)), Some(LPARAM(&mut item as *mut _ as isize)));
+    let sorted = item.fmt.0 & (HDF_SORTUP.0 | HDF_SORTDOWN.0) != 0;
+    let accent = if sorted { sort_ink(ground) } else { None };
+    let ink = accent.unwrap_or(pal().sub);
     let n = text.iter().position(|&c| c == 0).unwrap_or(0);
     if n > 0 {
         let align = if item.fmt.0 & HDF_RIGHT.0 != 0 {
@@ -1444,19 +1515,22 @@ pub(crate) unsafe fn draw_header_item(cd: &NMCUSTOMDRAW) {
         let mut r = RECT { left: rc.left + s(7), right: rc.right - s(7), ..rc };
         let font = SelectObject(dc, HGDIOBJ(SendMessageW(hdr, WM_GETFONT, None, None).0 as _));
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, cref(pal().sub));
+        SetTextColor(dc, cref(ink));
         DrawTextW(dc, &mut text[..n], &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         SelectObject(dc, font);
     }
     // sort chevron along the top edge, centred, as Windows 11 draws it
-    let up = item.fmt.0 & HDF_SORTUP.0 != 0;
-    if up || item.fmt.0 & HDF_SORTDOWN.0 != 0 {
+    if sorted {
+        let up = item.fmt.0 & HDF_SORTUP.0 != 0;
         let (cx, t, arm) = ((rc.left + rc.right) / 2, s(1).max(1), s(4));
         for k in 0..=arm {
             let y = rc.top + s(1) + if up { k } else { arm - k };
-            fill(dc, RECT { left: cx - k, top: y, right: cx - k + t, bottom: y + t }, pal().sub);
-            fill(dc, RECT { left: cx + k, top: y, right: cx + k + t, bottom: y + t }, pal().sub);
+            fill(dc, RECT { left: cx - k, top: y, right: cx - k + t, bottom: y + t }, ink);
+            fill(dc, RECT { left: cx + k, top: y, right: cx + k + t, bottom: y + t }, ink);
         }
+    }
+    if let Some(c) = accent {
+        draw_sort_bar(cd, c);
     }
 }
 
@@ -3167,6 +3241,37 @@ mod tests {
         // cut by the column: as last measured
         assert_eq!(name_pad(label, 220, 400, Some(5), 96), Some(5));
         assert_eq!(name_pad(label, 220, 400, None, 144), Some(3));
+    }
+
+    #[test]
+    fn sort_bar_stays_in_its_column() {
+        for dpi in [96, 144, 192] {
+            for w in 1..=300 {
+                let rc = RECT { left: 40, top: 3, right: 40 + w, bottom: 3 + 25 * dpi / 96 };
+                let b = sort_bar(rc, dpi).unwrap();
+                assert!(b.left >= rc.left && b.right <= rc.right && b.left < b.right, "{dpi} dpi, {w} wide: {b:?}");
+                assert_eq!((b.bottom, b.bottom - b.top), (rc.bottom, 2 * dpi / 96));
+            }
+        }
+        let rc = RECT { left: 0, top: 0, right: 100, bottom: 25 };
+        assert_eq!(sort_bar(rc, 96), Some(RECT { left: 7, top: 23, right: 93, bottom: 25 }));
+        assert_eq!(sort_bar(RECT { bottom: 1, ..rc }, 96), Some(RECT { left: 7, top: 0, right: 93, bottom: 1 }));
+        assert_eq!(sort_bar(RECT { right: 0, ..rc }, 96), None);
+        assert_eq!(sort_bar(RECT { bottom: 0, ..rc }, 96), None);
+    }
+
+    // The sorted column's title, chevron and bar share one colour: it reads at 4.5:1, under the mouse too
+    #[test]
+    fn sorted_title_reads() {
+        for (theme, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for (name, c) in p.accents.iter().copied().chain([("deep", 0x003E92), ("black", 0x000000), ("white", 0xFFFFFF)]) {
+                for hot in [false, true] {
+                    let ground = header_ground(p, hot);
+                    let ink = accent_ink(c, ground, p.text);
+                    assert!(contrast(ink, ground) >= 4.5, "{theme} {name} hot {hot}: {:.2}", contrast(ink, ground));
+                }
+            }
+        }
     }
 
     // Windows itself says where the caret is; a window without the focus never touches it
