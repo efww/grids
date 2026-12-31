@@ -126,6 +126,29 @@ fn kind_name_in(kd: Kind, ko: bool) -> &'static str {
     }
 }
 
+// What a rule can do, for the Add menu: a name before and after (the test puts each through the real rules).
+fn kind_example_in(kd: Kind, ko: bool) -> (&'static str, &'static str) {
+    let ex = |en, k| if ko { k } else { en };
+    match kd {
+        Kind::Replace => ex(("report_draft", "report_final"), ("보고서_초안", "보고서_최종")),
+        Kind::Insert => ex(("memo", "team_memo"), ("메모", "회의_메모")),
+        Kind::Remove => ("IMG_0012", "0012"),
+        Kind::Number => ex(("photo", "1_photo"), ("사진", "1_사진")),
+        Kind::Date => ex(("memo", "20261224_memo"), ("메모", "20261224_메모")),
+        Kind::Case => ("PHOTO", "photo"),
+        // four spaces: in the menu's font two look like one
+        Kind::Trim => ex(("trip    photo", "trip photo"), ("여행    사진", "여행 사진")),
+        Kind::List => ex(("1", "Anna Kim"), ("1", "김하나")),
+        Kind::Subs => ex(("show ep03.srt", "Show.S01E03.srt"), ("드라마 3화.smi", "Drama.S01E03.smi")),
+        Kind::Pad => ex(("ep1", "ep01"), ("1화", "01화")),
+        // two files: one name alone never clashes
+        Kind::Unique => ex(("photo, photo", "photo, photo (2)"), ("사진, 사진", "사진, 사진 (2)")),
+        Kind::Song => ex(("Track01", "01 Artist - Title"), ("Track01", "01 가수 - 제목")),
+        Kind::RealExt => ex(("photo.jpg", "photo.webp"), ("사진.jpg", "사진.webp")),
+        Kind::Garbled => ex(("My%20photo", "My photo"), ("%EB%B3%B4", "보")),
+    }
+}
+
 struct Spec {
     fields: [&'static str; 4], // "" = not used
     mode: &'static str,
@@ -1499,7 +1522,12 @@ unsafe fn pick(h: HWND, id: i32, items: &[(usize, String, bool)]) -> usize {
 }
 
 unsafe fn add_rule(h: HWND) {
-    let kinds: Vec<(usize, String, bool)> = KINDS.iter().enumerate().map(|(k, &kd)| (MENU_ADD + k, kind_name(kd).to_string(), false)).collect();
+    // the example after a tab: the menu's right-hand column
+    let text = |kd| {
+        let (from, to) = kind_example_in(kd, ko_now());
+        format!("{}\t{from} → {to}", kind_name(kd))
+    };
+    let kinds: Vec<(usize, String, bool)> = KINDS.iter().enumerate().map(|(k, &kd)| (MENU_ADD + k, text(kd), false)).collect();
     let k = pick(h, ID_ADD, &kinds);
     if !(MENU_ADD..MENU_ADD + KINDS.len()).contains(&k) {
         return;
@@ -3274,6 +3302,41 @@ mod tests {
         let (en, ko) = (sum_text(12, 10, 2, None, false), sum_text(12, 10, 2, None, true));
         assert_eq!((en.as_str(), ko.as_str()), ("12 items · 10 to rename · 2 problems", "12개 · 바꿀 것 10 · 문제 2"));
         assert!(sum_text(1, 0, 0, Some("regex parse error:\n    (\n    ^\nerror: unclosed group"), true).ends_with("unclosed group"));
+    }
+
+    // Each example in the Add menu is what the rule really does, given the values it stands for.
+    #[test]
+    fn rename_kind_examples() {
+        for (kind, ko) in KINDS.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+            let (from, to) = kind_example_in(kind, ko);
+            for s in [from, to] {
+                assert!(!s.contains(['\t', '&']) && s.trim() == s && (1..=18).contains(&s.chars().count()), "{kind:?} {ko}: {s:?}");
+            }
+            let t = |en, k| lang(ko, en, k).to_string();
+            let src = |n: &str| Src { name: n.into(), date: [2026, 12, 24, 9, 0, 0], ..Default::default() };
+            let names = |rules: &[Rule], items: &[Src]| new_names(rules, false, items, &|_, _| false).unwrap();
+            let (mut r, mut items) = (Rule::new(kind), vec![src(from)]);
+            match kind {
+                Kind::Replace => (r.f[0], r.f[1]) = (t("draft", "초안"), t("final", "최종")),
+                Kind::Insert => r.f[0] = t("team_", "회의_"),
+                Kind::Remove => r.f[0] = "4".into(),
+                Kind::List => r.f[0] = to.into(),
+                Kind::Subs => items.push(src(lang(ko, "Show.S01E03.mkv", "Drama.S01E03.mkv"))),
+                Kind::Pad => r.f[0] = "2".into(),
+                Kind::Song => items[0].song = Some(Song { track: 1, artist: t("Artist", "가수"), title: t("Title", "제목") }),
+                Kind::RealExt => items[0].real = Some("webp"),
+                Kind::Unique => {
+                    // names clash only once a rule before made them the same
+                    let cut = Rule { mode: 1, ..Rule::new(Kind::Remove) };
+                    let items = [1, 2].map(|n| src(&format!("{}{n}", lang(ko, "photo", "사진"))));
+                    assert_eq!(names(&[cut.clone()], &items).join(", "), from);
+                    assert_eq!(names(&[cut, r], &items).join(", "), to);
+                    continue;
+                }
+                Kind::Number | Kind::Date | Kind::Case | Kind::Trim | Kind::Garbled => {}
+            }
+            assert_eq!(names(&[r], &items)[0], to, "{kind:?} {ko}");
+        }
     }
 
     // The batch rename line of README.md / README.ko.md (F1 opens it) names every rule, field, mode, check box,
