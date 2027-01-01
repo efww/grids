@@ -2,6 +2,7 @@ use crate::*;
 use windows::Win32::System::Memory::GlobalSize;
 use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Controls::HDN_ITEMCHANGEDW;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 
 // ---------- navigation ----------
@@ -4253,7 +4254,20 @@ pub(crate) unsafe extern "system" fn list_floor_proc(h: HWND, msg: u32, wp: WPAR
         }
         return LRESULT(0);
     }
-    DefSubclassProc(h, msg, wp, lp)
+    let r = DefSubclassProc(h, msg, wp, lp);
+    // a name cut in its middle (cut_row) changes all along with its column, not just at its end, where the list redraws
+    let names = match msg {
+        LVM_SETCOLUMNWIDTH => wp.0 == 0,
+        WM_NOTIFY if (*(lp.0 as *const NMHDR)).code == HDN_ITEMCHANGEDW => {
+            let nm = &*(lp.0 as *const NMHEADERW);
+            nm.iItem == 0 && !nm.pitem.is_null() && (*nm.pitem).mask.0 & HDI_WIDTH.0 != 0
+        }
+        _ => false,
+    };
+    if names {
+        _ = InvalidateRect(Some(h), None, true);
+    }
+    r
 }
 
 pub(crate) const WM_NARROW_AGAIN: u32 = WM_APP + 41;

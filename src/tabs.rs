@@ -890,15 +890,29 @@ pub(crate) fn tab_card_rect(tab: RECT, work: RECT, size: (i32, i32), dpi: i32) -
 /// The text cut in the middle with '…' to fit `max_w` (`w` measures), keeping more of its end (the folder's
 /// own name) than of its start.
 pub(crate) fn mid_cut_w(s: &str, max_w: i32, w: &impl Fn(&str) -> i32) -> String {
+    mid_cut_part(s, 3, max_w, w)
+}
+
+/// mid_cut_w keeping one `part`th of the characters that fit from the start (2: half and half) and the rest from
+/// the end. A letter and its marks, or an emoji of several characters, stays whole or goes.
+pub(crate) fn mid_cut_part(s: &str, part: usize, max_w: i32, w: &impl Fn(&str) -> i32) -> String {
     if w(s) <= max_w {
         return s.to_string();
     }
     let ch: Vec<char> = s.chars().collect();
+    let joins = |c: char| matches!(c, '\u{300}'..='\u{36F}' | '\u{1160}'..='\u{11FF}' | '\u{200D}' | '\u{3099}' | '\u{309A}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}');
+    let inside = |i: usize| i > 0 && i < ch.len() && (joins(ch[i]) || ch[i - 1] == '\u{200D}');
     let make = |keep: usize| {
-        let head = keep / 3;
+        let (mut head, mut tail) = (keep / part, ch.len() - (keep - keep / part));
+        while inside(head) {
+            head -= 1;
+        }
+        while inside(tail) {
+            tail += 1;
+        }
         let mut t: String = ch[..head].iter().collect();
         t.push('…');
-        t.extend(&ch[ch.len() - (keep - head)..]);
+        t.extend(&ch[tail..]);
         t
     };
     // the most characters kept that still fit (width grows with them)

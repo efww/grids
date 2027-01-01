@@ -4,7 +4,7 @@ use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_Size};
 use windows::Win32::System::SystemServices::SFGAO_GHOSTED;
 use windows::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, GetThemePartSize, OpenThemeData, BP_CHECKBOX, CBS_CHECKEDNORMAL, CBS_UNCHECKEDNORMAL, LVHITTESTINFO,
-    LVHT_ONITEMSTATEICON, LVIR_BOUNDS, LVIR_LABEL, LVIS_CUT, LVM_GETVIEW, LVM_HITTEST, LVM_SETVIEW, LVS_EX_AUTOCHECKSELECT, LV_VIEW_DETAILS, TS_DRAW,
+    LVHT_ONITEMSTATEICON, LVIR_BOUNDS, LVIR_LABEL, LVIS_CUT, LVM_GETCOUNTPERPAGE, LVM_GETTOPINDEX, LVM_GETVIEW, LVM_HITTEST, LVM_SETVIEW, LVS_EX_AUTOCHECKSELECT, LV_VIEW_DETAILS, TS_DRAW,
 };
 
 // ---------- panes ----------
@@ -1672,7 +1672,8 @@ pub(crate) unsafe fn children_of(pane: HWND, class: &str) -> Vec<HWND> {
 // The view paints its list (custom draw), so its drawing is adjusted on the way back. In dark mode the
 // name column is recoloured. In both themes the selected names of the list that has the keyboard take the
 // selection colour (sel_tint) instead of Windows' blue; a list without the keyboard (another pane, Grids
-// behind) keeps Windows' own grey selection, as does high contrast. The unselected row under the mouse takes
+// behind) keeps a grey selection: about Windows' own in Details (grey_sel), Windows' own in the other views, as in
+// high contrast. In Details a name its column cuts is shortened in its middle (cut_row). The unselected row under the mouse takes
 // a paler shade (hover_tint) in every pane, a selected one a deeper one (sel_hot_tint). Only the classic list (SysListView32)
 // sends these; Windows 11's newer one keeps its own colours. With Dim background panes on, a list outside the
 // active pane is veiled once it is all drawn (dim_list). In Details, the letters a pane's name filter matched are
@@ -1698,7 +1699,7 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
             let cols = if plain && KIND_ON.load(Ordering::Relaxed) { ink_cols(lv) } else { None };
             INK_COLS.set(cols.map(|[date, size]| (lv, date, size, local_now())));
             if plain {
-                read_marks(lv);
+                read_marks(lv, cd.nmcd.hdc);
             }
         }
         let post = if dimmed(cd) { CDRF_NOTIFYPOSTPAINT as isize } else { 0 };
@@ -1717,7 +1718,7 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
         let fill = match sel {
             Some((accent, _)) => Some(row_tint(accent, hot, dark)),
             None if hot && unmarked(cd) => cur_accent().map(|a| hover_tint(a, pal().card, pal().text, dark)),
-            None => None,
+            None => grey_sel(cd).then(grey_tint),
         };
         // the kind's colour on the name only, today's green on the date only, a big file's colour on the size only:
         // the other cells get back the colour they had (looked up once a row)
@@ -1726,6 +1727,10 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
             false => {
                 let (kind, cells, ghost) = row_ink(cd);
                 let name = if ghost { Some(cref(ghost_ink(ghost_ground(cd, fill), &pal()))) } else { kind };
+                // the list draws a cut name in the colour under it, unseen; draw_cut puts the shortened one there after
+                let cut = cut_row(cd, fill, hot, name.unwrap_or(cd.clrText));
+                let name = cut.as_ref().map(|c| c.ground).or(name);
+                CUT.set(cut);
                 let ink = (name.is_some() || cells.iter().any(Option::is_some)).then_some((lv, n, name, cells, cd.clrText));
                 INKED.set(ink);
                 ink
@@ -1746,22 +1751,26 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
             // the theme would draw its own (hot) selection over it; the name's own colour stays
             cd.nmcd.uItemState = NMCUSTOMDRAW_DRAW_STATE_FLAGS(cd.nmcd.uItemState.0 & !(CDIS_SELECTED.0 | CDIS_HOT.0));
         }
+        // the background a cut name's row came with
+        let cut = CUT.with_borrow(|c| c.as_ref().filter(|c| c.lv == lv && c.n == n).map(|c| c.bk));
         if !sub {
-            let marked = paint_marks(cd, fill.is_some());
+            let marked = cut.is_none() && paint_marks(cd, fill.is_some()); // a cut name's: draw_cut
             MARKED.set(marked.then_some((lv, n)));
         }
         let marked = MARKED.get() == Some((lv, n));
-        if fill.is_some() || marked {
+        if fill.is_some() || marked || cut.is_some() {
             if !sub || cd.iSubItem == 0 {
                 // no background of the list's own under the name: a filled cell would be square and run the
                 // name column's whole width over the round fill and the marks above
                 cd.clrTextBk = CLR_NONE;
-            } else if !dark {
+            } else if !dark && (fill.is_some() || marked) {
                 // the size and date cells keep the list's own background (dark mode set the plate above)
                 cd.clrTextBk = COLORREF(SendMessageW(cd.nmcd.hdr.hwndFrom, LVM_GETTEXTBKCOLOR, None, None).0 as u32);
+            } else if let Some(bk) = cut.filter(|_| cd.clrTextBk == CLR_NONE) {
+                cd.clrTextBk = bk; // the name's carried on: back to what the row had
             }
-            if !sub && (sel.is_some_and(|(_, focused)| focused) || (fill.is_some() && has_checks(lv))) {
-                // the item with the keyboard gets its accent outline once the list has drawn it, a filled row its check box
+            if !sub && (cut.is_some() || sel.is_some_and(|(_, focused)| focused) || (fill.is_some() && has_checks(lv))) {
+                // once the list has drawn it: a cut name, the accent outline of the item with the keyboard, a filled row's check box
                 return LRESULT(r.0 | (CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize);
             }
         }
@@ -1771,9 +1780,15 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
         }
     }
     if stage == CDDS_ITEMPOSTPAINT.0 {
+        if let Some(c) = CUT.take().filter(|c| c.lv == cd.nmcd.hdr.hwndFrom && c.n == cd.nmcd.dwItemSpec) {
+            draw_cut(cd.nmcd.hdc, &c);
+        }
         let sel = list_sel(cd);
-        if has_checks(cd.nmcd.hdr.hwndFrom) && (sel.is_some() || (list_hot(cd) && unmarked(cd))) {
-            draw_check(cd, sel.is_some());
+        if has_checks(cd.nmcd.hdr.hwndFrom) {
+            let ticked = sel.is_some() || grey_sel(cd);
+            if ticked || (list_hot(cd) && unmarked(cd)) {
+                draw_check(cd, ticked);
+            }
         }
         if let Some((accent, true)) = sel {
             sel_outline(cd, accent, row_tint(accent, list_hot(cd), dark));
@@ -1795,8 +1810,11 @@ thread_local! {
     // the list being drawn, its Date modified and Size columns (None: not shown) and today's date; None: not in
     // Details, or colours off
     static INK_COLS: Cell<Option<(HWND, Option<i32>, Option<i32>, [u16; 6])>> = const { Cell::new(None) };
-    // each filtered Details list: its filter's plain words and its names' left margin as last measured (read_marks)
+    // each Details list: its filter's plain words (none: not filtered) and its names' left margin as last measured
+    // (read_marks)
     static MARKS: RefCell<Vec<(HWND, Rc<[String]>, Option<i32>)>> = const { RefCell::new(Vec::new()) };
+    // the row being drawn, if its column cuts its name (cut_row)
+    static CUT: RefCell<Option<CutRow>> = const { RefCell::new(None) };
     // the row last marked (paint_marks), for its cells
     static MARKED: Cell<Option<(HWND, usize)>> = const { Cell::new(None) };
     // the active pane when a list was last drawn (dimmed)
@@ -1832,14 +1850,18 @@ unsafe fn dim_list(cd: &NMLVCUSTOMDRAW, dark: bool) {
     if rc.right <= rc.left || rc.bottom <= rc.top {
         return;
     }
-    let mut bg = cref(pal().card);
-    if !dark {
-        bg = COLORREF(SendMessageW(lv, LVM_GETBKCOLOR, None, None).0 as u32);
-        if bg == CLR_NONE {
-            bg = COLORREF(GetSysColor(COLOR_WINDOW));
-        }
+    blit_bgra(cd.nmcd.hdc, rc, 1, 1, &veil(list_ground(lv, dark)));
+}
+
+// A list's own background.
+unsafe fn list_ground(lv: HWND, dark: bool) -> COLORREF {
+    if dark {
+        return cref(pal().card);
     }
-    blit_bgra(cd.nmcd.hdc, rc, 1, 1, &veil(bg));
+    match COLORREF(SendMessageW(lv, LVM_GETBKCOLOR, None, None).0 as u32) {
+        CLR_NONE => COLORREF(GetSysColor(COLOR_WINDOW)),
+        bg => bg,
+    }
 }
 
 // One premultiplied BGRA pixel of `c` at 40%, rounded so that `c` under it stays exactly `c`.
@@ -1955,7 +1977,7 @@ unsafe fn ghost_ground(cd: &NMLVCUSTOMDRAW, fill: Option<u32>) -> u32 {
     let p = pal();
     match fill {
         Some(tint) => tint,
-        None if !unmarked(cd) => blend(p.card, p.text, 0.2),
+        None if !unmarked(cd) => grey_tint(),
         None => cur_accent().map_or(p.card, |a| hover_tint(a, p.card, p.text, DARK_ON.load(Ordering::Relaxed))),
     }
 }
@@ -1994,8 +2016,29 @@ const CLR_NONE: COLORREF = COLORREF(0xFFFF_FFFF);
 // is read without a second borrow of App (the list paints while Grids may hold it): the one last painted
 // (paint_accent) when it is held.
 unsafe fn list_sel(cd: &NMLVCUSTOMDRAW) -> Option<(u32, bool)> {
+    if GetFocus() != cd.nmcd.hdr.hwndFrom {
+        return None;
+    }
+    let focused = sel_state(cd)?;
+    Some((cur_accent()?, focused))
+}
+
+// A selected row of a Details list without the keyboard: filled grey here (grey_tint), so that a cut name's ground is
+// known and the name looks the same when the keyboard moves to another pane.
+unsafe fn grey_sel(cd: &NMLVCUSTOMDRAW) -> bool {
     let lv = cd.nmcd.hdr.hwndFrom;
-    if HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM || GetFocus() != lv || cd.nmcd.uItemState.0 & CDIS_DROPHILITED.0 != 0 {
+    GetFocus() != lv && MARKS.with_borrow(|v| v.iter().any(|m| m.0 == lv)) && sel_state(cd).is_some()
+}
+
+// About Windows' own grey for a selection without the keyboard.
+fn grey_tint() -> u32 {
+    blend(pal().card, pal().text, 0.2)
+}
+
+// Whether a selected row has the focus; None for a row that isn't selected and for those list_sel leaves out.
+unsafe fn sel_state(cd: &NMLVCUSTOMDRAW) -> Option<bool> {
+    let lv = cd.nmcd.hdr.hwndFrom;
+    if HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM || cd.nmcd.uItemState.0 & CDIS_DROPHILITED.0 != 0 {
         return None;
     }
     let mask = LVIS_SELECTED.0 | LVIS_DROPHILITED.0 | LVIS_FOCUSED.0;
@@ -2006,7 +2049,7 @@ unsafe fn list_sel(cd: &NMLVCUSTOMDRAW) -> Option<(u32, bool)> {
     if st & LVIS_FOCUSED.0 != 0 && SendMessageW(lv, LVM_GETEDITCONTROL, None, None).0 != 0 {
         return None;
     }
-    Some((cur_accent()?, st & LVIS_FOCUSED.0 != 0))
+    Some(st & LVIS_FOCUSED.0 != 0)
 }
 
 // The selection colour on screen, read without a second borrow of App (the list paints while Grids may hold
@@ -2038,7 +2081,7 @@ pub(crate) unsafe fn list_hot(cd: &NMLVCUSTOMDRAW) -> bool {
 }
 
 // Neither selected (a name being edited is selected) nor a drop target's highlight: a row hover_tint may
-// fill. A selection in a list without the keyboard keeps Windows' own drawing, under the mouse or not.
+// fill. A selection in a list without the keyboard stays grey, under the mouse or not.
 unsafe fn unmarked(cd: &NMLVCUSTOMDRAW) -> bool {
     let mask = LVIS_SELECTED.0 | LVIS_DROPHILITED.0;
     cd.nmcd.uItemState.0 & CDIS_DROPHILITED.0 == 0
@@ -2128,83 +2171,210 @@ unsafe fn paint_sel(cd: &NMLVCUSTOMDRAW, tint: u32) {
     round_fill(cd.nmcd.hdc, rc, radius, tint, pal().card);
 }
 
-// The words of the name filter on the list about to be drawn, for paint_marks. While App or the filters are held the
-// list keeps the words it had, as cur_accent keeps its colour.
-unsafe fn read_marks(lv: HWND) {
+// The words of the name filter on the Details list about to be drawn, for paint_marks, and its names' left margin,
+// measured where it isn't known yet. While App or the filters are held the list keeps the words it had, as cur_accent
+// keeps its colour.
+unsafe fn read_marks(lv: HWND, dc: HDC) {
     let pane = APP.with(|a| a.try_borrow().ok().and_then(|a| a.panes.iter().position(|p| p.as_ref().is_some_and(|p| IsChild(p.hwnd, lv).as_bool()))));
-    let Some(Ok(mut words)) = pane.map(|i| FILTERS.try_lock().map(|f| filter_words(&f[i]))) else { return };
-    if !words.is_empty() && SendMessageW(lv, LVM_GETVIEW, None, None).0 as u32 != LV_VIEW_DETAILS {
-        words.clear();
+    let words = pane.and_then(|i| FILTERS.try_lock().ok().map(|f| filter_words(&f[i])));
+    let details = SendMessageW(lv, LVM_GETVIEW, None, None).0 as u32 == LV_VIEW_DETAILS;
+    let seen = MARKS.with_borrow(|v| v.iter().find(|m| m.0 == lv).map(|m| (m.1.clone(), m.2)));
+    let drawn = seen.is_some(); // its rows may be on screen already
+    let (had, last) = seen.unwrap_or_else(|| (Rc::from([]), None));
+    let pad = if details { last.or_else(|| probe_pad(lv, dc)) } else { None };
+    if drawn && pad.is_some_and(|p| pad_moved(last, p, GetDpiForWindow(lv) as i32)) {
+        _ = InvalidateRect(Some(lv), None, true);
     }
     MARKS.with_borrow_mut(|v| {
-        let pad = v.iter().find(|m| m.0 == lv).and_then(|m| m.2);
         v.retain(|m| m.0 != lv && IsWindow(Some(m.0)).as_bool());
-        if !words.is_empty() {
-            v.push((lv, words.into(), pad));
+        if details {
+            v.push((lv, words.map_or(had, Rc::from), pad));
         }
     });
 }
 
+// The names' left margin (name_pad), from the first row in view that shows its whole name.
+unsafe fn probe_pad(lv: HWND, dc: HDC) -> Option<i32> {
+    let fv = list_view(lv)?;
+    let ask = |msg: u32| SendMessageW(lv, msg, None, None).0.max(0) as usize;
+    let (top, dpi) = (ask(LVM_GETTOPINDEX), GetDpiForWindow(lv) as i32);
+    (top..=top + ask(LVM_GETCOUNTPERPAGE)).find_map(|n| {
+        let (label, bounds) = (item_part(lv, n, LVIR_LABEL)?, item_part(lv, n, LVIR_SELECTBOUNDS)?);
+        if name_cut(label, bounds.right) {
+            return None;
+        }
+        name_pad(label, bounds.right, name_w(dc, &shown_name(&fv, n)?, list_font(lv)), None, dpi)
+    })
+}
+
+// A part (LVIR_…) of a list's row; None for a row that isn't there.
+unsafe fn item_part(lv: HWND, n: usize, code: u32) -> Option<RECT> {
+    let mut rc = RECT { left: code as i32, ..Default::default() };
+    (SendMessageW(lv, LVM_GETITEMRECT, Some(WPARAM(n)), Some(LPARAM(&mut rc as *mut _ as isize))).0 != 0).then_some(rc)
+}
+
+// A row's name as the list shows it: without its extension where Windows hides those.
+unsafe fn shown_name(fv: &IFolderView2, n: usize) -> Option<String> {
+    let it = fv.GetItem::<IShellItem>(i32::try_from(n).ok()?).ok()?;
+    it.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(|p| pwstr(p))
+}
+
+unsafe fn list_font(lv: HWND) -> HFONT {
+    HFONT(SendMessageW(lv, WM_GETFONT, None, None).0 as _)
+}
+
+// A name's width as text_flags draws it, however long (text_w stops at 200 characters).
+unsafe fn name_w(dc: HDC, s: &str, font: HFONT) -> i32 {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        return 0; // see text()
+    }
+    let old = SelectObject(dc, font.into());
+    let mut r = RECT::default();
+    DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+    r.right
+}
+
+// A row whose name its column cuts: what draw_cut needs once the list has drawn the rest of it.
+struct CutRow {
+    lv: HWND,
+    n: usize,
+    text: String, // the name cut in its middle
+    label: RECT,
+    pad: i32,
+    ink: COLORREF,
+    ground: COLORREF, // what is under the name
+    filled: bool,     // the row has a fill of ours
+    bk: COLORREF,     // the background its cells came with
+}
+
+// Whether the column cuts a name: its selection then reaches the label's right end.
+fn name_cut(label: RECT, sel_right: i32) -> bool {
+    sel_right >= label.right
+}
+
+// The row about to be drawn when its name is too long for the column, the name shortened in its middle as macOS Finder
+// does, so that a version, a date or the extension at its end shows. None, the list's own "…" at the end: in high
+// contrast, in other views than Details, in a narrow label, and for a row whose ground isn't known (a drop target, the
+// name being edited, one the theme fills). `ink`: the name's colour.
+unsafe fn cut_row(cd: &NMLVCUSTOMDRAW, fill: Option<u32>, hot: bool, ink: COLORREF) -> Option<CutRow> {
+    let (lv, dc, n) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.hdc, cd.nmcd.dwItemSpec);
+    if HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM {
+        return None;
+    }
+    let last = MARKS.with_borrow(|v| v.iter().find(|m| m.0 == lv).map(|m| m.2))?;
+    let (label, bounds) = (item_part(lv, n, LVIR_LABEL)?, item_part(lv, n, LVIR_SELECTBOUNDS)?);
+    let (wide, dpi) = (label.right - label.left, GetDpiForWindow(lv) as i32);
+    if !name_cut(label, bounds.right) || wide < 80 * dpi / 96 || (fill.is_none() && (hot || !unmarked(cd))) {
+        return None;
+    }
+    let name = shown_name(&list_view(lv)?, n)?;
+    let name = composed(&name).unwrap_or(name); // a Mac's split-up letters aren't cut apart
+    let (pad, font) = (name_pad(label, bounds.right, 0, last, dpi)?, list_font(lv));
+    let text = mid_cut_part(&name, 2, wide - 2 * pad, &|t: &str| name_w(dc, t, font));
+    if text == name {
+        return None;
+    }
+    let ground = fill.map_or_else(|| ground_at(lv, dc, label), cref);
+    let ink = if ink.0 >> 24 == 0 { ink } else { COLORREF(GetSysColor(COLOR_WINDOWTEXT)) }; // CLR_DEFAULT
+    Some(CutRow { lv, n, text, label, pad, ink, ground, filled: fill.is_some(), bk: cd.clrTextBk })
+}
+
+// What is under a plain row's name before it is drawn: read off the picture, as the light theme may tint the sorted
+// column; the list's background where nothing of the label is being drawn.
+unsafe fn ground_at(lv: HWND, dc: HDC, label: RECT) -> COLORREF {
+    let (mut clip, mut seen) = (RECT::default(), RECT::default());
+    GetClipBox(dc, &mut clip);
+    let c = if IntersectRect(&mut seen, &clip, &label).as_bool() { GetPixel(dc, seen.left, (seen.top + seen.bottom) / 2) } else { CLR_NONE };
+    if c == CLR_NONE { list_ground(lv, DARK_ON.load(Ordering::Relaxed)) } else { c }
+}
+
+// A cut name over the list's unseen one: the filter's marks as far as their letters are left in it, then the name.
+unsafe fn draw_cut(dc: HDC, c: &CutRow) {
+    let (font, saved) = (list_font(c.lv), SaveDC(dc));
+    let words = MARKS.with_borrow(|v| v.iter().find(|m| m.0 == c.lv).map(|m| m.1.clone()));
+    let spans = words.filter(|w| !w.is_empty()).map_or(Vec::new(), |w| filter_spans(&c.text, &w));
+    if let Some(accent) = cur_accent().filter(|_| !spans.is_empty()) {
+        let dpi = GetDpiForWindow(c.lv) as i32;
+        draw_chips(dc, &chips(c.label, c.pad, &c.text, &spans, dpi, |t| name_w(dc, t, font)), c.filled, accent, dpi);
+    }
+    text_flags(dc, RECT { left: c.label.left + c.pad, ..c.label }, &c.text, font, cref(c.ink.0).0, DT_SINGLELINE | DT_VCENTER);
+    _ = RestoreDC(dc, saved);
+}
+
 // The letters of a row's name that its pane's filter matched, before the list draws the name over them, so no letter
-// moves: a pale chip with a line in the selection colour under it; the line alone on a row already `filled`. Whether
-// any was marked.
+// moves. Whether any was marked. Not for a cut name (draw_cut).
 unsafe fn paint_marks(cd: &NMLVCUSTOMDRAW, filled: bool) -> bool {
-    let (lv, dc) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.hdc);
+    let (lv, dc, n) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.hdc, cd.nmcd.dwItemSpec);
     if HC_ON.load(Ordering::Relaxed) || cd.dwItemType != LVCDI_ITEM {
         return false;
     }
-    let Some((words, last)) = MARKS.with_borrow(|v| v.iter().find(|m| m.0 == lv).map(|m| (m.1.clone(), m.2))) else { return false };
-    // not under a grey selection, a drop target or a name being edited (selected, the keyboard in its box); asked only
-    // here, so a list without filter words sends nothing
+    let Some((words, last)) = MARKS.with_borrow(|v| v.iter().find(|m| m.0 == lv && !m.1.is_empty()).map(|m| (m.1.clone(), m.2))) else { return false };
+    // not under a drop target or a name being edited (selected, the keyboard in its box); asked only here, so a list
+    // without filter words sends nothing
     if !filled && !unmarked(cd) {
         return false;
     }
-    let (Some(accent), Some(fv), Ok(n)) = (cur_accent(), list_view(lv), i32::try_from(cd.nmcd.dwItemSpec)) else { return false };
-    let Ok(name) = fv.GetItem::<IShellItem>(n).and_then(|it| it.GetDisplayName(SIGDN_NORMALDISPLAY)).map(|p| pwstr(p)) else { return false };
+    let (Some(accent), Some(fv)) = (cur_accent(), list_view(lv)) else { return false };
+    let Some(name) = shown_name(&fv, n) else { return false };
     let spans = filter_spans(&name, &words);
     if spans.is_empty() {
         return false;
     }
-    let part = |code: u32| {
-        let mut rc = RECT { left: code as i32, ..Default::default() };
-        (SendMessageW(lv, LVM_GETITEMRECT, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(&mut rc as *mut _ as isize))).0 != 0).then_some(rc)
-    };
-    let (Some(label), Some(bounds)) = (part(LVIR_LABEL), part(LVIR_SELECTBOUNDS)) else { return false };
-    let font = HFONT(SendMessageW(lv, WM_GETFONT, None, None).0 as _);
-    let width = |t: &str| if t.is_empty() { 0 } else { text_w(dc, t, font) }; // never an empty text to GDI
-    let dpi = GetDpiForWindow(lv) as i32;
+    let (Some(label), Some(bounds)) = (item_part(lv, n, LVIR_LABEL), item_part(lv, n, LVIR_SELECTBOUNDS)) else { return false };
+    let (font, dpi) = (list_font(lv), GetDpiForWindow(lv) as i32);
+    let width = |t: &str| name_w(dc, t, font);
     let Some(pad) = name_pad(label, bounds.right, width(&name), last, dpi) else { return false };
-    if bounds.right < label.right {
+    if !name_cut(label, bounds.right) {
         MARKS.with_borrow_mut(|v| v.iter_mut().filter(|m| m.0 == lv).for_each(|m| m.2 = Some(pad)));
-    }
-    let one = (dpi / 96).max(1);
-    let x = |at: usize| (label.left + pad + width(&name[..at])).min(label.right);
-    let mut any = false;
-    for (a, b) in spans {
-        let (l, r) = (x(a), x(b));
-        if l >= r {
-            continue; // past where the column cuts the name
+        if pad_moved(last, pad, dpi) {
+            _ = InvalidateRect(Some(lv), None, true);
         }
-        // a pixel wider each way: the margin is an estimate
-        let chip = RECT { left: (l - one).max(label.left), top: label.top + one, right: (r + one).min(label.right), bottom: label.bottom - one };
+    }
+    let chips = chips(label, pad, &name, &spans, dpi, width);
+    draw_chips(dc, &chips, filled, accent, dpi);
+    !chips.is_empty()
+}
+
+// Where the matched letters (`spans`) of a name are in its label, none past where the column cuts it. A pixel wider
+// each way: the margin is an estimate.
+fn chips(label: RECT, pad: i32, name: &str, spans: &[(usize, usize)], dpi: i32, w: impl Fn(&str) -> i32) -> Vec<RECT> {
+    let one = (dpi / 96).max(1);
+    let x = |at: usize| (label.left + pad + w(&name[..at])).min(label.right);
+    let at = spans.iter().map(|&(a, b)| (x(a), x(b))).filter(|(l, r)| l < r);
+    at.map(|(l, r)| RECT { left: (l - one).max(label.left), top: label.top + one, right: (r + one).min(label.right), bottom: label.bottom - one }).collect()
+}
+
+// A pale chip with a line in the selection colour under it; the line alone on a row already `filled`.
+unsafe fn draw_chips(dc: HDC, chips: &[RECT], filled: bool, accent: u32, dpi: i32) {
+    for &chip in chips {
         if !filled {
             fill(dc, chip, hover_tint(accent, pal().card, pal().text, DARK_ON.load(Ordering::Relaxed)));
         }
         fill(dc, RECT { top: chip.bottom - (2 * dpi / 96).max(1), ..chip }, accent);
-        any = true;
     }
-    any
 }
 
 // Where a name `w` wide starts in its label: half of what the selection's right end leaves beside it; None when that
 // can't be a margin (over 8 DIP, or less than nothing). A name the column cuts tells nothing: the list's `last` one.
-// shortcut: 2 DIP until a whole name was measured, probe another row if long names' chips are seen off.
+// shortcut: 2 DIP while no row in view shows its whole name (probe_pad), probe further rows if cut names are seen off.
 fn name_pad(label: RECT, sel_right: i32, w: i32, last: Option<i32>, dpi: i32) -> Option<i32> {
-    if sel_right >= label.right {
-        return Some(last.unwrap_or(2 * dpi / 96));
+    if name_cut(label, sel_right) {
+        return Some(last.unwrap_or(pad_guess(dpi)));
     }
     let pad = (sel_right - label.left - w).div_euclid(2);
     (0..=8 * dpi / 96).contains(&pad).then_some(pad)
+}
+
+fn pad_guess(dpi: i32) -> i32 {
+    2 * dpi / 96
+}
+
+// Whether a margin measured for the first time isn't the one guessed until then: the cut names already drawn with the
+// guess are then drawn once more, in line with the new ones.
+fn pad_moved(last: Option<i32>, pad: i32, dpi: i32) -> bool {
+    last.is_none() && pad != pad_guess(dpi)
 }
 
 // The themed list draws group titles ("Devices and drives" in This PC) in the light theme's navy
@@ -3609,6 +3779,55 @@ mod tests {
         // cut by the column: as last measured
         assert_eq!(name_pad(label, 220, 400, Some(5), 96), Some(5));
         assert_eq!(name_pad(label, 220, 400, None, 144), Some(3));
+        // drawn once more only when first measured and not as guessed
+        assert!(pad_moved(None, 5, 96) && !pad_moved(None, 2, 96) && !pad_moved(None, 3, 144) && !pad_moved(Some(5), 6, 96));
+        assert!(name_cut(label, 220) && name_cut(label, 221) && !name_cut(label, 219));
+    }
+
+    // A file's name cut in its middle: half from each end, the extension in it, no letter or emoji taken apart
+    #[test]
+    fn cut_names() {
+        let w = |s: &str| s.chars().count() as i32 * 10;
+        let cut = |s: &str, max: i32| mid_cut_part(s, 2, max, &w);
+        assert_eq!(cut("abcdefghij", 50), "ab…ij");
+        assert_eq!(cut("abcdefghij", 60), "ab…hij");
+        assert_eq!(cut("abc.txt", 70), "abc.txt");
+        let (a, b) = ("2026년 상반기 사업 보고서_v1.docx", "2026년 상반기 사업 보고서_v2.docx");
+        assert_eq!(cut(a, 190), "2026년 상반기…서_v1.docx");
+        assert_eq!(cut(b, 190), "2026년 상반기…서_v2.docx");
+        for max in [0, 10, 20] {
+            assert!(cut(a, max).chars().count() <= 2, "{max}");
+        }
+        // a family of three (one emoji) and a heart with its variation selector: whole or gone at every width
+        let (family, heart) = ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{2764}\u{FE0F}");
+        let name = format!("ab{family}cdefgh{heart}ij");
+        for max in (10..w(&name)).step_by(10) {
+            let t = cut(&name, max);
+            let rest = t.replace(family, "").replace(heart, "");
+            assert!(w(&t) <= max && rest.chars().all(|c| c == '…' || c.is_ascii()), "{max}: {t:?}");
+        }
+        // a Mac's split-up Hangul: joined first (cut_row), and not taken apart even where it can't be
+        let split = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.txt";
+        assert_eq!(composed(split).as_deref(), Some("한글.txt"));
+        for max in (10..w(split)).step_by(10) {
+            let t = cut(split, max);
+            let (head, tail) = t.split_once('…').unwrap();
+            assert!(["", "\u{1112}\u{1161}\u{11AB}"].contains(&head), "{max}: {t:?}");
+            assert!(!tail.starts_with(['\u{1161}', '\u{11AB}', '\u{1173}', '\u{11AF}']), "{max}: {t:?}");
+        }
+    }
+
+    // The filter's chips on a cut name: under the letters where they are now, none for letters that were cut out
+    #[test]
+    fn cut_name_chips() {
+        let w = |s: &str| s.chars().count() as i32 * 10;
+        let label = RECT { left: 20, top: 0, right: 144, bottom: 20 };
+        let text = mid_cut_part("report-draft-final_v2.pdf", 2, 120, &w);
+        assert_eq!(text, "repor…v2.pdf");
+        let at = |word: &str| chips(label, 2, &text, &filter_spans(&text, &[word.to_string()]), 96, w);
+        assert_eq!(at("v2"), [RECT { left: 81, top: 1, right: 103, bottom: 19 }]);
+        assert_eq!(at("pdf"), [RECT { left: 111, top: 1, right: 143, bottom: 19 }]);
+        assert!(at("draft").is_empty());
     }
 
     #[test]
