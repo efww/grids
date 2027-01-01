@@ -2675,9 +2675,10 @@ pub(crate) unsafe fn fade_begin() {
         }
         return;
     }
-    let (main, had) = app(|a| (a.main, a.panes.iter().any(Option::is_some)));
+    let (main, had, hidden) = app(|a| (a.main, a.panes.iter().any(Option::is_some), a.no_capture));
     let front = GetForegroundWindow() == main && IsWindowVisible(main).as_bool() && !IsIconic(main).as_bool();
-    if !fade_wanted(load_animate(), front, had) {
+    // hidden from captures: the photo could be of the windows behind Grids
+    if hidden || !fade_wanted(load_animate(), front, had) {
         return;
     }
     let mut at = RECT::default();

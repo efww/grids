@@ -100,6 +100,7 @@ pub(crate) const ID_VIEW_ALL: usize = 1241; // view menu: the other panes' view,
 pub(crate) const ID_PRACTICE: usize = 1219; // view menu: a new folder of practice files (practice.rs; 1220 on are ID_WALL's)
 pub(crate) const ID_TC_KEYS: usize = 1231; // view menu: F5 copy, F6 move … as in Total Commander (keyboard.rs tc_route; 1230 is ID_FETCH)
 pub(crate) const ID_ON_TOP: usize = 1233; // view menu: Grids stays above other apps' windows (window_ui.rs apply_top; 1232 is ID_ORG_MATCH)
+pub(crate) const ID_NO_CAPTURE: usize = 1242; // view menu: Grids left out of screen sharing and captures (window_ui.rs set_capture_hidden; 1241 is ID_VIEW_ALL)
 pub(crate) const ID_MOVE_APPS: usize = 1234; // view menu: Grids and its settings to the user's apps folder (relocate.rs)
 pub(crate) const ID_TRAY: usize = 1153; // view menu: minimize to the notification area (tray.rs)
 pub(crate) const HOME: &str = "https://github.com/efww/grids";

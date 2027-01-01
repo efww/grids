@@ -36,6 +36,9 @@ pub(crate) unsafe fn popup_chrome(h: HWND) {
     let (corner, edge) = if rounded() { (DWMWCP_ROUNDSMALL, cref(pal().line).0) } else { (DWMWCP_DONOTROUND, 0xFFFF_FFFF) }; // DWMWA_COLOR_DEFAULT
     _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
     _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &edge as *const _ as _, 4);
+    if app(|a| a.no_capture) {
+        capture_out(h, true); // before it is first drawn; windows that don't come by here are capture_event's
+    }
 }
 
 /// Fraction 0..1 of pixel (x, y) inside the rectangle (l, t, w, h) with corners rounded by r (cut to fit): 4 × 4 samples.

@@ -10794,6 +10794,38 @@ mod tests { tr("in", "안") }
         }
     }
 
+    // Hide Grids from screen sharing: the title keeps the folder to itself, and is as ever while off.
+    #[test]
+    fn hidden_title_names_no_folder() {
+        for disp in [r"C:\Users\Payroll", r"\\srv\Payroll", ""] {
+            for ko in [false, true] {
+                assert_eq!(shown_title(disp, false, ko), window_title(disp));
+                let t = shown_title(disp, true, ko);
+                assert!(t.starts_with("Grids - ") && !t.contains("Payroll"), "{t}");
+            }
+        }
+        assert_ne!(shown_title("", true, false), shown_title("", true, true));
+    }
+
+    // Windows itself says what the window is set to. A session where it refuses (no desktop composition) proves nothing.
+    #[test]
+    fn capture_out_and_back() {
+        unsafe {
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 50, 50, None, None, None, None).unwrap();
+            let now = || {
+                let mut v = u32::MAX;
+                GetWindowDisplayAffinity(h, &mut v).unwrap();
+                v
+            };
+            if capture_out(h, true) {
+                assert_eq!(now(), WDA_EXCLUDEFROMCAPTURE.0);
+                assert!(capture_out(h, false));
+                assert_eq!(now(), WDA_NONE.0);
+            }
+            _ = DestroyWindow(h);
+        }
+    }
+
     // F11's full screen saves the window from before it (win_to_save): its restore rect and maximized flag, or the
     // half / quarter snap it showed, never the full screen rect; without full screen, as before.
     #[test]

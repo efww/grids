@@ -1624,6 +1624,15 @@ pub(crate) fn window_title(disp: &str) -> String {
     if disp.is_empty() { "Grids".into() } else { format!("{} - Grids", short_name(disp)) }
 }
 
+// The title as shown: no folder name while Grids is hidden from screen sharing, as the taskbar is still shared.
+pub(crate) fn shown_title(disp: &str, hidden: bool, ko: bool) -> String {
+    match (hidden, ko) {
+        (false, _) => window_title(disp),
+        (true, false) => "Grids - hidden from screen sharing".into(),
+        (true, true) => "Grids - 화면 공유에서 숨김".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

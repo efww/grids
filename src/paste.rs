@@ -2365,7 +2365,9 @@ pub(crate) unsafe fn copy_done_msg(main: HWND) {
         return;
     }
     if how.balloon {
-        tray_balloon(main, &text);
+        // the notification is Windows' own window, so still shared: no names in it
+        let hidden = app(|a| a.no_capture);
+        tray_balloon(main, if hidden { tr("The job has finished", "작업이 끝났습니다") } else { &text });
     }
     if how.flash {
         let f = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd: main, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };

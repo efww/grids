@@ -1995,14 +1995,20 @@ fn own_jobs(ko: bool) -> Vec<String> {
     fastdel_note(ko).into_iter().chain(fastcopy_note(ko)).collect()
 }
 
+// The window title for pane i's folder, set only when it changed.
+pub(crate) unsafe fn title_now(main: HWND, i: usize) {
+    let (disp, hidden) = app(|a| (a.panes[i].as_ref().map(|p| p.disp.clone()).unwrap_or_default(), a.no_capture));
+    let title = shown_title(&disp, hidden, KO.load(Ordering::Relaxed));
+    if text_of(main) != title {
+        _ = SetWindowTextW(main, &HSTRING::from(title));
+    }
+}
+
 // The status text around the selection size, the window title, and a new folder size job.
 // false = not settled (a big selection still changing): it runs again on the next look.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderView2, n: i32, sel: i32, spec: &str, busy: bool, zoom: Option<usize>) -> bool {
-    let title = window_title(&app(|a| a.panes[i].as_ref().map(|p| p.disp.clone()).unwrap_or_default()));
-    if text_of(main) != title {
-        _ = SetWindowTextW(main, &HSTRING::from(title));
-    }
+    title_now(main, i);
     let ko = KO.load(Ordering::Relaxed);
     let mut parts = vec![if ko { format!("항목 {n}개") } else { format!("{n} items") }];
     if sel > 0 {
@@ -2126,6 +2132,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_FAV_QUICK => ("Grids' favourites also show in Explorer and other apps' file dialogs", "Grids 즐겨찾기가 탐색기와 다른 앱의 열기·저장 창에도 나옵니다"),
         ID_TRAY => ("Minimized, Grids goes by the clock instead of the taskbar", "최소화하면 작업 표시줄 대신 시계 옆 아이콘으로 갑니다"),
         ID_ON_TOP => ("Grids stays above other apps you click; rests while maximized or full screen", "다른 앱을 눌러도 Grids가 뒤로 숨지 않습니다 (최대화·전체 화면일 때는 쉼)"),
+        ID_NO_CAPTURE => ("Your own captures and remote control miss it too; restarting Grids undoes it", "내 캡처 도구·원격 제어에서도 안 보입니다 (Grids를 다시 켜면 풀림)"),
         ID_DLGJUMP => ("Other apps' file dialogs go to a Grids folder or take its selected file", "다른 앱의 파일 창에서 Grids 폴더로 가거나 선택한 파일을 넣습니다"),
         ID_EXPLORER_GRAB => ("An Explorer window's folder opens in the active pane, and it closes", "탐색기 창의 폴더를 지금 패널에 열고 그 창을 닫습니다"),
         ID_CTXMENU => ("Explorer's right-click menu gets \"Open in Grids\"; pick again to remove", "탐색기 오른쪽 클릭 메뉴에 \"Grids에서 열기\"를 넣습니다 (다시 누르면 뺌)"),
@@ -2225,6 +2232,8 @@ pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str>
         (ID_TRAY, false) => ("Minimized, Grids stays on the taskbar · View menu (Alt) to undo", "최소화하면 작업 표시줄에 남음 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_ON_TOP, true) => ("Always on top · not while maximized or full screen · View menu (Alt) to undo", "Grids를 항상 위에 · 최대화·전체 화면일 때는 쉼 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_ON_TOP, false) => ("Always on top: off · View menu (Alt) to undo", "항상 위에 두기 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_NO_CAPTURE, true) => ("Hidden from sharing, captures, remote control · View menu (Alt) or restart", "공유·내 캡처·원격 제어에서 숨김 · 보기 메뉴(Alt)나 Grids를 다시 켜면 풀림"),
+        (ID_NO_CAPTURE, false) => ("Screen sharing and captures show Grids again · View menu (Alt) to undo", "화면 공유·캡처에 Grids가 다시 보임 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_DLGJUMP, true) => ("Ctrl+Alt+G in file dialogs: on · View menu (Alt) to undo", "파일 대화 상자 Ctrl+Alt+G 켬 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_DLGJUMP, false) => ("Ctrl+Alt+G in file dialogs: off · View menu (Alt) to undo", "파일 대화 상자 Ctrl+Alt+G 끔 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_EXPLORER_GRAB, true) => ("Ctrl+Alt+G in Explorer: move to Grids, on · View menu (Alt) to undo", "탐색기 Ctrl+Alt+G로 Grids로 옮기기 켬 · 보기 메뉴(Alt)에서 되돌리기"),
@@ -2276,6 +2285,7 @@ pub(crate) unsafe fn toggle_state(id: usize) -> Option<bool> {
                     ID_FAV_QUICK => a.s.fav_quick,
                     ID_TRAY => a.tray_on,
                     ID_ON_TOP => a.on_top,
+                    ID_NO_CAPTURE => a.no_capture,
                     ID_DLGJUMP => a.s.dlgjump,
                     ID_EXPLORER_GRAB => a.s.explorer_grab,
                     ID_FOLLOW => a.s.follow,
