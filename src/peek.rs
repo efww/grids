@@ -166,6 +166,17 @@ impl PeekJob {
         }
     }
 
+    // The picture of tile k (None: there is none) for the folder still on screen.
+    pub(crate) fn add_tile(&mut self, gen: usize, k: usize, p: Option<Pix>) -> bool {
+        match &mut self.done {
+            Some(Peeked { body: Body::List { tiles, .. }, .. }) if self.gen == gen && k < tiles.len() => {
+                tiles[k].pic = p.map_or(TilePic::Missing, TilePic::Made);
+                true
+            }
+            _ => false,
+        }
+    }
+
     // An animated GIF's next frame in place of the picture on screen.
     pub(crate) fn swap_pic(&mut self, gen: usize, p: Pix) -> bool {
         match &mut self.done {
@@ -338,6 +349,10 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
         Body::Pic(p) if online.is_none() && ext_of(&req.path) == "gif" && load_animate() => Some((p.w, p.h)),
         _ => None,
     };
+    let tiles: Vec<PathBuf> = match &body {
+        Body::List { rows, tiles, .. } => tiles.iter().map(|t| Path::new(&req.path).join(&rows[t.row].0)).collect(),
+        _ => Vec::new(),
+    };
     let tell = || _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(0));
     // a worker left behind posts nothing: the fresh one makes this item again
     let up = {
@@ -372,7 +387,62 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
         if let Some(size) = gif {
             play_gif(gen, req, size, mine);
         }
+        make_tiles(gen, req, &tiles, mine);
     }
+}
+
+// The pictures above a folder's list, one at a time while it is still the item shown.
+unsafe fn make_tiles(gen: usize, req: &PeekReq, files: &[PathBuf], mine: &dyn Fn() -> bool) {
+    let dpi = GetDpiForWindow(HWND(req.hwnd as _)).max(96) as i32;
+    let inner = plate_inner(RECT { left: 0, top: 0, right: req.w, bottom: req.h }, dpi);
+    let (cells, _) = tile_grid(inner.right - inner.left, files.len(), dpi);
+    for (k, (file, cell)) in files.iter().zip(cells).enumerate() {
+        if peek_job().gen != gen || !mine() {
+            return;
+        }
+        let pic = tile_pix(&file.to_string_lossy(), cell);
+        let added = {
+            let mut j = peek_job();
+            mine() && j.add_tile(gen, k, pic)
+        };
+        if !added {
+            return;
+        }
+        _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(1));
+    }
+}
+
+// A file's thumbnail at the size it covers `cell`, so painting doesn't scale it. Asked for larger than the cell: the
+// shell fits it inside the square, and a tall picture must still be as wide as the cell.
+unsafe fn tile_pix(path: &str, cell: RECT) -> Option<Pix> {
+    let side = (cell.right - cell.left) * 9 / 5;
+    let p = shell_pic(path, side, side, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY)?;
+    let to = cover_crop(p.w, p.h, cell);
+    let (w, h) = (to.right - to.left, to.bottom - to.top);
+    Some(if w < p.w && h < p.h { shrink_to(&p, w, h) } else { p })
+}
+
+/// The cells of the grid above a folder's list, from its top left corner, and the height it takes with the gap under
+/// it: 4:3, at least about 150 dip wide, a row as wide as the list.
+pub(crate) fn tile_grid(width: i32, n: usize, dpi: i32) -> (Vec<RECT>, i32) {
+    let s = |v: i32| v * dpi / 96;
+    let gap = s(8);
+    let cols = ((width + gap) / (s(150) + gap)).max(1);
+    let h = (((width + gap) / cols - gap) * 3 / 4).max(1);
+    let cells = (0..n as i32).map(|k| {
+        let (c, top) = (k % cols, k / cols * (h + gap));
+        RECT { left: c * (width + gap) / cols, top, right: (c + 1) * (width + gap) / cols - gap, bottom: top + h }
+    });
+    (cells.collect(), (n as i32 + cols - 1) / cols * (h + gap))
+}
+
+/// Where a w x h picture goes to fill `cell` in its own proportions, centred: what reaches past the cell is cut off.
+pub(crate) fn cover_crop(w: i32, h: i32, cell: RECT) -> RECT {
+    let (w, h) = (w.max(1) as i64, h.max(1) as i64);
+    let (cw, ch) = ((cell.right - cell.left) as i64, (cell.bottom - cell.top) as i64);
+    let (dw, dh) = if w * ch >= h * cw { (w * ch / h, ch) } else { (cw, h * cw / w) };
+    let (left, top) = (cell.left - ((dw - cw) / 2) as i32, cell.top - ((dh - ch) / 2) as i32);
+    RECT { left, top, right: left + dw as i32, bottom: top + dh as i32 }
 }
 
 // A neighbour's picture, kept for when it is stepped onto. An online-only file has no stamp: never read here.
@@ -479,15 +549,20 @@ pub(crate) struct PeekGeo {
     pub(crate) next: RECT,
 }
 
+fn plate_inner(stage: RECT, dpi: i32) -> RECT {
+    let pad = 20 * dpi / 96;
+    RECT { left: stage.left + pad, top: stage.top + pad, right: stage.right - pad, bottom: stage.bottom - pad }
+}
+
 pub(crate) fn peek_geo(rc: RECT, dpi: i32) -> PeekGeo {
     let s = |v: i32| v * dpi / 96;
-    let (head, side, b, ic, pad) = (s(48), s(56), s(32), s(16), s(20));
+    let (head, side, b, ic) = (s(48), s(56), s(32), s(16));
     let close = RECT { left: rc.right - s(12) - b, top: (head - b) / 2, right: rc.right - s(12), bottom: (head + b) / 2 };
     let icon = RECT { left: side, top: (head - ic) / 2, right: side + ic, bottom: (head + ic) / 2 };
     let speak = RECT { left: close.left - s(4) - b, right: close.left - s(4), ..close };
     let title = RECT { left: icon.right + s(10), top: 0, right: speak.left - s(12), bottom: head };
     let stage = RECT { left: side, top: head, right: rc.right - side, bottom: rc.bottom - s(24) };
-    let inner = RECT { left: stage.left + pad, top: stage.top + pad, right: stage.right - pad, bottom: stage.bottom - pad };
+    let inner = plate_inner(stage, dpi);
     let mid = (stage.top + stage.bottom) / 2;
     let arrow = |x: i32| RECT { left: x, top: mid - b / 2, right: x + b, bottom: mid + b / 2 };
     PeekGeo { icon, title, close, speak, stage, inner, prev: arrow((side - b) / 2), next: arrow(rc.right - side + (side - b) / 2) }
@@ -2396,11 +2471,11 @@ pub(crate) unsafe fn text_w(dc: HDC, s: &str, font: HFONT) -> i32 {
 }
 
 unsafe fn clip(dc: HDC, r: RECT, draw: impl FnOnce()) {
-    let rgn = CreateRectRgn(r.left, r.top, r.right, r.bottom);
-    SelectClipRgn(dc, Some(rgn));
+    // not SelectClipRgn: it takes device points, which are off in a buffer for the stage only (WM_PEEK_DONE 1)
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
     draw();
-    SelectClipRgn(dc, None);
-    _ = DeleteObject(rgn.into());
+    _ = RestoreDC(dc, saved);
 }
 
 // end_key: End reads the file's end when this is only its front.
@@ -2695,7 +2770,8 @@ pub(crate) fn dir_room(room: i32, dir: i32, slash: i32, dots: i32, name: i32) ->
     if left >= dir { Some(dir) } else { (left >= dots).then_some(left) }
 }
 
-unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], icons: &[i32], ilist: Option<&IImageList>, font: HFONT, dpi: i32) {
+// tiles: pictures in a grid above the rows, scrolling with them; the text size leaves them as they are.
+unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], icons: &[i32], tiles: &[Tile], ilist: Option<&IImageList>, font: HFONT, dpi: i32) {
     let s = |v: i32| v * dpi / 96;
     let BodyFont { base: font, fh, pct, .. } = body_fonts(dc, dpi, font);
     let rh = fh + s(8);
@@ -2705,14 +2781,21 @@ unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], icons: &[i3
         return;
     }
     let page = area.bottom - top0;
-    clamp_scroll(0, 0, rh * rows.len() as i32, area);
+    let (cells, head) = tile_grid(area.right - area.left, tiles.len(), dpi);
+    clamp_scroll(head, 0, head + rh * rows.len() as i32, area);
     let sy = view(|v| v.y);
     let sw = s(90) * pct / 100;
     let side = s(16).max(s(16) * pct / 100).min(rh); // not under 16 dip with small text: the icons would blur
     let (slash, dots) = (text_w(dc, "/", font), text_w(dc, "…", font));
     clip(dc, RECT { top: top0, ..area }, || {
-        for (k, (name, size)) in rows.iter().enumerate().skip((sy / rh) as usize).take((page / rh + 2) as usize) {
-            let top = top0 + k as i32 * rh - sy;
+        for (c, t) in cells.iter().zip(tiles) {
+            let c = RECT { left: area.left + c.left, top: top0 + c.top - sy, right: area.left + c.right, bottom: top0 + c.bottom - sy };
+            if c.bottom > top0 && c.top < area.bottom {
+                paint_tile(dc, c, t, ilist.zip(icons.get(t.row).copied()), dpi);
+            }
+        }
+        for (k, (name, size)) in rows.iter().enumerate().skip(((sy - head).max(0) / rh) as usize).take((page / rh + 2) as usize) {
+            let top = top0 + head + k as i32 * rh - sy;
             let r = RECT { left: area.left, top, right: area.right, bottom: top + rh };
             if k % 2 == 1 {
                 fill(dc, RECT { left: r.left - s(8), right: r.right + s(8), ..r }, blend(pal().card, pal().bg, 0.45));
@@ -2736,6 +2819,23 @@ unsafe fn paint_list(dc: HDC, area: RECT, rows: &[(String, String)], icons: &[i3
             text(dc, RECT { left: r.right - sw, ..r }, size, font, pal().sub, DT_RIGHT);
         }
     });
+}
+
+// One cell of the grid: the picture filling it, a plain plate until it comes, its type's icon when there is none.
+unsafe fn paint_tile(dc: HDC, c: RECT, t: &Tile, icon: Option<(&IImageList, i32)>, dpi: i32) {
+    if let TilePic::Made(p) = &t.pic {
+        checker(dc, c, c, (8 * dpi / 96).max(1));
+        // a small picture is enlarged, and draw_pix may reach past the cell by part of one of its pixels
+        clip(dc, c, || draw_pix(dc, cover_crop(p.w, p.h, c), c, p));
+    } else {
+        fill(dc, c, pal().pill);
+    }
+    if let (TilePic::Missing, Some((il, ix))) = (&t.pic, icon.filter(|i| i.1 >= 0)) {
+        let side = 32 * dpi / 96;
+        let (x, y) = ((c.left + c.right - side) / 2, (c.top + c.bottom - side) / 2);
+        shell_icon(dc, il, ix, RECT { left: x, top: y, right: x + side, bottom: y + side });
+    }
+    frame(dc, c, 1, pal().line);
 }
 
 // Big icon (or thumbnail) on the left, the facts beside it.
@@ -3054,9 +3154,9 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
                 plate();
                 paint_table(dc, g.inner, rows, *cut, font, dpi);
             }
-            Some(Body::List { rows, icons, .. }) => {
+            Some(Body::List { rows, icons, tiles, .. }) => {
                 plate();
-                paint_list(dc, g.inner, rows, icons, ilist.as_ref(), font, dpi);
+                paint_list(dc, g.inner, rows, icons, tiles, ilist.as_ref(), font, dpi);
             }
             Some(Body::Card { icon, rows }) => {
                 plate();
@@ -3203,7 +3303,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         match msg {
             WM_PAINT => paint_peek(h),
             WM_ERASEBKGND => return LRESULT(1),
-            // only a GIF's next frame: nothing new to host or to say
+            // only a GIF's next frame or a folder's next thumbnail: nothing new to host or to say
             WM_PEEK_DONE if lp.0 == 1 => _ = InvalidateRect(Some(h), Some(&geo_of(h).stage), false),
             // the kept picture's file has changed since: made again
             WM_PEEK_DONE if lp.0 == 2 => {

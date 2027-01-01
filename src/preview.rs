@@ -29,11 +29,26 @@ pub(crate) enum Body {
     Pages { pages: Vec<Pix>, total: u32, all: u32 },
     Text { text: String, kind: TextKind, cut: bool },
     Table { rows: Vec<Vec<String>>, cut: bool, note: String }, // note: which sheet of a workbook, or empty
-    // folder or archive contents: name (an archive's with its path), size; icons: each row's system icon, -1 none
-    List { head: String, rows: Vec<(String, String)>, icons: Vec<i32> },
+    // folder or archive contents: name (an archive's with its path), size; icons: each row's system icon, -1 none;
+    // tiles: a folder's first pictures and videos, shown above the rows
+    List { head: String, rows: Vec<(String, String)>, icons: Vec<i32>, tiles: Vec<Tile> },
     Handler(GUID),                                       // a Windows preview handler shows it (on the UI thread)
     Card { icon: Option<Pix>, rows: Vec<(String, String)> },
 }
+
+/// One picture of the grid above a folder's list, made after the list is up.
+pub(crate) struct Tile {
+    pub(crate) row: usize, // of the list: its name and type icon
+    pub(crate) pic: TilePic,
+}
+
+pub(crate) enum TilePic {
+    Wait,
+    Made(Pix),
+    Missing, // Windows has no thumbnail for it
+}
+
+const TILES_MAX: usize = 12;
 
 const TEXT_MAX: usize = 512 * 1024;
 // Office, PDF, HTML, mail and HWP previews open the whole file (in a preview handler, or here): bigger ones
@@ -386,7 +401,11 @@ pub(crate) fn shrink(p: &Pix, side: i32) -> Pix {
         return Pix { w: p.w, h: p.h, bgra: p.bgra.clone() };
     }
     let k = side as f64 / p.w.max(p.h) as f64;
-    let (w, h) = (((p.w as f64 * k) as i32).max(1), ((p.h as f64 * k) as i32).max(1));
+    shrink_to(p, ((p.w as f64 * k) as i32).max(1), ((p.h as f64 * k) as i32).max(1))
+}
+
+/// ... to exactly w x h, neither larger than the picture's.
+pub(crate) fn shrink_to(p: &Pix, w: i32, h: i32) -> Pix {
     let mut out = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         let (y0, y1) = (y * p.h / h, ((y + 1) * p.h / h).max(y * p.h / h + 1));
@@ -994,10 +1013,20 @@ fn list_icons<'a>(items: impl Iterator<Item = (&'a str, bool)>) -> Vec<i32> {
         .collect()
 }
 
+/// Which of a folder's files (name, attributes), in the list's order, get a tile: the first pictures and videos, none
+/// when there is only one. Not online-only ones (a thumbnail would download them), .ts (often TypeScript) or icons.
+fn tile_files<'a>(files: impl Iterator<Item = (&'a str, u32)>) -> Vec<usize> {
+    let shown = |e: &str| !matches!(e, "ts" | "ico" | "cur") && (PICS.contains(&e) || VIDEOS.contains(&e));
+    let found: Vec<usize> = files.enumerate().filter(|(_, (n, attr))| !cloud_only(*attr) && shown(&ext_of(n))).map(|(k, _)| k).take(TILES_MAX).collect();
+    if found.len() < 2 { Vec::new() } else { found }
+}
+
 fn folder_list(path: &str) -> Body {
+    use std::os::windows::fs::MetadataExt;
+    const ROWS: usize = 2000;
     let ko = KO.load(Ordering::Relaxed);
     let Ok(rd) = std::fs::read_dir(path) else {
-        return Body::List { head: tr("can't open", "열 수 없음").into(), rows: Vec::new(), icons: Vec::new() };
+        return Body::List { head: tr("can't open", "열 수 없음").into(), rows: Vec::new(), icons: Vec::new(), tiles: Vec::new() };
     };
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -1005,13 +1034,13 @@ fn folder_list(path: &str) -> Body {
         let name = e.file_name().to_string_lossy().into_owned();
         match e.metadata() {
             Ok(m) if m.is_dir() => dirs.push(name),
-            Ok(m) => files.push((name, m.len())),
-            Err(_) => files.push((name, 0)),
+            Ok(m) => files.push((name, m.len(), m.file_attributes())),
+            Err(_) => files.push((name, 0, 0x1000)), // may be online-only: no tile
         }
     }
     dirs.sort_by_key(|n| n.to_lowercase());
-    files.sort_by_key(|(n, _)| n.to_lowercase());
-    let total: u64 = files.iter().map(|(_, s)| s).sum();
+    files.sort_by_key(|(n, ..)| n.to_lowercase());
+    let total: u64 = files.iter().map(|(_, s, _)| s).sum();
     let head = if ko {
         format!("폴더 {}개, 파일 {}개, {}", dirs.len(), files.len(), human(total))
     } else {
@@ -1019,9 +1048,11 @@ fn folder_list(path: &str) -> Body {
     };
     let folder = tr("folder", "폴더");
     let folders = dirs.len();
-    let rows: Vec<_> = dirs.into_iter().map(|d| (d, folder.to_string())).chain(files.into_iter().map(|(n, s)| (n, human(s)))).take(2000).collect();
+    let tiles = tile_files(files.iter().take(ROWS.saturating_sub(folders)).map(|(n, _, attr)| (n.as_str(), *attr)));
+    let tiles = tiles.into_iter().map(|k| Tile { row: folders + k, pic: TilePic::Wait }).collect();
+    let rows: Vec<_> = dirs.into_iter().map(|d| (d, folder.to_string())).chain(files.into_iter().map(|(n, s, _)| (n, human(s)))).take(ROWS).collect();
     let icons = list_icons(rows.iter().enumerate().map(|(k, (n, _))| (n.as_str(), k < folders)));
-    Body::List { head, rows, icons }
+    Body::List { head, rows, icons, tiles }
 }
 
 /// The "unpacked" total: sizes come from the archive itself (a ZIP64 field can claim up to u64::MAX), so a damaged
@@ -1042,7 +1073,7 @@ fn zip_list(path: &str) -> Option<Body> {
     };
     let rows: Vec<_> = files.iter().take(5000).map(|e| (e.name.clone(), human(e.size))).collect();
     let icons = list_icons(rows.iter().map(|(n, _)| (n.as_str(), false)));
-    Some(Body::List { head, rows, icons })
+    Some(Body::List { head, rows, icons, tiles: Vec::new() })
 }
 
 // ---------- documents read without their programs ----------
@@ -2026,10 +2057,32 @@ mod tests {
         std::fs::write(&path, z).unwrap();
         let body = zip_list(path.to_str().unwrap());
         let _ = std::fs::remove_file(&path);
-        let Some(Body::List { head, rows, icons }) = body else { panic!("not listed") };
+        let Some(Body::List { head, rows, icons, .. }) = body else { panic!("not listed") };
         assert_eq!(icons.len(), rows.len());
         assert!(head.contains(&human(u64::MAX)), "{head}");
         assert_eq!(rows[1], ("b.bin".to_string(), human((1 << 63) + 100)));
+    }
+
+    // The grid above a folder's list: its first 12 pictures and videos, by their place among the files.
+    #[test]
+    fn folder_tiles() {
+        let pick = |names: &[&str]| tile_files(names.iter().map(|n| (*n, 0x20)));
+        assert_eq!(pick(&["a.JPG", "b.txt", "c.mp4", "d.heic"]), [0, 2, 3]);
+        assert!(pick(&["a.jpg", "b.txt"]).is_empty());
+        assert!(pick(&["a.ts", "b.ts", "c.ico", "d.cur", "e.png"]).is_empty());
+        assert_eq!(pick(&["a.jpg"; 30]), (0..12).collect::<Vec<_>>());
+        assert_eq!(tile_files([("a.jpg", 0x20), ("b.jpg", 0x40_0020), ("c.jpg", 0x1000), ("d.jpg", 0x20)].into_iter()), [0, 3]);
+
+        let dir = std::env::temp_dir().join(format!("grids_tiles_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub.jpg")).unwrap();
+        for f in ["c.png", "B.jpg", "a.txt"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let body = folder_list(dir.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let Body::List { rows, tiles, .. } = body else { panic!("not listed") };
+        assert!(tiles.iter().all(|t| matches!(t.pic, TilePic::Wait)));
+        assert_eq!(tiles.iter().map(|t| rows[t.row].0.as_str()).collect::<Vec<_>>(), ["B.jpg", "c.png"]);
     }
 
     // One icon per row, whatever this PC's icons are.

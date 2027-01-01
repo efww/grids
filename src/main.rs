@@ -9137,6 +9137,61 @@ mod tests { tr("in", "안") }
         assert_eq!(first(&j), Some(3));
     }
 
+    #[test]
+    fn peek_tile_only_for_the_folder_shown() {
+        let pic = || Some(Pix { w: 1, h: 1, bgra: vec![0; 4] });
+        let list = || {
+            let tiles = (0..2).map(|row| Tile { row, pic: TilePic::Wait }).collect();
+            Peeked { body: Body::List { head: String::new(), rows: Vec::new(), icons: Vec::new(), tiles }, icon: -1, meta: Vec::new(), cloud: false }
+        };
+        let state = |j: &PeekJob| -> String {
+            let Some(Peeked { body: Body::List { tiles, .. }, .. }) = &j.done else { return String::new() };
+            tiles.iter().map(|t| match t.pic { TilePic::Wait => 'w', TilePic::Made(_) => 'm', TilePic::Missing => '-' }).collect()
+        };
+        let mut j = PeekJob::new();
+        j.want(None);
+        let old = j.gen;
+        assert!(!j.add_tile(old, 0, pic())); // nothing up yet
+        assert!(j.publish(old, list()) && j.add_tile(old, 1, pic()) && j.add_tile(old, 0, None) && !j.add_tile(old, 2, pic()));
+        assert_eq!(state(&j), "-m");
+        j.want(None);
+        assert!(j.publish(j.gen, list()) && !j.add_tile(old, 0, pic())); // left already
+        assert_eq!(state(&j), "ww");
+    }
+
+    #[test]
+    fn peek_tile_grid() {
+        for dpi in [96, 144, 192] {
+            for width in [60, 300, 500, 968, 1001].map(|w| w * dpi / 96) {
+                let (cells, height) = tile_grid(width, 12, dpi);
+                assert_eq!((cells.len(), cells[0].left, cells[0].top), (12, 0, 0));
+                assert_eq!(cells.iter().map(|c| c.right).max(), Some(width)); // as wide as the list
+                for (i, a) in cells.iter().enumerate() {
+                    assert!(a.left >= 0 && a.left < a.right && a.top < a.bottom && a.bottom < height, "{dpi} {width} {i}");
+                    for b in &cells[i + 1..] {
+                        assert!(a.right < b.left || b.right < a.left || a.bottom < b.top, "{dpi} {width} {i}");
+                    }
+                }
+            }
+            assert!(tile_grid(200 * dpi / 96, 5, dpi).0.iter().all(|c| c.left == 0)); // narrow: one column
+        }
+        assert_eq!(tile_grid(968, 0, 96), (Vec::new(), 0)); // no grid: the list stays at the top
+        assert_eq!(tile_grid(968, 7, 96).1, tile_grid(968, 12, 96).1); // two rows of six
+    }
+
+    #[test]
+    fn peek_tile_fills_its_cell() {
+        let cell = RECT { left: 10, top: 20, right: 160, bottom: 132 };
+        for (w, h) in [(270, 180), (151, 270), (270, 20), (20, 270), (150, 112), (16, 16)] {
+            let r = cover_crop(w, h, cell);
+            let (dw, dh) = (r.right - r.left, r.bottom - r.top);
+            assert!(r.left <= 10 && r.top <= 20 && r.right >= 160 && r.bottom >= 132 && (dw == 150 || dh == 112), "{w} x {h}: {r:?}");
+            assert!((dw * h - dh * w).abs() <= w.max(h), "{w} x {h}: {r:?}"); // its own proportions
+            assert!((r.left + r.right - 170).abs() <= 1 && (r.top + r.bottom - 152).abs() <= 1, "{w} x {h}: {r:?}");
+            assert_eq!(cover_crop(dw, dh, cell), r); // shrunk to that size, it is painted without scaling
+        }
+    }
+
     // F3's kept pictures: at most KEPT_MAX, the neighbours make room last, a step onto one shows it at once.
     #[test]
     fn peek_keeps_pictures() {
@@ -9849,7 +9904,7 @@ mod tests { tr("in", "안") }
         let table = Body::Table { rows: vec![vec![s("이름"), s("a\tb")], vec![s("x\r\ny"), s("1\n2")]], cut: false, note: String::new() };
         assert_eq!(read_text(&table, true), Some(s("이름\ta b\r\nx y\t1 2")));
         let rows = vec![(s("a.txt"), s("3 KB")), (s("sub"), s(""))];
-        for b in [Body::List { head: s("2 items"), rows: rows.clone(), icons: vec![-1; 2] }, Body::Card { icon: None, rows }] {
+        for b in [Body::List { head: s("2 items"), rows: rows.clone(), icons: vec![-1; 2], tiles: Vec::new() }, Body::Card { icon: None, rows }] {
             assert!(has_text(&b));
             assert_eq!(read_text(&b, false), Some(s("a.txt\t3 KB\r\nsub\t")));
         }
@@ -9936,7 +9991,7 @@ mod tests { tr("in", "안") }
             Body::Text { text: String::new(), kind: TextKind::Code(syntax::Lang::Rust), cut: false },
             Body::Document { pic: Some(pix()), text: String::new(), cut: false },
             Body::Table { rows: Vec::new(), cut: false, note: String::new() },
-            Body::List { head: String::new(), rows: Vec::new(), icons: Vec::new() },
+            Body::List { head: String::new(), rows: Vec::new(), icons: Vec::new(), tiles: Vec::new() },
             Body::Card { icon: None, rows: Vec::new() },
         ] {
             assert_eq!(zoom_of(Some(&b)), ZoomOf::Text);
