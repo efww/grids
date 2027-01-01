@@ -463,7 +463,7 @@ fn hash_r6(salt: &[u8]) -> Option<Vec<u8>> {
 }
 
 // AES-CBC of whole blocks, no padding added or taken away.
-fn aes(key: &[u8], iv: &[u8], b: &[u8], encrypt: bool) -> Option<Vec<u8>> {
+pub(crate) fn aes(key: &[u8], iv: &[u8], b: &[u8], encrypt: bool) -> Option<Vec<u8>> {
     let (mut k, mut iv, mut out, mut n) = (BCRYPT_KEY_HANDLE::default(), iv.to_vec(), vec![0; b.len()], 0); // BCrypt writes to the iv
     unsafe {
         if !BCryptGenerateSymmetricKey(BCRYPT_AES_CBC_ALG_HANDLE, &mut k, None, key, 0).is_ok() { return None; }

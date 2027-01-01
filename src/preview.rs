@@ -1233,12 +1233,16 @@ fn zip_list(path: &str) -> Option<Body> {
 
 /// A Word, Excel, PowerPoint, OpenDocument (.odt, .ods, .odp) or HWP / HWPX file's words, for find in files (grep.rs),
 /// a workbook's from all its sheets; None when it can't be read, as with a password-protected Excel file or HWP, or a
-/// distribution-only HWP. HWP needs COM on the calling thread. lost: as office_body's.
+/// distribution-only HWP no words come out of. HWP needs COM on the calling thread. lost: as office_body's.
 pub(crate) fn office_words_lost(path: &str, lost: &mut bool) -> Option<String> {
     let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
         "hwp" => {
-            let h = unsafe { hwp_read(path, COMPARE_MAX) }.filter(|h| h.flags.is_some_and(|f| f & 6 == 0))?;
+            let h = unsafe { hwp_read(path, COMPARE_MAX) }?;
+            let flags = h.flags.filter(|f| f & 2 == 0)?;
+            if flags & 4 != 0 && h.text.trim().is_empty() {
+                return None; // no ViewText, or damaged: counted as unreadable, not as without a match
+            }
             *lost |= h.lost;
             Some(h.text)
         }
@@ -1621,7 +1625,9 @@ fn limit_document(out: &mut String, cut: &mut bool) {
 }
 
 struct Hwp {
-    flags: Option<u32>, // 1 compressed; 2 password, 4 distribution-only: no body read. None: no header
+    // 1 compressed; 2 password: no body read; 4 distribution-only (no copying or printing, but it opens without a
+    // password): `text` is for finding only, not to be shown whole or compared. None: no header
+    flags: Option<u32>,
     pic: Option<Vec<u8>>,
     short: Option<String>, // PrvText: only the document's first lines
     text: String,          // the body, no section begun past `max` bytes of it
@@ -1685,9 +1691,10 @@ unsafe fn hwp_read(path: &str, max: usize) -> Option<Hwp> {
     lost.set(false); // from here on, the body's own
     let mut out = String::new();
     let mut cut = false;
-    if let Some(flags) = flags.filter(|f| f & 6 == 0) {
+    if let Some(flags) = flags.filter(|f| f & 2 == 0) {
+        let locked = flags & 4 != 0;
         if let Ok(body) = stg.OpenStorage(
-            &HSTRING::from("BodyText"),
+            &HSTRING::from(if locked { "ViewText" } else { "BodyText" }),
             None,
             STGM_READ | STGM_SHARE_EXCLUSIVE,
             std::ptr::null(),
@@ -1698,9 +1705,17 @@ unsafe fn hwp_read(path: &str, max: usize) -> Option<Hwp> {
                     cut = true;
                     break;
                 }
-                let Some(data) = read(&body, &format!("Section{n}")) else {
+                let Some(mut data) = read(&body, &format!("Section{n}")) else {
                     break;
                 };
+                if locked {
+                    // decrypted, it is always shorter: the limit never cuts a good one
+                    let Ok(v) = rhwp::parser::crypto::decrypt_viewtext_section_limited(&data, false, data.len()) else {
+                        lost.set(true);
+                        break;
+                    };
+                    data = v;
+                }
                 let data = if flags & 1 != 0 {
                     match miniz_oxide::inflate::decompress_to_vec_with_limit(&data, 32 << 20) {
                         Ok(v) => v,
@@ -3271,8 +3286,8 @@ mod tests {
             std::fs::write(at(name), b"not a document").unwrap();
             assert_eq!(words(at(name)), None, "{name}");
         }
-        // a small HWP: FileHeader with these flags, PrvText and one section
-        let hwp = |name: &str, flags: u32, section: &[u8]| {
+        // a small HWP: FileHeader with these flags, PrvText and one section in `store`
+        let make = |name: &str, flags: u32, store: &str, section: &[u8]| {
             unsafe {
                 let mode = STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
                 let put = |s: &IStorage, name: &str, b: &[u8]| {
@@ -3286,17 +3301,43 @@ mod tests {
                 head[36..40].copy_from_slice(&flags.to_le_bytes());
                 put(&stg, "FileHeader", &head);
                 put(&stg, "PrvText", &"short".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-                let body = stg.CreateStorage(&HSTRING::from("BodyText"), mode, 0, 0).unwrap();
+                let body = stg.CreateStorage(&HSTRING::from(store), mode, 0, 0).unwrap();
                 put(&body, "Section0", section);
             } // closed here: nothing else can open the file until then
+        };
+        let hwp = |name: &str, flags: u32, store: &str, section: &[u8]| {
+            make(name, flags, store, section);
             words(at(name))
         };
         let plain = crate::docparse::hwp_text_record(0, "본문 바늘");
-        assert_eq!(hwp("d.hwp", 0, &plain), Some("본문 바늘\n".into()));
-        assert_eq!(hwp("e.hwp", 1, &miniz_oxide::deflate::compress_to_vec(&plain, 6)), Some("본문 바늘\n".into()));
-        for flags in [2, 4] {
-            assert_eq!(hwp("f.hwp", flags, &plain), None, "password or distribution-only: {flags}");
+        let packed = miniz_oxide::deflate::compress_to_vec(&plain, 6);
+        assert_eq!(hwp("d.hwp", 0, "BodyText", &plain), Some("본문 바늘\n".into()));
+        assert_eq!(hwp("e.hwp", 1, "BodyText", &packed), Some("본문 바늘\n".into()));
+        // a distribution-only section: a record of 256 bytes, all zero here, and the rest in AES-128-ECB under the key
+        // those bytes give. Encrypted by Windows, a block at a time: not by the code that decrypts it
+        let lock = |b: &[u8]| {
+            let key = [&[0x26; 4][..], &[0xF6; 6], &[0x97; 6]].concat();
+            let mut v = (28u32 | 256 << 20).to_le_bytes().to_vec();
+            v.resize(4 + 256, 0);
+            for part in b.chunks(16) {
+                let mut block = part.to_vec();
+                block.resize(16, 0);
+                v.extend(crate::pdftext::aes(&key, &[0; 16], &block, true).unwrap());
+            }
+            v
+        };
+        let locked = lock(&plain);
+        assert_eq!(hwp("g.hwp", 4, "ViewText", &locked), Some("본문 바늘\n".into()));
+        assert_eq!(hwp("h.hwp", 5, "ViewText", &lock(&packed)), Some("본문 바늘\n".into()));
+        // a password; distribution-only without its ViewText, with a damaged first record, or with nothing but an empty line
+        let empty = lock(&crate::docparse::hwp_text_record(0, ""));
+        for (flags, store, section) in [(2, "BodyText", &plain), (6, "ViewText", &locked), (4, "BodyText", &plain), (4, "ViewText", &plain), (4, "ViewText", &empty)] {
+            assert_eq!(hwp("f.hwp", flags, store, section), None, "{flags} {store}");
         }
+        // found, but still not handed out whole to the comparison
+        make("i.hwp", 4, "ViewText", &locked);
+        assert_eq!(unsafe { doc_text(&at("i.hwp")) }, Err(tr("password-protected or distribution-only", "암호가 걸렸거나 배포용 문서")));
+        let _ = std::fs::remove_file(at("i.hwp"));
         if com { unsafe { CoUninitialize() } }
     }
 
