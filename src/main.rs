@@ -913,7 +913,7 @@ mod tests {
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
         // (c) timers, per window: SetTimer with a number already running replaces that timer
-        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL, TIMER_ENV, TIMER_DEL, TIMER_MOVED]);
+        distinct("main timers", &[TIMER_STATUS, TIMER_REVEAL, TIMER_FOCUS, dialog_jump::TIMER_DLG_RETRY, dialog_jump::TIMER_DLG_RESTORE, TIMER_SHELL, TIMER_EV_SELECT, TIMER_BIN, TIMER_TREE_SYNC, TIMER_PANE_LOAD, TIMER_CTRL_HINT, TIMER_DEVICES, TIMER_DEVICES_AGAIN, TIMER_PANE_FX, TIMER_WSL, TIMER_EJECT, TIMER_UNLOCK, TIMER_TAB_CARD, TIMER_DBLUP, TIMER_UNDEL, TIMER_ENV, TIMER_DEL, TIMER_MOVED, TIMER_BULK]);
         distinct("pane timers", &[TIMER_FILTER, TIMER_SETTLE, TIMER_SPIN, TIMER_LOAD, TIMER_SPOT, TIMER_FIRST]);
         // (d) WM_APP messages main_proc handles (not other windows' own: WM_TOUR_END, WM_RENAMED, the switcher's)
         let msgs = [
@@ -5740,6 +5740,8 @@ mod tests {
             (format!("dupes::HEAD={}", dupes::HEAD), dup_en, format!("their first {} KiB", exact(dupes::HEAD, 1024, "dupes::HEAD")), dup_ko, format!("앞 {}KiB", dupes::HEAD / 1024)),
             (format!("HAVE_CAP={HAVE_CAP}"), "- **Files already in another pane**", format!("past {} items", commas(HAVE_CAP as u64)), "- **다른 패널에 이미 있는 파일**", format!("항목이 {}개를 넘거나", commas(HAVE_CAP as u64))),
             (format!("SEND_MAX={send}"), dup_en, format!("Up to {} items. Like", commas(send)), dup_ko, format!("{}개까지. Directory", commas(send))),
+            (format!("SEND_MAX={send}"), "| Num+ / Ctrl+Shift+A |", format!("more than {} items", commas(send)), "| Num+ / Ctrl+Shift+A |", format!("{} 개를 넘는", man(send))),
+            (format!("SEND_MAX={send}"), "| Alt+Num+ / Alt+Num− |", format!("more than {} items", commas(send)), "| Alt+Num+ / Alt+Num− |", format!("{} 개를 넘는", man(send))),
             (format!("SEND_MAX={send}"), "| F8 / Shift+F8 |", format!("more than {} items", commas(send)), "| F8 / Shift+F8 |", format!("{} 개를 넘는", man(send))),
             (format!("SEND_MAX={send}"), "| Alt+End / Alt+Home |", format!("more than {} items", commas(send)), "| Alt+End / Alt+Home |", format!("{} 개를 넘는", man(send))),
             (format!("UNPACK_MAX={UNPACK_MAX}"), "- **Unpack archives**", format!("Up to {UNPACK_MAX} archives at once"), "- **압축 파일 풀기**", format!("한 번에 {UNPACK_MAX}개까지")),
@@ -5885,6 +5887,10 @@ mod tests {
                 "- **파일 내용에서 찾기**", "큰 파일 확인 중 2/3 · 45% · 12개 찾음 · app.log", grep::gr_reading(&(2, 3, "app.log".into(), 45), 12, true), START),
             ("sibling_note", "| Alt+PgDn / Alt+PgUp |", "Folder 4/12", paint::sibling_note(false, 3, 12, false, r"C:\Users\me\Photos"),
                 "| Alt+PgDn / Alt+PgUp |", "폴더 4/12", paint::sibling_note(true, 3, 12, false, r"C:\Users\me\Photos"), START),
+            ("bulk_note", "| Num+ / Ctrl+Shift+A |", "Selecting *.tmp · 40% · Esc stops", select_pattern::bulk_note(false, "*.tmp", false, 40),
+                "| Num+ / Ctrl+Shift+A |", "*.tmp 고르는 중 40% · Esc로 멈춤", select_pattern::bulk_note(true, "*.tmp", false, 40), START),
+            ("bulk_note", "| Alt+Num+ / Alt+Num− |", "Selecting *.jpg · 40% · Esc stops", select_pattern::bulk_note(false, "*.jpg", false, 40),
+                "| Alt+Num+ / Alt+Num− |", "*.jpg 고르는 중 40% · Esc로 멈춤", select_pattern::bulk_note(true, "*.jpg", false, 40), START),
             ("sel_step_note", "| F8 / Shift+F8 |", "Selected 3/12 · name", select_pattern::sel_step_note(false, 3, 12, "name", false, false),
                 "| F8 / Shift+F8 |", "선택 3/12 · 이름", select_pattern::sel_step_note(true, 3, 12, "이름", false, false), START),
             ("edge_note", "| Alt+End / Alt+Home |", "2026-12-29 · 38/412", select_pattern::edge_note(false, &select_pattern::EdgeKey::Day(2026, 12, 29), false, 38, 412),

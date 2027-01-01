@@ -159,6 +159,13 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
     if !run && key_types(vk, ctrl, alt) && list() {
         LAST_TYPED.set(Some(Instant::now()));
     }
+    // a selection still being made in this list (bulk_tick) stops at Esc, which goes no further, held or not (the view
+    // would let the selection go), and at Del, which then deletes what is selected so far
+    let esc = vk == VK_ESCAPE && !ctrl && !shift && !alt;
+    if !run && (esc || vk == VK_DELETE) && list() && bulk_stop(a) && esc {
+        app(|x| x.held = Some(VK_ESCAPE.0));
+        return true;
+    }
     let in_main = || {
         let main = app(|x| x.main);
         m.hwnd == main || IsChild(main, m.hwnd).as_bool()

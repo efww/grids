@@ -45,6 +45,7 @@ pub(crate) const TIMER_UNDEL: usize = 1620; // on main: whether what was restore
 pub(crate) const TIMER_ENV: usize = 1640; // on main: environment variables changed, read once the notices settle (env_sync)
 pub(crate) const TIMER_DEL: usize = 1650; // on main: part of what Del deleted is in the Recycle Bin: looked at again (del_look)
 pub(crate) const TIMER_MOVED: usize = 1660; // on main: what a drag moved is told once no more comes (moved_tick)
+pub(crate) const TIMER_BULK: usize = 1670; // on main: the next part of a big folder is selected by pattern or extension (bulk_tick)
 pub(crate) const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 // menu ids
 pub(crate) const ID_HIDDEN: usize = 1100;

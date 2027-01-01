@@ -316,6 +316,206 @@ pub(crate) unsafe fn bulk_select(fv: &IFolderView2, mut each: impl FnMut(i32) ->
     Some(done)
 }
 
+// ---------- the same over SEND_MAX items: a part at a time, the window never held up (Num+ / Num−, Alt+Num+ / Alt+Num−) ----------
+
+const BULK_MS: u64 = 12; // looked at per tick
+const BULK_NOTE: Duration = Duration::from_millis(250); // between two updates of the progress line
+const BULK_AGAIN: u8 = 3; // passes started over because the list changed
+
+/// The list between two parts: how many items, how many selected, the focused one (-1: none).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BulkSeen {
+    items: i32,
+    sel: i32,
+    focus: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BulkNext {
+    Go,
+    Again, // from the first item: what was looked at isn't where it was
+    End,
+    Quiet, // the pane or its folder is gone
+    User,  // the selection was changed by hand
+    Busy,  // the list changed once too often
+}
+
+/// What the next part does. was: the list as the last part left it; there: the last item looked at is still at `at` - 1.
+/// Selected items that went with items gone from the list are the list's change; any other change of the selection is
+/// the user's. Items that only joined after `at` are simply reached later.
+fn bulk_next(gone: bool, was: BulkSeen, now: BulkSeen, at: i32, there: bool, again: u8) -> BulkNext {
+    let (lost, off) = (was.items - now.items, was.sel - now.sel);
+    let picked = off != 0 && !(0 < off && off <= lost);
+    let moved = now.focus != was.focus && lost == 0 && there;
+    if gone || now.items <= 0 {
+        BulkNext::Quiet
+    } else if picked || moved {
+        BulkNext::User
+    } else if !there {
+        if again < BULK_AGAIN { BulkNext::Again } else { BulkNext::Busy }
+    } else if at >= now.items {
+        BulkNext::End
+    } else {
+        BulkNext::Go
+    }
+}
+
+/// How far it is. real: `n` counts only items that changed, so a new pass adds to it; else it counts every match anew.
+#[derive(Default)]
+struct BulkWalk {
+    at: i32,
+    n: usize,
+    again: u8,
+    real: bool,
+    was: BulkSeen,
+    last: Option<String>, // the parsing name of the item before `at`
+}
+
+impl BulkWalk {
+    fn next(&mut self, gone: bool, now: BulkSeen, there: bool) -> BulkNext {
+        let next = bulk_next(gone, self.was, now, self.at, there, self.again);
+        if next == BulkNext::Again {
+            (self.at, self.last, self.again) = (0, None, self.again + 1);
+            if !self.real {
+                self.n = 0;
+            }
+        }
+        next
+    }
+
+    fn part(&mut self, items: i32, mut each: impl FnMut(i32) -> bool, more: impl Fn() -> bool) {
+        while self.at < items {
+            self.n += usize::from(each(self.at));
+            self.at += 1;
+            if !more() {
+                break;
+            }
+        }
+    }
+}
+
+type BulkEach = Box<dyn FnMut(&IFolderView2, i32) -> bool>;
+
+struct Bulk {
+    pane: HWND, // its number changes when panes swap
+    path: String,
+    what: String,
+    desel: bool,
+    walk: BulkWalk,
+    note: String,
+    noted: Instant,
+    each: BulkEach,
+    said: Box<dyn FnOnce(usize)>, // told at the end, with how many
+}
+
+thread_local! {
+    static BULK: RefCell<Option<Bulk>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn bulk_note(ko: bool, what: &str, desel: bool, pct: i64) -> String {
+    match (ko, desel) {
+        (true, false) => format!("{what} 고르는 중 {pct}% · Esc로 멈춤"),
+        (true, true) => format!("{what} 선택 해제 중 {pct}% · Esc로 멈춤"),
+        (false, false) => format!("Selecting {what} · {pct}% · Esc stops"),
+        (false, true) => format!("Deselecting {what} · {pct}% · Esc stops"),
+    }
+}
+
+fn bulk_stop_note(ko: bool, n: usize, desel: bool) -> String {
+    let n = group_digits(n as u64);
+    match (ko, desel) {
+        (true, false) => format!("멈춤: 지금까지 {n}개 선택"),
+        (true, true) => format!("멈춤: 지금까지 {n}개 선택 해제"),
+        (false, false) => format!("Stopped: {n} selected so far"),
+        (false, true) => format!("Stopped: {n} deselected so far"),
+    }
+}
+
+unsafe fn bulk_seen(fv: &IFolderView2) -> BulkSeen {
+    let n = |what| fv.ItemCount(what).unwrap_or(0).max(0);
+    BulkSeen { items: n(SVGIO_ALLVIEW), sel: n(SVGIO_SELECTION), focus: fv.GetFocusedItem().unwrap_or(-1) }
+}
+
+unsafe fn bulk_many(fv: &IFolderView2) -> bool {
+    fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0) as u32 > SEND_MAX
+}
+
+// Starts it on pane i's view, in place of one still running; TIMER_BULK does the rest.
+unsafe fn bulk_start(i: usize, fv: &IFolderView2, what: String, desel: bool, real: bool, each: BulkEach, said: Box<dyn FnOnce(usize)>) {
+    let Some((main, pane, path)) = app(|a| Some((a.main, a.panes.get(i)?.as_ref()?.hwnd, a.s.paths[i].clone()))) else { return };
+    let note = bulk_note(KO.load(Ordering::Relaxed), &what, desel, 0);
+    let walk = BulkWalk { real, was: bulk_seen(fv), ..Default::default() };
+    BULK.set(Some(Bulk { pane, path, what, desel, walk, note: note.clone(), noted: Instant::now(), each, said }));
+    set_progress_note(note);
+    SetTimer(Some(main), TIMER_BULK, USER_TIMER_MINIMUM, None);
+}
+
+// TIMER_BULK: the next part, or the end.
+pub(crate) unsafe fn bulk_tick(main: HWND) {
+    if !IsWindowEnabled(main).as_bool() {
+        return bulk_halt(main); // a dialog is up (Delete's question): nothing more is picked behind it
+    }
+    // taken out meanwhile: the shell may call back in
+    let Some(mut j) = BULK.take() else {
+        _ = KillTimer(Some(main), TIMER_BULK);
+        return;
+    };
+    let i = app(|a| {
+        let here = |k: usize| a.panes[k].as_ref().is_some_and(|p| p.hwnd == j.pane && !p.stale && p.loading.is_none());
+        (0..a.s.panes()).find(|&k| here(k) && a.s.paths[k] == j.path)
+    });
+    let fv = i.and_then(|i| view_of::<IFolderView2>(i));
+    let now = fv.as_ref().map(|fv| bulk_seen(fv)).unwrap_or_default();
+    let there = j.walk.last.is_none() || fv.as_ref().and_then(|fv| name_at(fv, j.walk.at as usize - 1)) == j.walk.last;
+    let next = j.walk.next(fv.is_none(), now, there);
+    let ko = KO.load(Ordering::Relaxed);
+    if let (BulkNext::Go | BulkNext::Again, Some(fv)) = (next, fv) {
+        let since = Instant::now();
+        _ = fv.SetRedraw(false);
+        j.walk.part(now.items, |k| (j.each)(&fv, k), || since.elapsed() < Duration::from_millis(BULK_MS));
+        _ = fv.SetRedraw(true);
+        j.walk.last = name_at(&fv, j.walk.at as usize - 1);
+        j.walk.was = bulk_seen(&fv);
+        let due = j.noted.elapsed() >= BULK_NOTE;
+        if due {
+            let pct = (j.walk.at as i64 * 100 / now.items as i64).min(99);
+            (j.note, j.noted) = (bulk_note(ko, &j.what, j.desel, pct), Instant::now());
+        }
+        let note = j.note.clone();
+        BULK.set(Some(j));
+        SetTimer(Some(main), TIMER_BULK, USER_TIMER_MINIMUM, None);
+        if due {
+            set_progress_note(note);
+        }
+        return;
+    }
+    _ = KillTimer(Some(main), TIMER_BULK);
+    match next {
+        BulkNext::End => (j.said)(j.walk.n),
+        BulkNext::User => set_note(tr("Stopped: the selection was changed", "멈춤: 선택이 바뀜").into()),
+        BulkNext::Busy => warn(format!("{} · {}", bulk_stop_note(ko, j.walk.n, j.desel), tr("the list keeps changing", "목록이 계속 바뀜"))),
+        _ => drop_note(&j.note),
+    }
+}
+
+// Stops it where it is and says how far it got.
+unsafe fn bulk_halt(main: HWND) {
+    _ = KillTimer(Some(main), TIMER_BULK);
+    if let Some(j) = BULK.take() {
+        set_note(bulk_stop_note(KO.load(Ordering::Relaxed), j.walk.n, j.desel));
+    }
+}
+
+/// Esc or Del in pane i's list: one running there stops. False: none is.
+pub(crate) unsafe fn bulk_stop(i: usize) -> bool {
+    let Some(h) = BULK.with_borrow(|j| j.as_ref().map(|j| j.pane)) else { return false };
+    let (main, here) = app(|a| (a.main, a.panes.get(i).and_then(Option::as_ref).is_some_and(|p| p.hwnd == h)));
+    if here {
+        bulk_halt(main);
+    }
+    here
+}
+
 // A size or age piece of the select box (XYplorer's size:/age: selection filter, Directory Opus' advanced select).
 // Sizes in bytes; ages in FILETIME's 100 ns steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -416,7 +616,7 @@ pub(crate) unsafe fn run_match(flip: bool) {
     let ft = GetSystemTimeAsFileTime();
     let now = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
     let mut first = !desel;
-    let n = bulk_select(&fv, |k| {
+    let mut each = move |fv: &IFolderView2, k: i32| {
         let Ok(it) = fv.GetItem::<IShellItem>(k) else { return false };
         let attr = it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).unwrap_or_default().0;
         if real_folder(attr) {
@@ -447,21 +647,32 @@ pub(crate) unsafe fn run_match(flip: bool) {
         let ok = fv.SelectItem(k, flags as u32).is_ok();
         first &= !ok;
         ok
-    });
-    let Some(n) = n else { return };
-    let ko = KO.load(Ordering::Relaxed);
-    if n == 0 {
-        warn(if ko { format!("맞는 파일 없음: {text}") } else { format!("No match: {text}") });
-        return;
+    };
+    let what = text.clone();
+    let said = move |n: usize| {
+        let ko = KO.load(Ordering::Relaxed);
+        if n == 0 {
+            return warn(if ko { format!("맞는 파일 없음: {text}") } else { format!("No match: {text}") });
+        }
+        let n = group_digits(n as u64);
+        set_note(match (ko, desel) {
+            (true, false) => format!("{text} {n}개 선택"),
+            (true, true) => format!("{text} {n}개 선택 해제"),
+            (false, false) => format!("Selected {n} · {text}"),
+            (false, true) => format!("Deselected {n} · {text}"),
+        });
+    };
+    if bulk_many(&fv) {
+        _ = DestroyWindow(h);
+        focus_view(i);
+        return bulk_start(i, &fv, what, desel, false, Box::new(each), Box::new(said));
     }
-    _ = DestroyWindow(h);
-    focus_view(i);
-    set_note(match (ko, desel) {
-        (true, false) => format!("{text} {n}개 선택"),
-        (true, true) => format!("{text} {n}개 선택 해제"),
-        (false, false) => format!("Selected {n} · {text}"),
-        (false, true) => format!("Deselected {n} · {text}"),
-    });
+    let Some(n) = bulk_select(&fv, |k| each(&fv, k)) else { return };
+    if n > 0 {
+        _ = DestroyWindow(h);
+        focus_view(i);
+    }
+    said(n);
 }
 
 // Num*: every visible item, folders too, flips its selection.
@@ -507,7 +718,7 @@ fn ext_what(key: Option<&str>, ko: bool) -> String {
 
 /// The status line after Alt+Num+ / Alt+Num−: `n` items of the group selected / deselected.
 pub(crate) fn same_ext_note(ko: bool, key: Option<&str>, n: usize, desel: bool) -> String {
-    let what = ext_what(key, ko);
+    let (what, n) = (ext_what(key, ko), group_digits(n as u64));
     match (ko, desel) {
         (true, false) => format!("{what} {n}개 선택"),
         (true, true) => format!("{what} {n}개 선택 해제"),
@@ -527,33 +738,36 @@ pub(crate) fn same_ext_none_note(ko: bool, key: Option<&str>) -> String {
 // name is read, so hidden extensions don't matter; a ZIP counts as a file.
 pub(crate) unsafe fn select_same_ext(i: usize, desel: bool) {
     let Some(fv) = view_of::<IFolderView2>(i) else { return };
-    let key_of = |k: i32| -> Option<Option<String>> {
+    let key_of = |fv: &IFolderView2, k: i32| -> Option<Option<String>> {
         let it = fv.GetItem::<IShellItem>(k).ok()?;
         let folder = real_folder(it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).unwrap_or_default().0);
         let name = if folder { String::new() } else { pwstr(it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()?) };
         Some(ext_key(&name, folder))
     };
-    let Some(want) = fv.GetFocusedItem().ok().filter(|&k| k >= 0).and_then(key_of) else { return fail(Fail::SameExtNone, "") };
-    let selected = |k: i32| {
-        let Ok(pidl) = fv.Item(k) else { return false };
-        let state = fv.GetSelectionState(pidl);
-        CoTaskMemFree(Some(pidl as _));
-        state.is_ok_and(|s| s & SVSI_SELECT.0 as u32 != 0)
-    };
+    let Some(want) = fv.GetFocusedItem().ok().filter(|&k| k >= 0).and_then(|k| key_of(&fv, k)) else { return fail(Fail::SameExtNone, "") };
     // the keys compared as they are (no PathMatchSpec): an extension with '[' or ';' in it matches only itself.
     // Alt+Num− counts only what it takes out; no SVSI_FOCUSED / SVSI_ENSUREVISIBLE, so the list doesn't jump.
     let flag = if desel { SVSI_DESELECT } else { SVSI_SELECT };
-    let n = bulk_select(&fv, |k| key_of(k).is_some_and(|x| x == want) && (!desel || selected(k)) && fv.SelectItem(k, flag.0 as u32).is_ok());
-    let Some(n) = n else { return };
-    let ko = KO.load(Ordering::Relaxed);
-    if n == 0 && desel {
-        return warn(same_ext_none_note(ko, want.as_deref()));
+    let key = want.clone();
+    let each = move |fv: &IFolderView2, k: i32| key_of(fv, k).is_some_and(|x| x == want) && (!desel || is_selected(fv, k) == Some(true)) && fv.SelectItem(k, flag.0 as u32).is_ok();
+    let what = ext_what(key.as_deref(), KO.load(Ordering::Relaxed));
+    let said = move |n: usize| {
+        let ko = KO.load(Ordering::Relaxed);
+        if n == 0 && desel {
+            return warn(same_ext_none_note(ko, key.as_deref()));
+        }
+        if n == 0 {
+            _ = MessageBeep(MB_ICONWARNING); // the view took none of them (the focused one matches itself)
+            return;
+        }
+        set_note(same_ext_note(ko, key.as_deref(), n, desel));
+    };
+    if bulk_many(&fv) {
+        return bulk_start(i, &fv, what, desel, desel, Box::new(each), Box::new(said));
     }
-    if n == 0 {
-        _ = MessageBeep(MB_ICONWARNING); // the view took none of them (the focused one matches itself)
-        return;
+    if let Some(n) = bulk_select(&fv, |k| each(&fv, k)) {
+        said(n);
     }
-    set_note(same_ext_note(ko, want.as_deref(), n, desel));
 }
 
 // ---------- Alt+Num*: files named like the selected ones but for the extension (RAW + JPG + XMP, a video and its
@@ -2112,6 +2326,100 @@ mod tests {
         for c in [Bigger(0), Smaller(u64::MAX), Older(0), Newer(u64::MAX)] {
             assert!(!cond_ok(c, None, None, NOW) && !cond_ok(c, None, Some(0), NOW), "{c:?}");
         }
+    }
+
+    #[test]
+    fn bulk_steps() {
+        use BulkNext::*;
+        let was = BulkSeen { items: 20_000, sel: 50, focus: 7 };
+        let seen = |items, sel, focus| BulkSeen { items, sel, focus };
+        for (gone, now, at, there, again, want) in [
+            (false, was, 900, true, 0, Go),
+            (false, was, 20_000, true, 0, End),
+            (true, was, 900, true, 0, Quiet), // another folder, or the pane closed
+            (false, seen(0, 0, -1), 900, false, 0, Quiet),
+            (false, seen(20_000, 1, 7), 900, true, 0, User), // a click
+            (false, seen(20_000, 51, 7), 900, true, 0, User),
+            (false, seen(20_000, 50, 8), 900, true, 0, User), // Ctrl+↓
+            (false, seen(20_001, 1, 7), 900, true, 0, User), // a click as a file came
+            (false, seen(20_003, 50, 7), 900, true, 0, Go), // files came after it
+            (false, seen(20_003, 50, 7), 20_000, true, 0, Go), // and there are more to look at now
+            (false, seen(20_001, 50, 8), 900, false, 0, Again), // one came before it
+            (false, seen(19_998, 48, 5), 900, false, 0, Again), // two selected ones were deleted elsewhere
+            (false, seen(19_998, 47, 5), 900, false, 0, User),
+            (false, seen(20_000, 50, 300), 900, false, 2, Again), // sorted another way
+            (false, seen(20_001, 50, 8), 900, false, BULK_AGAIN, Busy),
+            (false, seen(20_001, 50, 7), 900, true, BULK_AGAIN, Go),
+        ] {
+            assert_eq!(bulk_next(gone, was, now, at, there, again), want, "{now:?} at {at}, there {there}, again {again}");
+        }
+    }
+
+    #[test]
+    fn bulk_notes() {
+        assert_eq!(bulk_note(true, "*.tmp", false, 40), "*.tmp 고르는 중 40% · Esc로 멈춤");
+        assert_eq!(bulk_note(true, "*.tmp", true, 40), "*.tmp 선택 해제 중 40% · Esc로 멈춤");
+        assert_eq!(bulk_note(false, "*.tmp", false, 40), "Selecting *.tmp · 40% · Esc stops");
+        assert_eq!(bulk_note(false, "*.tmp", true, 40), "Deselecting *.tmp · 40% · Esc stops");
+        assert_eq!(bulk_stop_note(true, 1234, false), "멈춤: 지금까지 1,234개 선택");
+        assert_eq!(bulk_stop_note(true, 1234, true), "멈춤: 지금까지 1,234개 선택 해제");
+        assert_eq!(bulk_stop_note(false, 1234, false), "Stopped: 1,234 selected so far");
+        assert_eq!(bulk_stop_note(false, 1234, true), "Stopped: 1,234 deselected so far");
+    }
+
+    // A made-up list of 25,000 walked in parts of 700 picks what one go picks, and counts the same, with `change` made
+    // to it after part 10. on: all selected at first, and *.tmp taken out (Alt+Num−, which counts only what it takes out).
+    #[test]
+    fn bulk_in_parts() {
+        type List = Vec<(String, bool)>;
+        let hit = |name: &str| name.ends_with(".tmp");
+        let run = |on: bool, change: &dyn Fn(&mut List)| -> (usize, usize, u8) {
+            let mut list: List = (0..25_000).map(|k| (format!("{k:05}.{}", if k % 7 == 0 { "tmp" } else { "log" }), on)).collect();
+            let seen = |l: &List| BulkSeen { items: l.len() as i32, sel: l.iter().filter(|x| x.1).count() as i32, focus: -1 };
+            let mut w = BulkWalk { real: on, was: seen(&list), ..Default::default() };
+            for part in 0.. {
+                if part == 10 {
+                    change(&mut list);
+                }
+                let there = w.last.is_none() || list.get(w.at as usize - 1).map(|x| &x.0) == w.last.as_ref();
+                let now = seen(&list);
+                match w.next(false, now, there) {
+                    BulkNext::Go | BulkNext::Again => {}
+                    end => {
+                        assert_eq!(end, BulkNext::End);
+                        break;
+                    }
+                }
+                let left = Cell::new(700);
+                let each = |k: i32| {
+                    let x = &mut list[k as usize];
+                    let take = hit(&x.0) && (!on || x.1);
+                    if take {
+                        x.1 = !on;
+                    }
+                    take
+                };
+                w.part(now.items, each, || {
+                    left.set(left.get() - 1);
+                    left.get() > 0
+                });
+                w.last = list.get(w.at as usize - 1).map(|x| x.0.clone());
+                w.was = seen(&list);
+            }
+            assert!(list.iter().all(|x| !hit(&x.0) || x.1 != on), "one left out");
+            (w.n, list.iter().filter(|x| hit(&x.0)).count(), w.again)
+        };
+        let whole = (0..25_000).filter(|k| k % 7 == 0).count();
+        for on in [false, true] {
+            assert_eq!(run(on, &|_| {}), (whole, whole, 0));
+            // files that come (not selected) after it are reached without starting over; one before it starts it over, and
+            // nothing is counted twice
+            let more = |n: usize| if on { whole } else { whole + n };
+            assert_eq!(run(on, &|l| l.extend((0..900).map(|k| (format!("new{k}.tmp"), false)))), (more(900), whole + 900, 0));
+            assert_eq!(run(on, &|l| l.insert(3, ("new.tmp".into(), false))), (more(1), whole + 1, 1));
+        }
+        // selected files deleted elsewhere: still all of the rest
+        assert_eq!(run(false, &|l| drop(l.drain(..70))), (whole - 10, whole - 10, 1));
     }
 
     // Ctrl+Shift+X: the unselected names go; a name a selected item shares (search results) stays.

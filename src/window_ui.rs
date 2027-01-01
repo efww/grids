@@ -485,6 +485,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_SHELL_CHANGE => shell_change(h, wp, lp),
             WM_TIMER if wp.0 == TIMER_SHELL => shell_tick(h),
             WM_TIMER if wp.0 == TIMER_MOVED => moved_tick(h),
+            WM_TIMER if wp.0 == TIMER_BULK => bulk_tick(h),
             WM_TIMER if wp.0 == TIMER_ENV => {
                 _ = KillTimer(Some(h), TIMER_ENV);
                 env_sync();

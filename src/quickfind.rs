@@ -534,7 +534,7 @@ fn qf_shown() -> Option<usize> {
     qf(|s| s.shown())
 }
 
-unsafe fn name_at(fv: &IFolderView2, k: usize) -> Option<String> {
+pub(crate) unsafe fn name_at(fv: &IFolderView2, k: usize) -> Option<String> {
     let it = fv.GetItem::<IShellItem>(k as i32).ok()?;
     it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok().map(|p| pwstr(p))
 }
