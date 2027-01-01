@@ -3504,8 +3504,9 @@ mod tests {
         j.want_sharp(None); // back to fit
         assert!(j.zseq != seq && j.zoom.is_none() && j.sharp.is_empty());
         j.sharp.push((0, Pix { w: 1, h: 1, bgra: vec![0; 4] }));
+        j.sheet = true; // a video's scenes were up
         j.want(req("d"));
-        assert!(j.zoom.is_none() && j.sharp.is_empty());
+        assert!(j.zoom.is_none() && j.sharp.is_empty() && !j.sheet);
     }
 
     #[test]

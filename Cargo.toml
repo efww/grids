@@ -12,6 +12,8 @@ version = "0.62"
 features = [
     "Data_Pdf",
     "Foundation",
+    "Graphics_Imaging",
+    "Media_Editing",
     "Storage",
     "Storage_Streams",
     "UI",

@@ -33,6 +33,7 @@ pub(crate) struct PeekJob {
     pub(crate) stamp: Option<PicStamp>,    // of the picture in done when it may be kept, None = made anew each time
     pub(crate) kept: Vec<Kept>,            // the picture just left and the neighbours', at most KEPT_MAX, oldest first
     pub(crate) ahead: Vec<String>,         // neighbours still to make while nothing else is asked
+    pub(crate) sheet: bool,                // the picture in done is a video's scenes (video_sheet): a zoom enlarges it as it is
 }
 
 pub(crate) type PicStamp = (u64, u64); // size, last write time
@@ -73,7 +74,7 @@ pub(crate) struct Peeked {
 
 impl PeekJob {
     pub(crate) const fn new() -> Self {
-        PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new(), stamp: None, kept: Vec::new(), ahead: Vec::new() }
+        PeekJob { gen: 0, req: None, done: None, zoom: None, zseq: 0, sharp: Vec::new(), stamp: None, kept: Vec::new(), ahead: Vec::new(), sheet: false }
     }
 
     // A kept picture of the new item is up (done) at once; the one left is kept in its place. None (closed) keeps nothing.
@@ -87,7 +88,7 @@ impl PeekJob {
             self.kept.clear();
         }
         (self.done, self.stamp) = hit.map_or((None, None), |k| (Some(k.made), Some(k.stamp)));
-        (self.gen, self.req, self.zoom) = (self.gen + 1, req, None);
+        (self.gen, self.req, self.zoom, self.sheet) = (self.gen + 1, req, None, false);
         self.sharp.clear();
         self.ahead.clear();
     }
@@ -177,7 +178,7 @@ impl PeekJob {
         }
     }
 
-    // An animated GIF's next frame in place of the picture on screen.
+    // An animated GIF's next frame, or a video's scenes, in place of the picture on screen.
     pub(crate) fn swap_pic(&mut self, gen: usize, p: Pix) -> bool {
         match &mut self.done {
             Some(Peeked { body: Body::Pic(old), .. }) if self.gen == gen => {
@@ -349,6 +350,10 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
         Body::Pic(p) if online.is_none() && ext_of(&req.path) == "gif" && load_animate() => Some((p.w, p.h)),
         _ => None,
     };
+    let video = match &body {
+        Body::Pic(p) if online.is_none() && VIDEOS.contains(&ext_of(&req.path).as_str()) => Some((p.w, p.h)),
+        _ => None,
+    };
     let tiles: Vec<PathBuf> = match &body {
         Body::List { rows, tiles, .. } => tiles.iter().map(|t| Path::new(&req.path).join(&rows[t.row].0)).collect(),
         _ => Vec::new(),
@@ -386,6 +391,9 @@ unsafe fn peek_item(gen: usize, req: &PeekReq, mine: &dyn Fn() -> bool) {
         }
         if let Some(size) = gif {
             play_gif(gen, req, size, mine);
+        }
+        if let Some(size) = video {
+            video_sheet(gen, req, size, mine);
         }
         make_tiles(gen, req, &tiles, mine);
     }
@@ -498,10 +506,44 @@ unsafe fn play_gif(gen: usize, req: &PeekReq, size: (i32, i32), mine: &dyn Fn() 
     }
 }
 
+// Nine scenes of the video in place of its one thumbnail (size), once it has been looked at for a moment. The
+// thumbnail stays when they can't all be made, and under Windows' energy saver.
+unsafe fn video_sheet(gen: usize, req: &PeekReq, size: (i32, i32), mine: &dyn Fn() -> bool) {
+    let mut ps = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+    if windows::Win32::System::Power::GetSystemPowerStatus(&mut ps).is_ok() && ps.SystemStatusFlag == 1 {
+        return;
+    }
+    let due = Instant::now() + Duration::from_millis(300); // stepping through files quickly starts nothing
+    let mut j = peek_job();
+    loop {
+        if j.gen != gen || !mine() {
+            return;
+        }
+        let left = due.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        j = PEEK_WAKE.wait_timeout(j, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(j);
+    let Some(p) = video_scenes(req, size, &|| peek_job().gen == gen && mine()) else { return };
+    let up = {
+        let mut j = peek_job();
+        let up = mine() && j.swap_pic(gen, p);
+        if up {
+            j.sheet = true;
+        }
+        up
+    };
+    if up {
+        _ = PostMessageW(Some(HWND(req.hwnd as _)), WM_PEEK_DONE, WPARAM(gen), LPARAM(1));
+    }
+}
+
 unsafe fn sharpen(seq: u64, z: Sharp, req: &PeekReq, mine: &dyn Fn() -> bool) {
     let doc = if z.pdf { pdf_open(&req.path).ok() } else { None };
     for &i in &z.pages {
-        let current = |j: &PeekJob| j.gen == z.gen && j.zseq == seq && mine();
+        let current = |j: &PeekJob| j.gen == z.gen && j.zseq == seq && !j.sheet && mine();
         if !current(&peek_job()) {
             return;
         }
@@ -3303,7 +3345,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         match msg {
             WM_PAINT => paint_peek(h),
             WM_ERASEBKGND => return LRESULT(1),
-            // only a GIF's next frame or a folder's next thumbnail: nothing new to host or to say
+            // only a GIF's next frame, a video's scenes or a folder's next thumbnail: nothing new to host or to say
             WM_PEEK_DONE if lp.0 == 1 => _ = InvalidateRect(Some(h), Some(&geo_of(h).stage), false),
             // the kept picture's file has changed since: made again
             WM_PEEK_DONE if lp.0 == 2 => {

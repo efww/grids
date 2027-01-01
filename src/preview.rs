@@ -7,8 +7,10 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSFormatForDis
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+use windows::Foundation::TimeSpan;
+use windows::Media::Editing::{MediaClip, MediaComposition, VideoFramePrecision};
 use windows::Storage::StorageFile;
-use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+use windows::Storage::Streams::{DataReader, IRandomAccessStream, InMemoryRandomAccessStream};
 use windows::UI::Color;
 
 // ---------- what F3 shows for a file: picked and made on the preview worker ----------
@@ -815,12 +817,17 @@ unsafe fn pdf_doc_page(doc: &PdfDocument, i: u32, w: i32, h: i32, paper: Option<
     }
     let st = InMemoryRandomAccessStream::new().ok()?;
     page.RenderWithOptionsToStreamAsync(&st, &opts).ok()?.join().ok()?;
+    stream_pic(&st.cast().ok()?, w, i32::MAX / 4)
+}
+
+// The encoded picture a WinRT call left in `st`, shrunk to fit w x h.
+unsafe fn stream_pic(st: &IRandomAccessStream, w: i32, h: i32) -> Option<Pix> {
     let n = st.Size().ok()? as u32;
     let rd = DataReader::CreateDataReader(&st.GetInputStreamAt(0).ok()?).ok()?;
     rd.LoadAsync(n).ok()?.join().ok()?;
     let mut buf = vec![0u8; n as usize];
     rd.ReadBytes(&mut buf).ok()?;
-    decode_pic(&buf, w, i32::MAX / 4)
+    decode_pic(&buf, w, h)
 }
 
 /// An SVG fitted into w x h, its empty parts see-through: on white and on black paper they differ. Every picture of
@@ -857,6 +864,141 @@ unsafe fn hwp_pages(path: &str, req: &PeekReq) -> Option<Body> {
     let (total, all) = crate::hwpdoc::page_count(path)?;
     let first = pdf_page(&Paged::Hwp(path.to_string()), 0, req.w, req.h)?;
     Some(Body::Pages { pages: vec![first], total, all })
+}
+
+// ---------- video: nine scenes from start to end in one picture ----------
+
+const SECOND: i64 = 10_000_000; // in a TimeSpan's 100 ns
+const SHEET_MIN: i64 = 10 * SECOND; // a shorter video keeps its one thumbnail
+const SCENE_WAIT: Duration = Duration::from_secs(5); // for opening the video, and for each scene
+
+/// The middle of each ninth of a video `len` long, so a black start or end isn't among them.
+fn scene_times(len: i64) -> Option<[i64; 9]> {
+    (len >= SHEET_MIN).then(|| std::array::from_fn(|i| len * (2 * i as i64 + 1) / 18))
+}
+
+/// 0:42, 12:05, 1:03:20
+fn scene_label(t: i64) -> String {
+    let s = t / SECOND;
+    match s / 3600 {
+        0 => format!("{}:{:02}", s / 60, s % 60),
+        h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    }
+}
+
+/// The size of a 3 x 3 sheet as big as the stage allows, and its cells: shaped like a w x h scene, `gap` apart.
+fn scene_cells(w: i32, h: i32, stage: (i32, i32), gap: i32) -> Option<(i32, i32, [RECT; 9])> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (mw, mh) = ((stage.0 - 2 * gap) / 3, (stage.1 - 2 * gap) / 3);
+    let k = (mw as f64 / w as f64).min(mh as f64 / h as f64);
+    let (tw, th) = (((w as f64 * k).round() as i32).min(mw), ((h as f64 * k).round() as i32).min(mh));
+    if tw < 2 * gap || th < 2 * gap {
+        return None; // no room to see anything
+    }
+    let cells = std::array::from_fn(|i| {
+        let (left, top) = (i as i32 % 3 * (tw + gap), i as i32 / 3 * (th + gap));
+        RECT { left, top, right: left + tw, bottom: top + th }
+    });
+    Some((3 * tw + 2 * gap, 3 * th + 2 * gap, cells))
+}
+
+/// Each picture (none larger than its cell) in the middle of its cell, `bg` (0xRRGGBB) everywhere else; and where
+/// each one went.
+fn scene_sheet(w: i32, h: i32, cells: &[RECT], pics: &[Pix], bg: u32) -> (Pix, Vec<RECT>) {
+    let mut out = Pix { w, h, bgra: (bg | 0xFF00_0000).to_le_bytes().repeat((w * h) as usize) };
+    let mut at = Vec::new();
+    for (c, p) in cells.iter().zip(pics) {
+        let (left, top) = (c.left + (c.right - c.left - p.w) / 2, c.top + (c.bottom - c.top - p.h) / 2);
+        for (y, row) in p.bgra.chunks_exact(p.w as usize * 4).enumerate() {
+            let to = ((top + y as i32) * w + left) as usize * 4;
+            out.bgra[to..to + row.len()].copy_from_slice(row);
+        }
+        at.push(RECT { left, top, right: left + p.w, bottom: top + p.h });
+    }
+    (out, at)
+}
+
+// Each scene's time in white on a dark chip in its bottom right corner. On the worker: its own font, not the window's.
+unsafe fn scene_stamps(mut sheet: Pix, at: &[RECT], labels: &[String], dpi: i32) -> Option<Pix> {
+    let s = |v: i32| v * dpi / 96;
+    let dc = CreateCompatibleDC(None);
+    let font = CreateFontIndirectW(&LOGFONTW { lfWeight: 600, lfQuality: ANTIALIASED_QUALITY, ..logfont("Segoe UI", s(12)) });
+    let chip = |(r, l): (&RECT, &String)| {
+        let (right, bottom) = ((r.right - s(4)).max(r.left), (r.bottom - s(4)).max(r.top));
+        RECT { left: (right - text_w(dc, l, font) - s(10)).max(r.left), top: (bottom - s(18)).max(r.top), right, bottom }
+    };
+    let chips: Vec<RECT> = at.iter().zip(labels).map(chip).collect();
+    for c in &chips {
+        for y in c.top..c.bottom {
+            // a third of the picture shows through: white on it reads at 7:1 even over a white scene
+            let row = ((y * sheet.w + c.left) * 4) as usize..((y * sheet.w + c.right) * 4) as usize;
+            sheet.bgra[row].iter_mut().for_each(|v| *v /= 3);
+        }
+    }
+    let made = pix_bitmap(&sheet).and_then(|bmp| {
+        let old = SelectObject(dc, bmp.into());
+        for (c, l) in chips.iter().zip(labels) {
+            text(dc, *c, l, font, 0xFFFFFF, DT_CENTER);
+        }
+        SelectObject(dc, old);
+        let p = bitmap_raw(bmp);
+        _ = DeleteObject(bmp.into());
+        p
+    });
+    _ = DeleteObject(font.into());
+    _ = DeleteDC(dc);
+    let mut p = made?;
+    p.bgra.chunks_exact_mut(4).for_each(|q| q[3] = 255); // GDI's letters leave alpha 0
+    Some(p)
+}
+
+/// Waits for a WinRT call that may never come back. false: given up and cancelled, as it took over `limit` or the
+/// file was left meanwhile (`current`).
+fn in_time(busy: impl Fn() -> bool, cancel: impl Fn(), current: &dyn Fn() -> bool, limit: Duration) -> bool {
+    let t = Instant::now();
+    while busy() {
+        if !current() || t.elapsed() >= limit {
+            cancel();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Nine scenes of a video, each with its time, in one picture that fits the stage. thumb: the size of the picture
+/// shown now, whose shape the scenes take. None: under 10 s, a scene Windows can't read in time, or left meanwhile
+/// (`current`).
+pub(crate) unsafe fn video_scenes(req: &PeekReq, thumb: (i32, i32), current: &dyn Fn() -> bool) -> Option<Pix> {
+    let dpi = GetDpiForWindow(HWND(req.hwnd as _)).max(96) as i32;
+    let (w, h, cells) = scene_cells(thumb.0, thumb.1, (req.w, req.h), 8 * dpi / 96)?;
+    let (cw, ch) = (cells[0].right, cells[0].bottom);
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(&req.path)).ok()?.join().ok()?;
+    let op = MediaClip::CreateFromFileAsync(&file).ok()?;
+    // 0: AsyncStatus::Started, whose crate isn't a dependency here
+    if !in_time(|| op.Status().is_ok_and(|s| s.0 == 0), || _ = op.Cancel(), current, SCENE_WAIT) {
+        return None;
+    }
+    let clip = op.GetResults().ok()?;
+    let times = scene_times(clip.OriginalDuration().ok()?.Duration)?;
+    let film = MediaComposition::new().ok()?;
+    film.Clips().ok()?.Append(&clip).ok()?;
+    let mut pics = Vec::new();
+    for t in times {
+        if !current() {
+            return None;
+        }
+        let op = film.GetThumbnailAsync(TimeSpan { Duration: t }, cw, ch, VideoFramePrecision::NearestKeyFrame).ok()?;
+        if !in_time(|| op.Status().is_ok_and(|s| s.0 == 0), || _ = op.Cancel(), current, SCENE_WAIT) {
+            return None;
+        }
+        let st = op.GetResults().ok()?;
+        pics.push(stream_pic(&st.cast().ok()?, cw, ch)?);
+    }
+    let (sheet, at) = scene_sheet(w, h, &cells, &pics, pal().bg);
+    scene_stamps(sheet, &at, &times.map(scene_label), dpi)
 }
 
 // ---------- the header line: icon, type and what matters for this kind of file ----------
@@ -2012,6 +2154,80 @@ mod tests {
             panic!("{test}.{ext}: no plain text");
         };
         text
+    }
+
+    #[test]
+    fn a_scene_is_not_waited_for_forever() {
+        let run = |polls: i32, current: bool, limit: u64| {
+            let (left, cancelled) = (Cell::new(polls), Cell::new(false));
+            let busy = || left.replace(left.get() - 1) > 0;
+            (in_time(busy, || cancelled.set(true), &|| current, Duration::from_millis(limit)), cancelled.get())
+        };
+        assert_eq!(run(2, true, 60_000), (true, false)); // it came
+        assert_eq!(run(0, false, 0), (true, false)); // it was there already
+        assert_eq!(run(i32::MAX, false, 60_000), (false, true)); // another file now
+        assert_eq!(run(i32::MAX, true, 30), (false, true)); // it never comes
+    }
+
+    #[test]
+    fn scene_times_and_labels() {
+        assert_eq!(scene_times(SHEET_MIN - 1), None);
+        assert_eq!(scene_times(18 * SECOND), Some([1, 3, 5, 7, 9, 11, 13, 15, 17].map(|s| s * SECOND)));
+        for len in [SHEET_MIN, 95 * SECOND + 7, 30 * 3600 * SECOND] {
+            let t = scene_times(len).unwrap();
+            assert!(t[0] > 0 && t[8] < len && t.windows(2).all(|p| p[0] < p[1]), "{len}: {t:?}");
+        }
+        let label = |s: i64| scene_label(s * SECOND + SECOND - 1);
+        assert_eq!([0, 42, 60, 725, 3599, 3600, 3800, 36_005].map(label), ["0:00", "0:42", "1:00", "12:05", "59:59", "1:00:00", "1:03:20", "10:00:05"]);
+    }
+
+    // Wide, tall and square videos on wide and tall stages: inside it, apart, in the video's shape, as big as fits.
+    #[test]
+    fn scene_cells_fit_the_stage() {
+        for (w, h) in [(1920, 1080), (1080, 1920), (500, 500), (96, 54)] {
+            for (stage, gap) in [((1200, 800), 8), ((700, 1000), 8), ((2401, 1601), 16)] {
+                let (sw, sh, cells) = scene_cells(w, h, stage, gap).unwrap();
+                let what = format!("{w}x{h} on {stage:?}");
+                assert!(sw <= stage.0 && sh <= stage.1 && (sw > stage.0 - 6 || sh > stage.1 - 6), "{what}: {sw}x{sh}");
+                assert_eq!((cells[0].left, cells[0].top, cells[8].right, cells[8].bottom), (0, 0, sw, sh), "{what}");
+                let (tw, th) = (cells[0].right, cells[0].bottom);
+                assert!((tw * h - th * w).abs() <= w.max(h), "{what}: {tw}x{th}"); // a pixel of rounding
+                for (i, c) in cells.iter().enumerate() {
+                    assert_eq!((c.right - c.left, c.bottom - c.top), (tw, th), "{what}");
+                    assert!(i % 3 == 0 || c.left == cells[i - 1].right + gap, "{what}");
+                    assert!(i < 3 || c.top == cells[i - 3].bottom + gap, "{what}");
+                }
+            }
+        }
+        assert!(scene_cells(0, 9, (900, 900), 8).is_none() && scene_cells(16, 9, (40, 40), 8).is_none());
+    }
+
+    #[test]
+    fn scene_sheet_places_each_picture() {
+        let (w, h, cells) = scene_cells(10, 10, (64, 64), 2).unwrap();
+        assert_eq!((w, h, cells[0].right), (64, 64, 20));
+        // the fifth came smaller than its cell: in the middle of it
+        let pic = |i: u8| {
+            let (w, h) = if i == 4 { (10, 6) } else { (20, 20) };
+            Pix { w, h, bgra: [i, i, i, 255].repeat((w * h) as usize) }
+        };
+        let pics: Vec<Pix> = (0..9).map(pic).collect();
+        let (p, at) = scene_sheet(w, h, &cells, &pics, 0x112233);
+        assert_eq!((p.w, p.h, p.bgra.len()), (64, 64, 64 * 64 * 4));
+        assert_eq!((at[4].left, at[4].top, at[4].right, at[4].bottom), (27, 29, 37, 35));
+        for (k, q) in p.bgra.chunks_exact(4).enumerate() {
+            let (x, y) = (k as i32 % w, k as i32 / w);
+            let on = at.iter().position(|r| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y));
+            assert_eq!(q, on.map_or([0x33, 0x22, 0x11, 255], |i| [i as u8, i as u8, i as u8, 255]), "{x},{y}");
+        }
+        // with the times on: opaque all over, light letters in every scene, the gaps as they were
+        let s = unsafe { scene_stamps(p, &at, &vec!["1".to_string(); 9], 96) }.unwrap();
+        assert!((s.w, s.h) == (w, h) && s.bgra.chunks_exact(4).all(|q| q[3] == 255));
+        assert_eq!(s.bgra[20 * 4..][..4], [0x33, 0x22, 0x11, 255]);
+        for r in at.iter().filter(|r| r.bottom - r.top == 20) {
+            let lit = (r.top..r.bottom).any(|y| (r.left..r.right).any(|x| s.bgra[((y * w + x) * 4) as usize] > 100));
+            assert!(lit, "{},{}", r.left, r.top);
+        }
     }
 
     #[test]
