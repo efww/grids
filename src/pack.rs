@@ -105,21 +105,42 @@ struct Packed {
     links: usize, // junctions and symbolic links, skipped
     online: usize,
     numbered: usize, // same name as another picked item: " (2)" … added in the ZIP
-    left: usize,     // files another app holds or not allowed to be read, left out
-    first_left: String, // the first one's name
+    left: usize,     // files another app holds or not allowed to be read, folders that can't be opened (1 each): left out
+    first_left: String, // the first one's name; a folder's ends in '\'
 }
 
-// A file held by another app or not allowed to be read: left out of the ZIP. Any other error (a drive gone) stops it.
+impl Packed {
+    fn leave(&mut self, n: usize, first: String) {
+        if self.left == 0 {
+            self.first_left = first;
+        }
+        self.left += n;
+    }
+}
+
+// Held by another app or not allowed to be read: left out of the ZIP. Any other error (a drive gone) stops it.
 fn unreadable(e: &std::io::Error) -> bool {
     [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].iter().any(|c| e.raw_os_error() == Some(c.0 as i32))
 }
 
-// One picked item and everything under it, folders first; links and online-only cloud files are counted, not read.
+// At the top of a drive or share, what nobody put there: deleted files (not to be handed on) and Windows' restore data.
+fn drive_own(dir: &str, kid: &str) -> bool {
+    Path::new(dir).parent().is_none() && ["$RECYCLE.BIN", "System Volume Information"].iter().any(|n| n.eq_ignore_ascii_case(kid))
+}
+
+// One picked item and everything under it, folders first; links and online-only cloud files are counted, not read, and
+// so is a folder that can't be opened.
 fn walk(path: &str, name: String, out: &mut Vec<Item>, c: &mut Packed) -> std::result::Result<(), PackFail> {
     if PACK_STOP.load(Ordering::Relaxed) {
         return Err(PackFail::Stop);
     }
-    let m = std::fs::symlink_metadata(path).map_err(|e| at(e, path))?;
+    let m = match std::fs::symlink_metadata(path) {
+        Err(e) if unreadable(&e) => {
+            c.leave(1, short_name(path));
+            return Ok(());
+        }
+        m => m.map_err(|e| at(e, path))?,
+    };
     if m.file_type().is_symlink() {
         c.links += 1; // a junction too (a name-surrogate reparse point); OneDrive's own files are not
         return Ok(());
@@ -132,11 +153,19 @@ fn walk(path: &str, name: String, out: &mut Vec<Item>, c: &mut Packed) -> std::r
         }
         return Ok(());
     }
-    out.push(Item { name: format!("{name}/"), path: path.to_string(), dir: true, size: 0, ft: m.last_write_time() });
+    let list = match std::fs::read_dir(path) {
+        Err(e) if unreadable(&e) => {
+            c.leave(1, short_name(path) + "\\");
+            return Ok(());
+        }
+        d => d.map_err(|e| at(e, path))?,
+    };
     // a listing cut short (a share or USB stick gone) is an error, not a ZIP with files missing
-    let kids: std::io::Result<Vec<String>> = std::fs::read_dir(path).and_then(|d| d.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect());
+    let kids: std::io::Result<Vec<String>> = list.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect();
     let mut kids = kids.map_err(|e| at(e, path))?;
+    kids.retain(|k| !drive_own(path, k));
     kids.sort_by_key(|k| k.to_lowercase());
+    out.push(Item { name: format!("{name}/"), path: path.to_string(), dir: true, size: 0, ft: m.last_write_time() });
     for k in kids {
         walk(&format!("{}\\{k}", path.trim_end_matches('\\')), format!("{name}/{k}"), out, c)?;
     }
@@ -414,19 +443,22 @@ fn pack_write_on<W: Write + Seek>(w: &mut W, items: &[Item], workers: usize) -> 
 }
 
 // Worker thread: the whole list first (so a ZIP made inside a picked folder never holds itself), the limits, then
-// the ZIP under a free name; a ZIP left half-written (an error, Grids closing) is removed. A file that can't be opened
-// is left out and told, but for Office's own ~$ lock file, which is nobody's work.
+// the ZIP under a free name; a ZIP left half-written (an error, Grids closing) is removed. A file or folder that can't
+// be opened is left out and told, but for Office's own ~$ lock file, which is nobody's work.
 fn pack_job(all: &[String], dst: &str, fallback: &str) -> std::result::Result<Packed, PackFail> {
     let (mut items, mut c) = (Vec::new(), Packed { items: all.len(), ..Default::default() });
     let mut tops = Vec::new();
     for p in all {
-        let from = items.len();
+        let (from, left) = (items.len(), c.left);
         walk(p, item_name(p), &mut items, &mut c)?;
         if items.len() > from {
             tops.push(from); // a skipped link or online-only file takes no name
+        } else if c.left > left {
+            c.items -= 1; // the picked folder itself left out
         }
     }
-    if items.is_empty() {
+    // something left out and not one file to pack: no ZIP of empty folders that passes for the whole
+    if items.is_empty() || (c.left > 0 && items.iter().all(|t| t.dir)) {
         return Ok(c);
     }
     pack_limit(&items)?;
@@ -453,7 +485,7 @@ fn pack_job(all: &[String], dst: &str, fallback: &str) -> std::result::Result<Pa
             c.items -= left.iter().filter(|k| tops.binary_search(k).is_ok()).count();
             let mut told = left.iter().map(|&k| (short_name(&items[k].path), items[k].size)).filter(|(n, size)| junk_kind(n, *size, || false) != Some(3));
             if let Some((n, _)) = told.next() {
-                (c.first_left, c.left) = (n, 1 + told.count());
+                c.leave(1 + told.count(), n); // on top of what walk left out
             }
             (c.name, c.zip) = (name, zip);
             Ok(c)
@@ -610,6 +642,18 @@ mod tests {
         assert_eq!(pack_base(&["a.txt", "b.txt"], false, "Archive"), "Archive");
         assert_eq!(pack_base(&["con"], true, "Archive"), "Archive");
         assert_eq!(item_name("D:\\"), "D");
+        for (dir, kid, own) in [
+            ("D:\\", "$RECYCLE.BIN", true),
+            ("D:\\", "$Recycle.Bin", true),
+            ("D:", "system volume information", true),
+            (r"\\nas\share", "$RECYCLE.BIN", true),
+            ("D:\\", "$RECYCLE.BINS", false),
+            ("D:\\", "Photos", false),
+            (r"D:\old disk", "$RECYCLE.BIN", false),
+            (r"\\nas\share\old", "System Volume Information", false),
+        ] {
+            assert_eq!(drive_own(dir, kid), own, "{dir} {kid}");
+        }
         let z: Vec<String> = zip_names("사진").take(3).collect();
         assert_eq!(z, ["사진.zip", "사진 (2).zip", "사진 (3).zip"]);
         assert!(is_pack_pick(ID_PACK_TO) && is_pack_pick(ID_PACK_TO + MAXP - 1) && !is_pack_pick(ID_PACK_TO + MAXP) && !is_pack_pick(ID_PACK_TO - 1));
@@ -889,6 +933,32 @@ mod tests {
         let picked = [("j", "img"), ("a", "cover.jpg"), ("b", "COVER.JPG"), ("c", "cover (2).jpg"), ("a", "img"), ("b", "img"), ("c", "img")];
         let e = pack_job(&picked.map(|(d, n)| s(&same.join(d).join(n))), &s(&same), "Archive").map(|c| (c.name, c.links, c.numbered));
         let e_zip = entries(&same.join("Archive.zip"));
+
+        // (f) a folder that can't be listed: left out by name, the rest packed; no file besides it: no ZIP; with a locked
+        // file, both count. Allowed again before anything is asserted, or the folder couldn't be deleted
+        let no = root.join("no");
+        std::fs::create_dir_all(no.join(r"in\Data")).unwrap();
+        std::fs::create_dir_all(no.join(r"in\empty")).unwrap();
+        for n in [r"in\Data\secret.txt", r"in\a.txt", r"in\z.txt"] {
+            std::fs::write(no.join(n), b"n").unwrap();
+        }
+        let data = no.join(r"in\Data");
+        let icacls = |args: [&str; 2]| std::process::Command::new("icacls").arg(&data).args(args).output().is_ok_and(|o| o.status.success());
+        let denied = icacls(["/deny", "*S-1-1-0:(RD)"]) && std::fs::read_dir(&data).is_err();
+        let pack = |names: &[&str]| {
+            let all: Vec<String> = names.iter().map(|n| s(&no.join(n))).collect();
+            pack_job(&all, &s(&no), "Archive").map(|c| (c.name, c.items, c.left, c.first_left)).ok()
+        };
+        let f = pack(&["in"]);
+        let f_zip = entries(&no.join("in.zip"));
+        let f_before = listing(&no);
+        let f_none = [pack(&[r"in\Data"]), pack(&[r"in\Data", r"in\empty"])];
+        let f_after = listing(&no);
+        let z_held = std::fs::OpenOptions::new().read(true).share_mode(0).open(no.join(r"in\z.txt"));
+        let f_both = pack(&[r"in\a.txt", r"in\Data", r"in\z.txt"]);
+        let z_locked = z_held.is_ok();
+        drop(z_held);
+        let allowed = icacls(["/remove:d", "*S-1-1-0"]);
         _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(a.ok().as_deref(), Some("v1.2 (2).zip"));
@@ -919,6 +989,13 @@ mod tests {
             pair("img (3)", b"6"),
         ];
         assert_eq!(e_zip, Some(want.to_vec()));
+        assert!(denied && z_locked && allowed, "{denied} {z_locked} {allowed}");
+        let data = || r"Data\".to_string();
+        assert_eq!(f, Some(("in.zip".into(), 1, 1, data())));
+        assert_eq!(f_zip, Some(vec![pair("in/", b""), pair("in/a.txt", b"n"), pair("in/empty/", b""), pair("in/z.txt", b"n")]));
+        assert_eq!(f_none, [Some((String::new(), 0, 1, data())), Some((String::new(), 1, 1, data()))]);
+        assert_eq!(f_after, f_before);
+        assert_eq!(f_both, Some(("Archive.zip".into(), 1, 2, data())));
     }
 
     #[test]
