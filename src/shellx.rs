@@ -3007,6 +3007,25 @@ pub(crate) fn target_spot(plain: &str) -> Spot {
     }
 }
 
+// Where `item` itself is, for a pane on `here` that lists items of several folders (search results, a library): None
+// when it is right in `here` (a plain folder, a ZIP), in the Recycle Bin, or a root. Strings only, the disk isn't read.
+pub(crate) fn item_place(here: &str, item: &str) -> Option<Spot> {
+    if !is_fs(item) || here.eq_ignore_ascii_case(RECYCLE_BIN) || item.to_ascii_lowercase().contains(r"\$recycle.bin\") {
+        return None;
+    }
+    Some(target_spot(item)).filter(|s| s.name.is_some() && !same_dir(&s.dir, here))
+}
+
+// item_place for pane i; none while it still shows the last session's folder (its path is another one then).
+fn pane_item_place(i: usize, item: &str) -> Option<Spot> {
+    (!stale(i)).then(|| app(|a| a.s.paths[i].clone())).and_then(|here| item_place(&here, item))
+}
+
+// The last two names of a folder's path, for a note; a shorter path or a share's root whole.
+pub(crate) fn dir_tail(dir: &str) -> &str {
+    dir.trim_end_matches('\\').rmatch_indices('\\').nth(1).filter(|&(k, _)| k > 1).map_or(dir, |(k, _)| &dir[k + 1..])
+}
+
 // The item Ctrl+Shift+J and the ⇄ menu look at: the selected one when one is, else the focused one (Ctrl+E's way).
 unsafe fn link_item(i: usize) -> Option<String> {
     let fv = view_of::<IFolderView2>(i)?;
@@ -3039,16 +3058,23 @@ unsafe fn lnk_path(path: &str) -> Option<String> {
 
 // "Jump to the shortcut's original": grey unless the item is a .lnk or, on a local drive, a symbolic link or a
 // junction (a cloud placeholder is a reparse point too, so not by the attribute). In a network folder the disk is
-// left alone: on, and Ctrl+Shift+J's reason if it isn't one.
+// left alone: on, and Ctrl+Shift+J's reason if it isn't one. "Jump to this item's folder" for any other item that
+// isn't right in the pane's folder (item_place).
 unsafe fn link_menu(menu: HMENU, src: usize) {
-    let on = link_item(src).is_some_and(|p| is_lnk(&p) || !on_local_drive(&p) || std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()));
+    let (on, label) = match link_item(src) {
+        Some(p) if is_lnk(&p) || (on_local_drive(&p) && std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())) => (true, M_LINK),
+        Some(p) if pane_item_place(src, &p).is_some() => (true, M_LINK_PLACE),
+        Some(p) => (!on_local_drive(&p), M_LINK),
+        None => (false, M_LINK),
+    };
     let flags = if on { MF_STRING } else { MF_STRING | MF_GRAYED };
-    _ = AppendMenuW(menu, flags, ID_LINK, &HSTRING::from(tr2(M_LINK)));
+    _ = AppendMenuW(menu, flags, ID_LINK, &HSTRING::from(tr2(label)));
 }
 
 // Ctrl+Shift+J: pane i goes to the folder of the shortcut's (or link's) original and selects it there, as
 // Explorer's "Open file location" without the Explorer window. An original gone from a local drive opens the
-// nearest folder above that is; one on a share is left to show_looked, never looked for here.
+// nearest folder above that is; one on a share is left to show_looked, never looked for here. An item that is no
+// link, in search results or a library: the folder it is in itself.
 pub(crate) unsafe fn link_target(i: usize) {
     let Some(path) = link_item(i) else { return fail(Fail::NotLink, "") };
     let name = base_of(&path).to_string();
@@ -3060,7 +3086,15 @@ pub(crate) unsafe fn link_target(i: usize) {
     } else {
         match std::fs::symlink_metadata(&path).ok().filter(|m| m.file_type().is_symlink()).and_then(|_| std::fs::read_link(&path).ok()) {
             Some(t) => t.to_string_lossy().into_owned(),
-            None => return fail(Fail::NotLink, ""),
+            None => {
+                let Some(spot) = pane_item_place(i, &path) else { return fail(Fail::NotLink, "") };
+                let dir = dir_tail(&spot.dir);
+                let note = match KO.load(Ordering::Relaxed) {
+                    true => format!("항목이 있는 폴더: {dir} · Alt+←로 돌아가기"),
+                    false => format!("The item's folder: {dir} · Alt+← goes back"),
+                };
+                return show_looked(i, spot.dir, spot.name, Some(note));
+            }
         }
     };
     let dir = Path::new(&path).parent().map_or(String::new(), |d| d.display().to_string());

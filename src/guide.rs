@@ -98,7 +98,7 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 15] = [
                 "Click the filter box in the pane's header (`Ctrl+F`) and type part of the name, or an ending such as *.pdf. Only the files that match stay, along with the folders.",
                 "패널 머리줄의 필터 칸(`Ctrl+F`)을 누르고 이름 일부나 *.pdf 같은 확장명을 칩니다. 맞는 파일만 남고 폴더는 그대로 보입니다.",
             ),
-            ("To look in all its subfolders too, press `Shift+Enter` in the box. `Alt+←` goes back.", "하위 폴더까지 모두 찾으려면 필터 칸에서 `Shift+Enter`를 누릅니다. `Alt+←`를 누르면 돌아옵니다."),
+            ("To look in all its subfolders too, press `Shift+Enter` in the box. `Ctrl+Shift+J` goes to the folder of the file selected in the results, and `Alt+←` goes back.", "하위 폴더까지 모두 찾으려면 필터 칸에서 `Shift+Enter`를 누릅니다. 결과에서 파일을 고르고 `Ctrl+Shift+J`를 누르면 그 파일이 있는 폴더로 가고, `Alt+←`를 누르면 돌아옵니다."),
             ("To see everything again, press `Ctrl+F`, then `Esc`.", "다시 모두 보려면 `Ctrl+F`를 누르고 `Esc`를 누릅니다."),
             ("With the program Everything running, `Ctrl+Shift+F` searches the whole PC.", "Everything 프로그램이 켜져 있으면 `Ctrl+Shift+F`로 PC 전체에서 찾습니다."),
         ],

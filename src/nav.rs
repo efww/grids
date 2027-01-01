@@ -2006,6 +2006,8 @@ pub(crate) const M_EXPLORER: (&str, &str) = ("Open in E&xplorer", "탐색기에�
 pub(crate) const M_WT_TABS: (&str, &str) = ("Open every pane's folder in Windows Terminal tabs  (&=)", "모든 패널 폴더를 터미널 탭으로 열기(&=)");
 // J as its key: O is the grey title's first letter ("Open the selected folder …")
 pub(crate) const M_LINK: (&str, &str) = ("&Jump to the shortcut's original  (Ctrl+Shift+J)", "바로 가기 원본 위치로 가기(&J)  (Ctrl+Shift+J)");
+// the same item where the list mixes folders (search results, a library) and the item is no shortcut
+pub(crate) const M_LINK_PLACE: (&str, &str) = ("&Jump to this item's folder  (Ctrl+Shift+J)", "이 항목이 있는 폴더로 가기(&J)  (Ctrl+Shift+J)");
 pub(crate) const M_RESTORE: (&str, &str) = ("Res&tore the earlier selection ({n})  (Num/)", "이전 선택 {n}개 되살리기(&T)  (Num/)");
 // '#' in a tail: every letter is taken, and '*' by M_DOCCMP
 pub(crate) const M_PAIRS: (&str, &str) = ("Also select files with the same name  (&#)  (Alt+Num*)", "짝 파일도 함께 선택(&#)  (Alt+Num*)");
@@ -4037,6 +4039,7 @@ pub(crate) unsafe fn filter_search(i: usize) -> bool {
     if navigate(i, &url) {
         _ = SetWindowTextW(f, w!("")); // its EN_CHANGE finds the filter already empty: nothing is read again
         _ = InvalidateRect(Some(h), None, false); // the filter badge goes
+        set_note(tr("Ctrl+Shift+J: to the selected item's folder · Alt+←: back to the folder searched", "Ctrl+Shift+J: 고른 항목의 폴더로 · Alt+←: 원래 폴더로").into());
         true
     } else {
         if let Ok(mut fl) = FILTERS.lock() {

@@ -5125,7 +5125,7 @@ mod tests {
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
             (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_COPIES, M_COPIES), (ID_REPLACE, M_REPLACE), (ID_LOGIN, M_LOGIN), (ID_EMPTY, M_EMPTY), (ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE), (ID_COMPOSE, M_COMPOSE_STOP), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_DUPES, M_SAME_STOP), (ID_SAME, M_SAME), (ID_OLDVER, M_OLDVER), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_PAIRS, M_PAIRS), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
-            (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE), (ID_UNSYNCED, M_UNSYNCED), (ID_CONFLICTS, M_CONFLICTS), (ID_FETCH, M_FETCH), (ID_FETCH, M_FETCH_STOP), (ID_FREEUP, M_FREEUP), (ID_CHANGED, M_CHANGED), (ID_CHANGED, M_CHANGED_STOP), (ID_LONGPATH, M_LONGPATH), (ID_LONGPATH, M_LONGPATH_STOP),
+            (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_LINK, M_LINK_PLACE), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE), (ID_UNSYNCED, M_UNSYNCED), (ID_CONFLICTS, M_CONFLICTS), (ID_FETCH, M_FETCH), (ID_FETCH, M_FETCH_STOP), (ID_FREEUP, M_FREEUP), (ID_CHANGED, M_CHANGED), (ID_CHANGED, M_CHANGED_STOP), (ID_LONGPATH, M_LONGPATH), (ID_LONGPATH, M_LONGPATH_STOP),
             (ID_NEWER_STOP, M_NEWER_STOP), (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP), (ID_RECODE, M_RECODE), (ID_MERGE, M_MERGE), (ID_PRINT, M_PRINT), (ID_PRINT, M_PRINT_STOP),
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
@@ -6750,7 +6750,7 @@ mod tests { tr("in", "안") }
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
     fn menu_slots() -> [&'static [(&'static str, &'static str)]; 54] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_COPIES], &[M_REPLACE], &[M_LOGIN], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_EXTRA, M_EXTRA_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FETCH, M_FETCH_STOP], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_COPIES], &[M_REPLACE], &[M_LOGIN], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_EXTRA, M_EXTRA_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FETCH, M_FETCH_STOP], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK, M_LINK_PLACE], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // Every ⇄ slot is a row of the shortcut list or left out on purpose (a keyboard row of its own, "Again", WinMerge),
@@ -10661,6 +10661,39 @@ mod tests { tr("in", "안") }
         assert_eq!((spot(r"\\srv\share"), spot(r"\\srv\share\")), (at(r"\\srv\share", None), at(r"\\srv\share", None)));
         assert!(fail_text(Fail::LinkNoPath, "Settings.lnk", true).contains("Settings.lnk"));
         assert_eq!(open_in_pick(ID_LINK), OpenPick::Shell);
+    }
+
+    // Ctrl+Shift+J on an item that is no link: its own folder, only where the pane lists items of other folders.
+    #[test]
+    fn item_places() {
+        let (found, lib) = ("search-ms:query=x&crumb=location:C%3A%5CWork", r"::{031E4825-7B94-4DC3-B131-E946B44C8DD5}\Pictures.library-ms");
+        let cases: &[(&str, &str, Option<(&str, &str)>)] = &[
+            (found, r"C:\Work\2026\a.txt", Some((r"C:\Work\2026", "a.txt"))),
+            (found, r"C:\Work\2026", Some((r"C:\Work", "2026"))), // a folder too
+            (found, r"C:\a.txt", Some((r"C:\", "a.txt"))),
+            (found, r"\\nas\share\docs\a.txt", Some((r"\\nas\share\docs", "a.txt"))),
+            (found, r"\\nas\share\docs", Some((r"\\nas\share", "docs"))),
+            (lib, r"D:\사진\2026\b.jpg", Some((r"D:\사진\2026", "b.jpg"))),
+            (r"C:\Users\me\Desktop", r"C:\Users\Public\Desktop\App.url", Some((r"C:\Users\Public\Desktop", "App.url"))), // two folders in one
+            (r"C:\Work", r"C:\Work\a.txt", None),
+            (r"c:\WORK\", r"C:\Work\a.txt", None), // case, trailing '\'
+            (r"C:\", r"C:\a.txt", None),
+            (r"\\NAS\share\", r"\\nas\Share\a.txt", None),
+            (r"C:\Work\old.zip", r"C:\Work\old.zip\a.txt", None),
+            (RECYCLE_BIN, r"C:\$Recycle.Bin\S-1-5-21\$RAB12CD.txt", None),
+            (RECYCLE_BIN, r"C:\Work\a.txt", None),
+            (found, r"D:\$RECYCLE.BIN\S-1-5-21\$RAB12CD.txt", None),
+            (THIS_PC, r"D:\", None),
+            (THIS_PC, r"\\nas\share", None),
+            (found, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", None),
+        ];
+        for (here, item, want) in cases {
+            let want = want.map(|(d, n)| Spot { dir: d.into(), name: Some(n.into()) });
+            assert_eq!(item_place(here, item), want, "{item} in {here}");
+        }
+        for (dir, want) in [(r"D:\me\사진\2026", r"사진\2026"), (r"C:\a\b", r"a\b"), (r"C:\a", r"C:\a"), (r"C:\", r"C:\"), (r"\\nas\share", r"\\nas\share"), (r"\\nas\share\x", r"share\x")] {
+            assert_eq!(dir_tail(dir), want);
+        }
     }
 
     // Navigate together: the partner's folder after the other pane's move, from where the two were in step.
