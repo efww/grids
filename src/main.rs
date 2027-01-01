@@ -122,6 +122,7 @@ mod desk_icons;
 mod speak;
 mod wallpaper;
 mod practice;
+mod relocate;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -196,6 +197,7 @@ use desk_icons::*;
 use speak::*;
 use wallpaper::*;
 use practice::*;
+use relocate::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -219,6 +221,7 @@ fn main() -> Result<()> {
     quiet_critical_errors();
     crash_hook(ini_path().parent().unwrap_or(Path::new(".")).to_path_buf()); // told at the next start (crash_take)
     take_update_env(); // before any thread: started by an update (or its roll-back)
+    take_move_env(); // the same: started by a move to the apps folder
     unsafe {
         let mut raw: Vec<String> = std::env::args().skip(1).collect();
         let startup = take_startup_flag(&mut raw); // the Run value at sign-in: minimized, no focus taken
@@ -726,6 +729,8 @@ fn main() -> Result<()> {
         }
         if exe_in_temp() {
             app(|a| a.ini_nag.queue(IniWarn::Temp)); // shown by the status tick once the tour and notes are gone
+        } else if fresh && exe_in_downloads() {
+            app(|a| a.ini_nag.queue(IniWarn::Downloads)); // the same, on a new install's first start only
         }
         SetTimer(Some(main), TIMER_STATUS, TICK_FAST, None); // a minimized start slows it on its first tick
         watch_folders(main); // folders renamed / removed elsewhere (shell_change)
@@ -757,6 +762,7 @@ fn main() -> Result<()> {
         start.release(); // panes are up: the next start finds this window and hands it its folders
         env_sync(); // what Windows gives new programs now: later changes are told from it
         register_restart(); // a Windows update reboot opens it again, quietly (--startup)
+        moved_start(); // just moved to the apps folder: what ran the old exe runs this one
 
         // double-click on empty space: presses are seen by any loop that takes them (press_hook), judged once let go
         let press_watch = SetWindowsHookExW(WH_GETMESSAGE, Some(press_hook), None, GetCurrentThreadId()).ok();
@@ -791,6 +797,7 @@ fn main() -> Result<()> {
             _ = job.join();
         }
         restart_updated(); // an update was just put in place: the new exe takes over
+        restart_moved(); // or the copy in the apps folder does
         // then Windows' own copies (cut + paste, drags between panes) run to the end, as Explorer's do
         wait_shell_ops(shell_refs);
     }
@@ -5318,7 +5325,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_COLS, ID_GROUPBY, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK];
+        let quiet = [ID_GATHER, ID_COLS, ID_GROUPBY, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK, ID_MOVE_APPS];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -6039,7 +6046,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 77] = [
+    const SOURCES: [(&str, &str); 78] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -6116,6 +6123,7 @@ mod tests {
         ("usage.rs", include_str!("usage.rs")),
         ("wallpaper.rs", include_str!("wallpaper.rs")),
         ("practice.rs", include_str!("practice.rs")),
+        ("relocate.rs", include_str!("relocate.rs")),
         ("window_ui.rs", include_str!("window_ui.rs")),
     ];
 

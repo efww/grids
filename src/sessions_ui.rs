@@ -232,6 +232,7 @@ pub(crate) enum IniWarn {
     Denied, // no permission to write next to grids.exe
     Failed, // writes keep failing for another reason
     Temp,   // grids.exe runs from the temp folder (opened inside a ZIP)
+    Downloads, // a new install run from Downloads: tidied up one day, settings and all
 }
 
 impl IniWarn {
@@ -260,11 +261,11 @@ impl IniNag {
     }
 
     // An autosave write's result. One other failure may be a scanner passing by: only a second in a row warns.
-    // A write that worked drops a failure warning not shown yet (the temp folder one stays: it is still true).
+    // A write that worked drops a failure warning not shown yet (the temp and Downloads folder ones stay: still true).
     pub(crate) fn wrote(&mut self, out: IniOut) {
         if out == IniOut::Saved {
             self.fails = 0;
-            self.wait &= IniWarn::Temp.bit();
+            self.wait &= IniWarn::Temp.bit() | IniWarn::Downloads.bit();
             return;
         }
         self.fails = self.fails.saturating_add(1);
@@ -277,7 +278,7 @@ impl IniNag {
 
     // The next warning to show, now marked shown.
     pub(crate) fn next(&mut self) -> Option<IniWarn> {
-        let w = [IniWarn::Denied, IniWarn::Failed, IniWarn::Temp].into_iter().find(|w| self.wait & w.bit() != 0)?;
+        let w = [IniWarn::Denied, IniWarn::Failed, IniWarn::Temp, IniWarn::Downloads].into_iter().find(|w| self.wait & w.bit() != 0)?;
         self.wait &= !w.bit();
         self.shown |= w.bit();
         Some(w)
@@ -294,13 +295,17 @@ pub(crate) fn ini_warning(w: IniWarn, dir: &str, ko: bool) -> String {
 fn ini_warning_pair(w: IniWarn) -> (&'static str, &'static str) {
     match w {
         IniWarn::Denied => (
-            "Settings won't be kept: move grids.exe to a folder you can write to (no permission to write in {dir})",
-            "설정이 남지 않음: grids.exe를 쓰기 권한이 있는 내 폴더로 옮기세요({dir}에 쓸 권한 없음)",
+            "Settings won't be kept: use View > Windows integration > Move Grids to my apps folder (no permission to write in {dir})",
+            "설정이 남지 않음: 보기 > Windows 연동 > Grids를 내 앱 폴더로 옮기기를 누르세요({dir}에 쓸 권한 없음)",
         ),
         IniWarn::Failed => ("Couldn't save settings in {dir} · still trying", "{dir}에 설정을 저장하지 못함 · 계속 다시 시도 중"),
         IniWarn::Temp => (
-            "Extract Grids to a folder first: it runs from a temporary folder (opened inside a ZIP?) and settings go when that is cleaned up",
-            "먼저 폴더에 압축을 푸세요: 임시 폴더에서 실행 중(ZIP 안에서 열었나요?)이라 정리되면 설정이 사라짐",
+            "Settings will be lost: use View > Windows integration > Move Grids to my apps folder (it runs from a temporary folder, opened inside a ZIP?)",
+            "설정이 사라질 수 있음: 보기 > Windows 연동 > Grids를 내 앱 폴더로 옮기기를 누르세요(임시 폴더에서 실행 중, ZIP 안에서 열었나요?)",
+        ),
+        IniWarn::Downloads => (
+            "Grids runs from Downloads, so tidying that up may delete your settings too · View > Windows integration > Move Grids to my apps folder",
+            "다운로드 폴더에서 실행 중이라 정리할 때 설정도 지워질 수 있음 · 보기 > Windows 연동 > Grids를 내 앱 폴더로 옮기기",
         ),
     }
 }
@@ -312,16 +317,25 @@ pub(crate) fn path_under(dir: &str, root: &str) -> bool {
     !r.is_empty() && (d == r || d.strip_prefix(&r).is_some_and(|rest| rest.starts_with('\\')))
 }
 
-// grids.exe runs from under the temp folder (a ZIP opened in Explorer or 7-Zip unpacks it there). Both sides
-// in full long names first (TEMP may be C:\Users\RUNNER~1\…); not known for sure: no warning.
+// grids.exe runs from under the temp folder (a ZIP opened in Explorer or 7-Zip unpacks it there).
 pub(crate) fn exe_in_temp() -> bool {
+    exe_under(&std::env::temp_dir())
+}
+
+// From under Downloads; one moved to a share isn't looked at (a server not answering would hold the start).
+pub(crate) unsafe fn exe_in_downloads() -> bool {
+    go_path(GoTarget::Known(&FOLDERID_Downloads)).is_some_and(|d| on_local_drive(&d) && exe_under(Path::new(&d)))
+}
+
+// Both sides in full long names first (TEMP may be C:\Users\RUNNER~1\…); not known for sure: false.
+fn exe_under(root: &Path) -> bool {
     let long = |p: &Path| std::fs::canonicalize(p).ok().map(|c| {
         let c = c.to_string_lossy().into_owned();
         c.strip_prefix(r"\\?\UNC\").map(|u| format!(r"\\{u}")).or_else(|| c.strip_prefix(r"\\?\").map(str::to_string)).unwrap_or(c)
     });
     let ini = ini_path();
-    let (Some(exe), Some(temp)) = (ini.parent().and_then(|d| long(d)), long(&std::env::temp_dir())) else { return false };
-    path_under(&exe, &temp)
+    let (Some(exe), Some(root)) = (ini.parent().and_then(|d| long(d)), long(root)) else { return false };
+    path_under(&exe, &root)
 }
 
 // Every status tick: a warning waiting shows for 20 seconds (read out like any note) once the getting started tour
@@ -377,14 +391,19 @@ fn note_write(queued: &mut String, saved: &mut String, ok: bool) {
     }
 }
 
-// Closing / Windows ending: written here, before the process goes, also while the worker is busy or stuck.
-// Autosave hands in nothing more after it (after WM_ENDSESSION the window and its timer still live).
-pub(crate) unsafe fn save_session() {
+// grids.ini as the last save writes it.
+pub(crate) unsafe fn last_ini() -> String {
     for i in 0..app(|a| a.s.panes()) {
         save_view(i);
     }
     quick_pins_in(); // pins just made are noted before the last write
-    let ini = ini_now();
+    ini_now()
+}
+
+// Closing / Windows ending: written here, before the process goes, also while the worker is busy or stuck.
+// Autosave hands in nothing more after it (after WM_ENDSESSION the window and its timer still live).
+pub(crate) unsafe fn save_session() {
+    let ini = last_ini();
     let out = ini_writer().write_now(&ini, true);
     ini_result(Some(ini), out, false);
 }
@@ -1684,6 +1703,12 @@ mod tests {
         n.queue(IniWarn::Temp);
         n.wrote(IniOut::Denied);
         assert_eq!((n.next(), n.next(), n.next()), (Some(IniWarn::Denied), Some(IniWarn::Temp), None));
+        // run from Downloads: a save that works while the tour is open doesn't drop it, and it shows once
+        let mut n = IniNag::default();
+        n.queue(IniWarn::Downloads);
+        n.wrote(IniOut::Saved);
+        assert!(!n.idle());
+        assert_eq!((n.next(), n.next()), (Some(IniWarn::Downloads), None));
     }
 
     #[test]
@@ -1702,19 +1727,23 @@ mod tests {
     #[test]
     fn warning_words_pair_up() {
         let dir = r"C:\Program Files\Grids";
-        for w in [IniWarn::Denied, IniWarn::Failed, IniWarn::Temp] {
+        let item = VIEW_WIN.iter().find(|v| v.0 == ID_MOVE_APPS).unwrap();
+        for w in [IniWarn::Denied, IniWarn::Failed, IniWarn::Temp, IniWarn::Downloads] {
             let (en, ko) = ini_warning_pair(w);
             assert_eq!(en.contains("{dir}"), ko.contains("{dir}"), "{w:?}");
-            for ko in [false, true] {
+            for (ko, view, sub, name) in [(false, "View", VIEW_WIN_ITEM.0, item.1), (true, "보기", VIEW_WIN_ITEM.1, item.2)] {
                 let s = ini_warning(w, dir, ko);
-                assert!(!s.contains('{') && s.contains(dir) == (w != IniWarn::Temp), "{s}");
+                assert!(!s.contains('{') && s.contains(dir) == matches!(w, IniWarn::Denied | IniWarn::Failed), "{s}");
+                // the way out, by the item's path on the menu; a scanner or a full disk passes without moving
+                let path = format!("{view} > {} > {}", menu_shown(sub), menu_shown(name).trim_end_matches('…'));
+                assert_eq!(s.contains(&path), w != IniWarn::Failed, "{s}");
             }
         }
         assert_eq!(
             ini_warning(IniWarn::Denied, dir, false),
-            r"Settings won't be kept: move grids.exe to a folder you can write to (no permission to write in C:\Program Files\Grids)"
+            r"Settings won't be kept: use View > Windows integration > Move Grids to my apps folder (no permission to write in C:\Program Files\Grids)"
         );
-        assert_eq!(ini_warning(IniWarn::Denied, dir, true), r"설정이 남지 않음: grids.exe를 쓰기 권한이 있는 내 폴더로 옮기세요(C:\Program Files\Grids에 쓸 권한 없음)");
+        assert_eq!(ini_warning(IniWarn::Denied, dir, true), r"설정이 남지 않음: 보기 > Windows 연동 > Grids를 내 앱 폴더로 옮기기를 누르세요(C:\Program Files\Grids에 쓸 권한 없음)");
         let long = format!(r"D:\{}", "가".repeat(100));
         let s = ini_warning(IniWarn::Failed, &long, true);
         assert!(s.contains('…') && !s.contains(&long));

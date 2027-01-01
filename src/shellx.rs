@@ -2488,6 +2488,35 @@ pub(crate) unsafe fn repair_assoc() {
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
 }
 
+/// Grids moved here from `old` (relocate.rs), which is still there, so the repairs above leave its entries alone: those
+/// that run it run this exe instead, another copy's stay. The view menu items that could not.
+pub(crate) unsafe fn shell_follow(old: &str) -> Vec<usize> {
+    let Some(exe) = this_exe() else { return Vec::new() };
+    let left = follow_at(CTX_BASE, old, &exe);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    left
+}
+
+unsafe fn follow_at(base: &str, old: &str, exe: &str) -> Vec<usize> {
+    let mut left = Vec::new();
+    let other = |p: &str| !app_path_owned(p, old); // the old exe counts as gone
+    let menu = ctx_on_at(base, old);
+    // folders open through the right-click menu's verbs: with those moved, both are
+    match repair_default_at(base, exe, ctx_label(), other) {
+        Some(true) => {}
+        Some(false) => left.extend([ID_CTXMENU, ID_DEFOPEN]),
+        None if menu && !set_ctx_at(base, exe, ctx_label(), true) => left.push(ID_CTXMENU),
+        None => {}
+    }
+    if repair_wine_at(base, exe, other) == Some(false) {
+        left.push(ID_WINE);
+    }
+    if assoc_on_at(base, old) && !set_assoc_at(base, exe, assoc_label(), true) {
+        left.push(ID_ASSOC);
+    }
+    left
+}
+
 // View menu click: flips what is really registered, with a note either way.
 pub(crate) unsafe fn toggle_assoc() {
     let on = !assoc_on();
@@ -3332,6 +3361,34 @@ mod tests {
                 assert!(reg_put(&format!(r"{base}\{k}\command"), None, &ctx_command(exe)));
             }
             assert!(!ctx_on_at(base, exe));
+            _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(root));
+        }
+    }
+
+    #[test]
+    fn entries_follow_a_moved_grids() {
+        let (root, base) = (r"Software\GridsTestMove", r"Software\GridsTestMove\Classes");
+        let (old, new, third) = (r"C:\Users\Kim\Downloads\grids.exe", r"C:\Apps\Grids\grids.exe", r"D:\usb\grids.exe");
+        unsafe {
+            _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(root));
+            // nothing on: nothing turned on
+            assert_eq!(follow_at(base, old, new), Vec::<usize>::new());
+            assert!(!ctx_on_at(base, new) && !default_on_at(base) && !wine_on_at(base) && !assoc_on_at(base, new));
+            // another copy's stay its own
+            assert!(set_default_at(base, third, "x", true) && set_wine_at(base, third, true) && set_assoc_at(base, third, "x", true));
+            assert_eq!(follow_at(base, old, new), Vec::<usize>::new());
+            let wine = || reg_text(&format!(r"{base}\{WINE_KEY}\command"), None);
+            assert!(ctx_on_at(base, third) && assoc_on_at(base, third));
+            assert_eq!(wine().as_deref().and_then(command_exe), Some(third));
+            // the old exe's all go along, folder opening still on
+            assert!(set_default_at(base, old, "x", true) && set_wine_at(base, old, true) && set_assoc_at(base, old, "x", true));
+            assert_eq!(follow_at(base, old, new), Vec::<usize>::new());
+            assert!(ctx_on_at(base, new) && default_on_at(base) && assoc_on_at(base, new));
+            assert_eq!(wine().as_deref().and_then(command_exe), Some(new));
+            // the right-click menu alone: folders are not taken over with it
+            assert!(set_default_at(base, old, "x", false) && set_ctx_at(base, old, "x", true));
+            assert_eq!(follow_at(base, old, new), Vec::<usize>::new());
+            assert!(ctx_on_at(base, new) && !default_on_at(base));
             _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(root));
         }
     }

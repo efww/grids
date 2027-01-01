@@ -767,6 +767,11 @@ pub(crate) unsafe fn ask(owner: HWND, title: &HSTRING, body: &HSTRING, yes: &str
     ask_do(Some(owner), "Grids", &format!("{title}\n\n{body}"), yes, no, false, true)
 }
 
+/// A new version is being downloaded or put in place.
+pub(crate) fn updating() -> bool {
+    BUSY.load(Ordering::Relaxed)
+}
+
 unsafe fn update_failed(f: UpFail) {
     BUSY.store(false, Ordering::Relaxed);
     app(|a| a.note = None);
@@ -846,12 +851,12 @@ pub(crate) fn update_ready_tick() {
 }
 
 // The exe started as before, by the shell: no arguments, in its own folder; nothing watched.
-fn shell_start(exe: &Path) {
+pub(crate) fn shell_start(exe: &Path) {
     let dir = work_dir(exe).map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
     unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(exe.as_os_str()), PCWSTR::null(), &dir, SW_SHOWNORMAL) };
 }
 
-fn command(exe: &Path) -> std::process::Command {
+pub(crate) fn command(exe: &Path) -> std::process::Command {
     let mut c = std::process::Command::new(exe);
     if let Some(d) = work_dir(exe) {
         c.current_dir(d);

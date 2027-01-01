@@ -66,7 +66,24 @@ pub(crate) unsafe fn approved_value(key: &str, name: &str) -> Option<Vec<u8>> {
 /// Checked in the View menu only when Windows will really start this exe: moved Grids or switched off in
 /// Task Manager shows unchecked, and one click registers it again.
 pub(crate) unsafe fn autostart_on() -> bool {
-    this_exe().is_some_and(|e| run_value().is_some_and(|c| run_owned(&c, &e))) && !approved_value(APPROVED_KEY, RUN_NAME).is_some_and(|d| approved_off(&d))
+    this_exe().is_some_and(|e| autostart_for(&e))
+}
+
+unsafe fn autostart_for(exe: &str) -> bool {
+    run_value().is_some_and(|c| run_owned(&c, exe)) && !approved_value(APPROVED_KEY, RUN_NAME).is_some_and(|d| approved_off(&d))
+}
+
+/// Grids moved here from `old` (relocate.rs): starting with Windows and Send to, where on for that exe, run this one.
+/// The items that could not.
+pub(crate) unsafe fn start_follow(old: &str) -> Vec<usize> {
+    let mut left = Vec::new();
+    if autostart_for(old) && !set_autostart(true) {
+        left.push(ID_AUTOSTART);
+    }
+    if sendto_for(old) && set_sendto(true).is_err() {
+        left.push(ID_SENDTO);
+    }
+    left
 }
 
 /// True = no such value is left.
@@ -422,8 +439,12 @@ pub(crate) fn sendto_ours(link: Option<&(String, String)>) -> bool {
 
 /// Checked in the View menu only when one of Grids' Send to shortcuts starts this exe (not a setting).
 pub(crate) unsafe fn sendto_on() -> bool {
-    let (Some(exe), Some(dir)) = (this_exe(), sendto_dir()) else { return false };
-    SENDTO_NAMES.iter().any(|n| link_read(&dir.join(n)).is_some_and(|l| sendto_ours(Some(&l)) && app_path_owned(&l.0, &exe)))
+    this_exe().is_some_and(|e| sendto_for(&e))
+}
+
+unsafe fn sendto_for(exe: &str) -> bool {
+    let Some(dir) = sendto_dir() else { return false };
+    SENDTO_NAMES.iter().any(|n| link_read(&dir.join(n)).is_some_and(|l| sendto_ours(Some(&l)) && app_path_owned(&l.0, exe)))
 }
 
 /// On: the shortcut under the UI language's name, for this exe; Grids' one under the other name goes. Off: Grids' go.

@@ -138,6 +138,8 @@ Every pane is a real Windows Explorer view, so right-click menus, drag and drop,
 
 Get `grids.exe` from [Releases](https://github.com/efww/grids/releases), put it in any folder and run it.
 
+Already running it from Downloads or from inside the ZIP? Settings, favourites and sessions are kept next to the exe, so tidying that folder would delete them too (the status line says so on the first start from Downloads). View > Windows integration > Move Grids to my apps folder… copies Grids with all of them to `%LOCALAPPDATA%\Programs\Grids`, restarts it there with the same folders open and adds it to the Start menu; the Windows integration items you had on follow. The old files are not deleted: once the status line says so, you can delete the old grids.exe yourself. Taskbar pins and session shortcuts on the desktop still start the old one, so make them again. Nothing is moved while a copy, rename or download is running, or if that folder already has files in it.
+
 The exe is not code-signed, so Windows SmartScreen may warn the first time: choose **More info → Run anyway**.
 
 **Requirements**: Windows 10 (1903 or later) or Windows 11, x64.
@@ -281,7 +283,7 @@ Start tips: from the second start on, Grids names one of 12 keys that have no bu
 
 ## Removing Grids
 
-Grids installs nothing, so removing it is deleting its folder. Eight items under View > Windows integration, though, leave things outside it: entries in your Windows user's part of the registry, a shortcut in your Start menu or Send to menu and, for the last one, folders pinned to Explorer's Quick access. What they left stays if only the folder goes. Before deleting the folder, turn off whichever of these is ticked:
+Grids installs nothing, so removing it is deleting its folder (`%LOCALAPPDATA%\Programs\Grids` if you used Move Grids to my apps folder). Eight items under View > Windows integration, though, leave things outside it: entries in your Windows user's part of the registry, a shortcut in your Start menu or Send to menu and, for the last one, folders pinned to Explorer's Quick access. What they left stays if only the folder goes. Before deleting the folder, turn off whichever of these is ticked:
 
 - View > Windows integration > Start with Windows (minimized)
 - View > Windows integration > Add "Open in Grids" to Explorer's right-click menu

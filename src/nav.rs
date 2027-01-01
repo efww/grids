@@ -2813,7 +2813,7 @@ pub(crate) unsafe fn first_run_dir(seed: Seed) -> Option<String> {
 }
 
 // A path on a fixed or removable drive letter: reading it can't wait on a server.
-unsafe fn on_local_drive(p: &str) -> bool {
+pub(crate) unsafe fn on_local_drive(p: &str) -> bool {
     p.get(1..3) == Some(":\\") && matches!(GetDriveTypeW(&HSTRING::from(&p[..3])), 2 | 3) // DRIVE_REMOVABLE, DRIVE_FIXED
 }
 

@@ -1336,6 +1336,11 @@ pub(crate) fn keep_job(job: std::thread::JoinHandle<()>) {
     });
 }
 
+// One of them still runs. Wider than COPYING: printing, or a look through a folder, isn't Busy but ends when Grids closes.
+pub(crate) fn jobs_running() -> bool {
+    JOBS.with_borrow(|j| j.iter().any(|j| !j.is_finished()))
+}
+
 // ---------- copies to one disk go one at a time (TeraCopy, Total Commander's F2 queue, FreeFileSync) ----------
 
 // View menu switch (grids.ini queue_copies=), read by the workers: they can't use app().

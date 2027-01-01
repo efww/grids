@@ -2050,6 +2050,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_ASSOC => ("Saved sessions get Grids' icon and open in Grids when double-clicked", "저장한 세션 파일에 Grids 아이콘을 달고 더블클릭하면 Grids로 엽니다"),
         ID_DESK_SAVE => ("Keeps where the desktop icons are, for the monitors connected now", "바탕 화면 아이콘 자리를 지금 모니터 구성의 것으로 저장합니다"),
         ID_DESK_BACK => ("Moves the icons back where saved for these monitors; asks first", "이 모니터 구성으로 저장한 자리로 아이콘을 옮깁니다 (먼저 물어봄)"),
+        ID_MOVE_APPS => ("Moves Grids out of Downloads or a ZIP, settings too, and into Start", "다운로드 폴더·ZIP에서 켠 Grids를 설정째 옮기고 시작 메뉴에 넣습니다"),
         ID_FOLLOW => ("Light or dark changes along with Windows' setting", "Windows 설정에 맞춰 라이트·다크가 바뀝니다"),
         ID_ACCENT_SYS => ("Selections take Windows' accent colour and follow its changes", "Windows 강조 색을 쓰고, 바뀌면 같이 바뀝니다"),
         ID_ACCENT_PICK => ("Pick any colour for selections", "선택 색을 직접 고릅니다"),
