@@ -5,7 +5,7 @@ use crate::*;
 // Screen readers hear where a pane key went ("Pane 2 of 4 · Downloads"), after the list's own item: only when the
 // active pane did change (not on a held key's repeats, nor with no pane that way). The mouse says nothing: it is seen.
 // Seen too: the pane reached gets a fading ring (flash_pane), again on each repeat that lands on another pane.
-unsafe fn pane_said(before: usize, repeat: bool) {
+pub(crate) unsafe fn pane_said(before: usize, repeat: bool) {
     let now = app(|a| a.s.active);
     if now != before {
         flash_pane(now);
@@ -571,6 +571,11 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
             app(|x| x.held = Some(vk.0));
             open_quickfind(a);
         }
+        // held, it opens once
+        KeyRoute::Hints => {
+            app(|x| x.held = Some(vk.0));
+            open_labels(a);
+        }
         // held, it restores once (a repeat would go straight back)
         KeyRoute::RestoreSel => {
             app(|x| x.held = Some(vk.0));
@@ -780,6 +785,7 @@ pub(crate) fn cap_key(cap: &str) -> Option<(VIRTUAL_KEY, bool, bool, bool)> {
         "-" => VK_OEM_MINUS,
         "=" => VK_OEM_PLUS,
         "`" => VK_OEM_3,
+        ";" => VK_OEM_1,
         "\\" => VK_OEM_5,
         "Num+" => VK_ADD,
         "Num\u{2212}" => VK_SUBTRACT,
@@ -1263,6 +1269,7 @@ pub(crate) enum KeyRoute {
     SamePair,
     Invert,
     QuickFind,
+    Hints,
     RestoreSel,
     OnlySel,
     FastDelete,
@@ -1497,6 +1504,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // '/': go to an item by any part of its name, the list as it is (Firefox's and vim's find; no file name has a '/',
         // so Explorer's type-to-find never wanted it)
         VK_OEM_2 if !ctrl && !shift && !alt && c.slash && list() => QuickFind,
+        // Ctrl+;: a letter or two on every file in view, in every pane, typed to go to it (Vimium's f, Vim's EasyMotion)
+        VK_OEM_1 if ctrl && !shift && !alt && list() => Hints,
         // Shift+F2: select the files that differ from another pane's (Total Commander's Compare Directories); only
         // in the list, so a rename box's Shift+F2 stays its own
         VK_F2 if shift && !ctrl && !alt && list() => Diff,
@@ -1662,7 +1671,7 @@ pub(crate) fn hint_key_colour(used: &[u32]) -> u32 {
 // Ctrl went down alone in the main window: the wait starts (nothing while switched off in the View menu).
 unsafe fn ctrl_hint_arm(main: HWND) {
     ctrl_hint_off();
-    if !app(|a| a.s.ctrl_hints) {
+    if !app(|a| a.s.ctrl_hints) || labels_on() {
         return;
     }
     let mut at = POINT::default();
@@ -1771,68 +1780,51 @@ unsafe fn hint_targets(main: HWND, dpi: i32) -> Vec<(RECT, String, bool)> {
     out
 }
 
-// The keycaps drawn on a see-through popup over main's client area that takes no clicks and no focus (as the drag
-// guide bars). False: nothing to show.
-unsafe fn show_ctrl_hints(main: HWND) -> bool {
-    let (dpi, font) = app(|a| (a.dpi, a.small_font));
-    let s = |v: i32| v * dpi / 96;
+// How big each text is in `font`.
+pub(crate) unsafe fn cap_sizes(font: HFONT, texts: &[&str]) -> Vec<SIZE> {
+    let dc = GetDC(None);
+    let old = SelectObject(dc, font.into());
+    let size = |t: &&str| {
+        let mut sz = SIZE::default();
+        _ = GetTextExtentPoint32W(dc, &t.encode_utf16().collect::<Vec<_>>(), &mut sz);
+        sz
+    };
+    let out = texts.iter().map(size).collect();
+    SelectObject(dc, old);
+    ReleaseDC(None, dc);
+    out
+}
+
+// Keycaps (Ctrl+;'s letters too) in `colours` (fill, edge, text) on a see-through popup over main's client area that
+// takes no clicks and no focus (as the drag guide bars), made once and kept in `slot`. False: nothing to show.
+pub(crate) unsafe fn paint_caps(main: HWND, slot: &'static std::thread::LocalKey<Cell<HWND>>, font: HFONT, caps: &[(RECT, &str)], colours: [u32; 3]) -> bool {
     let mut area = RECT::default();
     _ = GetClientRect(main, &mut area);
-    if area.right <= 0 || area.bottom <= 0 {
+    if caps.is_empty() || area.right <= 0 || area.bottom <= 0 {
         return false;
     }
-    let mut w = HINT_WND.get();
+    let mut w = slot.get();
     if w.is_invalid() {
         let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let Ok(made) = CreateWindowExW(ex, w!("GridsBar"), w!(""), WS_POPUP, 0, 0, 0, 0, Some(main), None, None, None) else { return false };
         w = made;
-        HINT_WND.set(made);
+        slot.set(made);
     }
     let screen = GetDC(None);
     let dc = CreateCompatibleDC(Some(screen));
     let bmp = CreateCompatibleBitmap(screen, area.right, area.bottom);
     let old = SelectObject(dc, bmp.into());
-    let old_font = SelectObject(dc, font.into());
-    let width = |t: &str| {
-        let mut sz = SIZE::default();
-        _ = GetTextExtentPoint32W(dc, &t.encode_utf16().collect::<Vec<_>>(), &mut sz);
-        sz
-    };
-    let (pad, gap, h) = (s(5), s(2), width("Ctrl").cy + s(4));
-    let mut targets = hint_targets(main, dpi);
-    // "All shortcuts: Ctrl+/" centred just above the status line, placed first so it always shows
-    if let Some(st) = GetDlgItem(Some(main), ID_STATUS).ok().filter(|&h| IsWindowVisible(h).as_bool()) {
-        let mut r = RECT::default();
-        _ = GetWindowRect(st, &mut r);
-        let mut p = POINT { x: r.left, y: r.top };
-        _ = ScreenToClient(main, &mut p);
-        let y = p.y - h - 2 * gap; // hint_rects puts a cap `gap` under its control
-        targets.insert(0, (RECT { left: area.right / 2, right: area.right / 2, top: y, bottom: y }, tr("All shortcuts: Ctrl+/", "모든 단축키: Ctrl+/").into(), false));
-    }
-    // a left-aligned cap starts at its control's left edge
-    let wants: Vec<(RECT, i32)> = targets
-        .iter()
-        .map(|(r, k, left)| {
-            let w = width(k).cx + 2 * pad;
-            (if *left { RECT { right: r.left + w, ..*r } } else { *r }, w)
-        })
-        .collect();
-    SelectObject(dc, old_font);
-    let p = pal();
-    let key = hint_key_colour(&[p.pill, p.line, p.text]);
+    let key = hint_key_colour(&colours);
     fill(dc, area, key);
-    let mut any = false;
-    for ((_, k, _), r) in targets.iter().zip(hint_rects(&wants, h, gap, area)) {
-        let Some(r) = r else { continue };
-        fill(dc, r, p.pill);
-        frame(dc, r, 1, p.line);
-        text(dc, r, k, font, p.text, DT_CENTER);
-        any = true;
+    for &(r, t) in caps {
+        fill(dc, r, colours[0]);
+        frame(dc, r, 1, colours[1]);
+        text(dc, r, t, font, colours[2], DT_CENTER);
     }
     let mut org = POINT::default();
     _ = ClientToScreen(main, &mut org);
     let size = SIZE { cx: area.right, cy: area.bottom };
-    let done = any && UpdateLayeredWindow(w, Some(screen), Some(&org), Some(&size), Some(dc), Some(&POINT::default()), cref(key), None, ULW_COLORKEY).is_ok();
+    let done = UpdateLayeredWindow(w, Some(screen), Some(&org), Some(&size), Some(dc), Some(&POINT::default()), cref(key), None, ULW_COLORKEY).is_ok();
     SelectObject(dc, old);
     _ = DeleteObject(bmp.into());
     _ = DeleteDC(dc);
@@ -1843,9 +1835,44 @@ unsafe fn show_ctrl_hints(main: HWND) -> bool {
     done
 }
 
+// The keycaps of what shows now. False: nothing to show.
+unsafe fn show_ctrl_hints(main: HWND) -> bool {
+    let (dpi, font) = app(|a| (a.dpi, a.small_font));
+    let s = |v: i32| v * dpi / 96;
+    let mut area = RECT::default();
+    _ = GetClientRect(main, &mut area);
+    let (pad, gap, h) = (s(5), s(2), cap_sizes(font, &["Ctrl"])[0].cy + s(4));
+    let mut targets = hint_targets(main, dpi);
+    // "All shortcuts: Ctrl+/" centred just above the status line, placed first so it always shows
+    if let Some(st) = GetDlgItem(Some(main), ID_STATUS).ok().filter(|&h| IsWindowVisible(h).as_bool()) {
+        let mut r = RECT::default();
+        _ = GetWindowRect(st, &mut r);
+        let mut p = POINT { x: r.left, y: r.top };
+        _ = ScreenToClient(main, &mut p);
+        let y = p.y - h - 2 * gap; // hint_rects puts a cap `gap` under its control
+        targets.insert(0, (RECT { left: area.right / 2, right: area.right / 2, top: y, bottom: y }, tr("All shortcuts: Ctrl+/", "모든 단축키: Ctrl+/").into(), false));
+    }
+    let texts: Vec<&str> = targets.iter().map(|t| t.1.as_str()).collect();
+    // a left-aligned cap starts at its control's left edge
+    let wants: Vec<(RECT, i32)> = targets
+        .iter()
+        .zip(cap_sizes(font, &texts))
+        .map(|((r, _, left), sz)| {
+            let w = sz.cx + 2 * pad;
+            (if *left { RECT { right: r.left + w, ..*r } } else { *r }, w)
+        })
+        .collect();
+    let caps: Vec<(RECT, &str)> = hint_rects(&wants, h, gap, area).into_iter().zip(texts).filter_map(|(r, t)| Some((r?, t))).collect();
+    let p = pal();
+    paint_caps(main, &HINT_WND, font, &caps, [p.pill, p.line, p.text])
+}
+
 pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
     if help_pick_input(m) {
         return true; // Shift+F1's click, Enter or Esc
+    }
+    if labels_input(m) {
+        return true; // a letter of Ctrl+;'s labels
     }
     let in_tree = || app(|a| a.tree_hwnd == m.hwnd || IsChild(a.tree_hwnd, m.hwnd).as_bool());
     // a click, Alt+drag or Alt+wheel: that Alt was not let go alone
@@ -1863,6 +1890,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         OPENWITH_KEY.set(None);
         OWN_KEY.set(None);
         ctrl_hint_off(); // Ctrl+click, Ctrl+drag, Ctrl+wheel: no keycaps, and the input goes on as ever
+        labels_off(); // nor Ctrl+;'s letters
         kbd_tip_hide(); // nor the tooltip of a toolbar button picked from the keys
     }
     if matches!(
@@ -1965,7 +1993,8 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
                 kids_cancel();
             }
             // swallowed whole: no TranslateMessage, so no WM_CHAR either
-            let (eat, next) = held_key(app(|a| a.held), m.wParam.0 as u16, m.lParam.0 & (1 << 30) != 0);
+            // (typed_key: a label's letter held on comes as VK_PROCESSKEY once the input method is back)
+            let (eat, next) = held_key(app(|a| a.held), typed_key(m).0, m.lParam.0 & (1 << 30) != 0);
             app(|a| a.held = next);
             if eat {
                 return true;
@@ -2108,6 +2137,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             MENU_ARM.set(armed);
             let main = app(|a| a.main);
             if open && (m.hwnd == main || IsChild(main, m.hwnd).as_bool()) {
+                labels_off(); // Alt itself leaves Ctrl+;'s letters up
                 view_menu_key();
                 return true;
             }

@@ -5937,6 +5937,7 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         // this move's kind for the faint ← / → (nav_counted): browse()'s back or forward, else a new folder
         app(|a| a.panes.get_mut(i).and_then(|p| p.as_mut()).map(|p| p.moving = Some(p.going.take().unwrap_or(Go::New))));
         unsafe {
+            labels_off(); // Ctrl+;'s letters are on the files of the folder left
             rec_event(i, Nav::Pending, pidl);
             unhide_moving(i, pidl);
             note_spot(i); // not in save_view, which skips a pane whose columns are still settling

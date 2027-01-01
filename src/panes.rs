@@ -689,6 +689,7 @@ pub(crate) fn place_fit(spans: &[(i32, i32)], limit: i32, gap: i32, more_w: i32)
 
 pub(crate) unsafe fn relayout() {
     ctrl_hint_off(); // Ctrl-held keycaps were placed for the old layout
+    labels_off(); // so were Ctrl+;'s letters
     kbd_tip_hide(); // so was a toolbar button's tooltip (drive / update buttons come and go, the buttons move)
     flash_off(); // so was the ring round a pane just picked
     pane_fx_off(); // and a ring gliding to a zoomed / swapped pane (started again after the layout that moved it)
@@ -2212,7 +2213,7 @@ unsafe fn probe_pad(lv: HWND, dc: HDC) -> Option<i32> {
 }
 
 // A part (LVIR_…) of a list's row; None for a row that isn't there.
-unsafe fn item_part(lv: HWND, n: usize, code: u32) -> Option<RECT> {
+pub(crate) unsafe fn item_part(lv: HWND, n: usize, code: u32) -> Option<RECT> {
     let mut rc = RECT { left: code as i32, ..Default::default() };
     (SendMessageW(lv, LVM_GETITEMRECT, Some(WPARAM(n)), Some(LPARAM(&mut rc as *mut _ as isize))).0 != 0).then_some(rc)
 }

@@ -695,6 +695,7 @@ F2\tWhile renaming in a pane: select the name without its extension → the whol
 # Find and preview\n\
 Ctrl+F\tFilter (*.pdf;*.txt or part of a name; !draft leaves names out; Korean initial consonants also match; folders always show)\n\
 /\tQuick find in the file list: type any part of a name (several words: all of them; Korean initial consonants also match) and the focus goes to that item, the list as it is; ↓ or F3 / ↑ or Shift+F3 next / previous match (the count shows 3/12); Insert or Ctrl+Space picks the item found (again: takes it out), then type the next name to add to it (✓ 2); Shift+Enter in this box selects everything from the item you started on (or the last one picked) to the item found; Enter stays there with the picks selected (an item only found isn't one), Esc goes back to where you were, the picks undone\n\
+Ctrl+;\tGo to any file in view, in any pane, without typing its name: a letter or two shows on each, type it and that file is selected. With Shift it is added or taken out and the letters stay, to pick several; Backspace takes back the first letter, Esc or Ctrl+; closes (classic file lists only, not Windows 11's newer one)\n\
 ↓ / ↑ in the filter\t↓: to the list, the first item whose name matches selected (folders that only stay for browsing are passed over); ↑: the filters used before, newest first (kept across restarts)\n\
 Alt+↓ in the filter\tFile types: pictures, videos, documents ... (or click the filter's icon)\n\
 Ctrl+Enter in the filter\tPut what is typed in the name filter of every open pane at once; with the filter empty, clear them all (Ctrl+F, Del, Ctrl+Enter)\n\
@@ -820,6 +821,7 @@ F2\t패널에서 이름 바꾸는 중: 누를 때마다 확장명 뺀 이름 →
 # 찾기·미리보기\n\
 Ctrl+F\t필터 (*.pdf;*.txt 또는 이름 일부, !초안 = 빼고, 초성도 됨: ㅂㄱㅅ → 보고서, 폴더는 항상 표시)\n\
 /\t파일 목록에서 빠른 찾기: 이름의 아무 부분이나 치면(낱말 여러 개는 모두 든 것, 초성도 됨: ㅂㄱㅅ → 보고서) 목록은 그대로 둔 채 그 항목으로 포커스가 감, ↓ 또는 F3 / ↑ 또는 Shift+F3 다음 / 이전 일치 항목(개수 3/12 표시), Insert 또는 Ctrl+Space는 찾은 항목 골라 담기(한 번 더 누르면 빼기), 이어서 다음 이름을 치며 더 담음(✓ 2 표시), 이 찾기 칸에서 Shift+Enter는 시작한 항목(또는 마지막으로 담은 항목)부터 찾은 항목까지 사이를 모두 선택, Enter는 고른 것을 선택한 채 그 자리에 머물기(찾기만 한 항목은 안 들어감), Esc는 고른 것을 취소하고 원래 자리로\n\
+Ctrl+;\t화면에 보이는 파일로 이름을 치지 않고 바로 가기: 모든 패널의 파일마다 한두 글자짜리 표가 뜨고, 그 글자를 치면 그 파일이 선택됨. Shift를 누른 채 치면 선택에 더하거나 빼고 표는 남아 여러 파일을 골라 담음, Backspace는 첫 글자 취소, Esc나 Ctrl+;는 닫기 (고전 파일 목록에서만, Windows 11의 새 목록은 안 됨)\n\
 필터 칸에서 ↓ / ↑\t↓는 이름이 맞는 첫 항목을 선택하며 목록으로 (둘러보라고 남겨 둔 폴더는 건너뜀), ↑는 전에 쓴 필터를 최근 것부터 다시 채움 (다시 켜도 남음)\n\
 필터 칸에서 Alt+↓\t파일 종류: 사진·동영상·문서 … (필터 칸 아이콘 클릭도 가능)\n\
 필터 칸에서 Ctrl+Enter\t친 이름 필터를 열린 모든 패널에 한 번에 걸기, 칸이 비어 있으면 모두 지우기 (Ctrl+F, Del, Ctrl+Enter)\n\

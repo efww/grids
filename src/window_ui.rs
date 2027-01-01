@@ -382,6 +382,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let (state, min) = ((wp.0 & 0xffff) as u32, wp.0 >> 16 & 0xffff != 0);
                 if state == WA_INACTIVE {
                     ctrl_hint_off(); // its Ctrl let go elsewhere never comes here
+                    labels_off(); // Ctrl+;'s letters take keys only while Grids has them
                     tab_card_off(); // nor a tab's hover card
                     end_nudge(); // Alt+Tab mid Ctrl+Alt+arrow: that key release never comes here
                     keep_focus(h);
@@ -1063,6 +1064,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_MOVE => {
                 ctrl_hint_off(); // moved by a program (a second start's load, a monitor change): keycaps off
+                labels_off(); // and Ctrl+;'s letters
                 kbd_tip_hide(); // and a toolbar button's tooltip, left behind where the button was
                 pane_fx_off(); // and a gliding ring, in screen coordinates of where the window was
                 // full screen taken to a monitor of the same scale (Win+Shift+arrow): no WM_DPICHANGED comes, so fill
@@ -1080,6 +1082,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_DPICHANGED => {
                 ctrl_hint_off();
+                labels_off();
                 kbd_tip_hide();
                 kids_cancel();
                 close_tour(false); // measured for the old DPI

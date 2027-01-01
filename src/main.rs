@@ -128,6 +128,7 @@ mod practice;
 mod relocate;
 mod eject_block;
 mod movelink;
+mod labels;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -208,6 +209,7 @@ use practice::*;
 use relocate::*;
 use eject_block::*;
 use movelink::*;
+use labels::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -6224,6 +6226,7 @@ mod tests {
         ("relocate.rs", include_str!("relocate.rs")),
         ("eject_block.rs", include_str!("eject_block.rs")),
         ("movelink.rs", include_str!("movelink.rs")),
+        ("labels.rs", include_str!("labels.rs")),
         ("window_ui.rs", include_str!("window_ui.rs")),
     ];
 
@@ -10525,6 +10528,9 @@ mod tests { tr("in", "안") }
         // '/': quick find in the list only; the boxes and a rename box type it, Ctrl+/ and Num/ stay as they were
         assert_eq!((l("/"), route("addr", "/"), route("filter", "/"), route("rename", "/")), (QuickFind, BoxKey, BoxKey, Shell));
         assert_eq!((l("Ctrl+/"), l("Num/"), l("Shift+/"), l("Alt+/")), (Keys, RestoreSel, Shell, Shell));
+        // Ctrl+;: letters on the files in view, from the list only; AltGr+; and ; alone type
+        assert_eq!((l("Ctrl+;"), route("addr", "Ctrl+;"), route("filter", "Ctrl+;"), route("rename", "Ctrl+;")), (Hints, BoxKey, BoxKey, Shell));
+        assert_eq!((l(";"), l("Ctrl+Shift+;"), l("Ctrl+Alt+;")), (Shell, Shell, Typing));
         // a layout where that key is no '/' (German '#'): typing, as before
         let list = || true;
         let hash = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: false, list: &list, in_main: &list, renaming: &no };
