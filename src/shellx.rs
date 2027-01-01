@@ -2800,6 +2800,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     login_menu(menu, picked); // wherever they are; ticked when all of them are on
     menu_group(menu, G_FOLDER, starts);
     empty_menu(menu, is_fs(&here)); // whatever is selected
+    extra_menu(menu, src, others); // the same, against another pane's folder
     undelete_menu(menu, &here); // whatever is selected too
     unsynced_menu(menu, &here); // the same, in a cloud folder
     conflicts_menu(menu, &here); // there too
@@ -3083,7 +3084,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_REPLACE ||p == ID_LOGIN || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FETCH || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_wall_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_REPLACE ||p == ID_LOGIN || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FETCH || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_extra_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_wall_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -3096,6 +3097,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (p, picked, _) if is_newer_pick(p) => newer_pick(src, p, picked, others), // checked again there
         (p, picked, _) if is_keep_pick(p) => keep_pick(src, p, picked, others), // checked again there
         (p, _, _) if is_have_pick(p) => have_pick(src, p - ID_HAVE_TO, others), // checked again there
+        (p, _, _) if is_extra_pick(p) => extra_pick(src, p - ID_EXTRA_TO, others), // there too (or stops the look)
         (ID_HASH, picked, _) => hash_pick(picked),
         // the selection the menu counted, checked again against the folder the pane shows now
         (ID_GROUP, picked, _) => group_into_folder(src, picked),

@@ -677,7 +677,7 @@ pub(crate) fn live_paths(a: &App) -> Vec<String> {
 
 // Grids' own work that has drive `c`'s files open: a copy or move (COPYING counts them without their folders, and a
 // batch rename's too, so any one counts), a checksum, a duplicate search (or for files another pane has), a folder size or usage being summed,
-// a look for empty folders, junk files or split-up names (LOOKING, without its folder too).
+// a look for empty folders, junk files, split-up names or what the original lacks (LOOKING, without its folder too).
 fn drive_busy(c: u8) -> bool {
     if COPYING.load(Ordering::Relaxed) > 0 || LOOKING.load(Ordering::SeqCst) != 0 {
         return true;
@@ -1966,6 +1966,9 @@ pub(crate) const M_COMPOSE_STOP: (&str, &str) = ("Stop looking for split-up name
 pub(crate) const M_JUNK: (&str, &str) = ("Remove junk files in this folder…  (&\\)", "이 폴더의 찌꺼기 파일 지우기…(&\\)");
 // '0' in a tail: every letter is taken, and the pane rows number 1–9 only
 pub(crate) const M_COMPOSE: (&str, &str) = ("Join split-up letters in names from a Mac…  (&0)", "맥에서 온 풀어진 이름 고치기…(&0)");
+// '"' in a tail: every letter and the other signs are taken. Its submenu: the pane digits, the original among them
+pub(crate) const M_EXTRA: (&str, &str) = ("Remove what the original pane no longer has  (&\")", "이 폴더에서 원본 패널에 없는 것 지우기(&\")");
+pub(crate) const M_EXTRA_STOP: (&str, &str) = ("Stop looking for what the original no longer has  (&\")", "원본에 없는 것 찾기 중지(&\")");
 // '-' in a tail: every letter is taken; "휴지통에서" keeps it apart from T's "이전 선택 되살리기"
 pub(crate) const M_UNDELETE: (&str, &str) = ("Restore items deleted from this folder…  (&-)", "이 폴더에서 지운 항목 휴지통에서 되살리기…(&-)");
 // '^' in a tail: every letter and the other signs are taken
@@ -2019,8 +2022,8 @@ pub(crate) const M_WM_PAIR: (&str, &str) = ("Compa&re the 2 selected items with 
 pub(crate) const M_WM_PANE: (&str, &str) = ("Compa&re this folder with WinMerge", "이 폴더를 WinMerge로 비교(&R)");
 
 // The rows that stop a job under way, each in its item's place with the same letter.
-pub(crate) const M_STOPS: [(&str, &str); 12] =
-    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP];
+pub(crate) const M_STOPS: [(&str, &str); 13] =
+    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_EXTRA_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP];
 
 // A row as the menu shows it is one of those, in either language.
 pub(crate) fn stop_row(text: &str) -> bool {
@@ -2201,6 +2204,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_newer_pick(p) => MI_NEWER,
             p if is_keep_pick(p) => MI_KEEP,
             p if is_have_pick(p) => MI_DIFF,
+            p if is_extra_pick(p) => MI_EMPTY, // Delete
             p if is_org_pick(p) => MI_ORG,
             p if is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_wall_pick(p) => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
@@ -2430,7 +2434,7 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu
     for (k, _, _, t) in &items {
         if let Some(c) = tint_color(*t) {
-            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_HAVE_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO, ID_KEEP_TO] {
+            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_HAVE_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO, ID_KEEP_TO, ID_EXTRA_TO] {
                 chips.put(menu, base + k, Some(c));
             }
         }
@@ -6398,7 +6402,7 @@ mod tests {
         // the ⇄ menu with `others` other panes, all rows showing: (rows, places of the four titles)
         let menu = |others: usize| {
             let first = 10 + others;
-            (first + 46, [first, first + 19, first + 30, first + 40])
+            (first + 56, [first, first + 23, first + 40, first + 50])
         };
         for panes in [1, 4, 16] {
             let (rows, starts) = menu(panes - 1);
@@ -6410,12 +6414,12 @@ mod tests {
                 assert!([0].iter().chain(&at).zip(ends).all(|(a, b)| b - a <= fit), "{panes} panes, {fit}");
             }
         }
-        // a screen of 31 rows: two columns, and three with 16 panes
+        // a screen of 45 rows (1080p): two columns, and three with 16 panes
         let at = |panes: usize, fit: usize| menu_breaks(menu(panes - 1).0, &menu(panes - 1).1, fit);
-        assert_eq!(at(1, 31), Some(vec![29]));
-        assert_eq!(at(4, 31), Some(vec![32]));
-        assert_eq!(at(16, 31), Some(vec![25, 44]));
-        assert_eq!(at(16, 46), Some(vec![44])); // the shorter of the two splits that fit
+        assert_eq!(at(1, 45), Some(vec![33]));
+        assert_eq!(at(4, 45), Some(vec![36]));
+        assert_eq!(at(16, 45), Some(vec![25, 48]));
+        assert_eq!(at(16, 64), Some(vec![48])); // the shortest of the splits that fit
         assert_eq!(at(4, 16), None); // the first group alone is taller: one column that scrolls
         assert_eq!(menu_breaks(40, &[], 30), None);
         assert_eq!(menu_breaks(10, &[9], 8), Some(vec![9])); // a group of one row

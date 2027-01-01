@@ -2270,7 +2270,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             None => return None,
         },
         OpenPick::Shell => match id {
-            _ if LOOKING.load(Ordering::SeqCst) == id => ("Stops looking; nothing has been changed yet", "찾기를 멈춥니다 (아직 바꾼 것은 없음)"),
+            _ if LOOKING.load(Ordering::SeqCst) == if is_extra_pick(id) { ID_EXTRA_TO } else { id } => ("Stops looking; nothing has been changed yet", "찾기를 멈춥니다 (아직 바꾼 것은 없음)"),
             ID_INUSE => ("Shows which programs hold the selected files open", "선택한 파일을 열고 있는 프로그램을 보여 줍니다"),
             ID_UNBLOCK => ("Clears the downloaded-from-the-internet mark from the selection; asks first", "선택한 파일·폴더의 '인터넷에서 받음' 표시를 지웁니다 (먼저 물어봄)"),
             ID_WM_PAIR => ("Compares the 2 selected items side by side in WinMerge", "선택한 2개를 WinMerge로 나란히 비교합니다"),
@@ -2343,6 +2343,8 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             p if is_keep_pick(p) => ("Copies into the same subfolders under that folder (grey: can't go there)", "그 폴더에 하위 폴더 구조를 살려 복사합니다 (회색: 갈 수 없는 곳)"),
             p if is_have_pick(p) && head => ("Selects files here whose content another pane has too, subfolders included", "내용이 같은 파일이 다른 패널(하위 폴더까지)에 이미 있으면 선택합니다"),
             p if is_have_pick(p) => ("Selects files here that are in that folder too, under any name", "이름이 달라도 그 폴더에 똑같은 내용으로 있는 파일을 선택합니다"),
+            p if is_extra_pick(p) && head => ("This folder is the backup: what the original lost goes, subfolders too; asks", "이 폴더가 백업: 원본에서 지웠거나 이름이 바뀐 것을 하위 폴더까지 정리 (물어봄)"),
+            p if is_extra_pick(p) => ("That pane is the original: what only this folder has goes, after asking", "그 패널이 원본: 이 폴더에만 남아 있는 것을 물어본 뒤 지웁니다"),
             p if (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p) => ("Compares this folder with that pane's in WinMerge", "이 폴더와 그 패널 폴더를 WinMerge로 비교합니다"),
             _ => return None,
         },
@@ -2372,6 +2374,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
         OpenPick::Shell => match id {
             p if (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p) && head => when(s.alone, alone),
             p if is_have_pick(p) && head => when(s.alone, alone).or(when(!s.on_disk, off_disk)).or(when(s.busy, busy)),
+            p if is_extra_pick(p) && head => when(s.alone, alone).or(when(!s.on_disk, off_disk)),
             // the folder, whatever is selected
             ID_EMPTY | ID_JUNK | ID_COMPOSE | ID_UNDELETE | ID_CHANGED | ID_LONGPATH | ID_OLDVER | ID_GREP | ID_USAGE | ID_CLIPSEL | ID_MKLIST => when(!s.on_disk, off_disk),
             ID_DUPES | ID_SAME => when(!s.on_disk, off_disk).or(when(s.busy, busy)),

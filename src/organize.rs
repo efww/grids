@@ -64,7 +64,8 @@ pub(crate) fn org_level(p: usize) -> usize {
 
 // a run is under way: another ⇄ click meanwhile only beeps
 static ORGANIZING: AtomicBool = AtomicBool::new(false);
-// tidy's: the ⇄ command (ID_EMPTY, ID_JUNK, ID_COMPOSE) whose folder is being looked through, 0 = none. Its row stops it.
+// tidy's: the ⇄ command (ID_EMPTY, ID_JUNK, ID_COMPOSE; ID_EXTRA_TO whatever the panes) whose folder is being looked
+// through, 0 = none. Its row stops it.
 pub(crate) static LOOKING: AtomicUsize = AtomicUsize::new(0);
 // Set by that row, and as Grids closes (main.rs): the look ends at its next item, and nothing is asked or changed.
 pub(crate) static TIDY_STOP: AtomicBool = AtomicBool::new(false);
@@ -908,6 +909,7 @@ fn look_text(ko: bool, id: usize, seen: usize) -> String {
     let (what, key) = match id {
         ID_EMPTY => (("empty folders", "빈 폴더"), 'E'),
         ID_JUNK => (("junk files", "찌꺼기 파일"), '\\'),
+        ID_EXTRA_TO => (("what the original no longer has", "원본에 없는 것"), '"'),
         _ => (("split-up names", "풀어진 이름"), '0'),
     };
     let n = crate::preview::group_digits(seen as u64);
@@ -930,12 +932,12 @@ fn look_stopped(ko: bool) -> bool {
 
 // Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
 pub(crate) unsafe fn remove_empty(src: usize) {
-    tidy(src, ID_EMPTY, empty_work);
+    tidy(src, ID_EMPTY, |r, ko, s| unsafe { empty_work(r, ko, s) });
 }
 
 // Runs `work` (the folder, Korean UI, its walk's `stop`) on a worker thread, one at a time with the date sort; picked
 // again while it looks, stops it. Looking only reads, so it isn't Busy: `work` is, once the user said yes.
-unsafe fn tidy(src: usize, id: usize, work: unsafe fn(&Path, bool, &mut dyn FnMut(usize) -> bool)) {
+unsafe fn tidy(src: usize, id: usize, work: impl FnOnce(&Path, bool, &mut dyn FnMut(usize) -> bool) + Send + 'static) {
     if LOOKING.load(Ordering::SeqCst) == id {
         return TIDY_STOP.store(true, Ordering::SeqCst);
     }
@@ -1139,6 +1141,16 @@ fn no_bin(path: &str) -> bool {
     remote_path(path) || path.get(1..3) == Some(":\\") && unsafe { GetDriveTypeW(&HSTRING::from(&path[..3])) } == 2 // DRIVE_REMOVABLE
 }
 
+// The line about it under the question, its line break first.
+fn bin_note(ko: bool, no_bin: bool) -> &'static str {
+    match (ko, no_bin) {
+        (true, true) => "\n이 드라이브에는 휴지통이 없습니다.",
+        (false, true) => "\nThis drive has no Recycle Bin.",
+        (true, false) => "\n휴지통이 없는 드라이브면 Windows가 영구 삭제하기 전에 경고합니다.",
+        (false, false) => "\nOn a drive with no Recycle Bin, Windows warns before deleting for good.",
+    }
+}
+
 // "Send 37 junk files (1.2 MB) to the Recycle Bin?", how many of each kind, the first 4 by path.
 pub(crate) fn junk_ask_text(ko: bool, plan: &JunkPlan, root: &Path, no_bin: bool) -> String {
     let n = plan.files.len();
@@ -1166,12 +1178,7 @@ pub(crate) fn junk_ask_text(ko: bool, plan: &JunkPlan, root: &Path, no_bin: bool
     if count(0) + count(1) > 0 {
         text.push_str(if ko { "\n맥에서 붙인 태그·메모가 사라집니다." } else { "\nTags and comments added on a Mac are lost." });
     }
-    text.push_str(match (ko, no_bin) {
-        (true, true) => "\n이 드라이브에는 휴지통이 없습니다.",
-        (false, true) => "\nThis drive has no Recycle Bin.",
-        (true, false) => "\n휴지통이 없는 드라이브면 Windows가 영구 삭제하기 전에 경고합니다.",
-        (false, false) => "\nOn a drive with no Recycle Bin, Windows warns before deleting for good.",
-    });
+    text.push_str(bin_note(ko, no_bin));
     if plan.partial {
         text.push('\n');
         text.push_str(if ko { CAP_NOTE.1 } else { CAP_NOTE.0 });
@@ -1200,7 +1207,7 @@ pub(crate) fn junk_done_text(ko: bool, gone: usize, bytes: u64, left: usize) -> 
 
 // Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
 pub(crate) unsafe fn remove_junk(src: usize) {
-    tidy(src, ID_JUNK, junk_work);
+    tidy(src, ID_JUNK, |r, ko, s| unsafe { junk_work(r, ko, s) });
 }
 
 // Worker thread: the plan, one question (Cancel by default), each file checked again, then one undoable delete.
@@ -1223,9 +1230,20 @@ unsafe fn junk_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) 
     let _busy = Busy::new();
     let found = plan.files.len();
     let files: Vec<JunkFile> = plan.files.into_iter().filter(still_junk).collect();
+    let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+    let Some((gone, failed)) = delete_found(root, &paths, found) else { return };
+    let gone: Vec<&JunkFile> = files.iter().zip(gone).filter(|(_, gone)| *gone).map(|(f, _)| f).collect();
+    if !gone.is_empty() || !failed {
+        save_note(junk_done_text(ko, gone.len(), gone.iter().map(|f| f.size).sum(), found - gone.len()), gone.is_empty());
+    }
+}
+
+// Junk files' and extra_work's delete of `paths` under `root`, out of `found` asked about: which are really gone, and
+// whether it failed (said in a box of its own). None: `root` can't be read any more, so nothing can be counted.
+unsafe fn delete_found(root: &Path, paths: &[&Path], found: usize) -> Option<(Vec<bool>, bool)> {
     let mut failed = false;
-    if !files.is_empty() {
-        if let Err(e) = delete_all(files.iter().map(|f| f.path.as_path())) {
+    if !paths.is_empty() {
+        if let Err(e) = delete_all(paths.iter().copied()) {
             off_drop();
             if !is_cancel(e.code()) {
                 failed = true;
@@ -1235,17 +1253,321 @@ unsafe fn junk_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) 
         }
     }
     // a drive that dropped off makes every file look gone: nothing is counted then
-    if std::fs::read_dir(root).is_err() {
-        return;
-    }
+    std::fs::read_dir(root).ok()?;
     // counted whether or not something was skipped or cancelled: the rest is gone all the same
-    let is_gone = |f: &&JunkFile| matches!(std::fs::symlink_metadata(&f.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    let gone: Vec<&JunkFile> = files.iter().filter(is_gone).collect();
-    if gone.len() < found {
+    let is_gone = |p: &&Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let gone: Vec<bool> = paths.iter().map(is_gone).collect();
+    if gone.iter().filter(|g| **g).count() < found {
         off_drop();
     }
+    Some((gone, failed))
+}
+
+// ---------- ⇄ menu: what this folder (a backup) still has and another pane's (the original) no longer does ----------
+// The half of FreeFileSync's mirror and robocopy /PURGE that "Copy only new and changed files" leaves out: nothing is
+// copied here, only what was deleted, renamed or moved in the original goes, after one question. In doubt it stays: a
+// branch not read to its end on either side, anything hidden, system, a link or online-only, a folder holding such.
+
+pub(crate) const ID_EXTRA_TO: usize = 841; // ⇄ menu: + pane index (841–856; 840 is ID_KEEP_CHOOSE, 901 ID_SKEL_TO)
+
+pub(crate) fn is_extra_pick(p: usize) -> bool {
+    (ID_EXTRA_TO..ID_EXTRA_TO + MAXP).contains(&p)
+}
+
+// Something only the backup has; a folder is one, with all in it. Alike in every field at two looks: unchanged.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Extra {
+    pub(crate) path: PathBuf,
+    pub(crate) dir: bool,
+    pub(crate) files: usize,
+    pub(crate) dirs: usize, // in it
+    pub(crate) size: u64,
+    pub(crate) stamp: u64, // the files' dates modified, added up
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ExtraPlan {
+    pub(crate) items: Vec<Extra>,
+    pub(crate) both: usize,   // files on both sides
+    pub(crate) new: usize,    // in the original only: not backed up yet
+    pub(crate) kept: usize,   // left: a link or online-only, or a folder holding such or something hidden
+    pub(crate) unread: usize, // folders not read to their end: left with all in them
+    pub(crate) apart: bool,   // no name at the top matches: surely the wrong pane. No items then
+    pub(crate) cut: bool,     // past the cap or stopped. No items then
+}
+
+struct ExtraEntry {
+    name: String,
+    path: PathBuf,
+    dir: bool,
+    hidden: bool, // or system
+    link: bool,
+    stays: bool, // never removed nor entered
+    size: u64,
+    time: u64,
+}
+
+struct ExtraWalk<'a> {
+    cap: usize, // for the backup's items
+    stop: &'a mut dyn FnMut(usize) -> bool,
+    seen: usize, // on both sides
+    held: usize, // in the backup
+    cut: bool,
+}
+
+impl ExtraWalk<'_> {
+    // All a folder holds, from the disk: a pane may filter or hide some. None: not read to its end.
+    fn list(&mut self, dir: &Path, backup: bool) -> Option<Vec<ExtraEntry>> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).ok()? {
+            self.seen += 1;
+            self.held += usize::from(backup);
+            self.cut |= self.held > self.cap || (self.stop)(self.seen);
+            if self.cut {
+                return None;
+            }
+            let e = e.ok()?;
+            let (m, kind) = (e.metadata().ok()?, e.file_type().ok()?); // the listing's own: no link is followed
+            let (attr, name) = (m.file_attributes(), e.file_name().to_string_lossy().into_owned());
+            let (dir, hidden) = (attr & 0x10 != 0, attr & (0x2 | 0x4) != 0);
+            let held = if dir { keep_dir(attr) || name.eq_ignore_ascii_case(".git") } else { hidden || !kind.is_file() || cloud_only(attr) };
+            // the shell takes "a." (made on a NAS) for "a": another file would go
+            let stays = held || name.ends_with(['.', ' ']);
+            out.push(ExtraEntry { name, path: e.path(), dir, hidden, link: kind.is_symlink(), stays, size: m.len(), time: m.last_write_time() });
+        }
+        Some(out)
+    }
+
+    // All that is in the folder `x`, added to it. Some(false): something there stays, so the folder does; None: not all read.
+    fn add_up(&mut self, x: &mut Extra) -> Option<bool> {
+        let mut todo = vec![x.path.clone()];
+        while let Some(dir) = todo.pop() {
+            for e in self.list(&dir, true)? {
+                if e.stays {
+                    return Some(false);
+                }
+                if e.dir {
+                    x.dirs += 1;
+                    todo.push(e.path);
+                } else {
+                    x.files += 1;
+                    x.size += e.size;
+                    x.stamp = x.stamp.wrapping_add(e.time);
+                }
+            }
+        }
+        Some(true)
+    }
+}
+
+// What is under `root` but not at the same place under `orig`, the names matched by pair_names.
+pub(crate) fn extra_plan(root: &Path, orig: &Path, cap: usize, stop: &mut dyn FnMut(usize) -> bool) -> ExtraPlan {
+    fn names(v: &[ExtraEntry]) -> Vec<(&str, Option<bool>)> {
+        v.iter().map(|e| (e.name.as_str(), Some(e.dir))).collect()
+    }
+    let mut plan = ExtraPlan::default();
+    let mut w = ExtraWalk { cap, stop, seen: 0, held: 0, cut: false };
+    let mut todo = vec![(root.to_path_buf(), orig.to_path_buf())];
+    while let Some((here, there)) = todo.pop() {
+        let ours = w.list(&here, true);
+        let theirs = if ours.is_some() { w.list(&there, false) } else { None };
+        if w.cut {
+            break;
+        }
+        let (Some(ours), Some(theirs)) = (ours, theirs) else {
+            plan.unread += 1;
+            continue;
+        };
+        let pairs = pair_names(&names(&ours), &names(&theirs));
+        // hidden ones prove nothing: every drive has a System Volume Information
+        let alike = ours.iter().zip(&pairs).any(|(e, p)| !e.stays && p.is_some_and(|j| theirs[j].dir == e.dir));
+        if here == root && !alike && ours.iter().any(|e| !e.stays) {
+            plan.apart = true;
+            break;
+        }
+        // a file and a folder by one name, or two names a Mac only stored apart: no pair, but not missing either
+        let known: std::collections::HashSet<String> = theirs.iter().map(|t| find_key(&t.name)).collect();
+        let mut paired = vec![false; theirs.len()];
+        for (e, pair) in ours.into_iter().zip(pairs) {
+            if let Some(j) = pair {
+                let t = &theirs[j];
+                paired[j] = true;
+                match (e.dir, t.dir) {
+                    (true, true) if !e.stays && !t.stays => todo.push((e.path, t.path.clone())),
+                    (true, true) => plan.kept += usize::from(!e.hidden && !t.hidden),
+                    (false, false) => plan.both += 1,
+                    _ => {}
+                }
+            } else if e.stays {
+                plan.kept += usize::from(!e.hidden);
+            } else if !known.contains(&find_key(&e.name)) {
+                let (files, size, stamp) = if e.dir { (0, 0, 0) } else { (1, e.size, e.time) };
+                let mut x = Extra { path: e.path, dir: e.dir, files, dirs: 0, size, stamp };
+                match if x.dir { w.add_up(&mut x) } else { Some(true) } {
+                    Some(true) => plan.items.push(x),
+                    Some(false) => plan.kept += 1,
+                    None => plan.unread += 1,
+                }
+            }
+        }
+        plan.new += theirs.iter().zip(&paired).filter(|(t, paired)| !**paired && !t.hidden && !t.link).count();
+    }
+    plan.cut = w.cut;
+    if plan.cut {
+        plan.items.clear();
+    }
+    plan.items.sort_by_key(|x| x.path.to_string_lossy().to_lowercase());
+    plan
+}
+
+// Neither folder is the other or inside it, by their real places (through a junction, a subst or a mapped drive two
+// paths can be one). False too when a place can't be told.
+// shortcut: this PC's own share (\\thispc\x) isn't seen to be its local folder, compare file ids if that ever matters
+fn far_apart(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok().map(|c| PathBuf::from(c.to_string_lossy().to_lowercase()));
+    matches!((real(a), real(b)), (Some(a), Some(b)) if !a.starts_with(&b) && !b.starts_with(&a))
+}
+
+// What was left and why, a line each.
+fn extra_left(ko: bool, plan: &ExtraPlan) -> Vec<String> {
+    let lines = [
+        (plan.kept, "{n} kept: hidden, link or online-only, or folders holding such", "숨김·링크·온라인 전용이거나 그런 것이 든 {n}개는 그대로 둠"),
+        (plan.unread, "{n} kept: folders that couldn't be read to the end", "끝까지 읽지 못한 폴더 {n}개는 그대로 둠"),
+    ];
+    lines.iter().filter(|l| l.0 > 0).map(|l| if ko { l.2 } else { l.1 }.replace("{n}", &l.0.to_string())).collect()
+}
+
+// What the original has and the backup lacks: a file renamed there is here only under its old name.
+fn extra_new(ko: bool, plan: &ExtraPlan) -> Option<String> {
+    (plan.new > 0).then(|| match ko {
+        true => format!("아직 백업 안 된 항목 {}개: 먼저 '새 파일·바뀐 파일만 복사'를 하세요", plan.new),
+        false => format!("Not backed up yet: {}. Run \"Copy only new and changed files\" first", plan.new),
+    })
+}
+
+// The status bar's word when there is nothing to ask about, and whether it warns.
+pub(crate) fn extra_none_text(ko: bool, plan: &ExtraPlan) -> (String, bool) {
+    if plan.cut || plan.apart {
+        let why = match (plan.cut, ko) {
+            (true, true) => "이 폴더의 항목이 20만 개를 넘어 아무것도 지우지 않음",
+            (true, false) => "Over 200,000 items in this folder: nothing removed",
+            (false, true) => "두 폴더가 서로 다른 내용으로 보임: 아무것도 지우지 않음",
+            (false, false) => "The two folders look unrelated: nothing removed",
+        };
+        return (why.to_string(), true);
+    }
+    let none = if ko { "원본에 없는 항목 없음" } else { "Nothing here that the original lacks" };
+    let all: Vec<String> = std::iter::once(none.to_string()).chain(extra_new(ko, plan)).chain(extra_left(ko, plan)).collect();
+    (all.join(" · "), plan.unread > 0)
+}
+
+// "Send 12 items the original no longer has (340.0 MB) to the Recycle Bin?", both folders, the first 6, what to know.
+pub(crate) fn extra_ask_text(ko: bool, plan: &ExtraPlan, root: &Path, orig: &Path, no_bin: bool) -> String {
+    let n = plan.items.len();
+    let size = human(plan.items.iter().map(|x| x.size).sum());
+    let s = if n == 1 { "" } else { "s" };
+    let mut text = match (ko, no_bin) {
+        (true, true) => format!("원본에 없는 항목 {n}개({size})를 영구 삭제합니다(되돌릴 수 없음). 계속할까요?"),
+        (true, false) => format!("원본에 없는 항목 {n}개({size})를 휴지통으로 보낼까요?"),
+        (false, true) => format!("Delete {n} item{s} the original no longer has ({size}) for good? This can't be undone."),
+        (false, false) => format!("Send {n} item{s} the original no longer has ({size}) to the Recycle Bin?"),
+    };
+    let both = crate::preview::group_digits(plan.both as u64);
+    text += &match ko {
+        true => format!("\n\n지울 폴더: {}\n원본 폴더: {}\n양쪽에 다 있는 파일: {both}개\n", root.display(), orig.display()),
+        false => format!("\n\nRemove from: {}\nOriginal: {}\nFiles on both sides: {both}\n", root.display(), orig.display()),
+    };
+    for x in plan.items.iter().take(6) {
+        text += &format!("\n{}", x.path.strip_prefix(root).unwrap_or(&x.path).display());
+        if x.dir {
+            text += &if ko { format!("\\ (파일 {}개)", x.files) } else { format!("\\ (files: {})", x.files) };
+        }
+    }
+    text += if n > 6 { "\n…\n" } else { "\n" };
+    for line in extra_new(ko, plan).into_iter().chain(extra_left(ko, plan)) {
+        text += &format!("\n{line}");
+    }
+    text + bin_note(ko, no_bin)
+}
+
+// The status bar's word, from what is really gone; left: asked about but still there.
+pub(crate) fn extra_done_text(ko: bool, gone: usize, bytes: u64, left: usize, plan: &ExtraPlan) -> String {
+    let size = human(bytes);
+    let mut text = match (gone, ko) {
+        (0, true) => "지운 항목 없음".to_string(),
+        (0, false) => "Nothing removed".to_string(),
+        (n, true) => format!("원본에 없는 항목 {n}개({size})를 지움"),
+        (1, false) => format!("Removed 1 item the original no longer has ({size})"),
+        (n, false) => format!("Removed {n} items the original no longer has ({size})"),
+    };
+    if left > 0 {
+        text += &if ko { format!(" · {left}개는 남음") } else { format!(" · {left} left") };
+    }
+    for line in extra_left(ko, plan) {
+        text += &format!(" · {line}");
+    }
+    text
+}
+
+// The ⇄ menu's submenu: this pane is the backup, the one picked the original. While it looks, a row that stops it.
+pub(crate) unsafe fn extra_menu(menu: HMENU, src: usize, others: &[(usize, HSTRING, String)]) {
+    if LOOKING.load(Ordering::SeqCst) == ID_EXTRA_TO {
+        _ = AppendMenuW(menu, MF_STRING, ID_EXTRA_TO + src, &HSTRING::from(tr2(M_EXTRA_STOP)));
+    } else {
+        diff_submenu(menu, src, ID_EXTRA_TO, M_EXTRA, others, !ORGANIZING.load(Ordering::SeqCst));
+    }
+}
+
+// Picked there: only the folder the menu showed for pane k.
+pub(crate) unsafe fn extra_pick(src: usize, k: usize, others: &[(usize, HSTRING, String)]) {
+    // first of all: the Stop row has the number of the pane it is picked in, not of an original
+    if LOOKING.load(Ordering::SeqCst) == ID_EXTRA_TO {
+        return TIDY_STOP.store(true, Ordering::SeqCst);
+    }
+    let now = app(|a| (src < a.s.panes() && k < a.s.panes()).then(|| (a.s.paths[src].clone(), a.s.paths[k].clone())));
+    match (now, others.iter().find(|(i, ..)| *i == k)) {
+        (Some((here, there)), Some((_, _, shown))) if *shown == there && diff_ok(&here, &there) => {
+            tidy(src, ID_EXTRA_TO, move |r, ko, s| unsafe { extra_work(r, Path::new(&there), ko, s) })
+        }
+        _ => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
+// Worker thread: the plan, one question (Cancel by default), the plan once more, then one undoable delete.
+unsafe fn extra_work(root: &Path, orig: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) {
+    if !far_apart(root, orig) {
+        let why = if ko { "두 폴더가 같거나 한쪽이 다른 쪽 안에 있음(또는 확인할 수 없음): 아무것도 지우지 않음" } else { "One folder is the other or inside it, or it can't be told: nothing removed" };
+        return save_note(why.to_string(), true);
+    }
+    let plan = extra_plan(root, orig, EMPTY_CAP, stop);
+    if look_stopped(ko) {
+        return;
+    }
+    if plan.items.is_empty() {
+        let (text, warn) = extra_none_text(ko, &plan);
+        return save_note(text, warn);
+    }
+    let no_bin = no_bin(&root.to_string_lossy());
+    let most = plan.items.iter().map(|x| x.files).sum::<usize>() > plan.both; // more goes than stays
+    let ask = extra_ask_text(ko, &plan, root, orig, no_bin);
+    if !ask_do(None, "Grids", &ask, tr2(if no_bin { YES_GONE } else { YES_BIN }), tr2(NO_CANCEL), no_bin || most, false) {
+        return;
+    }
+    let _busy = Busy::new();
+    save_note(if ko { "지우기 전에 두 폴더를 다시 확인하는 중" } else { "Checking both folders again before removing" }.to_string(), false);
+    // only what both looks found alike: not what is back in the original, was changed here or can't be read any more
+    let again = extra_plan(root, orig, EMPTY_CAP, &mut |_| TIDY_STOP.load(Ordering::SeqCst));
+    if look_stopped(ko) {
+        return; // Grids was closed meanwhile: it doesn't wait for the walk, and nothing is removed
+    }
+    let found = plan.items.len();
+    let same: std::collections::HashSet<&Extra> = again.items.iter().collect();
+    let items: Vec<&Extra> = plan.items.iter().filter(|x| same.contains(x)).collect();
+    let paths: Vec<&Path> = items.iter().map(|x| x.path.as_path()).collect();
+    let Some((gone, failed)) = delete_found(root, &paths, found) else { return };
+    let gone: Vec<&Extra> = items.into_iter().zip(gone).filter(|(_, gone)| *gone).map(|(x, _)| x).collect();
     if !gone.is_empty() || !failed {
-        save_note(junk_done_text(ko, gone.len(), gone.iter().map(|f| f.size).sum(), found - gone.len()), gone.is_empty());
+        save_note(extra_done_text(ko, gone.len(), gone.iter().map(|x| x.size).sum(), found - gone.len(), &plan), gone.is_empty());
     }
 }
 
@@ -1412,7 +1734,7 @@ pub(crate) fn compose_done_text(ko: bool, (done, there, failed): (usize, usize, 
 
 // Picked from the ⇄ menu: the folder the pane shows now, looked through on a worker thread.
 pub(crate) unsafe fn compose_names(src: usize) {
-    tidy(src, ID_COMPOSE, compose_work);
+    tidy(src, ID_COMPOSE, |r, ko, s| unsafe { compose_work(r, ko, s) });
 }
 
 // Worker thread: the plan, one question (Cancel by default), then the renames.
@@ -2685,7 +3007,7 @@ mod tests {
     fn tidy_look_words() {
         assert_eq!(look_text(false, ID_EMPTY, 12345), "Looking for empty folders · 12,345 checked · Ctrl+M, E stops it");
         assert_eq!(look_text(true, ID_EMPTY, 12345), "빈 폴더 찾는 중 · 12,345개 확인 · Ctrl+M, E로 중지");
-        for (id, stop) in [(ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE_STOP)] {
+        for (id, stop) in [(ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE_STOP), (ID_EXTRA_TO, M_EXTRA_STOP)] {
             for (ko, label) in [(false, stop.0), (true, stop.1)] {
                 let key = label.split_once('&').unwrap().1[..1].to_uppercase();
                 assert!(look_text(ko, id, 0).contains(&format!("Ctrl+M, {key}")), "{label}");
@@ -2838,6 +3160,77 @@ mod tests {
 
     // 한글.txt as a Mac stores it
     const LOOSE: &str = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.txt";
+
+    #[test]
+    fn extra_in_backup() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS};
+        let root = std::env::temp_dir().join(format!("grids-extra-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let (b, o) = (root.join("backup"), root.join("original"));
+        let file = |p: PathBuf, data: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        for p in ["keep.txt", r"sub\k.txt", "한글.txt", "Case.TXT", r"clash\x.txt", "new.txt"] {
+            file(o.join(p), "1");
+        }
+        for p in ["keep.txt", r"sub\k.txt", LOOSE, "case.txt", "clash", r"gone\2.txt", r"gone\in\1.txt", r"hid\y.txt", r"hid\Thumbs.db"] {
+            file(b.join(p), "1");
+        }
+        file(b.join(r"sub\old.txt"), "333");
+        unsafe { SetFileAttributesW(&HSTRING::from(b.join(r"hid\Thumbs.db").as_os_str()), FILE_ATTRIBUTE_HIDDEN).unwrap() };
+        let look = || extra_plan(&b, &o, EMPTY_CAP, &mut |_| false);
+        let rel = |plan: &ExtraPlan| plan.items.iter().map(|x| (x.path.strip_prefix(&b).unwrap().to_string_lossy().into_owned(), x.files, x.dirs, x.size)).collect::<Vec<_>>();
+        let (gone, old) = (("gone".to_string(), 2, 1, 2), (r"sub\old.txt".to_string(), 1, 0, 3));
+        let plan = look();
+        assert_eq!(rel(&plan), [gone.clone(), old.clone()]);
+        // keep, k, the split-up name and the other case are pairs; the file named as a folder there is neither
+        assert_eq!((plan.both, plan.new, plan.kept, plan.unread, plan.apart, plan.cut), (4, 1, 1, 0, false, false));
+        // a folder of the original that can't be read: all of its branch stays
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(o.join("sub")).unwrap();
+        let shut = look();
+        drop(held);
+        assert_eq!((rel(&shut), shut.unread), (vec![gone.clone()], 1));
+        // back in the original, or changed in the backup, since the question: not alike at the second look
+        file(o.join(r"sub\old.txt"), "333");
+        assert_eq!(rel(&look()), [gone]);
+        file(b.join(r"gone\3.txt"), "1");
+        assert!(!look().items.contains(&plan.items[0]));
+        // the wrong pane, one that isn't there, the cap and a stop: nothing to remove
+        let wrong = extra_plan(&b.join("gone"), &o, EMPTY_CAP, &mut |_| false);
+        assert!(wrong.apart && wrong.items.is_empty());
+        let none = extra_plan(&b, &root.join("unplugged"), EMPTY_CAP, &mut |_| false);
+        assert!(none.unread == 1 && none.items.is_empty());
+        let (cap, stop) = (extra_plan(&b, &o, 9, &mut |_| false), extra_plan(&b, &o, EMPTY_CAP, &mut |n| n >= 20));
+        assert!(cap.cut && cap.items.is_empty() && stop.cut && stop.items.is_empty());
+        assert!(far_apart(&b, &o) && !far_apart(&b, &b) && !far_apart(&b, &b.join("gone")) && !far_apart(&b.join("sub"), &b) && !far_apart(&b, &root.join("unplugged")));
+        _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extra_words() {
+        let (root, orig) = (Path::new(r"E:\b"), Path::new(r"D:\a"));
+        let x = |p: &str, dir: bool, files: usize| Extra { path: root.join(p), dir, files, dirs: 0, size: 1024, stamp: 0 };
+        let plan = ExtraPlan { items: vec![x("old", true, 31), x(r"s\x.txt", false, 1)], both: 1200, new: 3, kept: 2, ..Default::default() };
+        let ko = extra_ask_text(true, &plan, root, orig, false);
+        assert!(ko.starts_with("원본에 없는 항목 2개(2.0 KB)를 휴지통으로 보낼까요?\n\n지울 폴더: E:\\b\n원본 폴더: D:\\a\n양쪽에 다 있는 파일: 1,200개\n\nold\\ (파일 31개)\ns\\x.txt\n\n아직 백업 안 된 항목 3개: 먼저"), "{ko}");
+        assert!(ko.contains("\n숨김·링크·온라인 전용이거나 그런 것이 든 2개는 그대로 둠\n휴지통이 없는") && !ko.contains('…'), "{ko}");
+        assert!(ko.contains(&menu_shown(M_NEWER.1)["선택한 항목의 ".len()..]), "the copy's name as on the menu");
+        let en = extra_ask_text(false, &plan, root, orig, true);
+        assert!(en.starts_with("Delete 2 items the original no longer has (2.0 KB) for good? This can't be undone.\n\nRemove from: E:\\b\nOriginal: D:\\a\n"), "{en}");
+        assert!(en.ends_with("This drive has no Recycle Bin."), "{en}");
+        let many = ExtraPlan { items: (0..7).map(|k| x(&format!("f{k}"), false, 1)).collect(), ..Default::default() };
+        let en = extra_ask_text(false, &many, root, orig, false);
+        assert!(en.contains("\nf5\n…\n") && !en.contains("f6") && !en.contains("backed up") && !en.contains("kept"), "{en}");
+        assert_eq!(extra_done_text(true, 12, 340 << 20, 2, &many), "원본에 없는 항목 12개(340.0 MB)를 지움 · 2개는 남음");
+        assert_eq!(extra_done_text(false, 1, 10, 0, &plan), "Removed 1 item the original no longer has (10 B) · 2 kept: hidden, link or online-only, or folders holding such");
+        assert_eq!(extra_none_text(true, &ExtraPlan::default()), ("원본에 없는 항목 없음".to_string(), false));
+        assert!(extra_none_text(false, &ExtraPlan { new: 1, unread: 1, ..Default::default() }).0.starts_with("Nothing here that the original lacks · Not backed up yet: 1."));
+        for (plan, word) in [(ExtraPlan { apart: true, ..Default::default() }, "서로 다른"), (ExtraPlan { cut: true, ..Default::default() }, "20만")] {
+            let (text, warn) = extra_none_text(true, &plan);
+            assert!(warn && text.contains(word), "{text}");
+        }
+    }
 
     #[test]
     fn composed_names() {
