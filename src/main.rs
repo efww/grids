@@ -92,6 +92,7 @@ mod switcher;
 mod grep;
 mod subfolder;
 mod photos;
+mod photoclean;
 mod photopdf;
 mod docpics;
 mod recode;
@@ -174,6 +175,7 @@ use switcher::*;
 use grep::*;
 use subfolder::*;
 use photos::*;
+use photoclean::*;
 use photopdf::*;
 use docpics::*;
 use recode::*;
@@ -885,7 +887,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_FASTCOPY_TO + k), OpenPick::Shell);
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_KEEP_TO + k, ID_HAVE_TO + k, ID_EXTRA_TO + k, ID_MOVED_TO + k, ID_FASTCOPY_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_REPLACE, ID_LOGIN, ID_ORG,ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_ORG_MATCH, ID_ORG_PART,ID_ORG_PART + 1, ID_ORG_PART + 2, ID_ORG_PART + 3, ID_ORG_PART + 4, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_THUMBS, ID_THUMBS_NEW, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FETCH, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_NEWER_STOP, ID_FASTCOPY_CHOOSE, ID_FASTCOPY_STOP, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_REPLACE, ID_LOGIN, ID_ORG,ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_ORG_MATCH, ID_ORG_PART,ID_ORG_PART + 1, ID_ORG_PART + 2, ID_ORG_PART + 3, ID_ORG_PART + 4, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_CLEAN, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_THUMBS, ID_THUMBS_NEW, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FETCH, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_NEWER_STOP, ID_FASTCOPY_CHOOSE, ID_FASTCOPY_STOP, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell.into_iter().chain(ID_WALL..ID_WALL + WALL_ROWS) {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
             menu.push(p);
@@ -5244,7 +5246,7 @@ mod tests {
         ];
         open.extend(shell.map(|(id, l)| (id, l, false)));
         open.extend((0..3).flat_map(|k| [(ID_ORG + k, M_ORG, true), (ID_PHOTO + k, M_PHOTO, true), (ID_TOUCH + k, M_TOUCH, true)]));
-        open.extend([(ID_PHOTO_PDF, M_PHOTO, true), (ID_DOC_PICS, M_DOC_PICS, false), (ID_ORG_KIND, M_ORG, true), (ID_ORG_NAME, M_ORG, true), (ID_ORG_MATCH, M_ORG, true),(ID_TOUCH_DIRS, M_TOUCH, true)]);
+        open.extend([(ID_PHOTO_CLEAN, M_PHOTO_CLEAN, false), (ID_PHOTO_PDF, M_PHOTO, true), (ID_DOC_PICS, M_DOC_PICS, false), (ID_ORG_KIND, M_ORG, true), (ID_ORG_NAME, M_ORG, true), (ID_ORG_MATCH, M_ORG, true),(ID_TOUCH_DIRS, M_TOUCH, true)]);
         open.extend((0..PARTS.len()).map(|k| (ID_ORG_PART + k, M_ORG, true)));
         open.extend((ID_SPLIT..=ID_JOIN).map(|id| (id, M_SPLIT, true)));
         open.extend((ID_WALL..ID_WALL + WALL_ROWS).map(|id| (id, M_WALL, true)));
@@ -5274,7 +5276,7 @@ mod tests {
         let needs = [
             (ID_FIT, true), (ID_INUSE, false), (ID_CLIPADD, false), (ID_PRINT, false), (ID_HASH, false), (ID_DOCCMP, false), (ID_UNBLOCK, false), (ID_RECODE, false), (ID_MERGE, false),
             (ID_GROUP, false), (ID_UNGROUP, false), (ID_STAMP, false), (ID_COPIES, false), (ID_REPLACE, false), (ID_LOGIN, false), (ID_PACK_TO, true), (ID_UNPACK_TO, true), (ID_SKEL_CHOOSE, true), (ID_NEWER_CHOOSE, true), (ID_FASTCOPY_CHOOSE, true),
-            (ID_SPLIT, true), (ID_ORG, true), (ID_TOUCH, true), (ID_TOUCH, false), (ID_TOUCH_DIRS, false), (ID_PHOTO, false), (ID_PHOTO_PDF, false), (ID_DOC_PICS, false), (ID_WALL, true),
+            (ID_SPLIT, true), (ID_ORG, true), (ID_TOUCH, true), (ID_TOUCH, false), (ID_TOUCH_DIRS, false), (ID_PHOTO, false), (ID_PHOTO_CLEAN, false), (ID_PHOTO_PDF, false), (ID_DOC_PICS, false), (ID_WALL, true),
         ];
         for (id, head) in needs {
             assert!(ko(id, head, none).starts_with("지금은 고른 항목이 없음"), "{id}");
@@ -5643,7 +5645,7 @@ mod tests {
 
         let (md, md_ko) = (include_str!("../README.md"), include_str!("../README.ko.md"));
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
-        let mut open_in = vec![M_FIT, M_CHOOSE, M_SAME, M_THUMBS, M_THUMBS_NEW, M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_COPY_ALL, M_MOVE_LINK, M_LINK_BACK];
+        let mut open_in = vec![M_FIT, M_CHOOSE, M_SAME, M_THUMBS, M_THUMBS_NEW, M_PHOTO_CLEAN, M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_COPY_ALL, M_MOVE_LINK, M_LINK_BACK];
         for slot in menu_slots() {
             let plain: Vec<_> = slot.iter().filter(|t| !M_STOPS.contains(t) && !t.0.contains("{n}")).copied().collect();
             open_in.extend(if plain.is_empty() { slot.to_vec() } else { plain });
@@ -6195,7 +6197,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 84] = [
+    const SOURCES: [(&str, &str); 85] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -6228,6 +6230,7 @@ mod tests {
         ("paste.rs", include_str!("paste.rs")),
         ("peek.rs", include_str!("peek.rs")),
         ("photos.rs", include_str!("photos.rs")),
+        ("photoclean.rs", include_str!("photoclean.rs")),
         ("photopdf.rs", include_str!("photopdf.rs")),
         ("docpics.rs", include_str!("docpics.rs")),
         ("recode.rs", include_str!("recode.rs")),

@@ -49,7 +49,7 @@ pub(crate) static PHOTOS_STOP: AtomicBool = AtomicBool::new(false);
 static SHRUNK: AtomicUsize = AtomicUsize::new(0);
 static TO_SHRINK: AtomicUsize = AtomicUsize::new(0);
 
-/// (photos done, of) while smaller copies or a PDF (photopdf.rs) are being made; docpics.rs counts documents.
+/// (photos done, of) while smaller or cleaned (photoclean.rs) copies or a PDF (photopdf.rs) are being made; docpics.rs counts documents.
 pub(crate) fn photos_progress() -> Option<(u64, u64)> {
     SHRINKING.load(Ordering::SeqCst).then(|| (SHRUNK.load(Ordering::Relaxed) as u64, TO_SHRINK.load(Ordering::Relaxed) as u64))
 }
@@ -158,9 +158,9 @@ pub(crate) fn done_text(ko: bool, c: &ShrinkCount) -> String {
     t
 }
 
-// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Combine into one PDF / Set as desktop
-// background ▸ / Save the pictures inside documents / Find the same photo in other sizes / Prepare thumbnails". The sizes and
-// the PDF are for the selected photos (`ok`), the background for the `walls` of them it can use, the next for the selected
+// "Photos ▸ Small — long side 1280 px / Medium — 1920 px / Large — 2560 px / Copies without GPS / Combine into one PDF / Set as
+// desktop background ▸ / Save the pictures inside documents / Find the same photo in other sizes / Prepare thumbnails". The
+// copies and the PDF are for the selected photos (`ok`), the background for the `walls` of them it can use, the next for the selected
 // documents (`docs`), the last two for the whole folder: it opens in any folder on disk. `picks`, `local`: thumbs_menu's.
 pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, walls: usize, docs: bool, on_disk: bool, picks: bool, local: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
@@ -174,6 +174,7 @@ pub(crate) unsafe fn photo_menu(menu: HMENU, ok: bool, walls: usize, docs: bool,
     for (k, name) in names.into_iter().enumerate() {
         _ = AppendMenuW(sub, ok, ID_PHOTO + k, &HSTRING::from(name));
     }
+    _ = AppendMenuW(sub, ok, ID_PHOTO_CLEAN, &HSTRING::from(tr2(M_PHOTO_CLEAN)));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     _ = AppendMenuW(sub, ok, ID_PHOTO_PDF, &HSTRING::from(tr2(M_PHOTO_PDF)));
     wall_menu(sub, walls, idle);
@@ -934,6 +935,35 @@ mod tests {
             std::fs::write(&txt, b"not a picture").unwrap();
             assert!(shrink_file(&wic, &txt.to_string_lossy(), 1280, None).is_err());
             assert!(!d.join("fake (1280px).jpg").exists());
+            _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    // Windows' own JPEG and PNG cleaned (photoclean.rs): every pixel the same, still turned, the date taken gone.
+    #[test]
+    fn cleaned_copies_of_real_pictures() {
+        unsafe {
+            _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let d = std::env::temp_dir().join(format!("grids-cleaned-{}", std::process::id()));
+            _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let read = |path: &Path| {
+                let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path.to_string_lossy().as_ref()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).unwrap();
+                let frame = dec.GetFrame(0).unwrap();
+                let conv = wic.CreateFormatConverter().unwrap();
+                conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).unwrap();
+                let mut px = vec![0u8; 320 * 240 * 4];
+                conv.CopyPixels(std::ptr::null(), 320 * 4, &mut px).unwrap();
+                (px, orient_taken(&frame, true).0)
+            };
+            for (name, jpeg, turn) in [("a.jpg", true, 6), ("b.jpg", true, 1), ("c.png", false, 1)] {
+                let (from, to) = (d.join(name), d.join(format!("clean {name}")));
+                make_pic_of(&wic, &from, 320, 240, jpeg, turn, "2024:05:01 12:34:56", &|x, y| [x as u8, y as u8, (x * y) as u8, if jpeg { 255 } else { x as u8 }]);
+                std::fs::write(&to, clean_photo(&std::fs::read(&from).unwrap()).unwrap()).unwrap();
+                assert!(read(&from) == read(&to) && read(&to).1 == turn, "{name}");
+                assert_eq!((look(&wic, &from).4.is_some(), look(&wic, &to).4), (jpeg, None), "{name}");
+            }
             _ = std::fs::remove_dir_all(&d);
         }
     }

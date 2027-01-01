@@ -1919,8 +1919,9 @@ pub(crate) const M_INUSE: (&str, &str) = ("&Which program is using this?", "어�
 pub(crate) const M_HASH: (&str, &str) = ("Chec&ksum (SHA-256) of the selected files", "선택한 파일의 체크섬(SHA-256)(&K)");
 pub(crate) const M_HASH_STOP: (&str, &str) = ("Stop the chec&ksum ({p}%)", "체크섬 계산 중지(&K) ({p}%)");
 pub(crate) const M_ORG: (&str, &str) = ("Sort the selected files into &date, kind, name, count or size folders", "선택한 파일을 날짜·종류·이름·개수·용량별 폴더로 정리(&D)");
-pub(crate) const M_PHOTO: (&str, &str) = ("P&hotos: smaller copies, one PDF, desktop background, out of documents, find the same photo, thumbnails", "사진: 크기 줄인 사본 · PDF로 묶기 · 바탕 화면 배경 · 문서에서 꺼내기 · 같은 사진 찾기 · 썸네일(&H)");
+pub(crate) const M_PHOTO: (&str, &str) = ("P&hotos: smaller copies, copies without GPS, one PDF, desktop background, out of documents, find the same photo, thumbnails", "사진: 크기 줄인 사본 · 위치 지운 사본 · PDF로 묶기 · 바탕 화면 배경 · 문서에서 꺼내기 · 같은 사진 찾기 · 썸네일(&H)");
 // in its submenu, under S / M / L
+pub(crate) const M_PHOTO_CLEAN: (&str, &str) = ("Copies without &GPS and camera data — same quality", "위치·촬영 정보 지운 사본 — 원본 화질 그대로(&G)");
 pub(crate) const M_PHOTO_PDF: (&str, &str) = ("Combine into one &PDF — one photo per page, by name", "PDF 하나로 묶기 — 한 장에 한 쪽, 이름순(&P)");
 pub(crate) const M_WALL: (&str, &str) = ("Set as desktop &background", "바탕 화면 배경으로(&B)");
 pub(crate) const M_DOC_PICS: (&str, &str) = ("Save the pictures inside &documents", "문서에 든 사진 꺼내기(&D)");
@@ -2313,7 +2314,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_extra_pick(p) => MI_EMPTY, // Delete
             p if is_moved_pick(p) => MI_MOVE,
             p if is_org_pick(p) => MI_ORG,
-            p if is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || p == ID_THUMBS || p == ID_THUMBS_NEW || is_wall_pick(p) => MI_PHOTO,
+            p if is_photo_pick(p) || p == ID_PHOTO_CLEAN || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || p == ID_THUMBS || p == ID_THUMBS_NEW || is_wall_pick(p) => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
             p if is_split_pick(p) => MI_SPLIT,
             _ => MI_WINMERGE, // ID_WM_PAIR and ID_WM_PANE's rows: is_shell_pick's last
