@@ -434,8 +434,10 @@ unsafe fn draw_button_face(d: &DRAWITEMSTRUCT) {
         // without the icon list or its index, or when the letter would be cut, the letter alone as before
         let kind = app(|a| a.drives.iter().find(|x| x.2 == d.hwndItem).map(|x| x.1));
         let ix = kind.map_or(-1, drive_icon);
-        if rc.right - rc.left >= s(40) && ix >= 0 {
-            let icon = RECT { left: rc.left + s(6), top: rc.top + (rc.bottom - rc.top - s(16)) / 2, right: rc.left + s(22), bottom: 0 };
+        let spare = rc.right - rc.left - s(46); // the wide button's own width; more with Bigger buttons, shared by both sides
+        if spare >= 0 && ix >= 0 {
+            let left = rc.left + s(6) + spare / 2;
+            let icon = RECT { left, top: rc.top + (rc.bottom - rc.top - s(16)) / 2, right: left + s(16), bottom: 0 };
             let after = icon.right + s(4);
             if let Some(il) = (after + text_w(dc, &label, font) <= rc.right).then(|| small_ilist()).flatten() {
                 if shell_icon(dc, &il, ix, RECT { right: icon.left + s(16), bottom: icon.top + s(16), ..icon }) {

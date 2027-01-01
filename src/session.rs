@@ -56,6 +56,7 @@ pub(crate) struct Session {
     pub(crate) net_refresh: bool,      // a network folder changed elsewhere is read again on its own (View menu), app-wide
     pub(crate) queue_copies: bool,     // copies and moves to one drive or share go one at a time (View menu, paste.rs), app-wide
     pub(crate) compact: bool,          // Compact spacing: thinner gaps between panes and tab strips (View menu, geometry.rs), app-wide
+    pub(crate) big_buttons: bool,      // Bigger buttons: toolbar, pane bar and gaps (View menu, geometry.rs); never with compact (flip_spacing), app-wide
     pub(crate) kind_ink: bool,         // file names coloured by kind in the classic list (View menu, panes.rs dark_view_proc), app-wide
     pub(crate) dim_idle: bool,         // the other panes' file lists dimmed (View menu, panes.rs dark_view_proc), app-wide
     pub(crate) fav_quick: bool,        // favourites are pinned to Explorer's Quick access too (View menu, favourites.rs sync_quick_pins), app-wide
@@ -120,6 +121,7 @@ impl Default for Session {
             net_refresh: true,
             queue_copies: true,
             compact: false,
+            big_buttons: false,
             kind_ink: true,
             dim_idle: false,
             fav_quick: false,
@@ -426,6 +428,7 @@ impl Session {
                 "queue_copies" => s.queue_copies = v.trim() != "0",
                 "ext_tab" => s.ext_tab = v.trim() != "0",
                 "compact" => s.compact = v.trim() == "1",
+                "big_buttons" => s.big_buttons = v.trim() == "1",
                 "kind_ink" => s.kind_ink = v.trim() != "0",
                 "dim_idle" => s.dim_idle = v.trim() == "1",
                 "tc_keys" => s.tc_keys = v.trim() == "1",
@@ -471,6 +474,7 @@ impl Session {
                 }
             }
         }
+        s.compact &= !s.big_buttons; // both in the file (edited by hand): Bigger buttons wins
         s.colr = fix(std::mem::take(&mut s.colr), s.heights.len());
         // one group per column; an older single group applies to every column
         let group = |c: usize| if rowr.len() == s.heights.len() { rowr.get(c) } else { rowr.first() };
@@ -479,6 +483,11 @@ impl Session {
             s.active = 0;
         }
         s
+    }
+
+    /// Compact spacing, or (`big`) Bigger buttons, on or off; one turned on turns the other off.
+    pub(crate) fn flip_spacing(&mut self, big: bool) {
+        (self.compact, self.big_buttons) = (!big && !self.compact, big && !self.big_buttons);
     }
 
     pub(crate) fn to_ini(&self) -> String {
@@ -534,6 +543,9 @@ impl Session {
         o += &format!("ext_tab={}\n", self.ext_tab as u8); // the same
         if self.compact {
             o += "compact=1\n"; // only when on: off (the default) leaves grids.ini as it was; older Grids skip the key
+        }
+        if self.big_buttons {
+            o += "big_buttons=1\n"; // the same
         }
         if !self.kind_ink {
             o += "kind_ink=0\n"; // only when off, the same way round
@@ -1777,6 +1789,7 @@ mod tests {
             net_refresh: false,
             queue_copies: false,
             compact: true,
+            big_buttons: false, // its default: never on together with compact (see ini_keys_documented)
             kind_ink: false,
             dim_idle: true,
             fav_quick: true,
@@ -1934,6 +1947,8 @@ mod tests {
         }
         let at = want.iter().position(|k| k == "cols").unwrap() + 1;
         want.insert(at, "grid".into());
+        let at = want.iter().position(|k| k == "compact").unwrap() + 1;
+        want.insert(at, "big_buttons".into()); // never written with compact, so not in every()
         let table = |md: &str, head: &str| -> Vec<String> {
             let md = md.replace("\r\n", "\n");
             let sec = md.split_once(head).unwrap_or_else(|| panic!("no {head:?} heading")).1;
@@ -2264,6 +2279,14 @@ mod tests {
             assert!(!Session::parse(v).compact, "{v:?}");
         }
         assert!(!Session::default().to_ini().contains("compact=")); // off: not written at all
+        // Bigger buttons: the same, and never together with compact spacing, in the file or by the menu
+        let mut s = Session::parse("big_buttons=1\ncompact=1\n");
+        assert!(s.big_buttons && !s.compact && Session::parse(&s.to_ini()).big_buttons);
+        assert!(!Session::parse("big_buttons=yes\n").big_buttons && !Session::default().to_ini().contains("big_buttons="));
+        for (big, want) in [(false, (true, false)), (true, (false, true)), (true, (false, false)), (false, (true, false)), (false, (false, false))] {
+            s.flip_spacing(big);
+            assert_eq!((s.compact, s.big_buttons), want);
+        }
         // background tones: only their own word picks one, each theme apart, and the usual ones aren't written
         let tones = |t: &str| Session::parse(t).to_ini().lines().filter(|l| l.starts_with("tone_")).map(String::from).collect::<Vec<_>>();
         assert_eq!(tones("tone_light=gray\r\n"), ["tone_light=gray"]);
@@ -2428,6 +2451,7 @@ mod tests {
             net_refresh: true,
             queue_copies: true,
             compact: false,
+            big_buttons: false,
             kind_ink: true,
             dim_idle: false,
             fav_quick: false,

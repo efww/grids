@@ -820,7 +820,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 id if (ID_WSL as usize..ID_WSL as usize + MAX_WSL).contains(&id) => wake_wsl(id - ID_WSL as usize, None),
                 id if (ID_NET as usize..ID_NET as usize + MAX_NET).contains(&id) => wake_net(id - ID_NET as usize, None),
                 // on / off switches: each says on the status line what it is now and how to undo it (toggle_said)
-                id @ (ID_TREE | ID_TREE_QUICK | ID_TABS | ID_COMPACT | ID_DBLUP | ID_SPOT | ID_NET_REFRESH | ID_QUEUE | ID_KEY_TIPS | ID_CTRL_HINTS | ID_TC_KEYS) => {
+                id @ (ID_TREE | ID_TREE_QUICK | ID_TABS | ID_COMPACT | ID_BIG | ID_DBLUP | ID_SPOT | ID_NET_REFRESH | ID_QUEUE | ID_KEY_TIPS | ID_CTRL_HINTS | ID_TC_KEYS) => {
                     toggle_said(id, false, || flip_view(h, id))
                 }
                 ID_FULL => toggle_said(ID_FULL, false, || toggle_full(h)),
@@ -959,6 +959,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_QUEUE, app(|a| a.s.queue_copies));
                 check(ID_TABS, TABS_ON.load(Ordering::Relaxed));
                 check(ID_COMPACT, app(|a| a.s.compact));
+                check(ID_BIG, app(|a| a.s.big_buttons));
                 check(ID_KIND_INK, app(|a| a.s.kind_ink));
                 check(ID_DIM_IDLE, app(|a| a.s.dim_idle));
                 check(ID_HOTKEY, hot);
@@ -4293,11 +4294,12 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 17] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 18] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
     (ID_COMPACT, "Compact spac&ing", "촘촘한 간격(&I)"),
+    (ID_BIG, "&Bigger buttons", "큰 버튼(&B)"),
     (ID_FULL, "F&ull screen\tF11", "전체 화면(&U)\tF11"),
     (ID_HIDDEN, "Show &hidden files\tCtrl+H", "숨김 파일 표시(&H)\tCtrl+H"),
     (ID_GATHER, "&Open folders from Explorer windows\tCtrl+Shift+O", "탐색기 창의 폴더 가져오기(&O)\tCtrl+Shift+O"),
@@ -4375,11 +4377,12 @@ pub(crate) const TONE_ITEMS: [(&str, &str); 4] =
 
 // View > Reset view settings…: the switches it puts back, each with its setting. What it leaves alone (Windows' own
 // settings, Windows integration, the language, update checks) is listed in the view_reset_changes test.
-pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 14] = [
+pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 15] = [
     (ID_TREE, |s| s.tree),
     (ID_TREE_QUICK, |s| s.tree_quick),
     (ID_TABS, |s| s.tabs_on),
     (ID_COMPACT, |s| s.compact),
+    (ID_BIG, |s| s.big_buttons),
     (ID_KIND_INK, |s| s.kind_ink),
     (ID_DIM_IDLE, |s| s.dim_idle),
     (ID_DBLUP, |s| s.dblup),
@@ -4495,7 +4498,8 @@ unsafe fn flip_view(h: HWND, id: usize) {
         ID_TREE => toggle_tree(),
         ID_TREE_QUICK => toggle_tree_quick(),
         ID_TABS => toggle_tabs(),
-        ID_COMPACT => toggle_compact(),
+        ID_COMPACT => toggle_spacing(false),
+        ID_BIG => toggle_spacing(true),
         ID_KIND_INK => toggle_kind_ink(),
         ID_DIM_IDLE => toggle_dim_idle(),
         ID_DBLUP => app(|a| a.s.dblup ^= true),

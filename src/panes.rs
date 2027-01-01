@@ -597,7 +597,8 @@ unsafe fn pane_geo_wide(h: HWND, dpi: i32, wide: Option<Wide>) -> PaneGeo {
             Wide::No
         }
     });
-    pane_geo_at(rc.right, rc.bottom, dpi, text_grow_now(), TABS_ON.load(Ordering::Relaxed), DENSE_ON.load(Ordering::Relaxed), wide, rounded())
+    let (tabs, dense, big) = (TABS_ON.load(Ordering::Relaxed), DENSE_ON.load(Ordering::Relaxed), BIG_ON.load(Ordering::Relaxed));
+    pane_geo_at(rc.right, rc.bottom, dpi, bar_grow_now(dpi), tabs, dense, big, wide, rounded())
 }
 
 // Posted to a pane: its address edit, clicked while it showed typed text, took the focus; spread it now that the
@@ -647,7 +648,8 @@ unsafe fn head_moves(h: HWND) -> Option<(Vec<(HWND, RECT)>, PaneGeo)> {
     let ctl = |id: i32| GetDlgItem(Some(h), id).unwrap_or_default();
     let mut moves: Vec<(HWND, RECT)> = [ID_BACK, ID_FWD, ID_UP, ID_OPEN_IN].iter().zip(pg.btn).map(|(&id, r)| (ctl(id), r)).collect();
     moves.push((ctl(ID_EDIT), inside(pg.addr, crumb_field(pg.addr, dpi).left - pg.addr.left, s(6)))); // where the crumbs start
-    moves.push((ctl(ID_FILTER), inside(pg.filt, s(24), s(6))));
+    let icon_w = filter_icon_rect(pg.filt, s(24)).map_or(s(24), |r| r.right - r.left); // folded: the whole slot, no edit
+    moves.push((ctl(ID_FILTER), inside(pg.filt, icon_w, s(6))));
     moves.push((ctl(ID_FAV), pg.fav));
     Some((moves, pg))
 }
@@ -700,7 +702,9 @@ pub(crate) unsafe fn relayout() {
         }
         let g = geo(a);
         let s = |v: i32| v * a.dpi / 96;
-        let btn_h = bars_h(a.dpi, text_grow_now()).1; // toolbar buttons grow with the Text size, as the toolbar does
+        let btn_h = bars_h(a.dpi, bar_grow_now(a.dpi)).1; // toolbar buttons grow with the Text size, as the toolbar does
+        let extra = tb_extra(a.s.big_buttons, g.w, a.dpi); // Bigger buttons: wider too
+        let (bw, pw, mw) = (s(32) + extra, s(30) + extra, s(28) + extra); // icon buttons, place buttons, the … button
         let sr = side_rect(&g);
         // a rounded plate (Windows 11): the tree's square corners stay inside its curve, as a pane's list does
         let foot = if rounded() { card_radius(a.dpi) } else { s(2) };
@@ -712,15 +716,15 @@ pub(crate) unsafe fn relayout() {
         // the Everything magnifier only while Everything runs
         let ev = unsafe { ev_shown() };
         shown.push((tb(ID_TB_EV), ev));
-        let left = [(ID_TB_LAYOUT, s(70)), (ID_TB_SAVE, s(32)), (ID_TB_LOAD, s(32)), (ID_TB_VIEW, s(32)), (ID_TB_FAV, s(32)), (ID_TB_EV, s(32))];
+        let left = [(ID_TB_LAYOUT, s(70)), (ID_TB_SAVE, bw), (ID_TB_LOAD, bw), (ID_TB_VIEW, bw), (ID_TB_FAV, bw), (ID_TB_EV, bw)];
         for (id, w) in left.into_iter().filter(|&(id, _)| id != ID_TB_EV || ev) {
             moves.push((tb(id), RECT { left: x, top: s(5), right: x + w, bottom: s(5) + btn_h }));
             x += w + s(4);
         }
         let right = g.w - g.pad; // the theme toggle sits at the far right
-        moves.push((tb(ID_TB_THEME), RECT { left: right - s(32), top: s(5), right, bottom: s(5) + btn_h }));
+        moves.push((tb(ID_TB_THEME), RECT { left: right - bw, top: s(5), right, bottom: s(5) + btn_h }));
         // a newer release: the blue Update button just left of it
-        let mut edge = right - s(32);
+        let mut edge = right - bw;
         let up = update_shown();
         if up {
             moves.push((tb(ID_TB_UPDATE), RECT { left: edge - s(8) - s(78), top: s(5), right: edge - s(8), bottom: s(5) + btn_h }));
@@ -741,9 +745,10 @@ pub(crate) unsafe fn relayout() {
         let k = a.devices.len() as i32;
         let l = a.wsls.len() as i32;
         let q = a.nets.len() as i32;
-        let group = |c: i32| if c > 0 { c * (s(30) + s(2)) - s(2) + s(6) } else { 0 };
+        let group = |c: i32| if c > 0 { c * (pw + s(2)) - s(2) + s(6) } else { 0 };
         let (cw, vw, lw, qw) = (group(m), group(k), group(l), group(q));
-        let dw = if x + n * (s(46) + s(2)) - s(2) + s(6) + vw + lw + qw + cw + s(30) <= edge - s(12) { s(46) } else { s(32) };
+        let wide = s(46) + extra;
+        let dw = if x + n * (wide + s(2)) - s(2) + s(6) + vw + lw + qw + cw + pw <= edge - s(12) { wide } else { bw };
         // each place button where it goes; which of them show is judged once they are all placed (place_fit)
         let mut places: Vec<(HWND, RECT)> = Vec::new();
         let at = |l: i32, w: i32| RECT { left: l, top: s(5), right: l + w, bottom: s(5) + btn_h };
@@ -754,46 +759,46 @@ pub(crate) unsafe fn relayout() {
             bx = x - s(2) + s(6);
         }
         for d in &a.devices {
-            places.push((d.h, at(bx, s(30))));
-            bx += s(30) + s(2);
+            places.push((d.h, at(bx, pw)));
+            bx += pw + s(2);
         }
         if k > 0 {
             bx += s(6) - s(2);
         }
         for w in &a.wsls {
-            places.push((w.h, at(bx, s(30))));
-            bx += s(30) + s(2);
+            places.push((w.h, at(bx, pw)));
+            bx += pw + s(2);
         }
         if l > 0 {
             bx += s(6) - s(2);
         }
         for t in &a.nets {
-            places.push((t.h, at(bx, s(30))));
-            bx += s(30) + s(2);
+            places.push((t.h, at(bx, pw)));
+            bx += pw + s(2);
         }
         if q > 0 {
             bx += s(6) - s(2);
         }
         for c in &a.clouds {
-            places.push((c.h, at(bx, s(30))));
-            bx += s(30) + s(2);
+            places.push((c.h, at(bx, pw)));
+            bx += pw + s(2);
         }
         if m > 0 {
             bx += s(6) - s(2);
         }
         let bin = tb(ID_BIN);
         if !bin.0.is_null() {
-            places.push((bin, at(bx, s(30))));
+            places.push((bin, at(bx, pw)));
         }
         // the ones squeezed out of a narrow window gather behind the … button (its menu is Alt+F1's)
         let spans: Vec<(i32, i32)> = places.iter().map(|p| (p.1.left, p.1.right - p.1.left)).collect();
-        let (fit, more) = place_fit(&spans, edge - s(12), s(6), s(28));
+        let (fit, more) = place_fit(&spans, edge - s(12), s(6), mw);
         for ((h, r), on) in places.into_iter().zip(fit) {
             moves.push((h, r));
             shown.push((h, on));
         }
         if let Some(l) = more {
-            moves.push((tb(ID_TB_MORE), at(l, s(28))));
+            moves.push((tb(ID_TB_MORE), at(l, mw)));
         }
         shown.push((tb(ID_TB_MORE), more.is_some()));
         if !a.status_hwnd.0.is_null() {
@@ -3153,17 +3158,20 @@ pub(crate) unsafe fn toggle_tree() {
 
 // View menu > Compact spacing (as Windows 11 Explorer's compact view or an IDE's compact mode): the margin and the
 // gaps between panes s(4) instead of s(8) (geo), the tab strips s(22) instead of s(26) (pane_geo). The bars stay.
-pub(crate) unsafe fn toggle_compact() {
+// `big`: View menu > Bigger buttons instead (as Office's touch mode): bigger toolbar and pane bar buttons, taller
+// tabs and s(12) gaps. One turned on turns the other off (Session::flip_spacing).
+pub(crate) unsafe fn toggle_spacing(big: bool) {
     if app(|a| a.drag.is_some()) {
         return;
     }
-    let on = app(|a| {
-        a.s.compact ^= true;
-        a.s.compact
+    let (dense, big) = app(|a| {
+        a.s.flip_spacing(big);
+        (a.s.compact, a.s.big_buttons)
     });
-    DENSE_ON.store(on, Ordering::Relaxed);
+    DENSE_ON.store(dense, Ordering::Relaxed);
+    BIG_ON.store(big, Ordering::Relaxed);
     relayout();
-    // a pane whose size came out the same still lays out its thinner / thicker strip
+    // a pane whose size came out the same still lays out its own bar and strip again
     for h in app(|a| a.panes.iter().flatten().map(|p| p.hwnd).collect::<Vec<_>>()) {
         layout_pane(h);
     }

@@ -565,6 +565,7 @@ fn main() -> Result<()> {
         KO.store(s.ko, Ordering::Relaxed);
         TABS_ON.store(s.tabs_on, Ordering::Relaxed);
         DENSE_ON.store(s.compact, Ordering::Relaxed); // with the gaps geo() reads from s, before any pane is laid out
+        BIG_ON.store(s.big_buttons, Ordering::Relaxed); // the same
         QUEUE_ON.store(s.queue_copies, Ordering::Relaxed);
         KIND_ON.store(s.kind_ink, Ordering::Relaxed);
         DIM_ON.store(s.dim_idle, Ordering::Relaxed);
@@ -5395,11 +5396,12 @@ mod tests {
     fn view_reset_changes() {
         let new = Session::new_install();
         assert!(new.follow && view_changes(&new, &new).is_empty());
-        let flips: [(usize, fn(&mut Session)); 14] = [
+        let flips: [(usize, fn(&mut Session)); 15] = [
             (ID_TREE, |s| s.tree ^= true),
             (ID_TREE_QUICK, |s| s.tree_quick ^= true),
             (ID_TABS, |s| s.tabs_on ^= true),
             (ID_COMPACT, |s| s.compact ^= true),
+            (ID_BIG, |s| s.big_buttons ^= true),
             (ID_KIND_INK, |s| s.kind_ink ^= true),
             (ID_DIM_IDLE, |s| s.dim_idle ^= true),
             (ID_DBLUP, |s| s.dblup ^= true),

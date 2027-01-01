@@ -1025,7 +1025,7 @@ pub(crate) unsafe fn head_hot_of(h: HWND, x: i32, y: i32) -> Option<HeadHot> {
 unsafe fn head_hot_rect(h: HWND, t: HeadHot, dpi: i32) -> RECT {
     let pg = pane_geo_of(h, dpi);
     match t {
-        HeadHot::Kind => RECT { right: pg.filt.left + 24 * dpi / 96, ..pg.filt }, // the icon can be wider than a narrow pill
+        HeadHot::Kind => filter_icon_rect(pg.filt, 24 * dpi / 96).unwrap_or(pg.filt),
         _ => pg.tabs,
     }
 }
@@ -1221,12 +1221,13 @@ pub(crate) unsafe fn paint_pane(h: HWND) {
             fill(dc, RECT { left: pg.view.left + l, top: pg.view.top - s(2), right: pg.view.left + r, bottom: pg.view.top }, c);
         }
         if let Some(slot) = slot {
+            let x = slot.left + ((slot.right - slot.left - s(24)) / 2).max(0); // centred in a wider folded slot (Bigger buttons)
             if filtered {
                 // filter applied: accent chip left of the edit (which starts at filt.left + s(24))
                 let chip = RECT {
-                    left: pg.filt.left + s(3),
+                    left: x + s(3),
                     top: pg.filt.top + s(3),
-                    right: (pg.filt.left + s(21)).min(slot.right),
+                    right: (x + s(21)).min(slot.right),
                     bottom: pg.filt.bottom - s(3),
                 };
                 if chip.right > chip.left {
@@ -1234,7 +1235,7 @@ pub(crate) unsafe fn paint_pane(h: HWND) {
                     text(dc, chip, ICON_FILTER, icon_font, on_color(accent), DT_CENTER);
                 }
             } else {
-                let icon = RECT { left: pg.filt.left + s(4), right: (pg.filt.left + s(22)).min(slot.right), ..pg.filt };
+                let icon = RECT { left: x + s(4), right: (x + s(22)).min(slot.right), ..pg.filt };
                 if icon.right > icon.left {
                     text(dc, icon, ICON_SEARCH, icon_font, if kind_hot { pal().text } else { pal().sub }, DT_CENTER);
                 }
