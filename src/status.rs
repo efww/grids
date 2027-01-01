@@ -2249,6 +2249,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_LINK => ("This pane goes to the folder of the shortcut's file and selects it", "바로 가기가 가리키는 파일의 폴더로 가서 그 파일을 선택합니다"),
             ID_ORG_KIND => ("Moves the selected files into Pictures, Documents … folders by extension", "선택한 파일을 확장명에 따라 사진·문서 등 종류별 폴더로 옮깁니다"),
             ID_ORG_NAME => ("One folder per file name; subtitles go with their video, RAW with JPG", "파일 이름마다 폴더를 만들어 옮깁니다 (영상과 자막, RAW와 JPG는 함께)"),
+            ID_ORG_MATCH => ("To the folder here whose name is in the file's name; unclear ones stay", "파일 이름에 폴더 이름이 들어 있으면 그 폴더로 옮깁니다 (애매하면 그대로)"),
             p if is_part_pick(p) => ("New numbered folders filled in name order up to that; pairs stay together", "이름순으로 그만큼씩 묶음 01, 02 … 새 폴더에 담습니다 (짝 파일은 함께)"),
             p if is_org_pick(p) => ("Moves the selected files (no folders) by date, kind, name, count or size", "선택한 파일을 날짜·종류·이름별로, 또는 개수·용량씩 폴더로 옮깁니다 (파일만)"),
             ID_SAME => ("Selects smaller or converted copies of a photo; the biggest of each stays", "가장 큰 사진만 남기고 작은 사본·형식만 바꾼 사본을 선택합니다"),
