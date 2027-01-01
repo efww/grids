@@ -1055,7 +1055,7 @@ pub(crate) unsafe fn update_status() {
         let awake = AWAKE.load(Ordering::Relaxed);
         // a copy joining the line or getting its turn shows at once
         let waiting = if busy { queued() } else { 0 };
-        let del = fastdel_note(KO.load(Ordering::Relaxed)); // Ctrl+Shift+Del's progress
+        let del = own_jobs(KO.load(Ordering::Relaxed)); // their progress
         let zoom = app(|a| a.zoom);
         let rev = SEL_REV[i].load(Ordering::Relaxed);
         let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{only}|{busy}|{del:?}|{awake}|{waiting}|{}|{zoom:?}|{rev}", fv.GetFocusedItem().unwrap_or(-1), off_set());
@@ -1916,6 +1916,11 @@ unsafe fn selection_size(i: usize, path: &str, fv: &IFolderView2, sel: i32, busy
     }
 }
 
+// The jobs with words of their own instead of "copying": Ctrl+Shift+Del's and the fast copy, each while it runs.
+fn own_jobs(ko: bool) -> Vec<String> {
+    fastdel_note(ko).into_iter().chain(fastcopy_note(ko)).collect()
+}
+
 // The status text around the selection size, the window title, and a new folder size job.
 // false = not settled (a big selection still changing): it runs again on the next look.
 #[allow(clippy::too_many_arguments)]
@@ -1941,12 +1946,12 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderV
         parts.push(only_sel_text(ko, n));
     }
     if busy {
-        // Ctrl+Shift+Del's run counts in COPYING too: "copying" is said only for the others
-        let del = fastdel_note(ko);
-        if COPYING.load(Ordering::Relaxed) > del.iter().len() {
+        // these count in COPYING too: "copying" is said only for the others
+        let own = own_jobs(ko);
+        if COPYING.load(Ordering::Relaxed) > own.len() {
             parts.push(copy_note(ko, AWAKE.load(Ordering::Relaxed), queued()));
         }
-        parts.extend(del);
+        parts.extend(own);
     } else if vol_key(path).is_some() {
         // asked off the UI thread (a dead share would stall it); the last answer for this drive stays meanwhile
         disk = known_disk(path);
@@ -2358,6 +2363,10 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_NEWER_STOP => ("Stops every comparison under way; nothing is copied", "진행 중인 비교를 모두 멈춥니다 (복사는 하지 않음)"),
             ID_NEWER_CHOOSE => ("Copies the new and changed files to a folder you pick", "직접 고른 폴더에 새 파일·바뀐 파일만 복사합니다"),
             p if is_newer_pick(p) => ("Copies the new and changed files to that folder (grey: can't go there)", "그 폴더에 새 파일·바뀐 파일만 복사합니다 (회색: 갈 수 없는 곳)"),
+            p if is_fastcopy_pick(p) && head => ("Up to 8 files at a time for a NAS or SSD; replaces none, no Ctrl+Z", "파일을 최대 8개씩 동시에 복사 (이미 있는 파일은 그대로, Ctrl+Z 안 됨)"),
+            ID_FASTCOPY_STOP => ("Stops it, the files it is on too; what was copied stays", "지금 복사 중인 파일까지 멈춥니다 (이미 복사한 파일은 남음)"),
+            ID_FASTCOPY_CHOOSE => ("Copies several files at a time to a folder you pick", "직접 고른 폴더에 파일을 여러 개씩 동시에 복사합니다"),
+            p if is_fastcopy_pick(p) => ("Copies several files at a time to that folder (grey: can't go there)", "그 폴더에 파일을 여러 개씩 동시에 복사합니다 (회색: 갈 수 없는 곳)"),
             p if is_keep_pick(p) && head => ("Same subfolders made there, each item in its own; asks before replacing", "원래 있던 하위 폴더를 대상에도 만들어 제자리에 복사 (같은 파일은 물어봄)"),
             ID_KEEP_CHOOSE => ("Copies into the same subfolders under a folder you pick", "직접 고른 폴더에 하위 폴더 구조를 살려 복사합니다"),
             p if is_keep_pick(p) => ("Copies into the same subfolders under that folder (grey: can't go there)", "그 폴더에 하위 폴더 구조를 살려 복사합니다 (회색: 갈 수 없는 곳)"),
@@ -2410,7 +2419,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
                     NoLogin::Startup => Some(("Already in the Startup folder: select the original instead", "이미 시작 프로그램 폴더 안에 있음: 원본을 고르세요")),
                     NoLogin::Grids => Some(("For Grids: View > Windows integration > Start with Windows", "Grids는 보기 > Windows 연동 > Windows 시작 시 실행에서 켜세요")),
                 }),
-            p if is_pack_pick(p) || is_newer_pick(p) => unpicked,
+            p if is_pack_pick(p) || is_newer_pick(p) || is_fastcopy_pick(p) => unpicked,
             p if is_unpack_pick(p) => unpicked.or(when(!s.archive, ("No archive is selected: select ZIP, 7z or RAR files", "고른 압축 파일이 없음: ZIP·7z·RAR 파일을 고르세요"))),
             p if is_skel_pick(p) => unpicked.or(when(s.no_dirs, ("Only files are selected: select a folder", "파일만 골랐음: 폴더를 고르세요"))),
             p if is_split_pick(p) => unpicked.or(when(n != 1 || !s.no_dirs, one_file)),
@@ -2572,7 +2581,7 @@ pub(crate) unsafe fn taskbar_button_created() {
 
 /// All of Grids' long jobs in one value (combine), for the taskbar button and the status line's bar. Outside app().
 pub(crate) fn jobs_progress() -> Option<Option<u64>> {
-    combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress(), fastdel_progress(), fetch_progress(), thumbs_progress()])
+    combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress(), fastdel_progress(), fetch_progress(), thumbs_progress(), fastcopy_progress()])
 }
 
 /// The status line's updates and every TIMER_STATUS tick (minimized too): the jobs' progress onto the button.

@@ -214,6 +214,18 @@ pub(crate) fn delete_items(all: &[String], stop: &dyn Fn() -> bool, each: &mut d
     (left, w.bad)
 }
 
+// Why a file couldn't be deleted or copied, in a word or two where it is the usual reason.
+pub(crate) fn held_text(ko: bool, hr: HRESULT) -> String {
+    if [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].iter().any(|e| e.to_hresult() == hr) {
+        if ko { "사용 중" } else { "in use" }.to_string()
+    } else if hr == ERROR_ACCESS_DENIED.to_hresult() {
+        // a program still running gives this too
+        if ko { "사용 중이거나 권한 없음" } else { "in use or no permission" }.to_string()
+    } else {
+        why_text(ko, hr, false)
+    }
+}
+
 // When it is over, `left` of `n` items still there.
 fn done_text(ko: bool, n: usize, left: usize, bad: &Bad, stopped: bool, files: u64, secs: u64) -> String {
     let got = n - left;
@@ -236,14 +248,7 @@ fn done_text(ko: bool, n: usize, left: usize, bad: &Bad, stopped: bool, files: u
         (false, false) => format!("Deleted {got} of {n} for good · {left} not deleted"),
     };
     if let Some((name, hr)) = bad {
-        let why = if [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].iter().any(|e| e.to_hresult() == *hr) {
-            if ko { "사용 중" } else { "in use" }.to_string()
-        } else if *hr == ERROR_ACCESS_DENIED.to_hresult() {
-            // a program still running gives this too
-            if ko { "사용 중이거나 권한 없음" } else { "in use or no permission" }.to_string()
-        } else {
-            why_text(ko, *hr, false)
-        };
+        let why = held_text(ko, *hr);
         s += &match (ko, stopped) {
             (true, true) => " · 못 지움",
             (false, true) => " · not deleted",

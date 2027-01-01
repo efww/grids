@@ -1899,7 +1899,7 @@ pub(crate) unsafe fn skel_menu(menu: HMENU, src: usize, picked: &std::result::Re
 }
 
 // A submenu of the other panes' folders (grey: a shell place, `here`, inside a selected folder), then any other.
-unsafe fn folder_sub(menu: HMENU, ok: bool, here: &str, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)], (base, choose): (usize, usize), title: (&'static str, &'static str)) {
+pub(crate) unsafe fn folder_sub(menu: HMENU, ok: bool, here: &str, picked: &std::result::Result<Vec<String>, Pick>, others: &[(usize, HSTRING, String)], (base, choose): (usize, usize), title: (&'static str, &'static str)) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let keys = picked.as_ref().map(|p| src_keys(p)).unwrap_or_default();
     for (k, label, path) in others {
@@ -1915,7 +1915,7 @@ unsafe fn folder_sub(menu: HMENU, ok: bool, here: &str, picked: &std::result::Re
 
 // folder_sub's pick: pane k's folder as the menu showed it, or one chosen now, checked again; a refusal is said
 // (`why`: only a folder on disk, not into itself; `here`: where the items are). None: cancelled or refused.
-unsafe fn folder_target(src: usize, here: &str, p: usize, (base, choose): (usize, usize), srcs: &[String], others: &[(usize, HSTRING, String)], why: [&str; 2]) -> Option<String> {
+pub(crate) unsafe fn folder_target(src: usize, here: &str, p: usize, (base, choose): (usize, usize), srcs: &[String], others: &[(usize, HSTRING, String)], why: [&str; 2]) -> Option<String> {
     let say = |text: &str| {
         _ = MessageBeep(MB_ICONWARNING);
         set_note(text.to_string());
@@ -2266,6 +2266,13 @@ fn compare_text(ko: bool, seen: usize) -> String {
     }
 }
 
+// FAT on just one side (hours_off's `fat`): with picks from both kinds of drive (a search's results) it is off.
+pub(crate) fn fat_apart(srcs: &[String], dst: &str) -> bool {
+    let dirs: std::collections::HashSet<&Path> = srcs.iter().filter_map(|s| Path::new(s).parent()).collect();
+    let to_fat = on_fat(dst);
+    dirs.iter().all(|d| on_fat(&d.to_string_lossy()) != to_fat)
+}
+
 // Worker thread: update_plan on the disk, counted on the status line. None: stopped, nothing may be copied.
 fn compare(srcs: &[String], dst: &str, cap: usize, resume: bool) -> Option<UpdPlan> {
     let (ko, at) = (KO.load(Ordering::Relaxed), COMPARE_STOP.load(Ordering::SeqCst));
@@ -2283,10 +2290,7 @@ fn compare(srcs: &[String], dst: &str, cap: usize, resume: bool) -> Option<UpdPl
         stopped()
     };
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    // FAT on just one side: with picks from both kinds of drive (a search's results) it is off
-    let dirs: std::collections::HashSet<&Path> = srcs.iter().filter_map(|s| Path::new(s).parent()).collect();
-    let to_fat = on_fat(dst);
-    let fat = dirs.iter().all(|d| on_fat(&d.to_string_lossy()) != to_fat);
+    let fat = fat_apart(srcs, dst);
     let plan = update_plan(srcs, Path::new(dst), &|d: &Path| upd_list(d, &|| stop(0)), cap, resume, fat, workers, &stop);
     // a count still waiting for the status line would cover the result
     SAVED.lock().unwrap_or_else(|e| e.into_inner()).take_if(|t| t.starts_with(COMPARE_SAY.0) || t.starts_with(COMPARE_SAY.1));
@@ -2388,7 +2392,7 @@ pub(crate) unsafe fn newer_menu(menu: HMENU, src: usize, picked: &std::result::R
 }
 
 // folder_target's refusals for a copy.
-fn copy_why() -> [&'static str; 2] {
+pub(crate) fn copy_why() -> [&'static str; 2] {
     [tr("Copies go only to a folder on disk", "디스크 폴더에만 복사할 수 있음"), tr("A folder can't be copied into itself", "폴더를 그 폴더 자신의 안에 복사할 수는 없음")]
 }
 

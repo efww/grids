@@ -113,6 +113,7 @@ mod thumbs;
 mod freeup;
 mod split;
 mod fastdel;
+mod fastcopy;
 mod doccmp;
 mod syntax;
 mod diskimage;
@@ -192,6 +193,7 @@ use thumbs::*;
 use freeup::*;
 use split::*;
 use fastdel::*;
+use fastcopy::*;
 use doccmp::*;
 use diskimage::*;
 use guide::*;
@@ -875,9 +877,10 @@ mod tests {
             assert_eq!(open_in_pick(ID_KEEP_TO + k), OpenPick::Shell);
             assert_eq!(open_in_pick(ID_HAVE_TO + k), OpenPick::Shell);
             assert_eq!(open_in_pick(ID_EXTRA_TO + k), OpenPick::Shell);
-            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_KEEP_TO + k, ID_HAVE_TO + k, ID_EXTRA_TO + k]);
+            assert_eq!(open_in_pick(ID_FASTCOPY_TO + k), OpenPick::Shell);
+            menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_KEEP_TO + k, ID_HAVE_TO + k, ID_EXTRA_TO + k, ID_FASTCOPY_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_REPLACE, ID_LOGIN, ID_ORG,ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_ORG_MATCH, ID_ORG_PART,ID_ORG_PART + 1, ID_ORG_PART + 2, ID_ORG_PART + 3, ID_ORG_PART + 4, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_THUMBS, ID_THUMBS_NEW, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FETCH, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_NEWER_STOP, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_REPLACE, ID_LOGIN, ID_ORG,ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_ORG_MATCH, ID_ORG_PART,ID_ORG_PART + 1, ID_ORG_PART + 2, ID_ORG_PART + 3, ID_ORG_PART + 4, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_THUMBS, ID_THUMBS_NEW, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FETCH, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_NEWER_STOP, ID_FASTCOPY_CHOOSE, ID_FASTCOPY_STOP, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell.into_iter().chain(ID_WALL..ID_WALL + WALL_ROWS) {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
             menu.push(p);
@@ -905,7 +908,7 @@ mod tests {
         }
         assert_eq!(open_in_pick(0), OpenPick::Nothing);
         // just past each range: never an open in, or a copy / move to, a pane
-        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 737, 800, 817, 834, 839, 857, 900, 917, 949, 967, 970, 987, 989, 991, 1129, 1138, 3116, 5000] {
+        for p in [17, 100, 117, 200, 217, 317, 441, 600, 617, 700, 717, 737, 800, 817, 834, 839, 857, 860, 877, 881, 900, 917, 949, 967, 970, 987, 989, 991, 1129, 1138, 3116, 5000] {
             assert_eq!(open_in_pick(p), OpenPick::Unknown, "{p}");
         }
         for p in 0..5000 {
@@ -5163,11 +5166,12 @@ mod tests {
             open.extend([(ID_OPEN_TO + k, ("", ""), false), (ID_SWAP_TO + k, M_SWAP, true), (ID_COPY_TO + k, M_COPY, true), (ID_MOVE_TO + k, M_MOVE, true)]);
             open.extend([(ID_DIFF_TO + k, M_DIFF, true), (ID_LOCK_TO + k, M_LOCK, true), (ID_WM_PANE + k, M_WM_PANE, true), (ID_UNPACK_TO + k, M_UNPACK, true)]);
             open.extend([(ID_SKEL_TO + k, M_SKEL, true), (ID_PACK_TO + k, M_PACK, true), (ID_NEWER_TO + k, M_NEWER, true), (ID_KEEP_TO + k, M_KEEP, true), (ID_HAVE_TO + k, M_HAVE, true)]);
-            open.extend([(ID_EXTRA_TO + k, M_EXTRA, true), (ID_EXTRA_TO + k, M_EXTRA_STOP, false)]);
+            open.extend([(ID_EXTRA_TO + k, M_EXTRA, true), (ID_EXTRA_TO + k, M_EXTRA_STOP, false), (ID_FASTCOPY_TO + k, M_FASTCOPY, true)]);
         }
         open.push((ID_SKEL_CHOOSE, M_SKEL, true)); // the submenu's first row with no other pane
         open.push((ID_NEWER_CHOOSE, M_NEWER, true));
         open.push((ID_KEEP_CHOOSE, M_KEEP, true));
+        open.extend([(ID_FASTCOPY_CHOOSE, M_FASTCOPY, true), (ID_FASTCOPY_STOP, M_FASTCOPY_STOP, false)]);
         for n in [0, SEND_SLOTS - 1] {
             open.extend([(ID_SEND_COPY + n, M_COPY, true), (ID_SEND_MOVE + n, M_MOVE, true)]);
         }
@@ -5212,7 +5216,7 @@ mod tests {
         // nothing selected: every item that needs a selection says so, headings too
         let needs = [
             (ID_FIT, true), (ID_INUSE, false), (ID_CLIPADD, false), (ID_PRINT, false), (ID_HASH, false), (ID_DOCCMP, false), (ID_UNBLOCK, false), (ID_RECODE, false), (ID_MERGE, false),
-            (ID_GROUP, false), (ID_UNGROUP, false), (ID_STAMP, false), (ID_COPIES, false), (ID_REPLACE, false), (ID_LOGIN, false), (ID_PACK_TO, true), (ID_UNPACK_TO, true), (ID_SKEL_CHOOSE, true), (ID_NEWER_CHOOSE, true),
+            (ID_GROUP, false), (ID_UNGROUP, false), (ID_STAMP, false), (ID_COPIES, false), (ID_REPLACE, false), (ID_LOGIN, false), (ID_PACK_TO, true), (ID_UNPACK_TO, true), (ID_SKEL_CHOOSE, true), (ID_NEWER_CHOOSE, true), (ID_FASTCOPY_CHOOSE, true),
             (ID_SPLIT, true), (ID_ORG, true), (ID_TOUCH, true), (ID_TOUCH, false), (ID_TOUCH_DIRS, false), (ID_PHOTO, false), (ID_PHOTO_PDF, false), (ID_DOC_PICS, false), (ID_WALL, true),
         ];
         for (id, head) in needs {
@@ -5860,7 +5864,9 @@ mod tests {
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Conflict copies in a cloud folder**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **클라우드 충돌 사본 찾기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
             (format!("FETCH_SMALL={FETCH_SMALL}, FETCH_AT_ONCE={FETCH_AT_ONCE}"), "- **Download a cloud folder", format!("files under {} MB up to {FETCH_AT_ONCE} at a time", exact(FETCH_SMALL, 1 << 20, "FETCH_SMALL")), "- **클라우드 폴더 미리 내려받기**", format!("{}MB 미만은", FETCH_SMALL >> 20)),
             (format!("FETCH_AT_ONCE={FETCH_AT_ONCE}"), "- **Download a cloud folder", format!("up to {FETCH_AT_ONCE} at a time"), "- **클라우드 폴더 미리 내려받기**", format!("최대 {FETCH_AT_ONCE}개씩 동시에")),
-            (format!("FREE_DAYS={FREE_DAYS}"), "- **Free space in a cloud folder**", format!("for {FREE_DAYS} days"), "- **클라우드 폴더에서 PC 공간 비우기**", format!("{FREE_DAYS}일 넘게")),
+            (format!("FAST_AT_ONCE={FAST_AT_ONCE}"), "- **Copy folders of many small files fast**", format!("up to {FAST_AT_ONCE} files at a time"), "- **작은 파일이 많은 폴더 빠르게 복사**", format!("최대 {FAST_AT_ONCE}개씩 동시에")),
+            (format!("FAST_BIG={FAST_BIG}"), "- **Copy folders of many small files fast**", format!("Files of {} MB or more", exact(FAST_BIG, 1 << 20, "FAST_BIG")), "- **작은 파일이 많은 폴더 빠르게 복사**", format!("{}MB 이상인 파일", FAST_BIG >> 20)),
+            (format!("FREE_DAYS={FREE_DAYS}"),"- **Free space in a cloud folder**", format!("for {FREE_DAYS} days"), "- **클라우드 폴더에서 PC 공간 비우기**", format!("{FREE_DAYS}일 넘게")),
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Free space in a cloud folder**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **클라우드 폴더에서 PC 공간 비우기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
             (format!("UNSYNCED_SHOWN={UNSYNCED_SHOWN}"), "- **Recently changed files**", format!("the {UNSYNCED_SHOWN} changed last"), "- **최근에 바뀐 파일 보기**", format!("최신순으로 {UNSYNCED_SHOWN}개까지")),
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Recently changed files**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **최근에 바뀐 파일 보기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
@@ -5989,6 +5995,8 @@ mod tests {
                 "| Ctrl+Shift+X |", "선택한 12개만 보는 중 · Ctrl+Shift+X로 모두 보기", select_pattern::only_sel_text(true, 12), START),
             ("doing_text", "- **Fast permanent delete**", "Deleting for good 2/5 · node_modules · 12345 files gone · Ctrl+Shift+Del again stops", fastdel::doing_text(false, 2, 5, "node_modules", 12345, false),
                 "- **빠른 영구 삭제**", "영구 삭제 중 2/5 · node_modules · 파일 12345개 지움 · Ctrl+Shift+Del 다시 누르면 중지", fastdel::doing_text(true, 2, 5, "node_modules", 12345, false), START),
+            ("fastcopy_doing", "- **Copy folders of many small files fast**", "Fast copying · 12,345 files (1.2 GB) · Ctrl+M, ( stops it", fastcopy_doing(false, 12345, 1_300_000_000, false),
+                "- **작은 파일이 많은 폴더 빠르게 복사**", "빠르게 복사 중 · 파일 12,345개 (1.2 GB) · Ctrl+M, ( 로 중지", fastcopy_doing(true, 12345, 1_300_000_000, false), START),
             ("tab_note", addr, "Tab 3/12", nav::tab_note(2, 12, "Documents", false), addr, "Tab 3/12", nav::tab_note(2, 12, "문서", true), START),
             ("run_sel_note", addr, "Handed 3 items to code", nav::run_sel_note("code", 3, 0, false), addr, "code에 3개 넘김", nav::run_sel_note("code", 3, 0, true), START),
             ("toggle_note", "| F11 |", "Full screen · F11 to return", full(false), "| F11 |", "전체 화면 · F11로 돌아가기", full(true), START),
@@ -6129,7 +6137,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 81] = [
+    const SOURCES: [(&str, &str); 82] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -6196,6 +6204,7 @@ mod tests {
         ("freeup.rs", include_str!("freeup.rs")),
         ("split.rs", include_str!("split.rs")),
         ("fastdel.rs", include_str!("fastdel.rs")),
+        ("fastcopy.rs", include_str!("fastcopy.rs")),
         ("doccmp.rs", include_str!("doccmp.rs")),
         ("syntax.rs", include_str!("syntax.rs")),
         ("diskimage.rs", include_str!("diskimage.rs")),
@@ -6813,8 +6822,8 @@ mod tests { tr("in", "안") }
 
     // Every ⇄ menu item that can show at the top level at the same time: one letter each, none a pane digit,
     // none the first letter of an unmarked item (the grey title, "Pane 10" …), in both languages.
-    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 54] {
-        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_COPIES], &[M_REPLACE], &[M_LOGIN], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_EXTRA, M_EXTRA_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FETCH, M_FETCH_STOP], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK, M_LINK_PLACE], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
+    fn menu_slots() -> [&'static [(&'static str, &'static str)]; 55] {
+        [&[M_AGAIN_COPY, M_AGAIN_MOVE], &[M_SWAP], &[M_LOCK], &[M_COPY], &[M_MOVE], &[M_INUSE], &[M_UNBLOCK], &[M_UNPACK], &[M_PACK], &[M_SKEL], &[M_NEWER], &[M_FASTCOPY, M_FASTCOPY_STOP], &[M_KEEP], &[M_HASH, M_HASH_STOP], &[M_ORG], &[M_PHOTO], &[M_RECODE], &[M_MERGE], &[M_TOUCH], &[M_PRINT, M_PRINT_STOP], &[M_SPLIT, M_SPLIT_STOP], &[M_GROUP_N, M_GROUP], &[M_UNGROUP_N, M_UNGROUP], &[M_STAMP_N, M_STAMP], &[M_COPIES], &[M_REPLACE], &[M_LOGIN], &[M_EMPTY, M_EMPTY_STOP], &[M_JUNK, M_JUNK_STOP], &[M_COMPOSE, M_COMPOSE_STOP], &[M_EXTRA, M_EXTRA_STOP], &[M_UNDELETE], &[M_UNSYNCED], &[M_CONFLICTS], &[M_FETCH, M_FETCH_STOP], &[M_FREEUP], &[M_CHANGED, M_CHANGED_STOP], &[M_LONGPATH, M_LONGPATH_STOP], &[M_DUPES, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP], &[M_OLDVER], &[M_GREP], &[M_USAGE], &[M_LIST_N, M_LIST], &[M_CLIPADD_N, M_CLIPADD], &[M_RESTORE], &[M_PAIRS], &[M_CLIPSEL], &[M_MKLIST], &[M_DIFF], &[M_HAVE], &[M_EXPLORER_SEL, M_EXPLORER], &[M_WT_TABS], &[M_LINK, M_LINK_PLACE], &[M_DOCCMP], &[M_WM_PAIR, M_WM_PANE]]
     }
 
     // Every ⇄ slot is a row of the shortcut list or left out on purpose (a keyboard row of its own, "Again", WinMerge),

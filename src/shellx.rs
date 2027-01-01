@@ -2752,6 +2752,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     pack_menu(menu, src, picked, others); // the same places
     skel_menu(menu, src, picked, no_dirs, others); // the folders only: another pane's folder or one chosen
     newer_menu(menu, src, picked, others); // the same places
+    fastcopy_menu(menu, src, picked, others); // the same places; while one runs, the same place stops it
     keep_menu(menu, src, picked, others); // the same places; only for picks from several folders or a search
     // SHA-256: up to HASH_MAX picked files, no folders; while one runs, the same place stops it
     let (flags, label) = match hash_busy() {
@@ -3118,7 +3119,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_REPLACE ||p == ID_LOGIN || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FETCH || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_extra_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || p == ID_THUMBS || p == ID_THUMBS_NEW || is_wall_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_REPLACE ||p == ID_LOGIN || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FETCH || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_fastcopy_pick(p) || is_keep_pick(p) ||is_have_pick(p) || is_extra_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || p == ID_THUMBS || p == ID_THUMBS_NEW || is_wall_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -3129,6 +3130,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (p, picked, _) if is_pack_pick(p) => pack_pick(src, p - ID_PACK_TO, picked, others),
         (p, picked, _) if is_skel_pick(p) => skel_pick(src, p, picked, others), // checked again there
         (p, picked, _) if is_newer_pick(p) => newer_pick(src, p, picked, others), // checked again there
+        (p, picked, _) if is_fastcopy_pick(p) => fastcopy_pick(src, p, picked, others), // there too (or stops the run)
         (p, picked, _) if is_keep_pick(p) => keep_pick(src, p, picked, others), // checked again there
         (p, _, _) if is_have_pick(p) => have_pick(src, p - ID_HAVE_TO, others), // checked again there
         (p, _, _) if is_extra_pick(p) => extra_pick(src, p - ID_EXTRA_TO, others), // there too (or stops the look)

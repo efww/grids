@@ -1948,6 +1948,9 @@ pub(crate) const M_SKEL: (&str, &str) = ("Copy only the selected folders' struct
 pub(crate) const M_NEWER: (&str, &str) = ("Copy only new and changed files to  (&/)", "선택한 항목의 새 파일·바뀐 파일만 복사(&/)");
 // that submenu's first row while a comparison is under way: not in M_NEWER's place, so one more can still be started
 pub(crate) const M_NEWER_STOP: (&str, &str) = ("Stop comparing with the target  (&/)", "대상과 비교 중지(&/)");
+// '(' in a tail: every letter and most signs are taken. Its submenu: the pane digits, then O.
+pub(crate) const M_FASTCOPY: (&str, &str) = ("Copy folders of many small files fast to  (&()", "작은 파일이 많은 폴더 빠르게 복사(&()");
+pub(crate) const M_FASTCOPY_STOP: (&str, &str) = ("Stop the fast copy  (&()", "빠르게 복사 중지(&()");
 // ':' in a tail: every letter and most signs are taken. Its submenu: the pane digits, then O.
 pub(crate) const M_KEEP: (&str, &str) = ("Copy keeping the subfolders to  (&:)", "하위 폴더 구조째 복사(&:)");
 // ']' in a tail: every letter and '[' ';' '-' '=' ',' '+' are taken
@@ -2037,8 +2040,8 @@ pub(crate) const M_WM_PAIR: (&str, &str) = ("Compa&re the 2 selected items with 
 pub(crate) const M_WM_PANE: (&str, &str) = ("Compa&re this folder with WinMerge", "이 폴더를 WinMerge로 비교(&R)");
 
 // The rows that stop a job under way, each in its item's place with the same letter.
-pub(crate) const M_STOPS: [(&str, &str); 14] =
-    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_EXTRA_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP, M_THUMBS_STOP];
+pub(crate) const M_STOPS: [(&str, &str); 15] =
+    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_EXTRA_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP, M_THUMBS_STOP, M_FASTCOPY_STOP];
 
 // A row as the menu shows it is one of those, in either language.
 pub(crate) fn stop_row(text: &str) -> bool {
@@ -2301,6 +2304,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_unpack_pick(p) || is_pack_pick(p) => MI_UNPACK,
             p if is_skel_pick(p) => MI_SKEL,
             p if is_newer_pick(p) => MI_NEWER,
+            p if is_fastcopy_pick(p) => MI_COPY,
             p if is_keep_pick(p) => MI_KEEP,
             p if is_have_pick(p) => MI_DIFF,
             p if is_extra_pick(p) => MI_EMPTY, // Delete
@@ -2569,7 +2573,7 @@ unsafe fn open_in_menu_as(h: HWND, src: usize, keys: bool, want: Option<char>, o
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu
     for (k, _, _, t) in &items {
         if let Some(c) = tint_color(*t) {
-            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_HAVE_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO, ID_KEEP_TO, ID_EXTRA_TO] {
+            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_HAVE_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO, ID_KEEP_TO, ID_EXTRA_TO, ID_FASTCOPY_TO] {
                 chips.put(menu, base + k, Some(c));
             }
         }
