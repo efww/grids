@@ -508,7 +508,11 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 find_cut_copies(); // the same for a copy: asked about on a status tick
             }
             // asked to let a drive go: its panes step off to This PC (posted by eject_watch_msg)
-            WM_EJECT_GO => _ = release_drive(wp.0 as u8, true),
+            WM_EJECT_GO => {
+                eject_look(wp.0 as u8, true);
+                _ = release_drive(wp.0 as u8, true);
+            }
+            WM_EJECT_BLOCKED => eject_blocked_msg(wp.0, lp),
             WM_EJECT_SYNC => eject_watch_sync(),
             WM_TIMER if wp.0 == TIMER_EJECT => eject_tick(h),
             WM_TIMER if wp.0 == TIMER_UNLOCK => unlock_tick(),
@@ -2719,7 +2723,7 @@ unsafe fn invoke_id(cm: &IContextMenu, id: usize) {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    _ = cm.InvokeCommand(&ci); // refused (in use, cancelled): the shell already said so
+    _ = cm.InvokeCommand(&ci); // refused (in use, cancelled): the shell already said so, and eject_look names who holds a drive
 }
 
 // Eject (`id` of `cm`'s `menu`) picked on drive `c`'s button: the panes on it step off to This PC first and the
@@ -2746,6 +2750,7 @@ unsafe fn eject_held(c: u8, cm: &IContextMenu, menu: HMENU, id: usize) -> bool {
 // opened, or Grids closes.
 pub(crate) unsafe fn eject_drop(gone: u32) {
     let Some(w) = app(|a| a.eject_wait.take_if(|w| gone >> (w.c - b'A') & 1 != 0)) else { return };
+    eject_look_off();
     _ = KillTimer(Some(app(|a| a.main)), TIMER_EJECT);
     _ = DestroyMenu(w.menu);
 }
@@ -2772,6 +2777,7 @@ pub(crate) unsafe fn eject_tick(h: HWND) {
         for (_, file, note, _) in mine {
             unwatch(file, note);
         }
+        eject_look(w.c, false);
         invoke_id(&w.cm, w.id);
         _ = DestroyMenu(w.menu);
     }
@@ -2863,6 +2869,7 @@ pub(crate) unsafe fn eject_watch_sync() {
 // WM_DESTROY: every watch closed, a held Eject dropped.
 pub(crate) unsafe fn eject_end() {
     eject_drop(u32::MAX);
+    eject_look_off();
     for (_, file, note, _) in app(|a| std::mem::take(&mut a.eject_watch)) {
         unwatch(file, note);
     }
@@ -2940,9 +2947,13 @@ unsafe fn shell_menu_of(item: &IShellItem, at: POINT, skip: &[&str], drive: Opti
         let open = verb.eq_ignore_ascii_case("open") || verb.eq_ignore_ascii_case("explore");
         if open {
             on_open();
-        } else if drive.is_some_and(|c| verb.eq_ignore_ascii_case("eject") && eject_held(c, &cm, menu, id)) {
-            return Some(None); // the menu stays until the held Eject runs
         } else {
+            if let Some(c) = drive.filter(|_| verb.eq_ignore_ascii_case("eject")) {
+                if eject_held(c, &cm, menu, id) {
+                    return Some(None); // the menu stays until the held Eject runs
+                }
+                eject_look(c, false);
+            }
             invoke_id(&cm, id);
         }
     }

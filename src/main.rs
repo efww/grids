@@ -123,6 +123,7 @@ mod speak;
 mod wallpaper;
 mod practice;
 mod relocate;
+mod eject_block;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -198,6 +199,7 @@ use speak::*;
 use wallpaper::*;
 use practice::*;
 use relocate::*;
+use eject_block::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -930,7 +932,7 @@ mod tests {
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPENED_WITH, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
             WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE, WM_DBL_PRESS,
             WM_UNGROUPED, WM_MADE, WM_QUICK_PINS, WM_UNSYNCED, WM_CONFLICTS, WM_NET_MAPPED, WM_CHANGED, WM_LONGPATH,
-            WM_IMAGE, WM_IMAGE_DONE, WM_DEL_SEEN,
+            WM_IMAGE, WM_IMAGE_DONE, WM_DEL_SEEN, WM_EJECT_BLOCKED,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
@@ -6052,7 +6054,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 78] = [
+    const SOURCES: [(&str, &str); 79] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -6130,6 +6132,7 @@ mod tests {
         ("wallpaper.rs", include_str!("wallpaper.rs")),
         ("practice.rs", include_str!("practice.rs")),
         ("relocate.rs", include_str!("relocate.rs")),
+        ("eject_block.rs", include_str!("eject_block.rs")),
         ("window_ui.rs", include_str!("window_ui.rs")),
     ];
 
