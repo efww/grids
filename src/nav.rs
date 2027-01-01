@@ -4792,6 +4792,7 @@ pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
         // No full-row select: a drag that starts in the size/date cells draws a selection box
         // (and selects the names it covers) instead of grabbing that row's file.
         _ = fv.SetCurrentFolderFlags(FWF_FULLROWSELECT.0 as u32, 0);
+        apply_item_checks(&fv);
     }
     hook_view(h); // the selection colour on the list, in either theme
     if DARK_ON.load(Ordering::Relaxed) {

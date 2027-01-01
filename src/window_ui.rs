@@ -572,8 +572,13 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if area.as_deref() == Some("Environment") {
                     SetTimer(Some(h), TIMER_ENV, 500, None);
                 }
+                // one of Explorer's view settings, switched there or here
+                if area.as_deref() == Some("ShellState") {
+                    _ = PostMessageW(Some(h), WM_CHECKS_SYNC, WPARAM(0), LPARAM(0));
+                }
                 return DefWindowProcW(h, msg, wp, lp);
             }
+            WM_CHECKS_SYNC => sync_item_checks(),
             // refont only when the UI font itself changed (not for a scrollbar width), the same steps as a DPI
             // change minus the DPI and window size; repeats of the note find the same font and do nothing
             WM_FONT_SYNC => {
@@ -826,6 +831,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_FULL => toggle_said(ID_FULL, false, || toggle_full(h)),
                 ID_HIDDEN => toggle_said(ID_HIDDEN, false, || toggle_hidden()),
                 ID_EXT => toggle_said(ID_EXT, false, || toggle_extensions()),
+                ID_CHECKS => toggle_said(ID_CHECKS, false, || toggle_item_checks()),
                 ID_EXT_TAB => toggle_said(ID_EXT_TAB, false, || app(|a| a.s.ext_tab ^= true)),
                 // the pins follow at the next autosave (sync_quick_pins)
                 ID_FAV_QUICK => toggle_said(ID_FAV_QUICK, false, || app(|a| a.s.fav_quick ^= true)),
@@ -953,6 +959,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_FOLLOW, follow);
                 check(ID_HIDDEN, hidden());
                 check(ID_EXT, extensions());
+                check(ID_CHECKS, item_checks());
                 check(ID_DBLUP, dblup);
                 check(ID_SPOT, app(|a| a.s.spot));
                 check(ID_NET_REFRESH, app(|a| a.s.net_refresh));
@@ -4294,7 +4301,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 18] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 19] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -4304,6 +4311,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 18] = [
     (ID_HIDDEN, "Show &hidden files\tCtrl+H", "숨김 파일 표시(&H)\tCtrl+H"),
     (ID_GATHER, "&Open folders from Explorer windows\tCtrl+Shift+O", "탐색기 창의 폴더 가져오기(&O)\tCtrl+Shift+O"),
     (ID_EXT, "Show file name e&xtensions", "파일 확장명 표시(&X)"),
+    (ID_CHECKS, "&Item check boxes", "항목 확인란(&I)"),
     (ID_COLS, "Colu&mns in this pane…\tCtrl+Shift+K", "이 패널의 열 고르기(&M)…\tCtrl+Shift+K"),
     (ID_GROUPBY, "Group &files by…\tCtrl+F8", "묶어 보기(&F)…\tCtrl+F8"),
     (ID_KIND_INK, "Colori&ze file names by type", "파일 이름 종류별 색(&Z)"),
@@ -4450,8 +4458,8 @@ pub(crate) fn reset_text(s: &Session, new: &Session, ko: bool) -> String {
     }
     out.push('\n');
     out + t(
-        "Pane folders, layout, sessions, favourites, hidden files and extensions, the language, update checks and Windows integration stay as they are.",
-        "패널 폴더·배치·세션·즐겨찾기, 숨김 파일·확장명 표시, 언어, 업데이트 확인, Windows 연동 설정은 그대로 둡니다.",
+        "Pane folders, layout, sessions, favourites, hidden files, extensions and item check boxes, the language, update checks and Windows integration stay as they are.",
+        "패널 폴더·배치·세션·즐겨찾기, 숨김 파일·확장명 표시, 항목 확인란, 언어, 업데이트 확인, Windows 연동 설정은 그대로 둡니다.",
     )
 }
 

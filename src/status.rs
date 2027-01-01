@@ -2029,6 +2029,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_COLS => ("Show or hide date created, dimensions, length and other columns", "만든 날짜·사진 크기·재생 시간 같은 열을 켜고 끕니다"),
         ID_GROUPBY => ("Files under titles by type, date, size or name", "파일을 유형·날짜·크기·이름별 제목 아래로 나눠 봅니다"),
         ID_EXT => ("Names end in .txt, .jpg …; a Windows setting, so Explorer too", "이름 뒤에 .txt·.jpg 같은 확장명을 보입니다 (탐색기도 같이)"),
+        ID_CHECKS => ("Tick boxes beside files to pick several; a Windows setting, so Explorer too", "파일 옆 네모를 눌러 여러 개를 고릅니다 (Windows 설정이라 탐색기도 같이)"),
         ID_DBLUP => ("Double-click an empty part of a file list to go up a folder", "파일 목록 빈 곳을 더블클릭하면 위 폴더로 갑니다"),
         ID_SPOT => ("Back in a folder, the item you last had selected there is selected", "다시 들어간 폴더에서 마지막에 골랐던 항목을 골라 둡니다"),
         ID_NET_REFRESH => ("Shares and NAS folders show other PCs' changes on their own", "공유·NAS 폴더에 다른 PC가 바꾼 내용이 저절로 보입니다"),
@@ -2095,6 +2096,8 @@ pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str>
         (ID_HIDDEN, false) => ("Hidden files no longer shown (Explorer too) · Ctrl+H to show them again", "숨김 파일 안 보임 (탐색기에도 적용) · Ctrl+H로 다시 보이기"),
         (ID_EXT, true) => ("Extensions shown (Explorer too) · View menu (Alt) > Show file name extensions", "확장명 보임 (탐색기에도 적용) · 보기 메뉴(Alt) > 파일 확장명 표시"),
         (ID_EXT, false) => ("Extensions hidden (Explorer too) · View menu (Alt) > Show file name extensions", "확장명 숨김 (탐색기에도 적용) · 보기 메뉴(Alt) > 파일 확장명 표시"),
+        (ID_CHECKS, true) => ("Check boxes on (Explorer too) · View menu (Alt) > Item check boxes", "항목 확인란 켬 (탐색기에도 적용) · 보기 메뉴(Alt) > 항목 확인란"),
+        (ID_CHECKS, false) => ("Check boxes off (Explorer too) · View menu (Alt) > Item check boxes", "항목 확인란 끔 (탐색기에도 적용) · 보기 메뉴(Alt) > 항목 확인란"),
         (ID_TABS, true) => ("Pane tabs shown · View menu (Alt) > Tabs in panes", "패널 탭 보임 · 보기 메뉴(Alt) > 패널 탭"),
         (ID_TABS, false) => ("Pane tabs hidden (the tabs stay) · View menu (Alt) > Tabs in panes", "패널 탭 숨김 (탭은 그대로 둠) · 보기 메뉴(Alt) > 패널 탭"),
         (ID_COMPACT, true) => ("Compact spacing: on (bigger buttons: off) · View menu (Alt) > Compact spacing", "촘촘한 간격 켬 (큰 버튼은 꺼짐) · 보기 메뉴(Alt) > 촘촘한 간격"),
@@ -2154,12 +2157,13 @@ pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str>
     Some(if ko { k } else { en })
 }
 
-// A switch's state where it really lives: the shell's own setting (hidden files, extensions), the registry (start
+// A switch's state where it really lives: the shell's own setting (hidden files, extensions, check boxes), the registry (start
 // with Windows), what is really registered or there (Win+Alt+E, the notification area icon), else the setting.
 pub(crate) unsafe fn toggle_state(id: usize) -> Option<bool> {
     Some(match id {
         ID_HIDDEN => hidden(),
         ID_EXT => extensions(),
+        ID_CHECKS => item_checks(),
         ID_AUTOSTART => autostart_on(),
         ID_STARTMENU => startmenu_on(),
         ID_SENDTO => sendto_on(),

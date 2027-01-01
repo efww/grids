@@ -2,7 +2,10 @@ use crate::*;
 use std::rc::Rc;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_Size};
 use windows::Win32::System::SystemServices::SFGAO_GHOSTED;
-use windows::Win32::UI::Controls::{LVIR_LABEL, LVIS_CUT, LVM_GETVIEW, LV_VIEW_DETAILS};
+use windows::Win32::UI::Controls::{
+    CloseThemeData, DrawThemeBackground, GetThemePartSize, OpenThemeData, BP_CHECKBOX, CBS_CHECKEDNORMAL, CBS_UNCHECKEDNORMAL, LVHITTESTINFO,
+    LVHT_ONITEMSTATEICON, LVIR_BOUNDS, LVIR_LABEL, LVIS_CUT, LVM_GETVIEW, LVM_HITTEST, LVS_EX_AUTOCHECKSELECT, LV_VIEW_DETAILS, TS_DRAW,
+};
 
 // ---------- panes ----------
 
@@ -104,7 +107,7 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     let slot = Arc::new(AtomicUsize::new(i));
     let site: IServiceProvider = Host(slot.clone()).into();
     IUnknown_SetSite(&eb, &site)?; // before Initialize, so the view picks up our ICommDlgBrowser
-    let fs = FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: FWF_NOWEBVIEW.0 as u32 };
+    let fs = FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: folder_flags() };
     eb.Initialize(h, &RECT::default(), Some(&fs))?;
     eb.SetOptions(EBO_NOBORDER)?;
     let ev: IExplorerBrowserEvents = Events(slot.clone()).into();
@@ -417,7 +420,7 @@ pub(crate) unsafe fn reuse_pane(i: usize) {
     app(|a| a.panes[i].as_mut().map(|p| p.pace = FilterPace::default()));
     load_end(i, None);
     if view == 0 {
-        _ = eb.SetFolderSettings(&FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: FWF_NOWEBVIEW.0 as u32 });
+        _ = eb.SetFolderSettings(&FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: folder_flags() });
     }
     _ = InvalidateRect(Some(h), None, false); // the filter badge, a spinning ↑
 }
@@ -1751,8 +1754,8 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
                 // the size and date cells keep the list's own background (dark mode set the plate above)
                 cd.clrTextBk = COLORREF(SendMessageW(cd.nmcd.hdr.hwndFrom, LVM_GETTEXTBKCOLOR, None, None).0 as u32);
             }
-            if !sub && sel.is_some_and(|(_, focused)| focused) {
-                // the item with the keyboard gets its accent outline once the list has drawn it
+            if !sub && (sel.is_some_and(|(_, focused)| focused) || (fill.is_some() && has_checks(lv))) {
+                // the item with the keyboard gets its accent outline once the list has drawn it, a filled row its check box
                 return LRESULT(r.0 | (CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize);
             }
         }
@@ -1762,7 +1765,11 @@ pub(crate) unsafe extern "system" fn dark_view_proc(h: HWND, msg: u32, wp: WPARA
         }
     }
     if stage == CDDS_ITEMPOSTPAINT.0 {
-        if let Some((accent, true)) = list_sel(cd) {
+        let sel = list_sel(cd);
+        if has_checks(cd.nmcd.hdr.hwndFrom) && (sel.is_some() || (list_hot(cd) && unmarked(cd))) {
+            draw_check(cd, sel.is_some());
+        }
+        if let Some((accent, true)) = sel {
             sel_outline(cd, accent, row_tint(accent, list_hot(cd), dark));
         }
     }
@@ -2041,6 +2048,66 @@ unsafe fn sel_outline(cd: &NMLVCUSTOMDRAW, accent: u32, tint: u32) {
     }
     let dpi = GetDpiForWindow(lv) as i32;
     round_ring(cd.nmcd.hdc, rc, (dpi / 96).max(1), 4 * dpi / 96, accent, pal().card, tint);
+}
+
+// Whether the list shows item check boxes.
+unsafe fn has_checks(lv: HWND) -> bool {
+    SendMessageW(lv, LVM_GETEXTENDEDLISTVIEWSTYLE, None, None).0 as u32 & LVS_EX_AUTOCHECKSELECT != 0
+}
+
+// The row whose check box is at a point of a classic list (client coordinates).
+unsafe fn check_at(lv: HWND, pt: POINT) -> Option<isize> {
+    let mut hit = LVHITTESTINFO { pt, ..Default::default() };
+    let n = SendMessageW(lv, LVM_HITTEST, None, Some(LPARAM(&mut hit as *mut _ as isize))).0;
+    on_check(n, hit.flags.0).then_some(n)
+}
+
+// "Above the list" has the check box's number (8) too, but comes with no item.
+fn on_check(item: isize, flags: u32) -> bool {
+    item >= 0 && flags & LVHT_ONITEMSTATEICON.0 != 0
+}
+
+// Where a click ticks an item, asked of the list: beside the icon halfway down a row, near the top of a big icon.
+unsafe fn check_zone(lv: HWND, item: usize) -> Option<RECT> {
+    let mut rc = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+    if SendMessageW(lv, LVM_GETITEMRECT, Some(WPARAM(item)), Some(LPARAM(&mut rc as *mut _ as isize))).0 == 0 {
+        return None;
+    }
+    let s = |v: i32| (v * GetDpiForWindow(lv) as i32 / 96).max(1);
+    let on = |x: i32, y: i32| check_at(lv, POINT { x, y }) == Some(item as isize);
+    let from = rc.left.max(0);
+    let (x, y) = [(rc.top + rc.bottom) / 2, rc.top + s(10)]
+        .into_iter()
+        .find_map(|y| (from..rc.right.min(from + s(300))).step_by(s(4) as usize).find(|&x| on(x, y)).map(|x| (x, y)))?;
+    let reach = |dx: i32, dy: i32| (1..).take_while(|k| on(x + dx * k, y + dy * k)).count() as i32;
+    Some(RECT { left: x - reach(-1, 0), top: y - reach(0, -1), right: x + reach(1, 0) + 1, bottom: y + reach(0, 1) + 1 })
+}
+
+// The check box of a row filled here: with the row's selected / hot state taken off, the list may leave it out.
+// Nothing where the list did draw one.
+// shortcut: told by the pixels, so one left out over a big icon's picture stays out; draw it always if the list never does.
+unsafe fn draw_check(cd: &NMLVCUSTOMDRAW, ticked: bool) {
+    let (lv, dc) = (cd.nmcd.hdr.hwndFrom, cd.nmcd.hdc);
+    let Some(zone) = check_zone(lv, cd.nmcd.dwItemSpec) else { return };
+    let dark = DARK_ON.load(Ordering::Relaxed);
+    let theme = OpenThemeData(Some(lv), if dark { w!("DarkMode_Explorer::Button") } else { w!("Button") });
+    if theme.is_invalid() {
+        return;
+    }
+    let state = if ticked { CBS_CHECKEDNORMAL.0 } else { CBS_UNCHECKEDNORMAL.0 };
+    if let Ok(sz) = GetThemePartSize(theme, Some(dc), BP_CHECKBOX.0, state, None, TS_DRAW) {
+        let (l, t) = ((zone.left + zone.right - sz.cx) / 2, (zone.top + zone.bottom - sz.cy) / 2);
+        let b = RECT { left: l, top: t, right: l + sz.cx, bottom: t + sz.cy };
+        // a line across and one down through the middle cross any box drawn there; outside the clip there is no colour
+        let across = (b.left..b.right).map(|x| (x, (b.top + b.bottom) / 2));
+        let down = (b.top..b.bottom).map(|y| ((b.left + b.right) / 2, y));
+        let mut seen = across.chain(down).map(|(x, y)| GetPixel(dc, x, y)).filter(|&c| c != CLR_NONE);
+        let first = seen.next();
+        if seen.all(|c| Some(c) == first) {
+            _ = DrawThemeBackground(theme, dc, BP_CHECKBOX.0, state, &b, None);
+        }
+    }
+    _ = CloseThemeData(theme);
 }
 
 // The selected item's icon and name (no full-row select, so not the size/date cells), before the list draws
@@ -2729,6 +2796,14 @@ pub(crate) fn confirm(cand: (usize, isize), query: impl FnOnce() -> (Option<isiz
 // so WM_GETOBJECT runs inline; call outside app(). No answer from accessibility counts as background: confirm()
 // (nothing selected) is asked too.
 pub(crate) unsafe fn on_background(i: usize, m: &MSG) -> bool {
+    // two quick clicks on an item's check box leave nothing selected, as on empty space
+    if view_of::<IFolderView2>(i).is_some_and(|fv| view_list(&fv) == m.hwnd) {
+        let mut pt = m.pt;
+        _ = ScreenToClient(m.hwnd, &mut pt);
+        if check_at(m.hwnd, pt).is_some() {
+            return false;
+        }
+    }
     let mut win = RECT::default();
     _ = GetWindowRect(m.hwnd, &mut win);
     // Details: the column headers are drawn in this same window, along its top (sort, fit a column on a divider)
@@ -3430,9 +3505,68 @@ pub(crate) unsafe fn toggle_extensions() {
     toggle_shell_flag(SSF_SHOWEXTENSIONS, 2)
 }
 
+// Explorer's View > Show > Item check boxes, the same Windows setting: fAutoCheckSelect, bit 3 of SHELLSTATE's second
+// bit field. No Refresh as above: the lists take the flag as they are, selection and scroll stay.
+const AUTO_CHECK: i32 = 1 << 3;
+
+pub(crate) const WM_CHECKS_SYNC: u32 = WM_APP + 96; // to main: a shell view setting changed (sync_item_checks)
+
+unsafe fn check_state() -> SHELLSTATEA {
+    let mut ss = SHELLSTATEA::default();
+    SHGetSetSettings(Some(&mut ss), SSF_AUTOCHECKSELECT, false);
+    ss
+}
+
+pub(crate) unsafe fn item_checks() -> bool {
+    check_state()._bitfield2 & AUTO_CHECK != 0
+}
+
+pub(crate) unsafe fn toggle_item_checks() {
+    let mut ss = check_state();
+    ss._bitfield2 ^= AUTO_CHECK;
+    SHGetSetSettings(Some(&mut ss), SSF_AUTOCHECKSELECT, true);
+    sync_item_checks();
+}
+
+/// Every pane's list as the setting is now. Only reads the setting: changing it is what sends WM_CHECKS_SYNC.
+pub(crate) unsafe fn sync_item_checks() {
+    for fv in (0..MAXP).filter_map(|i| view_of::<IFolderView2>(i)) {
+        apply_item_checks(&fv);
+    }
+}
+
+pub(crate) unsafe fn apply_item_checks(fv: &IFolderView2) {
+    let (mask, want) = (FWF_AUTOCHECKSELECT.0 as u32, check_flag(item_checks()));
+    if fv.GetCurrentFolderFlags().is_ok_and(|f| f & mask != want) {
+        _ = fv.SetCurrentFolderFlags(mask, want);
+    }
+}
+
+fn check_flag(on: bool) -> u32 {
+    if on { FWF_AUTOCHECKSELECT.0 as u32 } else { 0 }
+}
+
+// What a pane's view starts with.
+unsafe fn folder_flags() -> u32 {
+    FWF_NOWEBVIEW.0 as u32 | check_flag(item_checks())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Item check boxes: the setting's bit, and a press on a box told from one on a name, on nothing or above the list
+    #[test]
+    fn item_check_boxes() {
+        // SHELLSTATE is packed: the second bit field is its last 4 bytes, fAutoCheckSelect the 4th flag there
+        let ss = SHELLSTATEA { _bitfield2: AUTO_CHECK, ..Default::default() };
+        let raw: [u8; 32] = unsafe { std::mem::transmute(ss) };
+        assert_eq!((raw[28], raw.iter().filter(|&&b| b != 0).count()), (8, 1));
+        assert_eq!((check_flag(true), check_flag(false)), (0x0800_0000, 0));
+        assert!(on_check(0, 8) && on_check(7, 8));
+        assert!(!on_check(-1, 8)); // above the list
+        assert!(!on_check(3, 2) && !on_check(3, 4) && !on_check(-1, 1)); // icon, name, nowhere
+    }
 
     #[test]
     fn drag_or_click() {

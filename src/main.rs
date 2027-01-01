@@ -938,7 +938,7 @@ mod tests {
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPENED_WITH, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
             WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE, WM_DBL_PRESS,
             WM_UNGROUPED, WM_MADE, WM_QUICK_PINS, WM_UNSYNCED, WM_CONFLICTS, WM_NET_MAPPED, WM_CHANGED, WM_LONGPATH,
-            WM_IMAGE, WM_IMAGE_DONE, WM_DEL_SEEN, WM_EJECT_BLOCKED,
+            WM_IMAGE, WM_IMAGE_DONE, WM_DEL_SEEN, WM_EJECT_BLOCKED, WM_CHECKS_SYNC,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
@@ -5436,7 +5436,7 @@ mod tests {
                 assert_eq!(text.split("\n\n").next().unwrap().lines().count(), 1, "{text}");
             }
         }
-        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_EXT, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
+        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_EXT, ID_CHECKS, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
         for (id, en, _) in VIEW_TOP.iter().chain(&VIEW_END) {
             assert!(left.contains(id) != VIEW_RESET.iter().any(|r| r.0 == *id), "{en}: put back or left out?");
         }

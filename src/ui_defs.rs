@@ -75,6 +75,7 @@ pub(crate) const ID_FAV_QUICK: usize = 1188; // view menu: favourites pinned to 
 pub(crate) const ID_QUEUE: usize = 1167; // view menu: copies to one disk go one at a time (paste.rs; 1164–1166 are ID_TOUCH's)
 pub(crate) const ID_COMPACT: usize = 1168; // view menu: thinner gaps between panes and tab strips (geometry.rs geo, tab_strip_h_at)
 pub(crate) const ID_BIG: usize = 1236; // view menu: bigger toolbar and pane bar buttons, wider gaps (panes.rs toggle_spacing; 1235 is ID_REPLACE)
+pub(crate) const ID_CHECKS: usize = 1237; // view menu: Windows' item check boxes in the file lists (panes.rs toggle_item_checks)
 pub(crate) const ID_KIND_INK: usize = 1175; // view menu: file names coloured by kind (panes.rs dark_view_proc, KIND_INK)
 pub(crate) const ID_DIM_IDLE: usize = 1189; // view menu: the other panes' file lists dimmed (panes.rs dark_view_proc)
 pub(crate) const ID_FULL: usize = 1121; // view menu: full screen, F11 (window_ui.rs toggle_full)
