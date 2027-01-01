@@ -761,18 +761,41 @@ unsafe fn gr_poll() {
     }
 }
 
-unsafe fn gr_move(d: i32) {
-    let (edit, list) = gr(|s| (s.edit, s.list));
+/// The popup and its box.
+pub(crate) fn gr_windows() -> (HWND, HWND) { gr(|s| (s.h, s.edit)) }
+
+/// The text the rows are for.
+pub(crate) fn gr_word() -> String { gr(|s| s.last.clone()).unwrap_or_default() }
+
+/// The row chosen, and how many there are.
+pub(crate) unsafe fn gr_row() -> (Option<usize>, usize) {
+    let list = gr(|s| s.list);
     let n = SendMessageW(list, LB_GETCOUNT, None, None).0.max(0) as usize;
-    let cur = SendMessageW(list, LB_GETCURSEL, None, None).0;
-    let Some(k) = ev_step((cur >= 0).then_some(cur as usize), n, d) else { return };
+    (usize::try_from(SendMessageW(list, LB_GETCURSEL, None, None).0).ok(), n)
+}
+
+pub(crate) unsafe fn gr_pick(k: usize) {
+    let (edit, list) = gr(|s| (s.edit, s.list));
     SendMessageW(list, LB_SETCURSEL, Some(WPARAM(k)), None);
-    box_unpick(edit); // also when the row stays (the only result, either end)
+    box_unpick(edit);
+}
+
+/// The chosen row's file, for F3; None once the text typed is another than the rows'.
+pub(crate) unsafe fn gr_found() -> Option<String> {
+    let q = text_of(gr(|s| s.edit));
+    let k = gr_row().0?;
+    gr(|s| s.hits.get(k).filter(|_| s.last.as_ref() == Some(&q)).map(|h| Path::new(&h.dir).join(&h.name).to_string_lossy().into_owned()))
+}
+
+unsafe fn gr_move(d: i32) {
+    let (cur, n) = gr_row();
+    let Some(k) = ev_step(cur, n, d) else { return };
+    gr_pick(k); // also when the row stays (the only result, either end)
     let ko = KO.load(Ordering::Relaxed);
     gr(|s| s.hits.get(k).map(|h| gr_line(h, ko))).inspect(|line| say_only(line));
 }
 
-/// Keys in the popup: the list keys, Enter, Ctrl+C on a row, Esc and Alt+F7 (closes); the rest is typing, no pane
+/// Keys in the popup: the list keys, Enter, F3 and Ctrl+C on a row, Esc and Alt+F7 (closes); the rest is typing, no pane
 /// shortcut acts behind it. None: not the popup's key.
 pub(crate) unsafe fn gr_key(m: &MSG) -> Option<bool> {
     let (h, edit, list) = gr(|s| (s.h, s.edit, s.list));
@@ -798,6 +821,9 @@ pub(crate) unsafe fn gr_key(m: &MSG) -> Option<bool> {
         }
         k @ (VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) if !alt => gr_move(match k { VK_UP => -1, VK_DOWN => 1, VK_PRIOR => -rows, _ => rows }),
         VK_TAB => {}
+        VK_F3 if !ctrl && !shift && !alt => {
+            if m.lParam.0 & (1 << 30) == 0 { peek_found(Finder::Grep); }
+        }
         VK_C if ctrl && !shift && !alt => {
             let q = text_of(edit);
             let k = usize::try_from(SendMessageW(list, LB_GETCURSEL, None, None).0).ok();
@@ -829,7 +855,7 @@ pub(crate) unsafe fn gr_key(m: &MSG) -> Option<bool> {
 }
 
 // Esc, Alt+F7: back where the user was (back: true). The worker stops with the window (WM_DESTROY).
-unsafe fn gr_close(back: bool) {
+pub(crate) unsafe fn gr_close(back: bool) {
     let (h, prev) = gr(|s| (s.h, s.prev));
     if h.0.is_null() { return; }
     _ = DestroyWindow(h);
@@ -842,7 +868,7 @@ unsafe fn gr_close(back: bool) {
 
 // Enter / a click on row k: the pane the search was made in shows the file's folder with the file selected. A name
 // filter there would hide it: emptied first, and the status line says so.
-unsafe fn gr_go(k: usize) {
+pub(crate) unsafe fn gr_go(k: usize) {
     let (hit, i) = gr(|s| {
         s.went = Some(k); // WM_DESTROY keeps the rows, even of a search still running
         let hit = s.hits.get(k).cloned();
@@ -957,6 +983,11 @@ unsafe fn gr_paint(h: HWND) {
             None => gr_said(kept.as_deref(), gr_status(st, n, count, ko), ko),
         };
         text(dc, status, &line, small, ink, DT_LEFT);
+        // only where the counts leave room for it
+        let hint = tr("F3: preview", "F3 미리보기");
+        if count > 0 && text_w(dc, &line, small) + text_w(dc, hint, small) + 24 * dpi / 96 <= status.right - status.left {
+            text(dc, status, hint, small, pal().sub, DT_RIGHT);
+        }
     });
 }
 
@@ -992,7 +1023,8 @@ pub(crate) extern "system" fn gr_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_TIMER if wp.0 == TIMER_POLL => gr_poll(),
             WM_SW_PICK => gr_go(wp.0),
             WM_SW_REFOCUS => _ = SetFocus(Some(gr(|s| s.edit))),
-            WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
+            // not for the F3 preview of its own result
+            WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE && finder_closes(lp.0, app(|a| a.peek).0 as isize) => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             WM_DESTROY => {
                 // nothing searched in this popup: what an earlier one left stays
                 let (last, root, at, gen, went, list) = gr(|s| (s.last.take(), s.root.clone(), s.at.clone(), s.gen, s.went, s.list));

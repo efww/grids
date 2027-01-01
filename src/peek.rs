@@ -674,6 +674,61 @@ pub(crate) struct PeekView {
     pub(crate) ahead: usize, // generation whose neighbours were asked for
     pub(crate) note: Option<String>, // why nothing is read aloud: in the header in place of the facts, for a moment
     pub(crate) picking: bool, // Insert / Ctrl+Space was used: moving on keeps the pane's selection, which is the picks
+    pub(crate) from: Option<Finder>, // opened on a finder's result: it goes through that list, not the pane's
+}
+
+/// The finder whose results F3 was pressed in. Its popup owns the preview, and its list keeps the row chosen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Finder {
+    Grep, // Alt+F7
+    Everything,
+}
+
+impl Finder {
+    // its popup, the box typed in
+    fn windows(self) -> (HWND, HWND) {
+        match self {
+            Finder::Grep => gr_windows(),
+            Finder::Everything => ev_windows(),
+        }
+    }
+
+    // the file of the row chosen; None: no row, a drive, or a list that isn't the typed text's
+    unsafe fn path(self) -> Option<String> {
+        match self {
+            Finder::Grep => gr_found(),
+            Finder::Everything => ev_found(),
+        }
+    }
+
+    // the row chosen, and how many there are
+    unsafe fn row(self) -> (Option<usize>, usize) {
+        match self {
+            Finder::Grep => gr_row(),
+            Finder::Everything => ev_row(),
+        }
+    }
+}
+
+fn finder() -> Option<Finder> {
+    view(|v| v.from)
+}
+
+/// The next (prev: previous) of a finder's `n` rows that `shows` says has a file to show; None at either end.
+pub(crate) fn found_step(cur: Option<usize>, n: usize, prev: bool, shows: impl Fn(usize) -> bool) -> Option<usize> {
+    let cur = cur?;
+    if prev { (0..cur.min(n)).rev().find(|&k| shows(k)) } else { (cur + 1..n).find(|&k| shows(k)) }
+}
+
+/// Whether a key of the preview is off: on a finder's result, those that act on the pane's own selection.
+pub(crate) fn key_off(from: Option<Finder>, vk: VIRTUAL_KEY, ctrl: bool) -> bool {
+    from.is_some() && (matches!(vk, VK_INSERT | VK_DELETE | VK_F2) || vk == VK_SPACE && ctrl)
+}
+
+/// Whether a finder's popup closes as it goes inactive: `to` is the window activated (0: another app's), and only
+/// its own preview (0: none) leaves it open.
+pub(crate) fn finder_closes(to: isize, preview: isize) -> bool {
+    preview == 0 || to != preview
 }
 
 /// Ctrl+F in the preview: the box, the reader's text and where the word typed is in it (UTF-16 units).
@@ -757,9 +812,53 @@ fn view<R>(f: impl FnOnce(&mut PeekView) -> R) -> R {
     VIEW.with(|v| f(&mut v.borrow_mut()))
 }
 
+// The popup, over the middle of the main window whoever owns it.
+unsafe fn make_peek(owner: HWND) -> Option<HWND> {
+    let (main, dpi) = app(|a| (a.main, a.dpi));
+    let s = |v: i32| v * dpi / 96;
+    let mut rc = RECT::default();
+    _ = GetClientRect(main, &mut rc);
+    let (w, h) = ((rc.right * 86 / 100).min(s(1120)), (rc.bottom * 88 / 100).min(s(860)));
+    let mut pt = POINT { x: (rc.right - w) / 2, y: (rc.bottom - h) / 2 };
+    _ = ClientToScreen(main, &mut pt);
+    // shown by the caller, once a screen reader has its name: the first focus already says what it is
+    let style = WS_POPUP | WS_CLIPCHILDREN;
+    let h = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsPeek"), w!(""), style, pt.x, pt.y, w, h, Some(owner), None, None, None).ok()?;
+    popup_chrome(h);
+    Some(h)
+}
+
+/// F3 in a finder: the preview over its popup, on the row chosen. Only the path is used, never a shell item: a file
+/// on a NAS that is off keeps the worker waiting, not the window.
+pub(crate) unsafe fn peek_found(from: Finder) {
+    if !app(|a| a.peek).0.is_null() {
+        return;
+    }
+    let Some(path) = from.path() else {
+        _ = MessageBeep(MB_ICONWARNING);
+        return;
+    };
+    let Some(h) = make_peek(from.windows().0) else { return };
+    app(|a| (a.peek, a.peek_pane) = (h, a.s.active));
+    view(|v| v.from = Some(from));
+    if from == Finder::Grep {
+        let word = gr_word();
+        view(|v| v.found = word); // Ctrl+F goes straight to what was searched for
+    }
+    show_found_file(path);
+    a11y_role(h, ROLE_SYSTEM_DIALOG);
+    a11y_desc(h, Some(tr("↑/↓: previous/next result · Enter: show it in its folder · Tab: read and copy the text · Ctrl+F: find in the text · Ctrl+R: read aloud, stop · Ctrl+U: an SVG as code or picture · Esc: back to the results", "↑/↓: 이전·다음 결과 · Enter: 그 폴더에서 보기 · Tab: 글 읽기·복사 · Ctrl+F: 글에서 찾기 · Ctrl+R: 소리 내어 읽기·중지 · Ctrl+U: SVG를 코드·그림으로 · Esc: 결과 목록으로")));
+    _ = ShowWindow(h, SW_SHOW);
+}
+
+unsafe fn show_found_file(path: String) {
+    let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    show_path(name, Some(path), false);
+}
+
 pub(crate) unsafe fn open_peek(i: usize) {
     let Some(fv) = view_of::<IFolderView2>(i) else { return };
-    let (main, dpi, open) = app(|a| (a.main, a.dpi, a.peek));
+    let (main, open) = app(|a| (a.main, a.peek));
     if !open.0.is_null() {
         return;
     }
@@ -767,21 +866,10 @@ pub(crate) unsafe fn open_peek(i: usize) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
-    let s = |v: i32| v * dpi / 96;
-    let mut rc = RECT::default();
-    _ = GetClientRect(main, &mut rc);
-    let (w, h) = ((rc.right * 86 / 100).min(s(1120)), (rc.bottom * 88 / 100).min(s(860)));
-    let mut pt = POINT { x: (rc.right - w) / 2, y: (rc.bottom - h) / 2 };
-    _ = ClientToScreen(main, &mut pt);
-    // shown below, once a screen reader has its name: the first focus already says what it is
-    let style = WS_POPUP | WS_CLIPCHILDREN;
-    let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsPeek"), w!(""), style, pt.x, pt.y, w, h, Some(main), None, None, None) else {
-        return;
-    };
-    popup_chrome(h);
+    let Some(h) = make_peek(main) else { return };
     app(|a| (a.peek, a.peek_pane) = (h, i));
     load_peek(false);
-    // the keys, read on opening only: show_item takes them off for the next file
+    // the keys, read on opening only: show_path takes them off for the next file
     a11y_role(h, ROLE_SYSTEM_DIALOG);
     a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Tab: read and copy the text · Ctrl+F: find in the text · Ctrl+R: read aloud, stop · Ctrl+U: an SVG as code or picture · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Tab: 글 읽기·복사 · Ctrl+F: 글에서 찾기 · Ctrl+R: 소리 내어 읽기·중지 · Ctrl+U: SVG를 코드·그림으로 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
     _ = ShowWindow(h, SW_SHOW);
@@ -793,9 +881,13 @@ pub(crate) unsafe fn load_peek(plain: bool) {
     show_item(fv.GetItem::<IShellItem>(fv.GetFocusedItem().unwrap_or(-1)).ok(), plain);
 }
 
-// A new item never carries the download asked for the last one: an online-only file shows its card again.
 unsafe fn show_item(it: Option<IShellItem>, plain: bool) {
     let name = it.as_ref().and_then(|it| it.GetDisplayName(SIGDN_NORMALDISPLAY).ok()).map(|p| pwstr(p)).unwrap_or_default();
+    show_path(name, it.and_then(|it| item_path(&it)), plain);
+}
+
+// A new item never carries the download asked for the last one: an online-only file shows its card again.
+unsafe fn show_path(name: String, path: Option<String>, plain: bool) {
     let h = app(|a| {
         a.peek_name = name.clone();
         a.peek
@@ -807,7 +899,7 @@ unsafe fn show_item(it: Option<IShellItem>, plain: bool) {
         a11y_desc(h, None);
     }
     view(|v| v.said = None);
-    ask(it.and_then(|it| item_path(&it)).map(|path| PeekReq { path, w: 0, h: 0, hwnd: 0, plain, fetch: false, tail: false }));
+    ask(path.map(|path| PeekReq { path, w: 0, h: 0, hwnd: 0, plain, fetch: false, tail: false }));
 }
 
 unsafe fn item_path(it: &IShellItem) -> Option<String> {
@@ -907,8 +999,11 @@ pub(crate) fn worth_ahead(cur: &str, path: &str) -> bool {
 }
 
 // A picture is up: the ones a step away are asked for, once per item, the way the user goes first. Not under Windows
-// energy saver (as net_tick last read it).
+// energy saver (as net_tick last read it), nor on a finder's result: its neighbours aren't the pane's.
 unsafe fn look_ahead(gen: usize) {
+    if finder().is_some() {
+        return;
+    }
     let cur = {
         let j = peek_job();
         match (&j.done, &j.req) {
@@ -930,6 +1025,9 @@ unsafe fn look_ahead(gen: usize) {
 // Next / previous in the view's own order. Only a real neighbour (S_OK, in range) that got selected moves it
 // (while picking: that got the focus, its selection as it was). Whether it moved.
 pub(crate) unsafe fn step_peek(prev: bool) -> bool {
+    if let Some(f) = finder() {
+        return step_found(f, prev);
+    }
     close_rename();
     let Some(fv) = view_of::<IFolderView2>(app(|a| a.peek_pane)) else { return false };
     let cur = fv.GetFocusedItem().unwrap_or(-1);
@@ -941,6 +1039,27 @@ pub(crate) unsafe fn step_peek(prev: bool) -> bool {
     }
     refocus();
     moved
+}
+
+// The same in a finder's list: its chosen row moves, and stays at either end.
+unsafe fn step_found(f: Finder, prev: bool) -> bool {
+    let (cur, n) = f.row();
+    if cur.is_none() {
+        _ = MessageBeep(MB_ICONWARNING);
+        return false;
+    }
+    let next = match f {
+        Finder::Grep => found_step(cur, n, prev, |_| true),
+        Finder::Everything => found_step(cur, n, prev, ev_shows),
+    };
+    let Some(k) = next else { return false };
+    match f {
+        Finder::Grep => gr_pick(k),
+        Finder::Everything => ev_pick(k),
+    }
+    let Some(path) = f.path() else { return false };
+    show_found_file(path);
+    true
 }
 
 // Insert (go_on: then the next file) and Ctrl+Space: the file shown in or out of the pane's selection. Never one that
@@ -1030,9 +1149,44 @@ unsafe fn refocus() {
 }
 
 pub(crate) unsafe fn close_peek(h: HWND) {
+    if let Some(f) = finder() {
+        // first: its popup takes the activation back, and its box the keys
+        _ = SetFocus(Some(f.windows().1));
+        _ = DestroyWindow(h);
+        return;
+    }
     let i = app(|a| a.peek_pane);
     _ = DestroyWindow(h);
     focus_view(i);
+}
+
+// Enter on a finder's result: as Enter in the finder itself. Only to the file shown: a search that started again
+// behind the preview has another row chosen, or none.
+unsafe fn go_found(h: HWND, f: Finder) {
+    app(|a| a.held = Some(VK_RETURN.0)); // its repeats must not open the file in the list after
+    let row = f.row().0.filter(|_| f.path() == shown_path());
+    close_peek(h);
+    match (f, row) {
+        (_, None) => _ = MessageBeep(MB_ICONWARNING),
+        (Finder::Grep, Some(k)) => gr_go(k),
+        (Finder::Everything, k) => ev_open(k, false),
+    }
+}
+
+/// The path shown when it is a finder's result: what the preview reads then has nothing to do with its pane.
+pub(crate) fn found_path() -> Option<String> {
+    finder().and_then(|_| shown_path())
+}
+
+/// Closes the preview, and with it the finder's popup it was opened from.
+pub(crate) unsafe fn close_peek_all(h: HWND) {
+    let from = finder();
+    close_peek(h);
+    match from {
+        Some(Finder::Grep) => gr_close(true),
+        Some(Finder::Everything) => ev_close(true),
+        None => {}
+    }
 }
 
 // ---------- Del and F2 on the file shown ----------
@@ -3439,14 +3593,29 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // tilting the wheel: previous / next file, like the arrows
             WM_MOUSEHWHEEL => step_by_wheel(-((wp.0 >> 16) as i16 as i32)),
             WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+                k if key_off(finder(), k, GetKeyState(VK_CONTROL.0 as i32) < 0) => {
+                    if lp.0 & (1 << 30) == 0 {
+                        note_peek(h, tr("Not in search results · press Enter to go to the file first", "찾기 결과에서는 안 됨 · Enter로 그 위치로 가서 하세요").into());
+                    }
+                }
                 // held down they act once: the repeats would pick files nobody has looked at
                 VK_INSERT if lp.0 & (1 << 30) == 0 && GetKeyState(VK_CONTROL.0 as i32) >= 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 => pick_peek(h, true),
                 VK_SPACE if lp.0 & (1 << 30) == 0 && GetKeyState(VK_CONTROL.0 as i32) < 0 => pick_peek(h, false),
                 // a held F3 only opens it; its repeats must not close it again
-                VK_ESCAPE | VK_SPACE | VK_F3 if lp.0 & (1 << 30) == 0 => close_peek(h),
+                k @ (VK_ESCAPE | VK_SPACE | VK_F3) if lp.0 & (1 << 30) == 0 => {
+                    if finder().is_some() {
+                        app(|a| a.held = Some(k.0)); // its repeats must not close the finder too, or type in its box
+                    }
+                    close_peek(h);
+                }
                 VK_DELETE if lp.0 & (1 << 30) == 0 => delete_peek(h, GetKeyState(VK_SHIFT.0 as i32) < 0),
                 // an online-only file's card: download it now, for this item only
                 VK_RETURN if lp.0 & (1 << 30) == 0 && peek_job().done.as_ref().is_some_and(|d| d.cloud) => ask_again(false, true),
+                VK_RETURN if lp.0 & (1 << 30) == 0 => {
+                    if let Some(f) = finder() {
+                        go_found(h, f);
+                    }
+                }
                 VK_F2 => start_rename(h),
                 VK_TAB if lp.0 & (1 << 30) == 0 && GetKeyState(VK_CONTROL.0 as i32) >= 0 => open_reader(h),
                 k if GetKeyState(VK_CONTROL.0 as i32) < 0 => match k {
@@ -3469,7 +3638,13 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             },
             // another app or a click behind closes it; stepping takes the activation away only for a moment
             WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_PEEK_LOST, WPARAM(0), LPARAM(0)),
-            WM_PEEK_LOST if GetActiveWindow() != h && !view(|v| v.busy) => _ = DestroyWindow(h),
+            WM_PEEK_LOST if GetActiveWindow() != h && !view(|v| v.busy) => match finder().map(|f| f.windows().0) {
+                None => _ = DestroyWindow(h),
+                // a click on the results: back to them
+                Some(f) if GetActiveWindow() == f => close_peek(h),
+                // anywhere else: they close as they do without a preview, and take it along
+                Some(f) => _ = PostMessageW(Some(f), WM_CLOSE, WPARAM(0), LPARAM(0)),
+            },
             WM_DESTROY => {
                 _ = KillTimer(Some(h), ZOOM_TIMER);
                 _ = KillTimer(Some(h), SETTLE_TIMER);
@@ -3481,7 +3656,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 unload_handler();
                 speak_stop();
                 want_peek(None);
-                view(|v| (v.layout, v.y, v.x, v.said, v.back, v.note) = (None, 0, 0, None, false, None));
+                view(|v| (v.layout, v.y, v.x, v.said, v.back, v.note, v.from) = (None, 0, 0, None, false, None, None));
                 let key = app(|a| {
                     a.peek = HWND::default();
                     a.peek_key.take()

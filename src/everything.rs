@@ -528,8 +528,8 @@ pub(crate) unsafe fn open_ev() {
     a11y_desc(
         edit,
         Some(tr(
-            "↑/↓ choose a result · Enter show it in its folder · Ctrl+Enter open the folder · Alt+O only under this folder · Ctrl+C copy the result picked with ↑/↓ · Esc close",
-            "↑/↓ 결과 고르기 · Enter 그 폴더에서 보기 · Ctrl+Enter 폴더 안으로 · Alt+O 이 폴더 아래에서만 · Ctrl+C ↑/↓로 고른 결과 복사 · Esc 닫기",
+            "↑/↓ choose a result · F3 preview it · Enter show it in its folder · Ctrl+Enter open the folder · Alt+O only under this folder · Ctrl+C copy the result picked with ↑/↓ · Esc close",
+            "↑/↓ 결과 고르기 · F3 미리보기 · Enter 그 폴더에서 보기 · Ctrl+Enter 폴더 안으로 · Alt+O 이 폴더 아래에서만 · Ctrl+C ↑/↓로 고른 결과 복사 · Esc 닫기",
         )),
     );
     ev(|e| {
@@ -727,6 +727,38 @@ unsafe fn ev_move(d: i32) {
     }
 }
 
+/// The popup and its box.
+pub(crate) fn ev_windows() -> (HWND, HWND) {
+    ev(|e| (e.h, e.edit))
+}
+
+/// The row chosen, and how many there are.
+pub(crate) fn ev_row() -> (Option<usize>, usize) {
+    ev(|e| (e.sel, e.hits.len()))
+}
+
+/// Whether F3 shows row `k`: not a drive (no folder it is in), as Ctrl+C.
+pub(crate) fn ev_shows(k: usize) -> bool {
+    ev(|e| e.hits.get(k).is_some_and(|h| !h.dir.is_empty()))
+}
+
+/// Row `k` chosen from the preview, which says itself what it is.
+pub(crate) unsafe fn ev_pick(k: usize) {
+    let (h, edit) = ev(|e| {
+        e.sel = Some(k);
+        e.top = ev_scroll(e.top, k, e.rows);
+        (e.h, e.edit)
+    });
+    box_unpick(edit);
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+/// The chosen row's path, for F3; None while the list isn't the typed text's answer, or on a drive.
+pub(crate) fn ev_found() -> Option<String> {
+    let k = ev_row().0.filter(|&k| ev_shows(k))?;
+    ev(|e| (ev_enter_plan(e.stale, e.waiting, e.failed, true) == EvEnter::Open).then(|| ev_full(&e.hits[k])))
+}
+
 unsafe fn ev_toggle_scope() {
     app(|a| a.s.ev_here ^= true);
     ev(|e| e.scope_new = true); // said with the answer it brings, not alone (one live text would cover the other)
@@ -739,7 +771,7 @@ unsafe fn ev_sort_by(col: usize) {
     ev_send();
 }
 
-// Keys in the search box: moves in the list, Enter, Esc, Alt+O, Ctrl+C on a result. None: not the box's key,
+// Keys in the search box: moves in the list, Enter, Esc, Alt+O, F3 and Ctrl+C on a result. None: not the box's key,
 // key() goes on.
 pub(crate) unsafe fn ev_key(m: &MSG) -> Option<bool> {
     let edit = ev(|e| e.edit);
@@ -781,6 +813,12 @@ pub(crate) unsafe fn ev_key(m: &MSG) -> Option<bool> {
         VK_PRIOR if !alt => ev_move(-page),
         VK_NEXT if !alt => ev_move(page),
         VK_O if alt && !ctrl => ev_toggle_scope(),
+        VK_F3 if !ctrl && !shift && !alt => {
+            if m.lParam.0 & (1 << 30) == 0 {
+                ev_tip_hide();
+                peek_found(Finder::Everything);
+            }
+        }
         VK_C if ctrl && !shift && !alt => {
             // a drive (no folder it is in) isn't copied
             let (current, path) = ev(|e| {
@@ -825,7 +863,7 @@ unsafe fn ev_open_pending() {
 }
 
 // Enter / click: the active pane shows the result's folder with the result selected (Ctrl: a folder opens).
-unsafe fn ev_open(k: Option<usize>, into: bool) {
+pub(crate) unsafe fn ev_open(k: Option<usize>, into: bool) {
     let Some(hit) = ev(|e| k.and_then(|k| e.hits.get(k).cloned())) else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
@@ -1254,7 +1292,8 @@ pub(crate) extern "system" fn ev_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     _ = InvalidateRect(Some(h), None, false);
                 }
             }
-            WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
+            // not for the F3 preview of its own result
+            WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE && finder_closes(lp.0, app(|a| a.peek).0 as isize) => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             WM_DESTROY => {
                 _ = KillTimer(Some(h), TIMER_EV_SAY);
                 // the box's name and keys come off (out of ev()), however the popup goes, so a reused HWND

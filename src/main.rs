@@ -9779,6 +9779,34 @@ mod tests { tr("in", "안") }
         assert_eq!([pick_speech(true, 12, false), pick_speech(false, 11, false)], ["Selected, 12 in all", "Deselected, 11 in all"]);
     }
 
+    // F3 on a finder's result: the rows it goes through, the keys that are off there, and when the finder closes
+    #[test]
+    fn peek_in_finders() {
+        let all = |_: usize| true;
+        let next = |cur| found_step(Some(cur), 3, false, all);
+        assert_eq!([next(0), next(1), next(2)], [Some(1), Some(2), None]);
+        assert_eq!([found_step(Some(2), 3, true, all), found_step(Some(0), 3, true, all)], [Some(1), None]);
+        for prev in [true, false] {
+            assert_eq!([found_step(None, 0, prev, all), found_step(Some(0), 0, prev, all), found_step(None, 3, prev, all)], [None; 3]);
+        }
+        // row 1 is a drive: passed over, and an end when nothing is past it
+        let files = |k: usize| k != 1;
+        assert_eq!([found_step(Some(0), 3, false, files), found_step(Some(2), 3, true, files), found_step(Some(0), 2, false, files)], [Some(2), Some(0), None]);
+
+        for from in [Some(Finder::Grep), Some(Finder::Everything)] {
+            for (vk, ctrl) in [(VK_INSERT, false), (VK_SPACE, true), (VK_DELETE, false), (VK_F2, false)] {
+                assert!(key_off(from, vk, ctrl) && !key_off(None, vk, ctrl), "{vk:?}");
+            }
+            for (vk, ctrl) in [(VK_SPACE, false), (VK_ESCAPE, false), (VK_F3, false), (VK_RETURN, false), (VK_DOWN, false), (VK_TAB, false), (VK_F, true), (VK_R, true)] {
+                assert!(!key_off(from, vk, ctrl), "{vk:?}");
+            }
+        }
+
+        assert!(!finder_closes(7, 7)); // its preview opens
+        assert!(finder_closes(8, 7) && finder_closes(0, 7)); // the main window, another app
+        assert!(finder_closes(8, 0) && finder_closes(0, 0)); // no preview
+    }
+
     #[test]
     fn peek_number_cells() {
         for cell in ["1", "-3", "1,234.5", "1.5E-7", "85%", "85.3%", "-1,200%"] {

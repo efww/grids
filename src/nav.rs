@@ -696,15 +696,20 @@ pub(crate) unsafe fn release_drive(c: u8, asked: bool) -> Vec<usize> {
     if drive_busy(c) {
         return Vec::new();
     }
+    let found = found_path();
     let (on, paths, peek, kids) = app(|a| {
         let paths = live_paths(a);
         let on = panes_on_drive(&paths, c);
-        let peek = (!a.peek.is_invalid() && on.contains(&a.peek_pane)).then_some(a.peek);
+        let reads = match &found {
+            Some(p) => !panes_on_drive(std::slice::from_ref(p), c).is_empty(),
+            None => on.contains(&a.peek_pane),
+        };
+        let peek = (!a.peek.is_invalid() && reads).then_some(a.peek);
         let kids = a.kids.as_ref().is_some_and(|k| !panes_on_drive(std::slice::from_ref(&k.dir), c).is_empty());
         (on, paths, peek, kids)
     });
     if let Some(h) = peek {
-        close_peek(h);
+        close_peek_all(h);
     }
     if kids {
         kids_cancel();
