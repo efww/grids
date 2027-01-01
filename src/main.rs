@@ -784,6 +784,7 @@ fn main() -> Result<()> {
             _ = UnhookWindowsHookEx(h);
         }
         unregister_restart(); // closed by the user: not to come back after a reboot
+        clip_hand_over(); // files copied in a pane can still be pasted once Grids is gone, or restarted by an update
         // The window is gone; copies still running finish first. Waiting keeps COM calls and messages
         // moving, in case a shell extension calls back into this apartment.
         PHOTOS_STOP.store(true, Ordering::Relaxed); // smaller photo copies: the ones being made (up to 4) are the last; a PDF of photos: stopped and removed

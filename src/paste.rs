@@ -572,6 +572,23 @@ unsafe fn clip_open_with(owner: HWND, tries: u32, sleep: impl FnMut()) -> std::r
     Err(ClipBusy(if pid == 0 || pid == GetCurrentProcessId() { String::new() } else { exe_name(pid) }))
 }
 
+/// As Grids ends: files copied or cut in a pane (Ctrl+C, Ctrl+X) are on the clipboard only as the shell's promise
+/// to hand them over, kept by this process; this puts the data itself there, so they can still be pasted. Another
+/// program's clipboard is left alone (OLE does nothing then). Without real paths (a phone, a ZIP's inside) nothing
+/// is done: reading the device could hold up the exit, and the update's restart after it.
+pub(crate) unsafe fn clip_hand_over() {
+    if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+        return;
+    }
+    let done = || !OleFlushClipboard().is_err_and(|e| e.code() == CLIPBRD_E_CANT_OPEN); // any other error: given up
+    let wait = || {
+        std::thread::sleep(CLIP_WAIT);
+        // the holder may be waiting for this very data: its request is answered in here
+        _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+    };
+    retry_open(done, wait, CLIP_TRIES);
+}
+
 /// The status line's note when the clipboard stayed held (a program run as administrator gives no name).
 pub(crate) fn clip_busy_note(ko: bool, holder: &str) -> String {
     match (ko, holder) {
@@ -797,6 +814,18 @@ unsafe fn drop_paths() -> Vec<String> {
     srcs
 }
 
+// Copy, cut or link, as the copying program marked its files. Clipboard open.
+unsafe fn drop_effect() -> Option<u32> {
+    let h = HGLOBAL(GetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect"))).ok()?.0);
+    let p = GlobalLock(h) as *const u32;
+    if p.is_null() {
+        return None;
+    }
+    let effect = *p;
+    _ = GlobalUnlock(h);
+    Some(effect)
+}
+
 pub(crate) unsafe fn clip_files(owner: HWND) -> std::result::Result<Vec<String>, ClipBusy> {
     let _open = clip_open(owner)?;
     Ok(drop_paths())
@@ -813,14 +842,7 @@ pub(crate) unsafe fn try_paste(a: usize) -> bool {
     // still held after the retries: the shell gets the paste, as before
     let Ok(open) = clip_open(main) else { return false };
     let srcs = drop_paths();
-    let mut effect = None;
-    if let Ok(h) = GetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect"))) {
-        let p = GlobalLock(HGLOBAL(h.0)) as *const u32;
-        if !p.is_null() {
-            effect = Some(*p);
-            _ = GlobalUnlock(HGLOBAL(h.0));
-        }
-    }
+    let effect = drop_effect();
     let has = |f: PCWSTR| IsClipboardFormatAvailable(RegisterClipboardFormatW(f)).is_ok();
     let (idlist, fgd) = (has(w!("Shell IDList Array")), has(w!("FileGroupDescriptorW")) || has(w!("FileGroupDescriptor")));
     let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok();
@@ -2830,12 +2852,104 @@ mod tests {
         assert_eq!(clip_busy_note(true, ""), "다른 프로그램이 클립보드를 쓰고 있음 — 다시 해 보세요");
     }
 
+    static CLIP_TEST: Mutex<()> = Mutex::new(()); // the tests on the real clipboard, one at a time
+    const COPIED: i32 = 77; // copy_and_exit's exit code: the file was on the clipboard
+
+    // Files copied or cut in a pane outlive Grids. The test exe runs itself: the child copies from a real Explorer
+    // view, closes it as a pane is closed and exits; what is left is read here. The first case shows the hand-over is
+    // needed: if it fails with the file still there, Windows hands over by itself and clip_hand_over can go.
+    #[test]
+    fn copied_files_outlive_grids() {
+        const JOB: &str = "GRIDS_CLIP_TEST"; // the child's: key, 1 = hands over, folder
+        if let Ok(job) = std::env::var(JOB) {
+            unsafe { copy_and_exit(job.as_bytes()[0], &job[1..2] == "1", &job[2..]) };
+        }
+        let _one = CLIP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("grids-clip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("복사 a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap(); // TEMP may be a short (8.3) path
+        for (key, over) in [('C', false), ('C', true), ('X', true)] {
+            unsafe {
+                let _open = clip_open(HWND::default()).unwrap();
+                EmptyClipboard().unwrap();
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "paste::tests::copied_files_outlive_grids", "--nocapture"])
+                .env(JOB, format!("{key}{}{}", over as u8, dir.display()))
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(COPIED), "Ctrl+{key} in the child: {}", String::from_utf8_lossy(&out.stderr));
+            let (got, effect) = unsafe {
+                let _open = clip_open(HWND::default()).unwrap();
+                (drop_paths(), drop_effect())
+            };
+            let got: Vec<_> = got.iter().map(|p| real(Path::new(p))).collect();
+            assert_eq!(got, if over { vec![real(&file)] } else { vec![] }, "Ctrl+{key}, handed over: {over}");
+            if over {
+                assert_eq!(effect.map(|e| e & DROPEFFECT_MOVE.0 != 0), Some(key == 'X'), "Ctrl+{key}: cut or copied");
+            }
+        }
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Ends as Grids does: no OleUninitialize, the process just exits. The clipboard is only asked whether it has files:
+    // reading them would make the shell put the data there.
+    unsafe fn copy_and_exit(key: u8, over: bool, dir: &str) -> ! {
+        let pump = || {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        };
+        let copied = || IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok();
+        OleInitialize(None).unwrap();
+        let rc = RECT { left: 0, top: 0, right: 400, bottom: 300 };
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, 0, 0, rc.right, rc.bottom, None, None, None, None).unwrap();
+        let eb: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER).unwrap();
+        let fs = FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: FWF_NOWEBVIEW.0 as u32 };
+        eb.Initialize(h, &rc, Some(&fs)).unwrap();
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dir), None).unwrap();
+        eb.BrowseToObject(&item, SBSP_ABSOLUTE).unwrap();
+        // the folder is listed in its own time: the key is pressed again until the file is on the clipboard
+        let start = Instant::now();
+        while !copied() {
+            assert!(start.elapsed() < Duration::from_secs(20), "the view never copied its file");
+            std::thread::sleep(Duration::from_millis(50));
+            pump();
+            let Ok(fv) = eb.GetCurrentView::<IFolderView2>() else { continue };
+            if fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0) != 1 {
+                continue;
+            }
+            let sv: IShellView = fv.cast().unwrap();
+            _ = sv.UIActivate(SVUIA_ACTIVATE_FOCUS.0 as u32);
+            _ = fv.SelectItem(0, (SVSI_SELECT.0 | SVSI_FOCUSED.0) as u32);
+            let mut keys = [0u8; 256];
+            keys[VK_CONTROL.0 as usize] = 0x80;
+            _ = SetKeyboardState(&keys);
+            _ = sv.TranslateAccelerator(&MSG { hwnd: GetFocus(), message: WM_KEYDOWN, wParam: WPARAM(key as usize), lParam: LPARAM(1), ..Default::default() });
+            _ = SetKeyboardState(&[0; 256]);
+            pump();
+        }
+        eb.Destroy().unwrap();
+        drop(eb);
+        _ = DestroyWindow(h);
+        pump();
+        if over {
+            clip_hand_over();
+        }
+        std::process::exit(COPIED);
+    }
+
     // The real clipboard: held by another thread, clip_open gives up with no name (opened without a window, and in
     // this process); let go while it waits, it opens. Steps by channel, not by timing. Skipped where the clipboard
     // can't be opened at all, or where another thread's hold doesn't keep this one out.
     #[test]
     fn clipboard_open_waits_for_holder() {
         use std::sync::mpsc::channel;
+        let _one = CLIP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             if OpenClipboard(None).is_err() {
                 return;
