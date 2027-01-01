@@ -9653,6 +9653,29 @@ mod tests { tr("in", "안") }
     }
 
     #[test]
+    fn peek_pinned_head() {
+        assert!(!pinned_head(0, 24, 600, 100)); // at the top: the row is there anyway
+        assert!(!pinned_head(50, 24, 600, 1));
+        assert!(!pinned_head(50, 24, 95, 100)); // under four rows high
+        assert!(pinned_head(50, 24, 96, 100));
+        assert!(pinned_head(1, 24, 600, 2));
+        assert_eq!(page_step(600, 560, 0), 540); // nothing pinned: as ever
+        for dpi in [96, 144, 192] {
+            let rh = 24 * dpi / 96;
+            for h in [170, 250, 400, 900] {
+                let g = peek_geo(RECT { left: 0, top: 0, right: 800 * dpi / 96, bottom: h * dpi / 96 }, dpi);
+                let (stage, page) = (g.stage.bottom - g.stage.top, g.inner.bottom - g.inner.top);
+                assert_eq!(pinned_head(1, rh, page, 100), h > 170, "{dpi} {h}");
+                if h > 170 {
+                    // the next page starts under the pinned row, no lower than this one ended
+                    let step = page_step(stage, page, rh);
+                    assert!(step > 0 && step + rh <= page, "{dpi} {h}: {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn peek_layout() {
         let rc = RECT { left: 0, top: 0, right: 1120, bottom: 810 };
         let g = peek_geo(rc, 96);

@@ -539,6 +539,7 @@ pub(crate) struct PeekView {
     pub(crate) canvas: Canvas,         // what the last paint showed, for zoom, pan and the bars
     pub(crate) content: (i32, i32),    // its size at this zoom, or the text's (width 0: not measured), px
     pub(crate) page: (i32, i32),       // the area it scrolls in, px; both 0: nothing of Grids' own to scroll
+    pub(crate) pin: i32,               // height of a table's first row when it stays on top, px (0: nothing does)
     pub(crate) zoom: i32,              // zoom steps from fit (0), see zoom_k
     pub(crate) zwheel: i32,            // Ctrl+wheel delta toward the next step
     pub(crate) zwant: Option<Sharp>,   // sharper pictures this zoom would like (from the last paint)
@@ -733,7 +734,7 @@ unsafe fn ask(req: Option<PeekReq>) {
     view(|v| {
         (v.y, v.x, v.layout, v.max_y, v.total, v.edge_at, v.wheel) = (0, 0, None, 0, 0, None, 0);
         (v.zoom, v.zwheel, v.zwant, v.zsent, v.drag) = (0, 0, None, None, None);
-        (v.content, v.page, v.to_end, v.note) = ((0, 0), (0, 0), false, None);
+        (v.content, v.page, v.pin, v.to_end, v.note) = ((0, 0), (0, 0), 0, false, None);
     });
     let mut rc = RECT::default();
     _ = GetClientRect(h, &mut rc);
@@ -2577,7 +2578,19 @@ unsafe fn paint_md(dc: HDC, r: RECT, l: &Line, edges: (bool, bool), sx: i32, b: 
     }
 }
 
-// A grid: column widths from the first rows' text, the first row as a header, scrolled both ways.
+/// Whether a table scrolled down `sy` px keeps its first row on top: not in a view under four rows high, where it
+/// would cover too much of the rest.
+pub(crate) fn pinned_head(sy: i32, rh: i32, page: i32, rows: usize) -> bool {
+    sy > 0 && rows > 1 && page >= 4 * rh
+}
+
+/// How far PgDn / PgUp go: most of the stage; under a pinned first row no further than the rows it leaves in sight.
+pub(crate) fn page_step(stage: i32, page: i32, pin: i32) -> i32 {
+    let step = stage * 9 / 10;
+    if pin > 0 { step.min(page) - pin } else { step }
+}
+
+// A grid: column widths from the first rows' text, the first row as a header that stays on top, scrolled both ways.
 unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font: HFONT, dpi: i32) {
     let s = |v: i32| v * dpi / 96;
     let BodyFont { base: font, styled: f, fh, pct } = body_fonts(dc, dpi, font);
@@ -2598,13 +2611,16 @@ unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font
     let total = rh * rows.len() as i32 + if cut { rh } else { 0 };
     let full: i32 = num + widths.iter().sum::<i32>();
     clamp_scroll(0, full, total, area);
-    view(|v| v.x = v.x.min((full - (area.right - area.left)).max(0)).max(0));
+    let pins = |sy: i32| pinned_head(sy, rh, area.bottom - area.top, rows.len());
+    view(|v| {
+        v.x = v.x.min((full - (area.right - area.left)).max(0)).max(0);
+        v.pin = if pins(1) { rh } else { 0 }; // at the top too: the first PgDn ends under the pinned row
+    });
     let (sy, sx) = view(|v| (v.y, v.x));
     clip(dc, area, || {
         let first = (sy / rh) as usize;
         let shown = ((area.bottom - area.top) / rh + 2) as usize;
-        for (k, r) in rows.iter().enumerate().skip(first).take(shown) {
-            let top = area.top + k as i32 * rh - sy;
+        let row_at = |k: usize, r: &[String], top: i32| {
             let row = RECT { left: area.left, top, right: area.right, bottom: top + rh };
             if k == 0 {
                 fill(dc, row, pal().pill);
@@ -2622,11 +2638,19 @@ unsafe fn paint_table(dc: HDC, area: RECT, rows: &[Vec<String>], cut: bool, font
                 }
                 x += w;
             }
+        };
+        for (k, r) in rows.iter().enumerate().skip(first).take(shown) {
+            row_at(k, r, area.top + k as i32 * rh - sy);
         }
         if cut {
             let top = area.top + rows.len() as i32 * rh - sy;
             let r = RECT { left: area.left + s(6), top, right: area.right, bottom: top + rh };
             text(dc, r, tr("… more rows or columns not shown", "… 이후 행·열은 생략"), font, pal().sub, DT_LEFT);
+        }
+        if pins(sy) {
+            row_at(0, &rows[0], area.top);
+            let bottom = area.top + rh;
+            fill(dc, RECT { top: bottom - (dpi / 96).max(1), bottom, ..area }, blend(pal().sub, pal().line, 0.5));
         }
     });
 }
@@ -2888,7 +2912,7 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
     let k = zoom_k(steps);
     let mut want = None;
     // each body says again what it scrolls: loading or a preview handler never shows the last file's bars
-    view(|v| (v.canvas, v.content, v.page) = (Canvas::None, (0, 0), (0, 0)));
+    view(|v| (v.canvas, v.content, v.page, v.pin) = (Canvas::None, (0, 0), (0, 0), 0));
     let picked = picked_now().filter(|_| renaming.is_none());
     buffered(h, |dc, rc| {
         let s = |v: i32| v * dpi / 96;
@@ -3029,7 +3053,7 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
         }
         drop(j);
         if reading {
-            view(|v| (v.content, v.page) = ((0, 0), (0, 0))); // the box has its own scrollbars
+            view(|v| (v.content, v.page, v.pin) = ((0, 0), (0, 0), 0)); // the box has its own scrollbars
         }
         let (canvas, page, content, sx, sy) = view(|v| (v.canvas, v.page, v.content, v.x, v.y));
         // over a picture the thumb needs a track to stand out; on the plate it is alone in the margin
@@ -3143,7 +3167,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
     unsafe {
         let page = || {
             let st = geo_of(h).stage;
-            (st.bottom - st.top) * 9 / 10
+            view(|v| page_step(st.bottom - st.top, v.page.1, v.pin))
         };
         let notch = |w: usize| ((w >> 16) as i16 as i32) * app(|a| a.fh) * 3 / 120;
         match msg {
