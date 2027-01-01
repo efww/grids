@@ -1912,6 +1912,9 @@ pub(crate) const G_SELECTED: (&str, &str) = ("— Selected items —", "— 선�
 pub(crate) const G_FOLDER: (&str, &str) = ("— This whole folder —", "— 이 폴더 전체 —");
 pub(crate) const G_LISTS: (&str, &str) = ("— Lists and selecting —", "— 목록·골라 선택 —");
 pub(crate) const G_OPEN: (&str, &str) = ("— Open and compare —", "— 열기·비교 —");
+// The submenu under "Again" (fit_rows). '»': nobody types it, and every letter is taken. No Ctrl+. here: '.' with this
+// menu up is "Again", which copies or moves without asking.
+pub(crate) const M_FIT: (&str, &str) = ("» What fits the selection", "» 고른 파일에 맞는 기능");
 pub(crate) const M_INUSE: (&str, &str) = ("&Which program is using this?", "어떤 프로그램이 쓰고 있나요?(&W)");
 pub(crate) const M_HASH: (&str, &str) = ("Chec&ksum (SHA-256) of the selected files", "선택한 파일의 체크섬(SHA-256)(&K)");
 pub(crate) const M_HASH_STOP: (&str, &str) = ("Stop the chec&ksum ({p}%)", "체크섬 계산 중지(&K) ({p}%)");
@@ -2077,19 +2080,100 @@ pub(crate) fn want_act(row: Option<WantRow>) -> WantAct {
     }
 }
 
-// The finished ⇄ menu's top row with that letter: its state, its number and its submenu.
-unsafe fn want_row(menu: HMENU, letter: char) -> Option<(WantRow, usize, HMENU)> {
-    (0..GetMenuItemCount(Some(menu)).max(0) as u32).find_map(|pos| {
+// A menu's rows in their order: the text, its state, its number and its submenu.
+unsafe fn menu_rows(menu: HMENU) -> Vec<(String, WantRow, usize, HMENU)> {
+    let rows = (0..GetMenuItemCount(Some(menu)).max(0) as u32).filter_map(|pos| {
         let mut buf = [0u16; 512];
         let n = GetMenuStringW(menu, pos, Some(&mut buf), MF_BYPOSITION).max(0) as usize;
         let text = String::from_utf16_lossy(&buf[..n]);
-        if mnemonic(&text) != Some(letter) {
-            return None;
-        }
         let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_ID | MIIM_SUBMENU | MIIM_STATE, ..Default::default() };
         GetMenuItemInfoW(menu, pos, true, &mut mi).ok()?;
         let row = WantRow { grey: mi.fState.0 & MFS_GRAYED.0 != 0, sub: !mi.hSubMenu.is_invalid(), stop: stop_row(&text) };
-        Some((row, mi.wID as usize, mi.hSubMenu))
+        Some((text, row, mi.wID as usize, mi.hSubMenu))
+    });
+    rows.collect()
+}
+
+// The finished ⇄ menu's top row with that letter: its state, its number and its submenu.
+unsafe fn want_row(menu: HMENU, letter: char) -> Option<(WantRow, usize, HMENU)> {
+    menu_rows(menu).into_iter().find(|r| mnemonic(&r.0) == Some(letter)).map(|(_, row, id, sub)| (row, id, sub))
+}
+
+// The numbers that can be picked now, on top or one submenu down: neither the row nor its heading grey, nor a row that
+// stops a job.
+unsafe fn live_cmds(menu: HMENU) -> Vec<usize> {
+    let live = |m: HMENU| menu_rows(m).into_iter().filter(|(_, r, ..)| !r.grey && !r.stop);
+    let mut out = Vec::new();
+    for (_, row, id, sub) in live(menu) {
+        if row.sub {
+            out.extend(live(sub).filter(|(_, r, ..)| !r.sub).map(|r| r.2));
+        } else {
+            out.push(id);
+        }
+    }
+    out
+}
+
+// ---------- "What fits the selection" (Ctrl+.), as VS Code's Quick Fix and Finder's Quick Actions ----------
+
+pub(crate) const ID_FIT: usize = 1240; // ⇄ menu: that submenu's grey title, never a command: its help goes by this number
+
+// What is selected, in words, and up to 6 ⇄ commands worth offering for it, those that move files last. By names and
+// counts alone, no disk read; what can't run now is left out later (live_cmds). `src`: the menu's own pane ("here").
+pub(crate) fn fit_rows(picked: &std::result::Result<Vec<String>, Pick>, no_dirs: bool, all_dirs: bool, here: &str, src: usize) -> ((&'static str, &'static str), Vec<usize>) {
+    let (zip, docs) = (ID_PACK_TO + src, FILE_KINDS.iter().position(|k| k.0 == "Documents"));
+    let p = match picked {
+        Ok(p) => p,
+        Err(Pick::Empty) => return (("Nothing selected: this folder", "고른 것 없음: 이 폴더"), vec![ID_USAGE, ID_CHANGED, ID_DUPES, ID_GREP]),
+        Err(_) => return (("Selected items", "고른 항목"), vec![]),
+    };
+    let all = |is: &dyn Fn(&str) -> bool| p.iter().all(|f| is(f));
+    let two = p.len() == 2 && all(&has_doc_text);
+    let some = |rows: &[(bool, usize)]| rows.iter().filter(|r| r.0).map(|r| r.1).collect::<Vec<_>>();
+    if all_dirs {
+        (("Folders: {n}", "폴더 {n}개"), vec![zip, ID_UNGROUP])
+    } else if !no_dirs {
+        (("Files and folders: {n}", "파일·폴더 {n}개"), vec![zip, ID_GROUP])
+    } else if p.len() == 1 && joined_name(base_name(&p[0])).is_some() {
+        (("First piece of a split file", "나눈 파일의 첫 조각"), vec![ID_JOIN])
+    } else if all(&archive_name) {
+        (("Archives: {n}", "압축 파일 {n}개"), vec![ID_UNPACK_TO + src])
+    } else if all(&shrink_ext) {
+        (("Photos: {n}", "사진 {n}개"), vec![ID_PHOTO + 1, ID_PHOTO_PDF, zip, ID_ORG + 1])
+    } else if all(&recode_ext) {
+        (("Text files: {n}", "텍스트 파일 {n}개"), some(&[(merge_ok(picked, no_dirs, here), ID_MERGE), (true, ID_RECODE), (two, ID_DOCCMP), (true, ID_PRINT)]))
+    } else if all(&|f| has_doc_text(f) || kind_index(f) == docs) {
+        (("Documents: {n}", "문서 {n}개"), some(&[(two, ID_DOCCMP), (docpics_ok(picked, no_dirs, here), ID_DOC_PICS), (true, ID_PRINT)]))
+    } else {
+        let many = p.len() > 1;
+        (("Files: {n}", "파일 {n}개"), some(&[(true, zip), (many, ID_GROUP), (many, ID_ORG_KIND)]))
+    }
+}
+
+// fit_rows' commands by names that tell enough on their own ("Here" and "Medium — 1920 px" only do in their submenus).
+pub(crate) fn fit_name(id: usize) -> Option<(&'static str, &'static str)> {
+    const MONTH: usize = ID_ORG + 1;
+    const MEDIUM: usize = ID_PHOTO + 1;
+    Some(match id {
+        MEDIUM => ("Make smaller copies (1920 px)", "크기 줄인 사본 만들기 (1920px)"),
+        ID_PHOTO_PDF => ("Combine into one PDF", "PDF 하나로 묶기"),
+        MONTH => ("Move into folders by month", "월별 폴더로 옮겨 정리"),
+        ID_ORG_KIND => ("Move into folders by kind (Pictures, Documents, …)", "종류별 폴더로 옮겨 정리 (사진, 문서, …)"),
+        ID_GROUP => ("Move into a new folder", "새 폴더로 옮겨 묶기"),
+        ID_UNGROUP => ("Move what's inside out to here (the folders go)", "안에 든 것을 여기로 옮겨 꺼내기 (폴더는 없어짐)"),
+        ID_JOIN => ("Join the pieces back into one file", "조각을 원래 파일 하나로 합치기"),
+        ID_MERGE => ("Combine into one new file", "새 파일 하나로 합치기"),
+        ID_RECODE => ("Fix garbled text (UTF-8 copies)", "글자 깨짐 고치기 (UTF-8 사본)"),
+        ID_DOCCMP => ("Compare the text of the two", "두 파일의 글 비교"),
+        ID_DOC_PICS => ("Save the pictures inside", "안에 든 사진 꺼내기"),
+        ID_PRINT => ("Print…", "인쇄…"),
+        ID_USAGE => ("What takes up space here", "용량 분석"),
+        ID_CHANGED => ("Show recently changed files", "최근에 바뀐 파일 보기"),
+        ID_DUPES => ("Find and select duplicate files", "중복 파일 찾아 선택"),
+        ID_GREP => ("Find text inside the files", "파일 내용에서 찾기"),
+        p if is_pack_pick(p) => ("Pack into a ZIP here", "여기에 ZIP으로 묶기"),
+        p if is_unpack_pick(p) => ("Unpack here", "여기에 압축 풀기"),
+        _ => return None,
     })
 }
 
@@ -2320,6 +2404,18 @@ unsafe fn menu_columns(menu: HMENU, starts: &[usize], at: POINT) {
 // `keys`: opened with Ctrl+M, so a live "Again" row comes up lit and Enter sends there (a click lights nothing).
 // `want`: one top item by its letter, run without the menu where it can be (want_act).
 pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<char>) {
+    open_in_menu_as(h, src, keys, want, false)
+}
+
+// Ctrl+.: only the submenu of what fits pane src's selection. With nothing in it the status line says why; never the
+// whole menu, where a second '.' would be "Again".
+pub(crate) unsafe fn fit_menu(src: usize) {
+    if let Some(h) = app(|a| a.panes[src].as_ref().map(|p| p.hwnd)) {
+        open_in_menu_as(h, src, false, None, true)
+    }
+}
+
+unsafe fn open_in_menu_as(h: HWND, src: usize, keys: bool, want: Option<char>, only_fit: bool) {
     // (pane, shown name, folder it held when the menu opened, colour label)
     let items = app(|a| {
         let live = a.panes.iter().enumerate().take(a.s.panes());
@@ -2356,8 +2452,15 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<
     if let (Some((mv, live, dst)), Ok(srcs)) = (&again, &picked) {
         let text = tr2(if *mv { M_AGAIN_MOVE } else { M_AGAIN_COPY }).replace("{n}", &srcs.len().to_string()).replace("{to}", &short_name(dst).replace('&', "&&"));
         _ = AppendMenuW(menu, if *live { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_AGAIN, &HSTRING::from(text));
-        _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     }
+    // its heading now, so that the places shell_menu notes stay right; its rows once the rest is there to look at
+    let fit_at = GetMenuItemCount(Some(menu)).max(0) as u32;
+    let Ok(fit) = CreatePopupMenu() else {
+        _ = DestroyMenu(menu);
+        return;
+    };
+    _ = AppendMenuW(menu, MF_POPUP, fit.0 as usize, &HSTRING::from(tr2(M_FIT)));
+    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("Open the selected folder(s) (or this one) in:", "선택한 폴더(없으면 현재 폴더)를 열 패널:")));
     _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     for (k, disp, _, t) in &items {
@@ -2441,10 +2544,24 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<
     let others: Vec<(usize, HSTRING, String)> = items.iter().map(|(k, disp, path, t)| (*k, label(*k, *t, disp), path.clone())).collect();
     let mut starts = Vec::new();
     let wm = shell_menu(menu, src, &picked, no_dirs, all_dirs, &others, &mut starts);
+    let (title, mut fits) = fit_rows(&picked, no_dirs, all_dirs, &here, src);
+    let live = live_cmds(menu);
+    fits.retain(|id| live.contains(id));
+    // dashes around the title: one starting with a count would answer to its digit
+    _ = AppendMenuW(fit, MF_STRING | MF_GRAYED, ID_FIT, &HSTRING::from(format!("— {} —", tr2(title).replace("{n}", &count.to_string()))));
+    for (k, (id, name)) in fits.iter().filter_map(|&id| Some((id, fit_name(id)?))).enumerate() {
+        _ = AppendMenuW(fit, MF_STRING, id, &HSTRING::from(format!("&{}  {}", k + 1, tr2(name))));
+    }
+    _ = AppendMenuW(fit, MF_SEPARATOR, 0, PCWSTR::null());
+    _ = AppendMenuW(fit, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("— Every item: Ctrl+M —", "— 모든 기능: Ctrl+M —")));
+    if fits.is_empty() {
+        _ = EnableMenuItem(menu, fit_at, MF_BYPOSITION | MF_GRAYED); // grey, not gone: the rows below keep their places
+    }
     let mut icons = MenuGlyphs::new(app(|a| a.dpi)); // dropped after DestroyMenu
     menu_glyphs(menu, &mut icons);
+    menu_glyphs(fit, &mut icons);
     // a labelled pane's rows (open, swap, copy, move, compare) start with its colour; found in the submenus by
-    // their numbers, which the whole menu never repeats
+    // their numbers, which the whole menu never repeats (fit_rows' do, but those are this pane's own, not in `items`)
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu
     for (k, _, _, t) in &items {
         if let Some(c) = tint_color(*t) {
@@ -2485,6 +2602,14 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<
         login: no_login(&picked),
     };
     let (mut shown, mut direct) = (menu, None);
+    if only_fit {
+        if fits.is_empty() {
+            _ = DestroyMenu(menu);
+            let why = grey_why(ID_FIT, true, &state, KO.load(Ordering::Relaxed)).unwrap_or(tr("Nothing here fits the selection right now", "지금 고른 것에 맞는 기능이 없음"));
+            return warn(format!("{why} · {}", tr("every item: Ctrl+M", "모든 기능: Ctrl+M")));
+        }
+        shown = fit;
+    }
     if let Some(letter) = want {
         let row = want_row(menu, letter); // only now: menu_columns moves the rows
         match (want_act(row.map(|r| r.0)), row) {

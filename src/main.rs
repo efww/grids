@@ -5150,6 +5150,9 @@ mod tests {
                 check(format!("⇄ {id} heading"), label, &|ko| open_in_help(id, true, ko));
             }
         }
+        for head in [false, true] {
+            check("⇄ what fits the selection".into(), M_FIT, &|ko| open_in_help(ID_FIT, head, ko));
+        }
         // title rows and numbers the menu never puts up say nothing
         for p in [0, 17, 441, 1138, 5000] {
             assert_eq!(open_in_help(p, false, false), None, "{p}");
@@ -5165,7 +5168,7 @@ mod tests {
         let ko = |id: usize, head: bool, s: OpenInState| grey_why(id, head, &s, true).unwrap_or("");
         // nothing selected: every item that needs a selection says so, headings too
         let needs = [
-            (ID_INUSE, false), (ID_CLIPADD, false), (ID_PRINT, false), (ID_HASH, false), (ID_DOCCMP, false), (ID_UNBLOCK, false), (ID_RECODE, false), (ID_MERGE, false),
+            (ID_FIT, true), (ID_INUSE, false), (ID_CLIPADD, false), (ID_PRINT, false), (ID_HASH, false), (ID_DOCCMP, false), (ID_UNBLOCK, false), (ID_RECODE, false), (ID_MERGE, false),
             (ID_GROUP, false), (ID_UNGROUP, false), (ID_STAMP, false), (ID_COPIES, false), (ID_REPLACE, false), (ID_LOGIN, false), (ID_PACK_TO, true), (ID_UNPACK_TO, true), (ID_SKEL_CHOOSE, true), (ID_NEWER_CHOOSE, true),
             (ID_SPLIT, true), (ID_ORG, true), (ID_TOUCH, true), (ID_TOUCH, false), (ID_TOUCH_DIRS, false), (ID_PHOTO, false), (ID_PHOTO_PDF, false), (ID_DOC_PICS, false), (ID_WALL, true),
         ];
@@ -5535,7 +5538,7 @@ mod tests {
 
         let (md, md_ko) = (include_str!("../README.md"), include_str!("../README.ko.md"));
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
-        let mut open_in = vec![M_CHOOSE, M_SAME, M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_COPY_ALL, M_MOVE_LINK, M_LINK_BACK];
+        let mut open_in = vec![M_FIT, M_CHOOSE, M_SAME, M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_COPY_ALL, M_MOVE_LINK, M_LINK_BACK];
         for slot in menu_slots() {
             let plain: Vec<_> = slot.iter().filter(|t| !M_STOPS.contains(t) && !t.0.contains("{n}")).copied().collect();
             open_in.extend(if plain.is_empty() { slot.to_vec() } else { plain });
@@ -6869,7 +6872,7 @@ mod tests { tr("in", "안") }
         for ko in [false, true] {
             let mut seen: Vec<char> = "123456789".chars().collect();
             seen.extend(["Open the selected folder", "Pane"].iter().map(|s| s.chars().next().unwrap()));
-            for t in [G_SELECTED, G_FOLDER, G_LISTS, G_OPEN] {
+            for t in [M_FIT, G_SELECTED, G_FOLDER, G_LISTS, G_OPEN] {
                 let s = if ko { t.1 } else { t.0 };
                 assert!(!s.contains('&'), "{s}");
                 seen.push(s.chars().next().expect("a group title in both languages"));
@@ -6888,6 +6891,54 @@ mod tests { tr("in", "안") }
                 }
             }
         }
+    }
+
+    // "What fits the selection": which items for which files, in what order; each one a ⇄ command with a name in both
+    // languages, at most 6, and those that move files last.
+    #[test]
+    fn fit_rows_by_kind() {
+        let here = r"C:\w";
+        let fit = |names: &[&str], no_dirs: bool, all_dirs: bool| {
+            let picked = Ok(names.iter().map(|n| format!(r"{here}\{n}")).collect());
+            fit_rows(&picked, no_dirs, all_dirs, here, 2)
+        };
+        let files = |names: &[&str]| fit(names, true, false).1;
+        let (zip, unpack) = (ID_PACK_TO + 2, ID_UNPACK_TO + 2); // the menu's own pane
+        let none = fit_rows(&Err(Pick::Empty), false, false, here, 2);
+        let cases = [
+            (none.1, vec![ID_USAGE, ID_CHANGED, ID_DUPES, ID_GREP]),
+            (files(&["a.JPG", "b.heic"]), vec![ID_PHOTO + 1, ID_PHOTO_PDF, zip, ID_ORG + 1]),
+            (files(&["a.ZIP", "b.7z"]), vec![unpack]),
+            (files(&["movie.mkv.001"]), vec![ID_JOIN]),
+            (files(&["a.csv"]), vec![ID_RECODE, ID_PRINT]),
+            (files(&["a.csv", "B.CSV", "c.csv"]), vec![ID_MERGE, ID_RECODE, ID_PRINT]),
+            (files(&["a.csv", "b.csv"]), vec![ID_MERGE, ID_RECODE, ID_DOCCMP, ID_PRINT]),
+            (files(&["a.csv", "b.srt", "c.txt"]), vec![ID_RECODE, ID_PRINT]), // not one type: nothing to combine
+            (files(&["a.hwp", "b.DOCX"]), vec![ID_DOCCMP, ID_DOC_PICS, ID_PRINT]),
+            (files(&["a.pdf"]), vec![ID_PRINT]),
+            (files(&["a.exe"]), vec![zip]),
+            (files(&["a.jpg", "b.zip", "c.docx"]), vec![zip, ID_GROUP, ID_ORG_KIND]),
+            (fit(&["sub", "sub2"], false, true).1, vec![zip, ID_UNGROUP]),
+            (fit(&["sub", "a.jpg"], false, false).1, vec![zip, ID_GROUP]),
+        ];
+        let moves = [ID_ORG + 1, ID_ORG_KIND, ID_GROUP, ID_UNGROUP];
+        for (got, want) in cases {
+            assert_eq!(got, want);
+            assert!((1..=6).contains(&got.len()) && got.is_sorted_by_key(|id| moves.contains(id)), "{got:?}");
+            for id in got {
+                assert_eq!(open_in_pick(id), OpenPick::Shell, "{id}");
+                let (en, ko) = fit_name(id).unwrap_or_else(|| panic!("{id}: no name"));
+                assert!(!en.contains('&') && !ko.contains('&') && !en.chars().any(hangul) && ko.chars().any(hangul), "{en} / {ko}");
+                assert!(!moves.contains(&id) || (en.contains("Move") && ko.contains("옮겨")), "{en} / {ko}");
+            }
+        }
+        // what it goes by: the title's words; a selection that can't be read fits nothing
+        assert_eq!((none.0 .1, fit(&["a.jpg"], true, false).0), ("고른 것 없음: 이 폴더", ("Photos: {n}", "사진 {n}개")));
+        for why in [Pick::TooMany, Pick::Unreadable] {
+            assert!(fit_rows(&Err(why), false, false, here, 2).1.is_empty());
+        }
+        // its title's number is no command, and never a name
+        assert_eq!((open_in_pick(ID_FIT), fit_name(ID_FIT)), (OpenPick::Unknown, None));
     }
 
     // Every ⇄ menu letter is named in the Ctrl+M row of the shortcut window (both languages) and of both
@@ -10274,6 +10325,9 @@ mod tests { tr("in", "안") }
         let (yes, no) = (|| true, || false);
         let c = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &yes, in_main: &yes, renaming: &no };
         assert_eq!(key_route(VK_NUMPAD2, true, true, false, &c), Shell);
+        // Ctrl+.: the list's menu of what fits the selection; the boxes and a rename box keep theirs, '.' alone types
+        assert_eq!((l("Ctrl+."), route("addr", "Ctrl+."), route("filter", "Ctrl+."), route("rename", "Ctrl+.")), (FitMenu, BoxKey, BoxKey, Shell));
+        assert_eq!((l("."), route("addr", "."), l("Ctrl+Shift+."), l("Ctrl+Alt+.")), (Shell, BoxKey, Shell, Typing));
         // Ctrl+Q: the list's quick view; the boxes keep theirs, Ctrl+Shift+Q is not ours
         assert_eq!((l("Ctrl+Q"), route("addr", "Ctrl+Q"), route("filter", "Ctrl+Q"), l("Ctrl+Shift+Q")), (Glance, BoxKey, BoxKey, Shell));
         assert_eq!(route_with("", "Ctrl+T", false, 9, None), Shell);

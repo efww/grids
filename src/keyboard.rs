@@ -540,6 +540,12 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
                 MENU_KEY.set(Some(a));
             }
         }
+        // opened when the keys are let go, so '.' and its repeats never reach the menu and a digit picked there isn't
+        // Ctrl+digit; held, it opens once
+        KeyRoute::FitMenu => {
+            app(|x| x.held = Some(VK_OEM_PERIOD.0));
+            FIT_KEY.set(Some(a));
+        }
         // held until released, as the key pressed (Num+, Num− or Ctrl+Shift+A's A): one box / inversion per press
         KeyRoute::Match(desel) => {
             app(|x| x.held = Some(vk.0));
@@ -764,6 +770,7 @@ pub(crate) fn cap_key(cap: &str) -> Option<(VIRTUAL_KEY, bool, bool, bool)> {
         "↑" => VK_UP,
         "↓" => VK_DOWN,
         "/" => VK_OEM_2,
+        "." => VK_OEM_PERIOD,
         "-" => VK_OEM_MINUS,
         "=" => VK_OEM_PLUS,
         "`" => VK_OEM_3,
@@ -1244,6 +1251,7 @@ pub(crate) enum KeyRoute {
     Edit,
     Usage,
     MoveMenu,
+    FitMenu,
     Match(bool),
     SameExt(bool),
     SamePair,
@@ -1291,6 +1299,7 @@ pub(crate) fn start_tip_of(r: KeyRoute) -> Option<usize> {
         Edit => "Ctrl+E",
         Stamp => "Shift+F5",
         NoteLog => "Ctrl+Shift+I",
+        FitMenu => "Ctrl+.",
         _ => return None,
     };
     START_TIPS.iter().position(|t| t.0 == key)
@@ -1457,6 +1466,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_U if ctrl && shift && !alt && list() => Usage,
         // Ctrl+M: the ⇄ menu, opened when M is let go
         VK_M if ctrl && !shift && !alt && list() => MoveMenu,
+        // Ctrl+.: only its items that fit the selection (VS Code's Quick Fix); the boxes keep typing
+        VK_OEM_PERIOD if ctrl && !shift && !alt && list() => FitMenu,
         // Alt+Num+ / Alt+Num−: the focused item's extension (or every folder) into / out of the selection, as in Total
         // Commander; only in the list (a box's Alt+Num+ stays its own: hex input). Ctrl+Alt+Num+ is AltGr's, above.
         k @ (VK_ADD | VK_SUBTRACT) if alt && !ctrl && !shift && list() => SameExt(k == VK_SUBTRACT),
@@ -1837,6 +1848,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         DIFF_KEY.set(None);
         LOCK_KEY.set(None);
         UP_KEY.set(None);
+        FIT_KEY.set(None);
         COLS_KEY.set(None);
         GROUPBY_KEY.set(None);
         OPENWITH_KEY.set(None);
@@ -1908,6 +1920,10 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             // and Ctrl+\'s menu of the folders above
             if !((vk == VK_OEM_5.0 && (repeat || mods[0])) || (vk == VK_CONTROL.0 && repeat)) {
                 UP_KEY.set(None);
+            }
+            // and Ctrl+.'s menu of what fits the selection
+            if !((vk == VK_OEM_PERIOD.0 && (repeat || mods[0])) || (vk == VK_CONTROL.0 && repeat)) {
+                FIT_KEY.set(None);
             }
             // and Ctrl+Shift+K's menu of columns
             if !((vk == VK_K.0 && (repeat || mods[0] || mods[1])) || ((vk == VK_SHIFT.0 || vk == VK_CONTROL.0) && repeat)) {
@@ -2028,6 +2044,13 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
                     return up == VK_OEM_5;
                 }
             }
+            // Ctrl+.: what fits the selection, the same way
+            if matches!(up, VK_OEM_PERIOD | VK_CONTROL) && !down(VK_OEM_PERIOD) && !down(VK_CONTROL) {
+                if let Some(i) = FIT_KEY.take().filter(|&i| app(|a| i < a.s.panes() && a.panes[i].is_some())) {
+                    fit_menu(i);
+                    return up == VK_OEM_PERIOD;
+                }
+            }
             // Ctrl+Shift+K: the columns once Ctrl, Shift and K are all up, so K's repeats don't beep in the menu and a
             // digit picked there isn't Ctrl+digit
             if matches!(up, VK_K | VK_CONTROL | VK_SHIFT) && ![VK_K, VK_CONTROL, VK_SHIFT].into_iter().any(down) {
@@ -2117,6 +2140,8 @@ thread_local! {
     pub(crate) static PLACE_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // the pane Ctrl+\ was pressed in: its menu of the folders above opens once Ctrl and \ are both up
     pub(crate) static UP_KEY: Cell<Option<usize>> = const { Cell::new(None) };
+    // the pane Ctrl+. was pressed in: its menu of what fits the selection opens once Ctrl and . are both up
+    pub(crate) static FIT_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // the pane Ctrl+Shift+K was pressed in: its menu of columns opens once Ctrl, Shift and K are all up
     pub(crate) static COLS_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // the pane Ctrl+F8 was pressed in: its menu of groupings opens once Ctrl and F8 are both up

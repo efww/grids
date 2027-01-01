@@ -203,7 +203,7 @@ pub(crate) enum TipNeeds {
     Slash,    // the keyboard layout types '/' on VK_OEM_2 (quick find's key)
 }
 
-pub(crate) const START_N: usize = 12;
+pub(crate) const START_N: usize = 13;
 pub(crate) const START_SHOWN: u8 = 1; // its note went up once: never again
 pub(crate) const START_USED: u8 = 2; // the key itself was used: no need to tell
 /// (key, when it is any use, English, Korean): a key with no button of its own. Each key is in the
@@ -221,6 +221,7 @@ pub(crate) const START_TIPS: [(&str, TipNeeds, &str, &str); START_N] = [
     ("Ctrl+E", TipNeeds::Any, "opens the selected files in an editor instead of running them", "선택한 파일을 실행하지 않고 편집기로 엶"),
     ("Shift+F5", TipNeeds::Any, "makes copies of the selected items with the date added", "선택한 항목 옆에 날짜를 붙인 사본을 만듦"),
     ("Ctrl+Shift+I", TipNeeds::Any, "lists the status line's recent notes", "상태줄에 떴던 최근 알림을 다시 봄"),
+    ("Ctrl+.", TipNeeds::Any, "shows just the few actions that fit the selected files", "고른 파일에 맞는 기능만 골라 보여 줌"),
 ];
 
 /// What can be used at this start: the pane count, tabs on, '/' typed by the key quick find listens to.
@@ -1787,7 +1788,7 @@ mod tests {
             update_skip: "0.7.11".into(),
             key_tips: false,
             key_tips_seen: [4, 0, 1, 2, 3, 4, 0, 1, 2],
-            start_tips: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            start_tips: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
             habit_tips: [1, 0, 1],
             ctrl_hints: false,
             tc_keys: true,
@@ -1853,7 +1854,7 @@ mod tests {
             "ev_cols=0.2500,0.5000,0.7500",
             "key_tips=0",
             "key_tips_seen=401234012",
-            "start_tips=210000000001",
+            "start_tips=2100000000001",
             "habit_tips=101",
             "ctrl_hints=0",
             "last_item=0",
@@ -2360,14 +2361,14 @@ mod tests {
     #[test]
     fn start_tips_read_and_pick() {
         let read = |v: &str| Session::parse(&format!("start_tips={v}\n")).start_tips;
-        assert_eq!(read("210000000001"), [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        assert_eq!(read("12"), [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // an older, shorter list: the rest still to come
-        assert_eq!(read("1111111111112222"), [1; START_N]); // a newer, longer one: the rest dropped
-        assert_eq!(read("3x9-2 1"), [0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0]); // only 0..=2 count, place by place
+        assert_eq!(read("2100000000001"), [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(read("12"), [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // an older, shorter list: the rest still to come
+        assert_eq!(read("1111111111111222"), [1; START_N]); // a newer, longer one: the rest dropped
+        assert_eq!(read("3x9-2 1"), [0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0]); // only 0..=2 count, place by place
         assert_eq!(read(""), [0; START_N]);
         assert!(!Session::default().to_ini().contains("start_tips=")); // nothing shown yet: no line
-        let s = Session { start_tips: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0], ..Session::default() };
-        assert!(s.to_ini().contains("start_tips=001000000020\n"));
+        let s = Session { start_tips: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0], ..Session::default() };
+        assert!(s.to_ini().contains("start_tips=0010000000200\n"));
         assert_eq!(Session::parse(&s.to_ini()), s);
         assert_eq!(Session::parse(&s.snapshot()).start_tips, [0; START_N]); // app-wide: not in a session file
 
@@ -2459,7 +2460,7 @@ mod tests {
             update_skip: "9.9.9".into(),
             key_tips: true,
             key_tips_seen: [1, 1, 1, 1, 0, 0, 0, 0, 0],
-            start_tips: [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            start_tips: [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             habit_tips: [1, 1, 1],
             ctrl_hints: true,
             tc_keys: false,

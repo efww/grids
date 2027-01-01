@@ -26,7 +26,7 @@ impl Drop for RecodingDone {
     }
 }
 
-fn recode_ext(path: &str) -> bool {
+pub(crate) fn recode_ext(path: &str) -> bool {
     let name = path.rsplit('\\').next().unwrap_or(path);
     name.rsplit_once('.').is_some_and(|(_, e)| RECODE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }

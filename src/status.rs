@@ -2268,6 +2268,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
         (true, false) => ("Moves the selected items into that folder (grey: can't go there)", "선택한 항목을 그 폴더로 옮깁니다 (회색: 보낼 수 없는 곳)"),
     };
     let (en, k) = match open_in_pick(id) {
+        _ if id == ID_FIT => ("The few items that suit the selected files, or this folder with none selected", "고른 파일에 쓸 만한 기능만 모아 보여 줍니다 (고른 것이 없으면 이 폴더용)"),
         OpenPick::Open(_) => ("Opens the selected folder, or this one, there; several: one per pane from there", "선택한 폴더(없으면 지금 폴더)를 엽니다. 여러 개면 그 패널부터 하나씩"),
         OpenPick::Swap(_) if head => ("Trades places with another pane (needs 2 or more panes)", "다른 패널과 자리를 맞바꿉니다 (패널이 2개 이상일 때)"),
         OpenPick::Swap(_) => ("This pane and that one trade places in the grid", "이 패널과 고른 패널의 자리를 맞바꿉니다"),
@@ -2385,6 +2386,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
     let n = s.picked.unwrap_or(0);
     let when = |on: bool, why: (&'static str, &'static str)| on.then_some(why);
     let why = match open_in_pick(id) {
+        _ if id == ID_FIT && head => when(!s.on_disk, off_disk).or(unpicked), // not its title inside, which is always grey
         OpenPick::Swap(_) | OpenPick::Lock(_) if head => when(s.alone, alone),
         OpenPick::Diff(_) if head => when(s.alone, alone).or(when(!s.on_disk, off_disk)),
         OpenPick::Shell => match id {

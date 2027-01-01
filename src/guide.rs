@@ -10,7 +10,7 @@ pub(crate) const GUIDE_FILE: &str = "grids-help.html";
 type Pair = (&'static str, &'static str); // English, Korean
 
 // (what you want to do, its steps)
-pub(crate) const GUIDE: [(Pair, &[Pair]); 15] = [
+pub(crate) const GUIDE: [(Pair, &[Pair]); 16] = [
     (
         ("Change how many panes there are", "패널 수와 배치 바꾸기"),
         &[
@@ -52,6 +52,16 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 15] = [
                 "또는 ⇄ 버튼(`Ctrl+M`)을 누르고 복사나 이동을 고른 뒤 패널을 고릅니다. 키보드로는 `C`나 `M`, 이어서 패널 번호를 누릅니다.",
             ),
             ("`Ctrl+Z` undoes it.", "`Ctrl+Z`를 누르면 되돌립니다."),
+        ],
+    ),
+    (
+        ("See what you can do with the selected files", "고른 파일로 할 수 있는 일 보기"),
+        &[
+            (
+                "Select the files and press `Ctrl+.` (also near the top of the ⇄ button's menu). Only what fits them shows: smaller copies or one PDF for photos, unpacking for a ZIP.",
+                "파일을 고르고 `Ctrl+.`을 누릅니다(⇄ 버튼 메뉴의 위쪽에도 있음). 사진이면 크기 줄인 사본이나 PDF로 묶기, ZIP이면 압축 풀기처럼 그 파일에 맞는 기능만 나옵니다.",
+            ),
+            ("Click one or press its number. With nothing selected, the list is about the folder itself.", "하나를 누르거나 그 번호를 누릅니다. 고른 것이 없으면 폴더에 쓰는 기능이 나옵니다."),
         ],
     ),
     (
