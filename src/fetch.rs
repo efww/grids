@@ -1,8 +1,10 @@
 use crate::unsynced::UpFail; // update.rs has one too
 use crate::*;
 use std::io::Read;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::AtomicU64;
 use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+use windows::Win32::System::Threading::{OpenThread, THREAD_TERMINATE};
 use windows::Win32::System::IO::CancelSynchronousIo;
 
 // ---------- ⇄ menu: a cloud folder's online-only files onto this PC, before going offline ----------
@@ -14,14 +16,37 @@ use windows::Win32::System::IO::CancelSynchronousIo;
 pub(crate) const ID_FETCH: usize = 1230; // ⇄ menu; while it runs the same row stops it (1220–1229 are ID_WALL's)
 const FETCH_ROOM: u64 = 1 << 30; // left free on the drive, at least
 const FETCH_ROW: usize = 5; // failures in a row: the internet or the cloud app, not the files
+pub(crate) const FETCH_SMALL: u64 = 16 << 20; // under it most of the wait is for the cloud app's answer, not the line
+pub(crate) const FETCH_AT_ONCE: usize = 4; // of the small ones
+const FETCH_BUF: usize = 1 << 20;
 const FETCH_SHOWN: usize = 3; // the biggest files, named in the question
 
 static FETCHING: AtomicBool = AtomicBool::new(false);
 static FETCH_STOP: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicU64 = AtomicU64::new(0);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
-// The worker, for fetch_stop. Not in JOBS: it only reads, so closing Grids doesn't wait for it.
-static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+// The threads that read, for fetch_stop. Not in JOBS: they only read, so closing Grids doesn't wait for them.
+static READERS: Mutex<Vec<(u32, OwnedHandle)>> = Mutex::new(Vec::new());
+
+fn readers() -> std::sync::MutexGuard<'static, Vec<(u32, OwnedHandle)>> {
+    READERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// This thread's place in READERS, by its id; dropped, it is off the list and the handle closed.
+struct Reader(u32);
+impl Reader {
+    fn new() -> Option<Reader> {
+        let id = unsafe { GetCurrentThreadId() };
+        let me = unsafe { OwnedHandle::from_raw_handle(OpenThread(THREAD_TERMINATE, false, id).ok()?.0) };
+        readers().push((id, me));
+        Some(Reader(id))
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        readers().retain(|r| r.0 != self.0);
+    }
+}
 
 struct FetchingDone;
 impl Drop for FetchingDone {
@@ -35,11 +60,11 @@ pub(crate) fn fetch_progress() -> Option<(u64, u64)> {
     FETCHING.load(Ordering::SeqCst).then(|| (DONE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed)))
 }
 
-/// Its Stop row, or Grids closing. A read waiting for the cloud app is called off too, where the app lets it.
+/// Its Stop row, or Grids closing. Reads waiting for the cloud app are called off too, where the app lets them.
 pub(crate) fn fetch_stop() {
     FETCH_STOP.store(true, Ordering::SeqCst);
-    if let Some(job) = &*WORKER.lock().unwrap_or_else(|e| e.into_inner()) {
-        _ = unsafe { CancelSynchronousIo(HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(job))) };
+    for (_, thread) in &*readers() {
+        _ = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) };
     }
 }
 
@@ -131,69 +156,157 @@ struct FetchDone {
     unkept: usize, // read to the end, but still online-only
     left: usize,   // not got to
     end: End,
+    row: usize, // failures in a row, so far
+    over: u64,  // bytes of every file no longer left, for the bar
+}
+
+// How one file went.
+enum Got {
+    Here,
+    Already,    // on this PC before it was read
+    Gone(bool), // true: only after it was read
+    Unkept,
+    Failed,
+    Space, // not begun: it doesn't fit
+    Stop,
+}
+
+impl FetchDone {
+    // Counts one file; false: it is still left. Once `end` isn't Whole no more are begun, but those under way still count.
+    fn add(&mut self, f: &FetchFile, got: Got) -> bool {
+        match got {
+            Got::Here => (self.files, self.bytes, self.row) = (self.files + 1, self.bytes + f.size, 0),
+            Got::Already => {}
+            Got::Gone(read) => (self.gone, self.row) = (self.gone + 1, if read { 0 } else { self.row }),
+            Got::Unkept => (self.unkept, self.row) = (self.unkept + 1, 0),
+            Got::Failed => {
+                if self.failed == 0 {
+                    self.first = f.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                }
+                (self.failed, self.row) = (self.failed + 1, self.row + 1);
+            }
+            Got::Space => {
+                if self.end == End::Whole {
+                    self.end = End::Space;
+                }
+                return false;
+            }
+            Got::Stop => {
+                self.end = End::Stop;
+                return false;
+            }
+        }
+        (self.left, self.over) = (self.left - 1, self.over + f.size);
+        if self.row == FETCH_ROW && self.end == End::Whole {
+            self.end = End::Row;
+        }
+        true
+    }
 }
 
 type Look<'a> = &'a dyn Fn(&Path) -> Result<Option<bool>>;
 type ReadFn<'a> = &'a mut dyn FnMut(&Path, &mut dyn FnMut(u64)) -> std::io::Result<bool>;
 
-// One by one. `look`: still_online, `room`: whether that many bytes fit, `read`: read_through, `each`: files over, bytes.
-fn fetch_run(plan: &[FetchFile], look: Look, room: &dyn Fn(&Path, u64) -> bool, read: ReadFn, stop: &dyn Fn() -> bool, each: &mut dyn FnMut(usize, u64)) -> FetchDone {
-    let (mut d, mut base, mut row) = (FetchDone { left: plan.len(), ..Default::default() }, 0, 0);
-    for (k, f) in plan.iter().enumerate() {
+// One file. `look`: still_online, `room`: whether that many bytes fit, `read`: read_through on it.
+fn fetch_one(f: &FetchFile, look: Look, room: &dyn Fn(&Path, u64) -> bool, read: &mut dyn FnMut() -> std::io::Result<bool>, stop: &dyn Fn() -> bool) -> Got {
+    // the question may have stood a while: looked at again right before it is opened
+    match look(&f.path) {
+        Ok(Some(true)) if !room(&f.path, f.size) => return Got::Space, // the rest are no smaller
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => return Got::Already,
+        Ok(None) => return Got::Gone(false),
+        Err(_) => return if stop() { Got::Stop } else { Got::Failed },
+    }
+    match read() {
+        Ok(true) => match look(&f.path) {
+            Ok(Some(false)) => Got::Here,
+            Ok(None) => Got::Gone(true),
+            // fetch_stop calls this look off too: whether it was kept isn't known
+            Err(_) if stop() => Got::Stop,
+            _ => Got::Unkept,
+        },
+        Err(_) if !stop() => Got::Failed,
+        // a read called off by fetch_stop is a stop, not a failure
+        Ok(false) | Err(_) => Got::Stop,
+    }
+}
+
+// One by one, on from where `d` is in the plan. `each`: files over, bytes.
+fn fetch_rest(mut d: FetchDone, plan: &[FetchFile], look: Look, room: &dyn Fn(&Path, u64) -> bool, read: ReadFn, stop: &dyn Fn() -> bool, each: &mut dyn FnMut(usize, u64)) -> FetchDone {
+    for (k, f) in plan.iter().enumerate().skip(plan.len() - d.left) {
         if stop() {
             d.end = End::Stop;
             break;
         }
-        // the question may have stood a while: looked at again right before it is opened
-        let got = match look(&f.path) {
-            Ok(Some(true)) if !room(&f.path, f.size) => {
-                d.end = End::Space; // the rest are no smaller
-                break;
-            }
-            Ok(Some(true)) => read(&f.path, &mut |n| each(k, base + n.min(f.size))).map(Some),
-            Ok(Some(false)) => Ok(None),
-            Ok(None) => {
-                d.gone += 1;
-                Ok(None)
-            }
-            Err(e) => Err(e.into()),
-        };
-        match got {
-            Ok(None) => {}
-            Ok(Some(true)) => {
-                row = 0;
-                match look(&f.path) {
-                    Ok(Some(false)) => (d.files, d.bytes) = (d.files + 1, d.bytes + f.size),
-                    Ok(None) => d.gone += 1,
-                    // fetch_stop calls this look off too: whether it was kept isn't known
-                    Err(_) if stop() => {
-                        d.end = End::Stop;
-                        break;
-                    }
-                    _ => d.unkept += 1,
-                }
-            }
-            Err(_) if !stop() => {
-                if d.failed == 0 {
-                    d.first = f.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                }
-                (d.failed, row) = (d.failed + 1, row + 1);
-            }
-            // a read called off by fetch_stop is a stop, not a failure
-            Ok(Some(false)) | Err(_) => {
-                d.end = End::Stop;
-                break;
-            }
+        let base = d.over;
+        let got = fetch_one(f, look, room, &mut || read(&f.path, &mut |n| each(k, base + n.min(f.size))), stop);
+        if d.add(f, got) {
+            each(k + 1, d.over);
         }
-        d.left -= 1;
-        base += f.size;
-        each(k + 1, base);
-        if row == FETCH_ROW {
-            d.end = End::Row;
+        if d.end != End::Whole {
             break;
         }
     }
     d
+}
+
+// The files under FETCH_SMALL on up to `workers` threads, this one among them, then the big ones one by one: there the
+// line is the limit. `enter`: readies a helper thread; None: it takes no file and the others go on.
+// shortcut: `room` doesn't count what the other threads are reading, under 4 × 16 MB of the 1 GB kept free; count it if
+// either limit grows much.
+fn fetch_all(
+    plan: &[FetchFile],
+    workers: usize,
+    enter: &(dyn Fn() -> Option<Reader> + Sync),
+    look: &(dyn Fn(&Path) -> Result<Option<bool>> + Sync),
+    room: &(dyn Fn(&Path, u64) -> bool + Sync),
+    read: &(dyn Fn(&Path, &mut [u8], &mut dyn FnMut(u64)) -> std::io::Result<bool> + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
+    each: &mut (dyn FnMut(usize, u64) + Send),
+) -> FetchDone {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let small = plan.partition_point(|f| f.size < FETCH_SMALL);
+    // what is done, the next file, and `each`: called under the lock, so the bar never goes back
+    let at = Mutex::new((FetchDone { left: plan.len(), ..Default::default() }, 0, &mut *each));
+    let lock = || at.lock().unwrap_or_else(|e| e.into_inner());
+    let work = |buf: &mut [u8]| loop {
+        let f = {
+            let mut at = lock();
+            if at.1 == small || at.0.end != End::Whole {
+                break;
+            }
+            if stop() {
+                at.0.end = End::Stop;
+                break;
+            }
+            at.1 += 1;
+            &plan[at.1 - 1]
+        };
+        // caught here: scope would pass a helper's panic on and end the download
+        let got = catch_unwind(AssertUnwindSafe(|| fetch_one(f, look, room, &mut || read(&f.path, buf, &mut |_| {}), stop))).unwrap_or(Got::Failed);
+        let mut at = lock();
+        let (d, _, each) = &mut *at;
+        if d.add(f, got) {
+            each(plan.len() - d.left, d.over);
+        }
+    };
+    let mut buf = vec![0u8; FETCH_BUF];
+    std::thread::scope(|s| {
+        for _ in 1..workers.min(small) {
+            // one that can't start leaves its share to the others
+            _ = std::thread::Builder::new().name("grids-fetch".into()).spawn_scoped(s, || {
+                if let Some(_me) = enter() {
+                    work(&mut vec![0u8; FETCH_BUF]);
+                }
+            });
+        }
+        work(&mut buf);
+    });
+    let (d, ..) = at.into_inner().unwrap_or_else(|e| e.into_inner());
+    if d.end != End::Whole {
+        return d;
+    }
+    fetch_rest(d, plan, look, room, &mut |p, each| read(p, &mut buf, each), stop, each)
 }
 
 fn fetch_none_text(dir: &str, gaps: &str, ko: bool) -> String {
@@ -315,6 +428,7 @@ pub(crate) unsafe fn fetch_pick(src: usize) {
     let ko = KO.load(Ordering::Relaxed);
     let job = std::thread::Builder::new().spawn(move || {
         let _done = done;
+        let _me = Reader::new();
         let said = fetch_work(&dir, &root, ko);
         if said.is_none() || FETCH_STOP.load(Ordering::SeqCst) {
             off_drop(); // cancelled or stopped: no warning, but not finished either
@@ -326,13 +440,12 @@ pub(crate) unsafe fn fetch_pick(src: usize) {
             save_note(text, bad);
         }
     });
-    match job {
-        Ok(job) => *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(job),
-        Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    if job.is_err() {
+        _ = MessageBeep(MB_ICONWARNING);
     }
 }
 
-// Worker thread: the walk, one question, then the reads, all on the thread that called up_api: on another one Windows may
+// Worker thread: the walk, one question, then the reads, all on threads that called up_api: on another one Windows may
 // hide the state. The status line's text and whether it is a warning; None: cancelled.
 unsafe fn fetch_work(dir: &str, root: &CloudReg, ko: bool) -> Option<(String, bool)> {
     let Some((info, state)) = up_api() else { return Some((up_fail_text(UpFail::Blind, ko).into(), true)) };
@@ -365,7 +478,7 @@ unsafe fn fetch_work(dir: &str, root: &CloudReg, ko: bool) -> Option<(String, bo
     // not Busy: for hours it would refuse a sign-out as "copying" and hold the status line's sizes; nothing is written here
     let _awake = CopyRun::new();
     low_mem_priority();
-    let (mut buf, mut shown, mut last) = (vec![0u8; 1 << 20], Instant::now(), u64::MAX);
+    let (mut shown, mut last) = (Instant::now(), u64::MAX);
     let mut each = |k: usize, bytes: u64| {
         DONE.store(bytes, Ordering::Relaxed);
         let pct = (bytes * 100 / total.max(1)).min(99);
@@ -376,7 +489,13 @@ unsafe fn fetch_work(dir: &str, root: &CloudReg, ko: bool) -> Option<(String, bo
         }
     };
     let room = |p: &Path, need: u64| fits(p.parent().and_then(free_on), need);
-    let d = fetch_run(&plan, &still_online, &room, &mut |p, each| read_through(p, &mut buf, &stop, each), &stop, &mut each);
+    let enter = || {
+        let me = Reader::new()?;
+        low_mem_priority();
+        up_api().map(|_| me)
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(FETCH_AT_ONCE));
+    let d = fetch_all(&plan, workers, &enter, &still_online, &room, &|p, buf, each| read_through(p, buf, &stop, each), &stop, &mut each);
     if d.files > 0 {
         size_recount(); // the selection's "online-only" part is less now
     }
@@ -411,6 +530,10 @@ mod tests {
         }
         // 1 GB stays free, to the byte
         assert!(fits(Some(6 * GB), 5 * GB) && !fits(Some(6 * GB - 1), 5 * GB) && fits(None, 5 * GB));
+    }
+
+    fn fetch_run(plan: &[FetchFile], look: Look, room: &dyn Fn(&Path, u64) -> bool, read: ReadFn, stop: &dyn Fn() -> bool, each: &mut dyn FnMut(usize, u64)) -> FetchDone {
+        fetch_rest(FetchDone { left: plan.len(), ..Default::default() }, plan, look, room, read, stop, each)
     }
 
     // Files by their place in the plan: on this PC already, gone, whose read fails, read but still online-only.
@@ -464,6 +587,90 @@ mod tests {
             let d = fetch_run(&plan(&[1]), &look, &|_, _| true, &mut read, &|| stopped && over.get(), &mut |_, _| {});
             assert_eq!((d.failed, d.unkept, d.left, d.end), want);
         }
+    }
+
+    // On 1 and 4 threads: each file read once, small ones side by side, big ones alone, the same sums, and what is left
+    // right however it ends. `bad`: the files whose read fails, the first of them by a panic.
+    #[test]
+    fn fetch_small_at_once() {
+        let run = |sizes: &[u64], workers: usize, enter: &(dyn Fn() -> Option<Reader> + Sync), bad: std::ops::Range<usize>, free: u64, stop_at: usize| {
+            let plan = plan(sizes);
+            let at = |p: &Path| p.file_stem().unwrap().to_string_lossy().parse::<usize>().unwrap();
+            let reads: Vec<AtomicUsize> = sizes.iter().map(|_| AtomicUsize::new(0)).collect();
+            let (begun, now, most) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+            let read = |p: &Path, _: &mut [u8], each: &mut dyn FnMut(u64)| {
+                let k = at(p);
+                begun.fetch_add(1, Ordering::SeqCst);
+                let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(n, Ordering::SeqCst);
+                assert!(n == 1 || sizes[k] < FETCH_SMALL, "{k} isn't alone");
+                // in the long plan the first waits for company, so an overlap doesn't hang on the machine's speed
+                let t = Instant::now();
+                while k == 0 && workers > 1 && sizes.len() > 9 && most.load(Ordering::SeqCst) < 2 && t.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+                each(1);
+                now.fetch_sub(1, Ordering::SeqCst);
+                if bad.contains(&k) {
+                    assert!(k != bad.start, "a read that panics, on purpose");
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                reads[k].fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            };
+            let look = |p: &Path| Ok(Some(reads[at(p)].load(Ordering::SeqCst) == 0));
+            let stop = || begun.load(Ordering::SeqCst) >= stop_at;
+            let mut seen = Vec::new();
+            let d = fetch_all(&plan, workers, enter, &look, &|_, need| fits(Some(free), need), &read, &stop, &mut |k, b| seen.push((k, b)));
+            assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}"); // the bar never goes back
+            assert_eq!(seen.last().map_or(0, |s| s.0), sizes.len() - d.left);
+            assert!(reads.iter().all(|n| n.load(Ordering::SeqCst) <= 1)); // never twice
+            assert_eq!(d.files, reads.iter().filter(|n| n.load(Ordering::SeqCst) == 1).count());
+            assert_eq!(d.files + d.failed + d.left, sizes.len(), "{d:?}");
+            (d, most.load(Ordering::SeqCst))
+        };
+        let no = usize::MAX;
+        let mixed = [[1; 40].as_slice(), &[FETCH_SMALL; 3]].concat();
+        for workers in [1, 4] {
+            let (d, most) = run(&mixed, workers, &Reader::new, 0..0, 9 * GB, no);
+            assert_eq!((d.files, d.bytes, d.left, d.end), (43, 40 + 3 * FETCH_SMALL, 0, End::Whole));
+            assert_eq!(most > 1, workers > 1, "{most} at once");
+            // those under way when the fifth fails are counted too, and no big one is begun
+            let (d, _) = run(&mixed, workers, &Reader::new, 0..43, 9 * GB, no);
+            assert!((5..5 + workers).contains(&d.failed) && d.first.ends_with(".mp4") && d.end == End::Row, "{d:?}");
+            // the failures in a row count on from the small ones to the big ones
+            let (d, _) = run(&[1, 1, 1, FETCH_SMALL, FETCH_SMALL, FETCH_SMALL], workers, &Reader::new, 0..6, 9 * GB, no);
+            assert_eq!((d.failed, d.left, d.end), (5, 1, End::Row));
+            let (d, _) = run(&[1, 1, 2, 3, 4, FETCH_SMALL], workers, &Reader::new, 0..0, GB + 1, no);
+            assert_eq!((d.files, d.left, d.end), (2, 4, End::Space));
+            let (d, _) = run(&mixed, workers, &Reader::new, 0..0, 9 * GB, 3);
+            assert!((3..3 + workers).contains(&d.files) && d.end == End::Stop, "{d:?}");
+        }
+        // no helper can be readied: this thread reads them all
+        let (d, most) = run(&[1; 9], 4, &|| None, 0..0, 9 * GB, no);
+        assert_eq!((d.files, d.end, most), (9, End::Whole, 1));
+    }
+
+    // fetch_stop reaches a read that waits on another thread, and a thread that ended is off the list.
+    #[test]
+    fn fetch_stop_reaches_readers() {
+        let (mut from, to) = std::io::pipe().unwrap();
+        let job = std::thread::spawn(move || {
+            let me = Reader::new().unwrap();
+            let (id, cut) = (me.0, from.read(&mut [0u8; 1]).is_err());
+            drop(me);
+            // looked at before the thread ends: after that, Windows may give its id to another test's reader
+            assert!(readers().iter().all(|r| r.0 != id));
+            cut
+        });
+        let t = Instant::now();
+        // again and again: the read may not have begun at the first
+        while !job.is_finished() && t.elapsed() < Duration::from_secs(10) {
+            fetch_stop();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(to); // ends a read that wasn't called off, as Ok(0)
+        assert!(job.join().unwrap(), "the read wasn't called off");
     }
 
     #[test]

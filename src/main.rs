@@ -5786,6 +5786,8 @@ mod tests {
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Files not uploaded to the cloud yet**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **아직 클라우드에 안 올라간 파일**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
             (format!("UNSYNCED_SHOWN={UNSYNCED_SHOWN}"), "- **Conflict copies in a cloud folder**", format!("the {UNSYNCED_SHOWN} last changed"), "- **클라우드 충돌 사본 찾기**", format!("최근에 고친 순으로 {UNSYNCED_SHOWN}개까지")),
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Conflict copies in a cloud folder**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **클라우드 충돌 사본 찾기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
+            (format!("FETCH_SMALL={FETCH_SMALL}, FETCH_AT_ONCE={FETCH_AT_ONCE}"), "- **Download a cloud folder", format!("files under {} MB up to {FETCH_AT_ONCE} at a time", exact(FETCH_SMALL, 1 << 20, "FETCH_SMALL")), "- **클라우드 폴더 미리 내려받기**", format!("{}MB 미만은", FETCH_SMALL >> 20)),
+            (format!("FETCH_AT_ONCE={FETCH_AT_ONCE}"), "- **Download a cloud folder", format!("up to {FETCH_AT_ONCE} at a time"), "- **클라우드 폴더 미리 내려받기**", format!("최대 {FETCH_AT_ONCE}개씩 동시에")),
             (format!("FREE_DAYS={FREE_DAYS}"), "- **Free space in a cloud folder**", format!("for {FREE_DAYS} days"), "- **클라우드 폴더에서 PC 공간 비우기**", format!("{FREE_DAYS}일 넘게")),
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Free space in a cloud folder**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **클라우드 폴더에서 PC 공간 비우기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
             (format!("UNSYNCED_SHOWN={UNSYNCED_SHOWN}"), "- **Recently changed files**", format!("the {UNSYNCED_SHOWN} changed last"), "- **최근에 바뀐 파일 보기**", format!("최신순으로 {UNSYNCED_SHOWN}개까지")),
