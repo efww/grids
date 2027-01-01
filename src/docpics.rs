@@ -112,20 +112,42 @@ unsafe fn embedded(path: &str, each: &mut dyn FnMut(Option<Vec<u8>>) -> bool) ->
 }
 
 // A stream's bytes; None: it can't be read, or is longer than `max`.
-pub(crate) unsafe fn stream_bytes(stg: &IStorage, name: &str, max: u64) -> Option<Vec<u8>> {
-    let st = stg.OpenStream(&HSTRING::from(name), None, STGM_READ | STGM_SHARE_EXCLUSIVE, 0).ok()?;
+pub(crate) unsafe fn stream_bytes(stg: &IStorage, name: &str, max: u64) -> Option<Vec<u8>> { stream_read(stg, name, max).ok() }
+
+/// stream_bytes with why not: STG_E_FILENOTFOUND when there is no such stream.
+pub(crate) unsafe fn stream_read(stg: &IStorage, name: &str, max: u64) -> Result<Vec<u8>> {
+    let st = stg.OpenStream(&HSTRING::from(name), None, STGM_READ | STGM_SHARE_EXCLUSIVE, 0)?;
     let (mut out, mut buf) = (Vec::new(), vec![0u8; 64 * 1024]);
     loop {
         let mut n = 0u32;
-        st.Read(buf.as_mut_ptr() as _, buf.len() as u32, Some(&mut n)).ok().ok()?;
+        st.Read(buf.as_mut_ptr() as _, buf.len() as u32, Some(&mut n)).ok()?;
         if n == 0 {
-            return Some(out);
+            return Ok(out);
         }
         out.extend_from_slice(&buf[..n as usize]);
         if out.len() as u64 > max {
-            return None;
+            return Err(E_FAIL.into());
         }
     }
+}
+
+/// The names of the streams, or storages, right in `stg`, in order. None: it can't be listed.
+pub(crate) unsafe fn stored_names(stg: &IStorage, kind: STGTY) -> Option<Vec<String>> {
+    let list = stg.EnumElements(None, None, None).ok()?;
+    let mut names = Vec::new();
+    loop {
+        let (mut st, mut n) = ([STATSTG::default()], 0u32);
+        if list.Next(&mut st, Some(&mut n)).is_err() || n == 0 {
+            break;
+        }
+        let name = st[0].pwcsName.to_string();
+        CoTaskMemFree(Some(st[0].pwcsName.0 as _));
+        if let (Ok(name), true) = (name, st[0].r#type == kind.0 as u32) {
+            names.push(name);
+        }
+    }
+    names.sort_by_key(|n| n.to_ascii_uppercase()); // BIN0009, BIN000A: numbers of one width, in hex
+    Some(names)
 }
 
 // An HWP's embedded file as it was put in: most are deflated, some aren't, and only the bytes say which.
@@ -152,21 +174,7 @@ unsafe fn hwp_files(path: &str, each: &mut dyn FnMut(Option<Vec<u8>>) -> bool) -
         Err(e) if e.code() == STG_E_FILENOTFOUND => return Ok(()), // nothing embedded
         Err(_) => return Err(Shut::Broken),
     };
-    let list = bin.EnumElements(None, None, None).map_err(|_| Shut::Broken)?;
-    let mut names = Vec::new();
-    loop {
-        let (mut st, mut n) = ([STATSTG::default()], 0u32);
-        if list.Next(&mut st, Some(&mut n)).is_err() || n == 0 {
-            break;
-        }
-        let name = st[0].pwcsName.to_string();
-        CoTaskMemFree(Some(st[0].pwcsName.0 as _));
-        if let (Ok(name), true) = (name, st[0].r#type == STGTY_STREAM.0 as u32) {
-            names.push(name);
-        }
-    }
-    names.sort_by_key(|n| n.to_ascii_uppercase()); // BIN0009, BIN000A: numbers of one width, in hex
-    for name in names {
+    for name in stored_names(&bin, STGTY_STREAM).ok_or(Shut::Broken)? {
         let data = stream_bytes(&bin, &name, PIC_MAX).and_then(|b| unpacked(&name, b));
         if data.is_none() && !named_pic(&name) {
             continue;

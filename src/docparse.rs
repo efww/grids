@@ -266,7 +266,7 @@ fn le64(b: &[u8], at: usize) -> u64 {
     b.get(at..at + 8).map_or(0, |x| u64::from_le_bytes(x.try_into().unwrap()))
 }
 
-const MIME_DEPTH: u32 = 16;
+pub(crate) const MIME_DEPTH: u32 = 16;
 pub(crate) const CELL_MAX: usize = 256;
 
 /// `needle` (ASCII) in `hay`, ignoring ASCII case, without lowercasing a copy of all of `hay`.
@@ -2617,10 +2617,12 @@ pub(crate) fn unpercent(b: &[u8]) -> Vec<u8> {
 }
 
 fn charset_text(b: &[u8], charset: &str) -> String {
-    match charset_cp(charset).filter(|&cp| cp_ok(cp)) {
-        Some(cp) => ansi(b, cp),
-        None => decode_text(b), // UTF-8, none, or one Windows can't convert
-    }
+    cp_text(b, charset_cp(charset).unwrap_or(0)) // 0: UTF-8 or none
+}
+
+/// Text in the code page a mail names by number; none (0), or one Windows can't convert, as UTF-16's: decode_text.
+pub(crate) fn cp_text(b: &[u8], cp: u32) -> String {
+    if cp_ok(cp) && !matches!(cp, 1200 | 1201) { ansi(b, cp) } else { decode_text(b) }
 }
 
 /// A mail's charset name as a Windows code page.
@@ -2808,12 +2810,21 @@ fn file_param(v: &str, name: &str) -> Option<String> {
 }
 
 /// A mail's Subject, From, To, Cc and Date, each as (English label, Korean label, value).
-fn mail_head(all: &[(String, String)]) -> Vec<(&'static str, &'static str, String)> {
-    let get = |key: &str| all.iter().find(|(n, _)| n == key).map(|(_, v)| v);
-    [("subject", "Subject", "제목"), ("from", "From", "보낸 사람"), ("to", "To", "받는 사람"), ("cc", "Cc", "참조"), ("date", "Date", "날짜")]
-        .into_iter()
-        .filter_map(|(key, en, ko)| Some((en, ko, mime_words(&latin_bytes_as_text(get(key)?)))))
-        .collect()
+pub(crate) type MailHead = Vec<(&'static str, &'static str, String)>;
+
+pub(crate) const MAIL_HEAD: [(&str, &str); 5] = [("Subject", "제목"), ("From", "보낸 사람"), ("To", "받는 사람"), ("Cc", "참조"), ("Date", "날짜")];
+
+fn mail_head(all: &[(String, String)]) -> MailHead {
+    let get = |key: &str| all.iter().find(|(n, _)| n.eq_ignore_ascii_case(key)).map(|(_, v)| v);
+    MAIL_HEAD.into_iter().filter_map(|(en, ko)| Some((en, ko, mime_words(&latin_bytes_as_text(get(en)?))))).collect()
+}
+
+/// A mail inside another, as it stands in that one's body under a line; None when nothing is in it. Values without
+/// labels: find in files would find "Subject" in every forwarded mail.
+pub(crate) fn mail_inside(head: MailHead, body: Option<String>) -> Option<String> {
+    let head: Vec<String> = head.into_iter().map(|(.., v)| v).filter(|v| !v.is_empty()).collect();
+    let parts: Vec<String> = (!head.is_empty()).then(|| head.join("\n")).into_iter().chain(body).collect();
+    (!parts.is_empty()).then(|| format!("────────\n{}", parts.join("\n\n")))
 }
 
 /// The readable body of a MIME part and its rank: text/plain 2, HTML as text or a mail inside this one 1, any other
@@ -2878,11 +2889,8 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
         let decoded: Option<String> = decoded.map(|b| b.into_iter().map(char::from).collect());
         let (h, b) = split_head(decoded.as_deref().unwrap_or(body).trim_start_matches(['\r', '\n']));
         let all = headers(h);
-        // values without labels: mail_words would find "Subject" in every forwarded mail
-        let head: Vec<String> = mail_head(&all).into_iter().map(|(.., v)| v).filter(|v| !v.is_empty()).collect();
         let text = if headers_only { None } else { mime_body(&all, b, files, depth + 1) }.map(|(_, t)| t);
-        let parts: Vec<String> = (!head.is_empty()).then(|| head.join("\n")).into_iter().chain(text).collect();
-        return (!parts.is_empty()).then(|| (1, format!("────────\n{}", parts.join("\n\n"))));
+        return mail_inside(mail_head(&all), text).map(|t| (1, t));
     }
     let raw = decoded.unwrap_or_else(|| latin(body));
     let text = charset_text(&raw, &param(ctype, "charset").unwrap_or_default());
@@ -2894,9 +2902,9 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
     (!text.is_empty()).then_some((rank, text))
 }
 
-/// An .eml taken apart. `mail`: it has a header mails have; `head`: Subject, From, To, Cc and Date, each as (English
-/// label, Korean label, value); `files`: its attachments' names, "" for one without.
-struct Eml { mail: bool, head: Vec<(&'static str, &'static str, String)>, files: Vec<String>, body: String }
+/// An .eml, or an Outlook .msg (msg_read), taken apart. `mail`: it has a header mails have; `files`: its attachments'
+/// names, "" for one without.
+pub(crate) struct Eml { pub(crate) mail: bool, pub(crate) head: MailHead, pub(crate) files: Vec<String>, pub(crate) body: String }
 
 fn eml_parts(raw: &[u8]) -> Eml {
     // headers are ASCII (or should be); bodies decode by their own charset, so read as Latin-1 to keep bytes
@@ -2909,9 +2917,11 @@ fn eml_parts(raw: &[u8]) -> Eml {
     Eml { mail: !head.is_empty() || all.iter().any(|(n, _)| n == "content-type"), head, files, body }
 }
 
-/// An .eml as readable text: Subject, From, To, Cc, Date, attachments, then the body.
-pub(crate) fn eml_text(raw: &[u8], ko: bool) -> String {
-    let Eml { head, files, body, .. } = eml_parts(raw);
+/// An .eml as readable text (mail_text).
+pub(crate) fn eml_text(raw: &[u8], ko: bool) -> String { mail_text(eml_parts(raw), ko) }
+
+/// A mail as readable text: Subject, From, To, Cc, Date, attachments, then the body.
+pub(crate) fn mail_text(Eml { head, files, body, .. }: Eml, ko: bool) -> String {
     let mut out = String::new();
     for (en, k, v) in head {
         out += &format!("{}: {v}\n", if ko { k } else { en });
@@ -2928,8 +2938,10 @@ pub(crate) fn eml_text(raw: &[u8], ko: bool) -> String {
 
 /// What Alt+F7 searches of an .eml, or a saved web page (.mht, a mail inside): eml_text without its labels, or "Subject"
 /// would be found in every mail. None: not a mail (UTF-16 text, notes named .eml), to be searched as the text it is.
-pub(crate) fn mail_words(raw: &[u8]) -> Option<String> {
-    let Eml { mail, head, files, body } = eml_parts(raw);
+pub(crate) fn mail_words(raw: &[u8]) -> Option<String> { bare_mail(eml_parts(raw)) }
+
+/// mail_text without its labels, for mail_words and an Outlook .msg.
+pub(crate) fn bare_mail(Eml { mail, head, files, body }: Eml) -> Option<String> {
     // the sender browsers give every page they save (<Saved by Blink>, "Saved by Windows Internet Explorer 8"), with no
     // address in it: "saved" would find them all
     let browser = |v: &str| v.trim_start_matches(['<', '"']).starts_with("Saved by ") && !v.contains('@');

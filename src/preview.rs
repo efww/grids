@@ -127,6 +127,7 @@ enum Reader {
     Code,
     Html,
     Eml,
+    Msg,
     Url,
     Lnk,
     Hwp,
@@ -172,6 +173,7 @@ fn plan_of(e: &str) -> Plan {
         e if CODE.contains(&e) => Reader::Code,
         "html" | "htm" | "xhtml" => Reader::Html,
         "eml" => Reader::Eml,
+        "msg" => Reader::Msg,
         "url" | "website" => Reader::Url,
         "lnk" => Reader::Lnk,
         "hwp" => Reader::Hwp,
@@ -511,6 +513,11 @@ pub(crate) unsafe fn content_of(req: &PeekReq, online: Option<&WIN32_FIND_DATAW>
         Reader::Svg | Reader::Code => text_body(path, TextKind::Code(lang_of(e)), req.tail),
         Reader::Html => read_head(path, TEXT_MAX).map(|(b, cut)| Body::Text { text: html_text(&decode_text(&b)), kind: TextKind::Plain, cut }),
         Reader::Eml => read_head(path, 4 << 20).map(|(b, cut)| Body::Text { text: eml_text(&b, KO.load(Ordering::Relaxed)), kind: TextKind::Plain, cut }),
+        Reader::Msg => {
+            let mut cut = false;
+            let mail = msg_read(path, &mut cut).ok().flatten();
+            mail.map(|m| Body::Text { text: mail_text(m, KO.load(Ordering::Relaxed)), kind: TextKind::Plain, cut })
+        }
         Reader::Url => url_card(path),
         Reader::Lnk => Some(lnk_card(path)),
         Reader::Hwp => hwp_pages(path, req).or_else(|| hwp_preview(path, req)),
@@ -1729,6 +1736,122 @@ unsafe fn hwp_preview(path: &str, req: &PeekReq) -> Option<Body> {
     }
 }
 
+// ---------- an Outlook mail saved as a file (.msg): an OLE file with a stream for each of its texts ----------
+
+const MSG_PROPS: &str = "__properties_version1.0"; // its numbers and dates, 16 bytes each, after a head
+const MSG_INSIDE: &str = "__substg1.0_3701000D"; // in an attachment that is a mail: that mail
+
+/// An Outlook .msg as an .eml's parts, for F3 and find in files. None: an OLE file, but no mail. Err: it can't be read.
+/// lost: part of it couldn't be. Of its attachments only mails are read, not files. Needs COM on the calling thread.
+pub(crate) unsafe fn msg_read(path: &str, lost: &mut bool) -> std::result::Result<Option<Eml>, ()> {
+    let mut files = Vec::new();
+    let mail = msg_mail(&hwp_open(path).ok_or(())?, 0, &mut files, lost)?;
+    Ok(mail.map(|(head, body)| Eml { mail: true, head, files, body }))
+}
+
+// One mail, `depth` mails deep: its head, and its body with the mails attached to it after that, as mime_body has them.
+unsafe fn msg_mail(stg: &IStorage, depth: u32, files: &mut Vec<String>, lost: &mut bool) -> std::result::Result<Option<(MailHead, String)>, ()> {
+    let props = match stream_read(stg, MSG_PROPS, GR_DOC_MAX) {
+        Ok(b) => b,
+        Err(e) if e.code() == STG_E_FILENOTFOUND => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let prop = |tag| msg_prop(&props, if depth == 0 { 32 } else { 24 }, tag);
+    let cps = [0x3FFD_0003, 0x3FDE_0003].map(|tag| prop(tag).unwrap_or(0) as u32);
+    let text = |tag, lost: &mut bool| msg_text(stg, tag, cps, lost);
+    let (mut to, mut cc) = (Vec::new(), Vec::new());
+    for s in msg_parts(stg, "__recip_version1.0_#", lost) {
+        let kind = stream_bytes(&s, MSG_PROPS, GR_DOC_MAX).and_then(|b| msg_prop(&b, 8, 0x0C15_0003)).unwrap_or(1);
+        let list = match kind & 0xF {
+            1 => &mut to,
+            2 => &mut cc,
+            _ => continue, // Bcc: an .eml's isn't read either
+        };
+        list.push(mail_who(msg_text(&s, 0x3001, cps, lost), msg_address(&s, [0x39FE, 0x3003], cps, lost)));
+    }
+    // no such recipient: the names the mail itself has, without addresses
+    let to = if to.is_empty() { text(0x0E04, lost) } else { to.join(", ") };
+    let cc = if cc.is_empty() { text(0x0E03, lost) } else { cc.join(", ") };
+    let from = mail_who(text(0x0C1A, lost), msg_address(stg, [0x5D01, 0x0C1F], cps, lost));
+    let date = [0x0039_0040, 0x0E06_0040].into_iter().find_map(|tag| when_ft(prop(tag)?)).unwrap_or_default();
+    let head = MAIL_HEAD.into_iter().zip([text(0x0037, lost), from, to, cc, date]).filter(|(_, v)| !v.is_empty());
+    let head = head.map(|((en, ko), v)| (en, ko, v)).collect();
+    let mut body = vec![text(0x1000, lost)];
+    if body[0].is_empty() {
+        body[0] = html_text(&text(0x1013, lost)).trim_end().to_string();
+    }
+    for s in msg_parts(stg, "__attach_version1.0_#", lost) {
+        // long name, 8.3 name, title
+        files.push([0x3707, 0x3704, 0x3001].into_iter().map(|tag| msg_text(&s, tag, cps, lost)).find(|n| !n.is_empty()).unwrap_or_default());
+        if depth >= MIME_DEPTH {
+            continue;
+        }
+        match open_storage(&s, MSG_INSIDE).map(|s| msg_mail(&s, depth + 1, files, lost)) {
+            Ok(Ok(mail)) => body.extend(mail.and_then(|(head, text)| mail_inside(head, Some(text).filter(|t| !t.is_empty())))),
+            Ok(Err(())) => *lost = true,
+            Err(e) => *lost |= e.code() != STG_E_FILENOTFOUND,
+        }
+    }
+    body.retain(|t| !t.is_empty());
+    Ok(Some((head, body.join("\n\n"))))
+}
+
+unsafe fn open_storage(stg: &IStorage, name: &str) -> Result<IStorage> {
+    stg.OpenStorage(&HSTRING::from(name), None, STGM_READ | STGM_SHARE_EXCLUSIVE, std::ptr::null(), 0)
+}
+
+// A mail's recipients or attachments: the storages whose names start with `kind`, in order.
+unsafe fn msg_parts(stg: &IStorage, kind: &str, lost: &mut bool) -> Vec<IStorage> {
+    let names = stored_names(stg, STGTY_STORAGE);
+    *lost |= names.is_none();
+    let mut out = Vec::new();
+    for name in names.unwrap_or_default().iter().filter(|n| find_ci(n, kind) == Some(0)) {
+        match open_storage(stg, name) {
+            Ok(s) => out.push(s),
+            Err(_) => *lost = true,
+        }
+    }
+    out
+}
+
+// A number or date from a properties stream with a head of `skip` bytes. tag: the property's number and type.
+fn msg_prop(props: &[u8], skip: usize, tag: u32) -> Option<u64> {
+    let p = props.get(skip..)?.chunks_exact(16).find(|p| p[..4] == tag.to_le_bytes())?;
+    Some(u64::from_le_bytes(p[8..].try_into().ok()?))
+}
+
+// A property that is text, "" when there is none: in UTF-16, or in the code page of the mail's texts or HTML (`cps`).
+unsafe fn msg_text(stg: &IStorage, tag: u16, cps: [u32; 2], lost: &mut bool) -> String {
+    for (kind, cp) in [("001F", None), ("001E", Some(cps[0])), ("0102", Some(cps[1]))] {
+        match stream_read(stg, &format!("__substg1.0_{tag:04X}{kind}"), GR_DOC_MAX) {
+            Ok(b) => {
+                let text = cp.map_or_else(|| utf16(&b, false), |cp| cp_text(&b, cp));
+                let text = text.trim_end_matches(|c: char| c == '\0' || c.is_whitespace());
+                if !text.is_empty() {
+                    return text.to_string();
+                }
+            }
+            Err(e) => *lost |= e.code() != STG_E_FILENOTFOUND,
+        }
+    }
+    String::new()
+}
+
+// The first of `tags` that is a mail address: inside a company one can be Exchange's own "/O=…/CN=…".
+unsafe fn msg_address(stg: &IStorage, tags: [u16; 2], cps: [u32; 2], lost: &mut bool) -> String {
+    tags.into_iter().map(|tag| msg_text(stg, tag, cps, lost)).find(|a| a.contains('@')).unwrap_or_default()
+}
+
+fn mail_who(name: String, address: String) -> String {
+    if name.is_empty() {
+        address
+    } else if name.contains(&address) {
+        name // no address, or the name is one
+    } else {
+        format!("{name} <{address}>")
+    }
+}
+
 // ---------- a file's whole text, to compare two versions (doccmp.rs) ----------
 
 /// How much text of one file is compared, and of one HWP / HWPX searched (office_words).
@@ -1937,9 +2060,130 @@ pub(crate) unsafe fn version_rows(path: &str) -> Vec<(String, String)> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::ole_file;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::zip_bytes;
+
+    // An OLE file of these streams, "storage/stream" in a storage. Needs COM on this thread.
+    pub(crate) fn ole_file(path: &Path, streams: &[(&str, Vec<u8>)]) {
+        use windows::Win32::System::Com::StructuredStorage::StgCreateStorageEx;
+        let mode = STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+        fn fill(stg: &IStorage, mode: STGM, streams: &[(&str, &[u8])]) {
+            let mut dirs = std::collections::BTreeMap::<&str, Vec<(&str, &[u8])>>::new();
+            for &(name, b) in streams {
+                match name.split_once('/') {
+                    Some((dir, name)) => dirs.entry(dir).or_default().push((name, b)),
+                    None => unsafe {
+                        let st = stg.CreateStream(&HSTRING::from(name), mode, 0, 0).unwrap();
+                        st.Write(b.as_ptr() as _, b.len() as u32, None).ok().unwrap();
+                    },
+                }
+            }
+            for (dir, streams) in dirs {
+                fill(&unsafe { stg.CreateStorage(&HSTRING::from(dir), mode, 0, 0) }.unwrap(), mode, &streams);
+            }
+        }
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        let stg = unsafe {
+            StgCreateStorageEx(&HSTRING::from(path), mode, STGFMT_STORAGE, 0, None, None, &IStorage::IID, &mut p).unwrap();
+            IStorage::from_raw(p)
+        };
+        fill(&stg, mode, &streams.iter().map(|(n, b)| (*n, &b[..])).collect::<Vec<_>>());
+    }
+
+    // Outlook's .msg: in Unicode and in a code page, its people, attachments' names and the mails attached to it.
+    #[test]
+    fn outlook_mail() {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let path = std::env::temp_dir().join(format!("grids_mail_{}.msg", std::process::id()));
+        let read = || {
+            let mut lost = false;
+            let got = unsafe { msg_read(path.to_str().unwrap(), &mut lost) };
+            let _ = std::fs::remove_file(&path);
+            (got, lost)
+        };
+        let ole = |streams: &[(String, Vec<u8>)]| {
+            ole_file(&path, &streams.iter().map(|(n, b)| (n.as_str(), b.clone())).collect::<Vec<_>>());
+            let (got, lost) = read();
+            assert!(!lost, "a text a mail doesn't have isn't one that can't be read");
+            got.unwrap()
+        };
+        let words = |streams: &[(String, Vec<u8>)]| ole(streams).and_then(bare_mail).unwrap();
+        let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let props = |head: usize, all: &[(u32, u64)]| {
+            let mut b = vec![0u8; head];
+            for (tag, v) in all {
+                b.extend([&tag.to_le_bytes()[..], &[6, 0, 0, 0], &v.to_le_bytes()].concat());
+            }
+            b
+        };
+        let (sent, came) = (134_129_520_000_000_000u64, 134_285_904_000_000_000);
+        let (a, b, c) = ("__attach_version1.0_#00000000", "__attach_version1.0_#00000001", "__attach_version1.0_#0000000A");
+        let (to, cc, bcc) = ("__recip_version1.0_#00000000", "__recip_version1.0_#00000001", "__recip_version1.0_#00000002");
+        let at = |dir: &str, name: &str| format!("{dir}/{name}");
+        let inner = |name: &str| format!("{b}/{MSG_INSIDE}/{name}");
+        let all = [
+            (MSG_PROPS.into(), props(32, &[(0x0E06_0040, came), (0x0039_0040, sent)])),
+            ("__substg1.0_0037001F".into(), wide("견적 요청")),
+            ("__substg1.0_0C1A001F".into(), wide("김하나")),
+            ("__substg1.0_0C1F001F".into(), wide("hana@corp.kr")),
+            ("__substg1.0_0E04001F".into(), wide("이두리")),
+            ("__substg1.0_1000001F".into(), wide("첫 줄\r\n바늘\r\n\0")),
+            ("__substg1.0_10130102".into(), b"<p>html</p>".to_vec()),
+            (at(to, MSG_PROPS), props(8, &[(0x0C15_0003, 1)])),
+            (at(to, "__substg1.0_3001001F"), wide("이두리")),
+            (at(to, "__substg1.0_39FE001F"), wide("duri@b.kr")),
+            (at(to, "__substg1.0_3003001F"), wide("/O=CORP/CN=DURI")), // Exchange's own, no address
+            (at(cc, MSG_PROPS), props(8, &[(0x0C15_0003, 2)])),
+            (at(cc, "__substg1.0_3001001F"), wide("cc@b.kr")),
+            (at(cc, "__substg1.0_3003001F"), wide("cc@b.kr")),
+            (at(bcc, MSG_PROPS), props(8, &[(0x0C15_0003, 3)])),
+            (at(bcc, "__substg1.0_3001001F"), wide("숨은 사람")),
+            (at(c, "__substg1.0_3704001F"), wide("SHORT~1.PDF")),
+            (at(a, "__substg1.0_3704001F"), wide("LONG~1.PDF")),
+            (at(a, "__substg1.0_3707001F"), wide("긴 이름.pdf")),
+            (at(a, "__substg1.0_37010102"), b"what is in the file".to_vec()),
+            (at(b, "__substg1.0_3001001F"), wide("전달")),
+            (inner(MSG_PROPS), props(24, &[(0x0039_0040, came)])),
+            (inner("__substg1.0_0037001F"), wide("원래 제목")),
+            (inner("__substg1.0_1000001F"), wide("원래 글")),
+            (inner("__attach_version1.0_#00000000/__substg1.0_3707001F"), wide("안.txt")),
+        ];
+        let (sent, came) = (when_ft(sent).unwrap(), when_ft(came).unwrap());
+        let body = format!("첫 줄\r\n바늘\n\n────────\n원래 제목\n{came}\n\n원래 글");
+        assert_eq!(words(&all), format!("견적 요청\n김하나 <hana@corp.kr>\n이두리 <duri@b.kr>\ncc@b.kr\n{sent}\n긴 이름.pdf\n전달\n안.txt\nSHORT~1.PDF\n{body}"));
+        assert_eq!(
+            mail_text(ole(&all).unwrap(), true),
+            format!("제목: 견적 요청\n보낸 사람: 김하나 <hana@corp.kr>\n받는 사람: 이두리 <duri@b.kr>\n참조: cc@b.kr\n날짜: {sent}\n첨부: 긴 이름.pdf, 전달, 안.txt, SHORT~1.PDF\n\n{body}")
+        );
+        // an old one in CP949 whose HTML is UTF-8, as its numbers say; only the names of whom it went to
+        let old = [
+            (MSG_PROPS.into(), props(32, &[(0x3FFD_0003, 949), (0x3FDE_0003, 65001)])),
+            ("__substg1.0_0037001E".into(), b"\xB9\xD9\xB4\xC3".to_vec()),
+            ("__substg1.0_0E04001E".into(), b"\xB0\xA1\xB3\xAA".to_vec()),
+            ("__substg1.0_10130102".into(), "<html><body><p>첫 <b>줄</b></p></body></html>".as_bytes().to_vec()),
+        ];
+        assert_eq!(words(&old), "바늘\n가나\n첫 줄");
+        assert_eq!(words(&[(MSG_PROPS.into(), props(32, &[])), ("__substg1.0_1013001F".into(), wide("<p>본문</p>"))]), "본문");
+        // mails in mails, as deep as an .eml's
+        let deep = |n: usize| {
+            let dir = |k: usize| format!("{a}/{MSG_INSIDE}/").repeat(k);
+            let mut all: Vec<(String, Vec<u8>)> = (0..=n).map(|k| (dir(k) + MSG_PROPS, props(32, &[]))).collect();
+            all.push((dir(n) + "__substg1.0_1000001F", wide("deep")));
+            words(&all).contains("deep")
+        };
+        assert!(deep(MIME_DEPTH as usize) && !deep(MIME_DEPTH as usize + 1));
+        // an OLE file that is no mail; a text; one cut short
+        assert!(ole(&[("WordDocument".into(), b"x".to_vec())]).is_none());
+        for b in [&b"Subject: x"[..], &OLE_MAGIC] {
+            std::fs::write(&path, b).unwrap();
+            assert!(read().0.is_err());
+        }
+        if com { unsafe { CoUninitialize() } }
+    }
 
     // Rows of pixels, one letter each ('.' = see-through), laid on a 3 x 1 canvas.
     #[test]
@@ -2065,6 +2309,7 @@ mod tests {
             ("a.html", office(Reader::Html)),
             ("a.xhtml", read(Reader::Html)),
             ("a.eml", plan(None, false, true, Handler::No, Reader::Eml, true)),
+            ("a.msg", office(Reader::Msg)),
             ("a.csv", read(Reader::Table)),
             ("a.tsv", read(Reader::Table)),
             ("a.md", read(Reader::Markdown)),
