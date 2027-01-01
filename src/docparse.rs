@@ -1,3 +1,4 @@
+use crate::preview::{WORDS_COLS, WORDS_MAX, WORDS_ROWS};
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(windows)]
 use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
@@ -1638,6 +1639,13 @@ fn serial_date(day: i64) -> (i64, i64, i64) {
     (era * 400 + yoe + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
 }
 
+/// A cell's number as its format, number `k` of `formats`, writes it.
+fn cell_number(v: &str, k: Option<usize>, formats: &XlsxFormats) -> String {
+    let date = k.and_then(|k| formats.cells.get(k)).copied().unwrap_or_default();
+    let num = k.and_then(|k| formats.nums.get(k)).copied().flatten();
+    serial_text(v, date, formats.date1904).or_else(|| num_text(v, num?)).unwrap_or_else(|| tidy_number(v))
+}
+
 /// A worksheet as rows of cell text, at most `max_r` x `max_c`; shared strings looked up, inline strings read,
 /// numbers shown as their date, time or number format writes them.
 /// Also whether a cell with a value lies outside those limits (one only formatted is no loss).
@@ -1666,9 +1674,7 @@ pub(crate) fn xlsx_rows(sheet: &str, strings: &[String], formats: &XlsxFormats, 
             None | Some("n") => {
                 // no s: format 0
                 let k = attr(tag, "s").map_or(Some(0), |s| s.trim().parse::<usize>().ok());
-                let date = k.and_then(|k| formats.cells.get(k)).copied().unwrap_or_default();
-                let num = k.and_then(|k| formats.nums.get(k)).copied().flatten();
-                v.map(|v| serial_text(&v, date, formats.date1904).or_else(|| num_text(&v, num?)).unwrap_or_else(|| tidy_number(&v))).unwrap_or_default()
+                v.map(|v| cell_number(&v, k, formats)).unwrap_or_default()
             }
             _ => v.map(|v| tidy_number(&v)).unwrap_or_default(),
         };
@@ -3349,6 +3355,340 @@ mod doc_tests {
         // any four bytes as large as can be: no panic
         for k in 0..word.len() - 3 { let mut w = word.clone(); w[k..k + 4].fill(0xFF); _ = doc_words(&w, &table, &table); }
         for k in 0..table.len() - 3 { let mut t = table.clone(); t[k..k + 4].fill(0xFF); _ = doc_words(&word, b"", &t); }
+    }
+}
+
+// ---------- Excel 97–2003's own .xls (BIFF8, [MS-XLS]) ----------
+
+const XLS_BOF: u64 = 0x0809;
+const XLS_CONTINUE: u64 = 0x3C;
+
+// A Workbook stream read record by record: a kind, a length, the contents; what didn't fit goes on in CONTINUE records.
+struct XlsRecords<'a> {
+    book: &'a [u8],
+    at: usize,     // the next record
+    now: &'a [u8], // what is left of this one
+}
+
+impl<'a> XlsRecords<'a> {
+    fn load(&mut self) -> Option<()> {
+        let len = le16(self.book, self.at + 2) as usize;
+        self.now = self.book.get(self.at + 4..)?.get(..len)?;
+        self.at += 4 + len;
+        Some(())
+    }
+
+    fn goes_on(&self) -> bool { le16(self.book, self.at) == XLS_CONTINUE }
+
+    // the next bytes, `n` (not 0) or as many as this record still has of them
+    fn some(&mut self, n: usize) -> Option<&'a [u8]> {
+        while self.now.is_empty() {
+            if !self.goes_on() { return None; }
+            self.load()?;
+        }
+        let (some, rest) = self.now.split_at(n.min(self.now.len()));
+        self.now = rest;
+        Some(some)
+    }
+
+    fn skip(&mut self, mut n: usize) -> Option<()> {
+        while n > 0 { n -= self.some(n)?.len(); }
+        Some(())
+    }
+
+    // a number of `n` bytes, low byte first
+    fn num(&mut self, n: usize) -> Option<usize> {
+        let mut v = 0;
+        for k in 0..n { v |= (self.some(1)?[0] as usize) << (8 * k); }
+        Some(v)
+    }
+
+    // `n` UTF-16 units, or only their low bytes; each CONTINUE among them starts with which of the two it has
+    fn chars(&mut self, n: usize, mut wide: bool) -> Option<String> {
+        let mut units: Vec<u16> = Vec::new();
+        while units.len() < n {
+            if self.now.is_empty() {
+                wide = self.num(1)? & 1 != 0;
+                continue;
+            }
+            let size = 1 + wide as usize;
+            let k = (n - units.len()).min(self.now.len() / size);
+            if k == 0 { return None; } // half a character
+            units.extend(self.some(k * size)?.chunks_exact(size).map(|c| c.iter().rev().fold(0, |u, &b| u << 8 | b as u16)));
+        }
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    // a string with its length and flags before it, its formatting and phonetic guide after it
+    fn string(&mut self) -> Option<String> {
+        let (n, flags) = (self.num(2)?, self.num(1)?);
+        let runs = if flags & 8 != 0 { self.num(2)? * 4 } else { 0 };
+        let guide = if flags & 4 != 0 { self.num(4)? } else { 0 };
+        let text = self.chars(n, flags & 1 != 0)?;
+        self.skip(runs)?;
+        self.skip(guide)?;
+        Some(text)
+    }
+}
+
+#[derive(Default)]
+struct XlsOut {
+    text: String,
+    row: Option<usize>, // of the cell written last
+    formats: XlsxFormats,
+}
+
+impl XlsOut {
+    // the cells of a row on one line, anything else (no row) on its own
+    fn put(&mut self, row: Option<usize>, text: &str) {
+        if text.is_empty() { return; }
+        if !self.text.is_empty() { self.text.push(if row.is_some() && row == self.row { '\t' } else { '\n' }); }
+        self.row = row;
+        self.text += text;
+    }
+
+    fn number(&mut self, (row, col): (usize, usize), xf: u64, x: f64) {
+        if row < WORDS_ROWS && col < WORDS_COLS && x.is_finite() {
+            let text = cell_number(&x.to_string(), Some(xf as usize), &self.formats);
+            self.put(Some(row), &text);
+        }
+    }
+}
+
+// A number packed in 30 bits: a whole one or the top of a double, either maybe in hundredths.
+fn rk_number(rk: u64) -> f64 {
+    let x = if rk & 2 != 0 { (rk as u32 as i32 >> 2) as f64 } else { f64::from_bits((rk & !3) << 32) };
+    if rk & 1 != 0 { x / 100.0 } else { x }
+}
+
+/// An Excel 97–2003 workbook's words from its Workbook stream, as xlsx_words gives them: the shared strings a line each,
+/// then every sheet's other cells, a line for each row, and its text boxes and notes. Not its charts. None: a password,
+/// Excel 95 or earlier, or damaged. lost: stopped at WORDS_MAX.
+pub(crate) fn xls_words(book: &[u8], lost: &mut bool) -> Option<String> {
+    if le16(book, 0) != XLS_BOF || le16(book, 4) != 0x0600 { return None; }
+    let mut r = XlsRecords { book, at: 0, now: &[] };
+    let mut out = XlsOut::default();
+    let mut codes = std::collections::HashMap::new();
+    let (mut depth, mut chart) = (0usize, None); // the parts open, and which of them is a chart
+    let mut awaited = None; // the row of the formula whose text comes in a STRING record
+    loop {
+        let kind = le16(book, r.at);
+        // the last part has ended; some programs fill the stream up with zeros
+        if depth == 0 && kind != XLS_BOF { return Some(out.text); }
+        if out.text.len() > WORDS_MAX {
+            *lost = true;
+            return Some(out.text);
+        }
+        r.load()?;
+        let (b, cell) = (r.now, (le16(r.now, 0) as usize, le16(r.now, 2) as usize));
+        match kind {
+            XLS_BOF => {
+                depth += 1;
+                if chart.is_none() && le16(b, 2) == 0x20 { chart = Some(depth); }
+                out.row = None;
+            }
+            // EOF
+            0x0A => {
+                if chart == Some(depth) { chart = None; }
+                depth -= 1;
+            }
+            0x2F => return None, // FILEPASS: encrypted
+            _ if chart.is_some() => {} // it has copies of its cells' values
+            0x22 => out.formats.date1904 = le16(b, 0) == 1,
+            // FORMAT
+            0x041E => {
+                let id = r.num(2)? as u32;
+                let code = r.string()?;
+                codes.insert(id, (code_fmt(&code), num_fmt(&code)));
+            }
+            // XF: a style's counts too, cells go by its place among them all
+            0xE0 => {
+                let id = le16(b, 2) as u32;
+                let (date, num) = codes.get(&id).copied().unwrap_or_else(|| (builtin_fmt(id), builtin_num(id)));
+                out.formats.cells.push(date);
+                out.formats.nums.push(num);
+            }
+            // SST
+            0xFC => {
+                r.skip(4)?;
+                for _ in 0..r.num(4)? {
+                    if r.now.is_empty() && !r.goes_on() || out.text.len() > WORDS_MAX { break; }
+                    let text = r.string()?;
+                    out.put(None, &text);
+                }
+            }
+            // LABEL
+            0x0204 => {
+                r.skip(6)?;
+                let text = r.string()?;
+                out.put(Some(cell.0), &text);
+            }
+            // NUMBER, FORMULA
+            0x0203 | 0x06 => {
+                let v = le64(b.get(..14)?, 6);
+                match v >> 48 {
+                    // no number: a text (0), TRUE or FALSE, an error, or empty
+                    0xFFFF => awaited = (v & 0xFF == 0 && cell.0 < WORDS_ROWS && cell.1 < WORDS_COLS).then_some(cell.0),
+                    _ => out.number(cell, le16(b, 4), f64::from_bits(v)),
+                }
+            }
+            // STRING
+            0x0207 => {
+                if let Some(row) = awaited.take() {
+                    let text = r.string()?;
+                    out.put(Some(row), &text);
+                }
+            }
+            0x027E => out.number(cell, le16(b, 4), rk_number(le32(b.get(..10)?, 6))),
+            // MULRK: cells side by side
+            0xBD => {
+                for (k, c) in b.get(4..)?.chunks_exact(6).enumerate() {
+                    out.number((cell.0, cell.1 + k), le16(c, 0), rk_number(le32(c, 2)));
+                }
+            }
+            // TXO: a text box or note, its text in the CONTINUE after it (none: only that text is missing)
+            0x01B6 if r.goes_on() => {
+                r.now = &[];
+                let text = r.chars(le16(b, 10) as usize, false)?;
+                out.put(None, &text);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use xls_tests::sample as xls_sample;
+
+#[cfg(test)]
+mod xls_tests {
+    use super::*;
+
+    fn rec(kind: u16, body: &[u8]) -> Vec<u8> { [&kind.to_le_bytes()[..], &(body.len() as u16).to_le_bytes(), body].concat() }
+    fn units(u: &[u16], wide: bool) -> Vec<u8> { u.iter().flat_map(|c| c.to_le_bytes().into_iter().take(1 + wide as usize)).collect() }
+    fn text(t: &str) -> Vec<u8> {
+        let u: Vec<u16> = t.encode_utf16().collect();
+        let wide = u.iter().any(|&c| c > 0xFF);
+        [&(u.len() as u16).to_le_bytes()[..], &[wide as u8], &units(&u, wide)].concat()
+    }
+    fn cell(kind: u16, row: u16, col: u16, xf: u16, value: &[u8]) -> Vec<u8> {
+        rec(kind, &[&row.to_le_bytes()[..], &col.to_le_bytes(), &xf.to_le_bytes(), value].concat())
+    }
+    fn bof(part: u8) -> Vec<u8> { rec(0x0809, &[0, 6, part, 0]) }
+    fn sst(strings: &[&str]) -> Vec<u8> {
+        let n = (strings.len() as u32).to_le_bytes();
+        rec(0xFC, &[n.to_vec(), n.to_vec(), strings.iter().flat_map(|t| text(t)).collect()].concat())
+    }
+    fn book(globals: &[Vec<u8>], sheet: &[Vec<u8>]) -> Vec<u8> {
+        [bof(5), globals.concat(), rec(0x0A, &[]), bof(0x10), sheet.concat(), rec(0x0A, &[])].concat()
+    }
+    fn words(b: &[u8]) -> Option<String> { xls_words(b, &mut false) }
+
+    /// A Workbook stream with "바늘 needle" in a cell, encrypted or not.
+    pub(crate) fn sample(locked: bool) -> Vec<u8> {
+        let pass = if locked { rec(0x2F, &[0; 6]) } else { Vec::new() };
+        book(&[pass, sst(&["첫 줄", "바늘 needle"])], &[cell(0xFD, 0, 0, 0, &[1, 0, 0, 0])])
+    }
+
+    #[test]
+    fn xls_strings_in_pieces() {
+        assert_eq!(words(&sample(false)).as_deref(), Some("첫 줄\n바늘 needle"));
+        let two = |pieces: &[Vec<u8>]| {
+            let first = rec(0xFC, &[&[2, 0, 0, 0, 2, 0, 0, 0][..], &pieces[0]].concat());
+            let rest: Vec<u8> = pieces[1..].iter().flat_map(|p| rec(0x3C, p)).collect();
+            words(&book(&[first, rest], &[]))
+        };
+        // two formatting runs and a phonetic guide of 5 bytes behind the text, then another string
+        let head = |n: usize, wide: bool| vec![n as u8, 0, 12 | wide as u8, 2, 0, 5, 0, 0, 0];
+        let tail = [vec![7u8; 13], text("다음")].concat();
+        for (t, narrow) in [("caf\u{E9} 10 latte", true), ("바늘 😀 needle", false)] {
+            let u: Vec<u16> = t.encode_utf16().collect();
+            let want = format!("{t}\n다음");
+            for a in [true, !narrow] {
+                // cut at every character, going on in the same width or the other
+                for (k, b) in (0..=u.len()).flat_map(|k| [(k, true), (k, !narrow)]) {
+                    let flag = if k < u.len() { vec![b as u8] } else { Vec::new() };
+                    let got = two(&[[head(u.len(), a), units(&u[..k], a)].concat(), [flag, units(&u[k..], b), tail.clone()].concat()]);
+                    assert_eq!(got.as_deref(), Some(want.as_str()), "{t} {k} {a} {b}");
+                }
+                // in what comes before and after the characters: no width there
+                let whole = [head(u.len(), a), units(&u, a), tail.clone()].concat();
+                let after = whole.len() - tail.len();
+                for k in (0..9).chain(after..after + 16) {
+                    assert_eq!(two(&[whole[..k].to_vec(), whole[k..].to_vec()]).as_deref(), Some(want.as_str()), "{t} {k} {a}");
+                }
+            }
+            // each character in a piece of its own
+            let mut pieces = vec![head(u.len(), true)];
+            pieces.extend(u.iter().enumerate().map(|(k, &c)| {
+                let wide = !narrow || k % 2 == 0;
+                [vec![wide as u8], units(&[c], wide)].concat()
+            }));
+            pieces.push(tail.clone());
+            assert_eq!(two(&pieces).as_deref(), Some(want.as_str()));
+        }
+    }
+
+    #[test]
+    fn xls_cells() {
+        let fmt = |id: u16, code: &str| rec(0x041E, &[id.to_le_bytes().to_vec(), text(code)].concat());
+        let xf = |id: u16| rec(0xE0, &[&[0, 0][..], &id.to_le_bytes(), &[0; 16]].concat());
+        // by place: 0 General, 1 "#,##0", 2 "0.0%", 3 a date, 4 the built-in date
+        let globals = [fmt(164, "#,##0"), fmt(165, "0.0%"), fmt(166, "yyyy\"년\" m\"월\" d\"일\""), xf(0), xf(164), xf(165), xf(166), xf(14)];
+        let whole = |n: i32, hundredths: bool| ((n << 2) as u32 | 2 | hundredths as u32).to_le_bytes();
+        let double = |x: f64, hundredths: bool| ((x.to_bits() >> 32) as u32 | hundredths as u32).to_le_bytes();
+        let formula = |row, col, v: [u8; 8]| cell(0x06, row, col, 0, &[v, [0; 8]].concat());
+        let txo = |n: u8| rec(0x01B6, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n, 0, 16, 0, 0, 0, 0, 0]);
+        let sheet = [
+            cell(0x027E, 0, 0, 1, &whole(1_234_567, false)), cell(0x027E, 0, 1, 0, &whole(-1250, true)),
+            cell(0x027E, 0, 2, 2, &double(0.125, false)), cell(0x027E, 0, 3, 0, &double(150.0, true)),
+            rec(0xBD, &[&[1, 0, 0, 0][..], &[3, 0], &whole(46354, false), &[4, 0], &whole(46354, false), &[0, 0], &whole(7, false), &[2, 0]].concat()),
+            cell(0x0203, 1, 3, 0, &(0.1f64 + 0.2).to_le_bytes()),
+            formula(2, 0, 2.5f64.to_le_bytes()),
+            // a formula's text, a shared formula's own record before it; TRUE has none
+            formula(2, 1, [0, 0, 0, 0, 0, 0, 0xFF, 0xFF]), rec(0x04BC, &[0; 10]), rec(0x0207, &text("합계 바늘")), formula(2, 2, [1, 0, 1, 0, 0, 0, 0xFF, 0xFF]),
+            cell(0x0204, 3, 0, 0, &text("caf\u{E9}")),
+            // past the rows and columns read for numbers; a text typed there counts
+            cell(0x0203, WORDS_ROWS as u16, 0, 0, &5f64.to_le_bytes()), cell(0x0203, 4, WORDS_COLS as u16, 0, &5f64.to_le_bytes()), cell(0x0204, 40_000, 200, 0, &text("멀리")),
+            // a chart in the sheet: copies of its values
+            bof(0x20), cell(0x0203, 9, 9, 0, &777f64.to_le_bytes()), cell(0x0204, 9, 9, 0, &text("계열")), rec(0x0A, &[]),
+            // a note in two pieces, its formatting after it; an empty text box
+            txo(4), rec(0x3C, &[1, 0x54, 0xBA, 0xA8, 0xBA]), rec(0x3C, b"\0 x"), rec(0x3C, &[0; 16]),
+            // one whose text is missing; numbers that are none
+            txo(0), txo(3), cell(0x027E, 5, 0, 0, &whole(8, false)),
+            cell(0x0203, 5, 1, 0, &f64::NAN.to_le_bytes()), cell(0x0203, 5, 2, 0, &f64::INFINITY.to_le_bytes()),
+        ];
+        let want = "1,234,567\t-12.5\t12.5%\t1.5\n2026-11-28\t2026-11-28\t7\t0.3\n2.5\t합계 바늘\ncaf\u{E9}\n멀리\n메모 x\n8";
+        assert_eq!(words(&book(&globals, &sheet)).as_deref(), Some(want));
+        let from_1904 = [&[rec(0x22, &[1, 0])][..], &globals].concat();
+        assert_eq!(words(&book(&from_1904, &[cell(0x027E, 0, 0, 3, &whole(46354 - 1462, false))])).as_deref(), Some("2026-11-28"));
+    }
+
+    #[test]
+    fn xls_unreadable() {
+        let whole = book(&[sst(&["needle", "바늘"])], &[cell(0x0204, 0, 0, 0, &text("끝")), cell(0xBD, 1, 0, 0, &[2, 0, 0, 0, 0, 0]), cell(0x0203, 2, 0, 0, &[0; 8])]);
+        let want = Some("needle\n바늘\n끝\n0\n0");
+        assert_eq!(words(&whole).as_deref(), want);
+        assert_eq!((words(&sample(true)), words(b"")), (None, None));
+        let mut old = whole.clone();
+        old[5] = 5; // Excel 95
+        assert_eq!(words(&old), None);
+        // filled up with zeros, as some programs save it
+        for n in [1, 2, 3, 4, 500] { assert_eq!(words(&[&whole[..], &vec![0; n]].concat()).as_deref(), want, "{n}"); }
+        // cut anywhere: unreadable, but for between two parts, where nothing tells
+        let part = book(&[sst(&["needle", "바늘"])], &[]).len() - 12;
+        for n in 0..whole.len() { assert_eq!(words(&whole[..n]).is_some(), n == part || n == part + 1, "{n}"); }
+        // any length or count as large as can be: no panic
+        for (k, n) in (0..whole.len() - 3).flat_map(|k| [(k, 2), (k, 4)]) {
+            let mut b = whole.clone();
+            b[k..k + n].fill(0xFF);
+            _ = words(&b);
+        }
+        // too much text: the front of it, marked
+        let many = vec![cell(0x0204, 0, 0, 0, &[&60_000u16.to_le_bytes()[..], &[0], &[0xE9; 60_000]].concat()); 600];
+        let mut lost = false;
+        let front = xls_words(&book(&[], &many), &mut lost).unwrap();
+        assert!(lost && front.len() > WORDS_MAX && front.len() < WORDS_MAX + 200_000);
     }
 }
 

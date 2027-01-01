@@ -1263,13 +1263,22 @@ pub(crate) unsafe fn doc_file_words(path: &str) -> Option<String> {
     doc_words(&read("WordDocument")?, &read("0Table").unwrap_or_default(), &read("1Table").unwrap_or_default())
 }
 
+/// An Excel 97–2003 .xls's words, for find in files; None as xls_words', or a stream over GR_DOC_MAX. Needs COM on the
+/// calling thread.
+pub(crate) unsafe fn xls_file_words(path: &str, lost: &mut bool) -> Option<String> {
+    let stg = hwp_open(path)?;
+    // some programs save the same format under Excel 95's name
+    let book = ["Workbook", "Book"].into_iter().find_map(|name| stream_bytes(&stg, name, GR_DOC_MAX))?;
+    xls_words(&book, lost)
+}
+
 #[cfg(test)]
 pub(crate) fn office_words(path: &str) -> Option<String> { office_words_lost(path, &mut false) }
 
 /// How much of each Excel sheet find in files reads for numbers, dates and formula results.
 pub(crate) const WORDS_ROWS: usize = 20_000;
 pub(crate) const WORDS_COLS: usize = 60;
-const WORDS_MAX: usize = 64 << 20; // past this much text of one workbook no further sheet is read
+pub(crate) const WORDS_MAX: usize = 64 << 20; // past this much text of one workbook no further sheet is read
 
 // The shared strings whole, a line each (xlsx_rows cuts them at CELL_MAX), then every sheet's other cells, hidden
 // sheets too, a line for each row: given no strings, xlsx_rows leaves their cells empty, so no text counts twice.
