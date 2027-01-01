@@ -2283,6 +2283,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             ID_UNGROUP => ("Moves what's inside up into this folder, then removes the empty folder", "폴더 안의 항목을 이 폴더로 꺼내고 빈 폴더를 지웁니다"),
             ID_STAMP => ("Copies with the date and time in the name; Ctrl+Z removes them", "이름에 날짜·시각을 붙인 사본을 만듭니다 (Ctrl+Z로 지움)"),
             ID_COPIES => ("One copy per name copied from Excel or Notepad: Form_Kim.xlsx; asks first", "엑셀·메모장에서 복사한 이름마다 양식_홍길동처럼 사본을 만듭니다 (먼저 물어봄)"),
+            ID_REPLACE => ("Copy the new file first; the old content stays beside it as a dated copy", "새 파일을 먼저 복사해 두세요. 옛 내용은 날짜 붙인 사본으로 옆에 남습니다"),
             ID_LOGIN => ("They open by themselves when you sign in (up to 10); ticked: again stops it", "로그인하면 저절로 열리게 합니다 (10개까지, 체크된 것은 다시 누르면 해제)"),
             ID_EMPTY => ("Empty subfolders here go to the Recycle Bin after asking; Ctrl+Z", "하위의 빈 폴더를 물어본 뒤 휴지통으로 보냅니다 (Ctrl+Z로 되돌림)"),
             ID_JUNK => ("Mac, Windows, Office leftovers to the Recycle Bin (or for good); asks first", "맥·Thumbs.db·오피스 ~$ 찌꺼기를 물어본 뒤 휴지통(없으면 영구 삭제)으로"),
@@ -2357,6 +2358,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
     let alone = ("Only one pane is open: choose a layout with 2 or more", "패널이 하나뿐임: 레이아웃에서 2개 이상으로 늘리세요");
     let off_disk = ("Not available here: open a folder on a drive", "여기서는 못 씀: 드라이브 안의 폴더를 여세요");
     let busy = ("A checksum or same-content search is running: wait until it ends", "체크섬이나 같은 내용 찾기가 도는 중: 끝나면 쓸 수 있음");
+    let one_file = ("Select just one file, not a folder", "폴더가 아닌 파일을 하나만 고르세요");
     let unpicked = s.picked.err().map(|why| match why {
         Pick::Empty => ("Nothing is selected now: select items in the list first", "지금은 고른 항목이 없음: 목록에서 먼저 고르세요"),
         Pick::TooMany => ("More than 10,000 items are selected: select fewer", "고른 항목이 1만 개를 넘음: 줄여서 고르세요"),
@@ -2385,7 +2387,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
             p if is_pack_pick(p) || is_newer_pick(p) => unpicked,
             p if is_unpack_pick(p) => unpicked.or(when(!s.archive, ("No archive is selected: select ZIP, 7z or RAR files", "고른 압축 파일이 없음: ZIP·7z·RAR 파일을 고르세요"))),
             p if is_skel_pick(p) => unpicked.or(when(s.no_dirs, ("Only files are selected: select a folder", "파일만 골랐음: 폴더를 고르세요"))),
-            p if is_split_pick(p) => unpicked.or(when(n != 1 || !s.no_dirs, ("Select just one file, not a folder", "폴더가 아닌 파일을 하나만 고르세요"))),
+            p if is_split_pick(p) => unpicked.or(when(n != 1 || !s.no_dirs, one_file)),
             ID_DOCCMP => unpicked.or(when(n != 2, ("Select exactly 2 documents", "문서를 정확히 2개 고르세요"))),
             ID_HASH => unpicked
                 .or(when(!s.no_dirs, ("A folder is selected too: select only files", "폴더가 섞여 있음: 파일만 고르세요")))
@@ -2409,6 +2411,7 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
                 .or(when(!s.walls, ("No photo for it is selected: select JPG, PNG, BMP or TIFF files", "배경으로 쓸 사진이 없음: JPG·PNG·BMP·TIFF 파일을 고르세요"))),
             ID_UNBLOCK | ID_RECODE | ID_GROUP | ID_UNGROUP | ID_STAMP => when(!s.on_disk, off_disk).or(unpicked),
             ID_COPIES => when(!s.on_disk, off_disk).or(unpicked).or(when(n != 1, ("Select just one file or folder to copy", "사본을 만들 파일이나 폴더를 하나만 고르세요"))),
+            ID_REPLACE => when(!s.on_disk, off_disk).or(unpicked).or(when(n != 1 || !s.no_dirs, one_file)),
             p if is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || is_touch_pick(p) => when(!s.on_disk, off_disk).or(unpicked),
             _ => None,
         },

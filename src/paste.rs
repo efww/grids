@@ -783,6 +783,24 @@ pub(crate) unsafe fn copy_paths(a: usize, repeat: bool) {
     update_status();
 }
 
+// The copied files' full paths; none for anything else (an attachment copied right out of Outlook). Clipboard open.
+unsafe fn drop_paths() -> Vec<String> {
+    let mut srcs = Vec::new();
+    if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
+        let drop = HDROP(h.0);
+        for k in 0..DragQueryFileW(drop, u32::MAX, None) {
+            let mut buf = vec![0u16; DragQueryFileW(drop, k, None) as usize + 1];
+            let n = DragQueryFileW(drop, k, Some(&mut buf)) as usize;
+            srcs.push(String::from_utf16_lossy(&buf[..n]));
+        }
+    }
+    srcs
+}
+
+pub(crate) unsafe fn clip_files(owner: HWND) -> std::result::Result<Vec<String>, ClipBusy> {
+    let _open = clip_open(owner)?;
+    Ok(drop_paths())
+}
 
 // Plain file copies (Ctrl+C, then Ctrl+V into a folder) run on their own thread, so Grids stays usable.
 // Cut, links, virtual items and anything else stay with the shell.
@@ -794,15 +812,7 @@ pub(crate) unsafe fn try_paste(a: usize) -> bool {
     }
     // still held after the retries: the shell gets the paste, as before
     let Ok(open) = clip_open(main) else { return false };
-    let mut srcs = Vec::new();
-    if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
-        let drop = HDROP(h.0);
-        for k in 0..DragQueryFileW(drop, u32::MAX, None) {
-            let mut buf = vec![0u16; DragQueryFileW(drop, k, None) as usize + 1];
-            let n = DragQueryFileW(drop, k, Some(&mut buf)) as usize;
-            srcs.push(String::from_utf16_lossy(&buf[..n]));
-        }
-    }
+    let srcs = drop_paths();
     let mut effect = None;
     if let Ok(h) = GetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect"))) {
         let p = GlobalLock(HGLOBAL(h.0)) as *const u32;

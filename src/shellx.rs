@@ -2,6 +2,7 @@ use crate::*;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RRF_RT_REG_SZ,
 };
+use windows::Win32::Storage::FileSystem::{CopyFileW, ReplaceFileW, REPLACE_FILE_FLAGS};
 use windows::Win32::System::RestartManager::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use std::os::windows::fs::MetadataExt;
@@ -830,7 +831,8 @@ pub(crate) fn stamp_free(name: &str, is_dir: bool, t: &SYSTEMTIME, taken: impl F
     (1..1000).map(|k| stamp_name(name, is_dir, t, k)).find(|n| !taken(n))
 }
 
-// dated copies, or copies_from_list's, are under way: another run meanwhile only says so (both would pick the same names)
+// dated copies, copies_from_list's or replace_content's are under way: another run meanwhile only says so (both would
+// pick the same names)
 static STAMPING: AtomicBool = AtomicBool::new(false);
 
 struct StampingDone;
@@ -925,6 +927,10 @@ pub(crate) unsafe fn stamped_msg() {
     let copied = COPIED.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(r) = copied {
         return copied_msg(r);
+    }
+    let replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(r) = replaced {
+        return replaced_msg(r);
     }
     let Some((n, first, aborted)) = STAMPED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     note_in_front(stamped_note(KO.load(Ordering::Relaxed), n, &first, aborted));
@@ -1132,6 +1138,196 @@ unsafe fn copied_msg(r: Copied) {
     }
     note_in_front(note);
     select_made(r.pane, r.dir, r.view, r.tops);
+}
+
+// ---------- ⇄ menu }: the selected file takes the copied file's content and keeps its name ----------
+// (Google Drive's "Upload new version", a design app's "Replace image"; the old content stays as a dated copy)
+
+pub(crate) const ID_REPLACE: usize = 1235; // ⇄ menu (1230–1234 are taken, some by the view menu)
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum NoReplace {
+    Nothing,
+    Many,
+    Same,
+    Folder,
+    Ext,
+}
+
+// The one copied file whose content `dst` can take. An extension in any case is the same one, and so are jpg and jpeg.
+pub(crate) fn replace_src(mut copied: Vec<String>, dst: &str, is_dir: impl Fn(&str) -> bool) -> std::result::Result<String, NoReplace> {
+    let ext = |p: &str| {
+        let e = Path::new(p).extension().map(|e| e.to_string_lossy().to_lowercase());
+        if e.as_deref() == Some("jpeg") { Some("jpg".into()) } else { e }
+    };
+    if copied.len() > 1 {
+        return Err(NoReplace::Many);
+    }
+    let Some(src) = copied.pop() else { return Err(NoReplace::Nothing) };
+    if same_dir(&src, dst) {
+        Err(NoReplace::Same)
+    } else if is_dir(&src) || is_dir(dst) {
+        Err(NoReplace::Folder)
+    } else if ext(&src) != ext(dst) {
+        Err(NoReplace::Ext)
+    } else {
+        Ok(src)
+    }
+}
+
+const REPLACE_FOLDER: (&str, &str) = ("Only a file can take a file's content, not a folder or a link", "파일끼리만 바꿀 수 있음 · 폴더나 링크는 안 됨");
+
+// a finished run, for the UI thread (WM_STAMPED): pane, folder, view, the file's name, its old content's
+type Replaced = (usize, String, usize, String, String);
+static REPLACED: Mutex<Option<Replaced>> = Mutex::new(None);
+
+// The clipboard read now, always asked about; then on a worker thread. A cut file is only copied too.
+pub(crate) unsafe fn replace_content(i: usize, picked: std::result::Result<Vec<String>, Pick>) {
+    let (dir, main) = app(|a| (a.s.paths[i].clone(), a.main));
+    let dst = match picked {
+        Ok(mut p) if !stale(i) && p.len() == 1 && group_ok(&p, &dir) => p.remove(0),
+        _ => return warn(tr("This item's content can't be replaced here", "여기서는 이 항목의 내용을 바꿀 수 없음").into()),
+    };
+    let ko = KO.load(Ordering::Relaxed);
+    let copied = match clip_files(main) {
+        Ok(c) => c,
+        Err(ClipBusy(who)) => return warn(clip_busy_note(ko, &who)),
+    };
+    // a network drive isn't asked on the UI thread: the worker looks again
+    let src = match replace_src(copied, &dst, |p| on_local_drive(p) && Path::new(p).is_dir()) {
+        Ok(s) => s,
+        Err(why) => {
+            let why = match why {
+                NoReplace::Nothing => ("No copied file · Ctrl+C the new file in Explorer or Grids, then just select the one to replace", "복사한 파일 없음 · 새 파일을 탐색기나 Grids에서 Ctrl+C로 복사하고, 바꿀 파일은 선택만 하세요"),
+                NoReplace::Many => ("More than one item is copied · copy just the new file", "복사한 항목이 여러 개임 · 새 파일 하나만 복사하세요"),
+                NoReplace::Same => ("The copied file is this very file · select the one to replace", "복사한 파일과 고른 파일이 같음 · 바꿀 파일을 고르세요"),
+                NoReplace::Folder => REPLACE_FOLDER,
+                NoReplace::Ext => ("The copied file has another extension · only the same type can be swapped in", "복사한 파일과 확장명이 다름 · 같은 종류의 파일로만 바꿀 수 있음"),
+            };
+            return warn(tr2(why).into());
+        }
+    };
+    if STAMPING.swap(true, Ordering::SeqCst) {
+        return fail(Fail::StampBusy, "");
+    }
+    let done = StampingDone;
+    let name = base_of(&dst).to_string();
+    let look = |p: &str| std::fs::metadata(p).ok().map(|m| (m.last_write_time(), m.len()));
+    let both = if on_local_drive(&dst) && on_local_drive(&src) { look(&dst).zip(look(&src)) } else { None };
+    let ask = replace_ask(ko, &name, base_of(&src), both);
+    if !ask_do(Some(main), "Grids", &ask, tr("&Yes, replace", "내용 바꾸기(&Y)"), tr2(NO_CANCEL), false, false) {
+        return;
+    }
+    let (view, busy, main) = (view_id(i), Busy::new(), main.0 as usize);
+    let job = std::thread::Builder::new().spawn(move || {
+        let (_busy, _done) = (busy, done);
+        match replace_work(&dir, &name, &src) {
+            Ok(old) => {
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, Some(HSTRING::from(dir.as_str()).as_ptr() as _), None);
+                *REPLACED.lock().unwrap_or_else(|e| e.into_inner()) = Some((i, dir, view, name, old));
+                _ = PostMessageW(Some(HWND(main as _)), WM_STAMPED, WPARAM(0), LPARAM(0));
+            }
+            Err(why) => {
+                off_drop();
+                MessageBoxW(None, &HSTRING::from(why), w!("Grids"), MB_ICONWARNING);
+            }
+        }
+    });
+    match job {
+        Ok(job) => keep_job(job),
+        Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
+// The question. `both`: (date modified, size) of the file there now, then of the copied one; None: one is on a network drive.
+fn replace_ask(ko: bool, name: &str, src: &str, both: Option<((u64, u64), (u64, u64))>) -> String {
+    let (stem, ext) = stamp_ext(name);
+    let old = format!("{} ({}){ext}", mid_cut(stem, 50), if ko { "날짜 시각" } else { "date time" });
+    let (name, src) = (mid_cut(name, 60), mid_cut(src, 60));
+    let mut s = if ko { format!("{name}의 내용을 {src}로 바꿀까요?\n\n") } else { format!("Replace the content of {name} with {src}?\n\n") };
+    if let Some((now, new)) = both {
+        let line = |(t, len): (u64, u64)| format!("{} · {}", date_min(local_date(t)), human(len));
+        let (a, b) = if ko { ("지금 파일", "복사한 파일") } else { ("File there now", "Copied file") };
+        s += &format!("{a}: {}\n{b}: {}\n", line(now), line(new));
+        if new.0 < now.0 {
+            s += if ko { "주의: 복사한 파일이 지금 파일보다 오래됐습니다.\n" } else { "Note: the copied file is older than the one there now.\n" };
+        }
+        s += "\n";
+    }
+    s + &if ko {
+        format!("이름은 그대로이고, 옛 내용은 옆에 '{old}' 사본으로 남습니다.\nCtrl+Z로는 되돌릴 수 없습니다.")
+    } else {
+        format!("The name stays, and the old content is kept beside it as '{old}'.\nCtrl+Z can't undo this.")
+    }
+}
+
+// Worker thread: `src`'s content into `name`. Ok: the name its old content is kept under; Err: why it wasn't done.
+// The new content is all there under a temporary name before the file is touched, and the swap itself keeps the old one.
+unsafe fn replace_work(dir: &str, name: &str, src: &str) -> std::result::Result<String, String> {
+    let ko = KO.load(Ordering::Relaxed);
+    let at = |n: &str| HSTRING::from(api_path(dir, n));
+    let taken = |n: &str| std::fs::symlink_metadata(api_path(dir, n)).is_ok(); // a broken link still holds its name
+    let not = |why: &str| if ko { format!("{name}: 내용을 바꾸지 않았습니다.\n\n{why}") } else { format!("{name} was not changed.\n\n{why}") };
+    let io = |e: std::io::Error| not(&e.to_string());
+    let from = api_path("", src);
+    // the file itself, not followed: a link would be swapped in place of what it points to
+    let old = std::fs::symlink_metadata(api_path(dir, name)).map_err(io)?;
+    let new = std::fs::metadata(&from).map_err(io)?;
+    if !old.is_file() || !new.is_file() {
+        return Err(not(tr2(REPLACE_FOLDER)));
+    }
+    let tmp = fresh_name("~grids-new.tmp", taken);
+    let tmp_path = api_path(dir, &tmp);
+    let drop_tmp = || _ = std::fs::remove_file(&tmp_path);
+    if let Err(e) = CopyFileW(&HSTRING::from(from.as_str()), &at(&tmp), true) {
+        // a file given that name meanwhile isn't ours
+        if ![ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS].iter().any(|c| c.to_hresult() == e.code()) {
+            drop_tmp();
+        }
+        let why = why_text(ko, e.code(), false);
+        return Err(not(&if ko { format!("{}: 복사하지 못함 ({why})", base_of(src)) } else { format!("{} could not be copied ({why})", base_of(src)) }));
+    }
+    // a file still being written comes out another size; a read-only one may be neither swapped in nor removed
+    let whole = std::fs::metadata(&tmp_path).and_then(|m| {
+        let mut p = m.permissions();
+        if p.readonly() {
+            p.set_readonly(false);
+            std::fs::set_permissions(&tmp_path, p)?;
+        }
+        Ok(m.len() == new.len())
+    });
+    if !matches!(whole, Ok(true)) {
+        drop_tmp();
+        return Err(not(tr("The new file could not be copied whole. Try again.", "새 파일을 끝까지 복사하지 못했습니다. 다시 해 보세요.")));
+    }
+    // picked right before the swap: ReplaceFileW silently deletes a file already under the backup's name
+    let Some(bak) = stamp_free(name, false, &GetLocalTime(), taken).filter(|b| b.encode_utf16().count() <= name_room(dir, false)) else {
+        drop_tmp();
+        return Err(not(tr("The dated name for its old content would be too long.", "옛 내용에 붙일 날짜 이름이 너무 길어집니다.")));
+    };
+    let Err(e) = ReplaceFileW(&at(name), &at(&tmp), &at(&bak), REPLACE_FILE_FLAGS(0), None, None) else { return Ok(bak) };
+    // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: the file already has the backup's name. Back first, never over another one.
+    let lost = !taken(name) && taken(&bak) && MoveFileExW(&at(&bak), &at(name), MOVE_FILE_FLAGS(0)).is_err();
+    drop_tmp();
+    let why = why_text(ko, e.code(), false);
+    if lost {
+        return Err(if ko {
+            format!("{name}: 바꾸다가 실패했습니다 ({why}).\n\n원래 파일은 아래 이름으로 남아 있습니다. 이름을 되돌려 주세요.\n{bak}")
+        } else {
+            format!("Replacing {name} failed ({why}).\n\nThe original file is still there under the name below; please rename it back.\n{bak}")
+        });
+    }
+    if [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_USER_MAPPED_FILE].iter().any(|c| c.to_hresult() == e.code()) {
+        return Err(not(tr("Another program is using it. Ctrl+M, W shows which one.", "다른 프로그램이 사용 중입니다. Ctrl+M, W로 어떤 프로그램인지 볼 수 있습니다.")));
+    }
+    Err(not(&why))
+}
+
+// The view may take the swap for a rename and move the selection to the old content's copy: the file is selected again.
+unsafe fn replaced_msg((pane, dir, view, name, old): Replaced) {
+    note_in_front(if KO.load(Ordering::Relaxed) { format!("{name} 내용을 바꿈 · 옛 내용: {old}") } else { format!("Replaced the content of {name} · old content: {old}") });
+    let full = Path::new(&dir).join(&name).to_string_lossy().into_owned();
+    select_made(pane, dir, view, vec![full]);
 }
 
 // ---------- Ctrl+E: the chosen files in an editor, never run ----------
@@ -2599,6 +2795,8 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     _ = AppendMenuW(menu, label.0, ID_STAMP, &HSTRING::from(label.1));
     let one = picked.as_ref().is_ok_and(|p| p.len() == 1 && group_ok(p, &here));
     _ = AppendMenuW(menu, if one { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_COPIES, &HSTRING::from(tr2(M_COPIES)));
+    // what is copied is looked at only on the pick
+    _ = AppendMenuW(menu, if one && no_dirs { MF_STRING } else { MF_STRING | MF_GRAYED }, ID_REPLACE, &HSTRING::from(tr2(M_REPLACE)));
     login_menu(menu, picked); // wherever they are; ticked when all of them are on
     menu_group(menu, G_FOLDER, starts);
     empty_menu(menu, is_fs(&here)); // whatever is selected
@@ -2885,7 +3083,7 @@ pub(crate) unsafe fn link_target(i: usize) {
 }
 
 pub(crate) fn is_shell_pick(p: usize) -> bool {
-    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_LOGIN || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FETCH || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_wall_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
+    p == ID_LINK || p == ID_DOCCMP || p == ID_RECODE || p == ID_MERGE || p == ID_PRINT || p == ID_INUSE || p == ID_UNBLOCK || p == ID_WM_PAIR || p == ID_HASH || p == ID_GROUP || p == ID_UNGROUP || p == ID_STAMP || p == ID_COPIES || p == ID_REPLACE ||p == ID_LOGIN || p == ID_EMPTY || p == ID_JUNK || p == ID_COMPOSE || p == ID_UNDELETE || p == ID_UNSYNCED || p == ID_CONFLICTS || p == ID_FETCH || p == ID_FREEUP || p == ID_CHANGED || p == ID_LONGPATH || p == ID_DUPES || p == ID_OLDVER || p == ID_GREP || p == ID_USAGE || p == ID_LIST || p == ID_CLIPADD || p == ID_RESTORE || p == ID_PAIRS || p == ID_CLIPSEL || p == ID_MKLIST || p == ID_EXPLORER || p == ID_WT_TABS || is_unpack_pick(p) || is_pack_pick(p) || is_skel_pick(p) || is_newer_pick(p) || is_keep_pick(p) || is_have_pick(p) || is_org_pick(p) || is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_wall_pick(p) || is_touch_pick(p) || is_split_pick(p) || (ID_WM_PANE..ID_WM_PANE + MAXP).contains(&p)
 }
 
 pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::result::Result<Vec<String>, Pick>, exe: Option<String>, others: &[(usize, HSTRING, String)]) {
@@ -2904,6 +3102,7 @@ pub(crate) unsafe fn shell_pick(h: HWND, src: usize, p: usize, picked: std::resu
         (ID_UNGROUP, picked, _) => ungroup_folders(src, picked),
         (ID_STAMP, picked, _) => start_stamp_copy(src, picked),
         (ID_COPIES, picked, _) => copies_from_list(src, picked), // checked again there; the clipboard read now
+        (ID_REPLACE, picked, _) => replace_content(src, picked), // the same
         (ID_LOGIN, picked, _) => login_pick(picked), // checked again there
         (p, picked, _) if is_org_pick(p) => organize(src, org_level(p), picked),
         (p, picked, _) if is_photo_pick(p) => shrink_photos(src, p - ID_PHOTO, picked),
@@ -3285,6 +3484,73 @@ mod tests {
         assert_eq!((read("평가표.xlsx"), read("평가표_박.xlsx")), ("form".into(), "filled in".into()));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 9); // 2 forms, 6 copies, the one there before
         assert_eq!(run("평가표.xlsx", &names), (0, 4, 0, false)); // again: nothing more
+        _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Ctrl+M, }: which copied file can be taken, and what the question says
+    #[test]
+    fn replace_content_checks() {
+        use NoReplace::*;
+        let check = |copied: &[&str], dst: &str| replace_src(copied.iter().map(|s| s.to_string()).collect(), dst, |p| p.ends_with("dir.docx"));
+        let doc = r"C:\w\보고서.docx";
+        for (src, dst) in [(r"D:\in\보고서(3).DOCX", doc), (r"D:\b.JPEG", r"C:\w\a.jpg"), (r"D:\LICENSE", r"C:\w\README")] {
+            assert_eq!(check(&[src], dst), Ok(src.to_string()));
+        }
+        let bad: [(&[&str], &str, NoReplace); 7] = [
+            (&[], doc, Nothing),
+            (&[r"D:\a.docx", r"D:\b.docx"], doc, Many),
+            (&[r"c:\W\보고서.DOCX"], doc, Same),
+            (&[r"D:\dir.docx"], doc, Folder),
+            (&[r"D:\a.docx"], r"C:\w\dir.docx", Folder),
+            (&[r"D:\보고서.pdf"], doc, Ext),
+            (&[r"D:\보고서"], doc, Ext),
+        ];
+        for (copied, dst, why) in bad {
+            assert_eq!(check(copied, dst), Err(why), "{copied:?} {dst}");
+        }
+        let day = 864_000_000_000u64; // in FILETIME's 100 ns
+        let old = |now: u64, new: u64| replace_ask(true, "보고서.docx", "보고서(3).docx", Some(((now * day, 10), (new * day, 20)))).contains("오래됐습니다");
+        assert!(old(150_001, 150_000) && !old(150_000, 150_000) && !old(150_000, 150_001));
+        let net = replace_ask(true, "보고서.docx", "보고서(3).docx", None);
+        assert_eq!(ask_split(&net).0, "보고서.docx의 내용을 보고서(3).docx로 바꿀까요?");
+        assert!(net.contains("'보고서 (날짜 시각).docx'") && !net.contains("지금 파일"), "{net}");
+        assert!(is_shell_pick(ID_REPLACE) && open_in_pick(ID_REPLACE) == OpenPick::Shell);
+    }
+
+    // real files: the name stays with the new content, the old one beside it; one in use stays as it was, nothing left over
+    #[test]
+    fn content_really_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("grids-replace-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("in")).unwrap();
+        let src = root.join(r"in\보고서(3).docx");
+        std::fs::write(root.join("보고서.docx"), "old").unwrap();
+        std::fs::write(root.join("잠김.docx"), "held").unwrap();
+        std::fs::write(&src, "new one").unwrap();
+        let read_only = |on: bool| {
+            let mut p = std::fs::metadata(&src).unwrap().permissions();
+            p.set_readonly(on);
+            std::fs::set_permissions(&src, p).unwrap();
+        };
+        read_only(true); // as a mail program's temporary files are
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        let count = || std::fs::read_dir(&root).unwrap().count();
+        let run = |name: &str| unsafe { replace_work(root.to_str().unwrap(), name, src.to_str().unwrap()) };
+        let first = run("보고서.docx").unwrap();
+        assert!(first.starts_with("보고서 (") && first.ends_with(").docx"), "{first}");
+        assert_eq!((read("보고서.docx"), read(&first), count()), ("new one".into(), "old".into(), 4));
+        // again, within the minute too: the first backup is never written over
+        let second = run("보고서.docx").unwrap();
+        assert_ne!(first, second);
+        assert_eq!((read(&first), read(&second), count()), ("old".into(), "new one".into(), 5));
+        // open in a program that shares nothing; a folder; nothing there
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(root.join("잠김.docx")).unwrap();
+        assert!(run("잠김.docx").is_err() && run("in").is_err() && run("없음.docx").is_err());
+        drop(held);
+        assert_eq!((read("잠김.docx"), count()), ("held".into(), 5));
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "new one");
+        read_only(false);
         _ = std::fs::remove_dir_all(&root);
     }
 
