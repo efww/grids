@@ -2,7 +2,7 @@ use crate::*;
 use windows::Win32::System::Memory::GlobalSize;
 use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Controls::HDN_ITEMCHANGEDW;
+use windows::Win32::UI::Controls::{HDN_DIVIDERDBLCLICKW, HDN_ENDTRACKW, HDN_ITEMCHANGEDW, LVM_DELETECOLUMN, LVM_GETVIEW, LVM_INSERTCOLUMNW, LV_VIEW_DETAILS, LV_VIEW_LIST};
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 
 // ---------- navigation ----------
@@ -4263,8 +4263,92 @@ pub(crate) unsafe fn save_view(i: usize) {
     if fv.GetViewModeAndIconSize(&mut m, &mut z).is_ok() {
         app(|a| a.s.views[i] = (m.0, z));
     }
-    if let Some(c) = read_cols(&fv, view_list(&fv)).filter(|_| app(|a| is_fs(&a.s.paths[i]))) {
-        app(|a| a.s.cols[i] = c);
+    let lv = view_list(&fv);
+    if let Some(c) = read_cols(&fv, lv).filter(|_| app(|a| is_fs(&a.s.paths[i]))) {
+        app(|a| a.s.cols[i] = unfitted(c, &a.s.cols[i], lv));
+    }
+}
+
+// ---------- View > Size the Name column to fit the pane (Finder's lists, Directory Opus' auto-sized columns) ----------
+
+// Columns read from the list `lv`, whose name column may be fitted: that width as the pane keeps it (`kept`), so
+// resizing a pane is no change to save and the user's own width is there again with the switch off. Windows 11's newer
+// list (view_list finds none) is never fitted: as read.
+fn unfitted(read: String, kept: &str, lv: HWND) -> String {
+    if FIT_ON.load(Ordering::Relaxed) && !lv.0.is_null() { keep_name_w(&read, kept) } else { read }
+}
+
+// The view (LV_VIEW_*) of a list whose columns are its pane's: the classic one, in a folder on disk; else None.
+unsafe fn own_cols_view(lv: HWND) -> Option<u32> {
+    let own = !lv.0.is_null() && pane_of(lv).is_some_and(|i| app(|a| is_fs(&a.s.paths[i])) && !stale(i));
+    own.then(|| SendMessageW(lv, LVM_GETVIEW, None, None).0 as u32)
+}
+
+// Whether that list's name column can be fitted now: in Details only.
+unsafe fn fit_place(lv: HWND) -> bool {
+    own_cols_view(lv) == Some(LV_VIEW_DETAILS)
+}
+
+// The width for that list's name column beside `others` px of other columns; None: it isn't fitted.
+unsafe fn fit_room(lv: HWND, others: u32) -> Option<u32> {
+    if !FIT_ON.load(Ordering::Relaxed) || !fit_place(lv) {
+        return None;
+    }
+    let mut rc = RECT::default();
+    _ = GetClientRect(lv, &mut rc);
+    (rc.right > 0).then(|| name_col_w(rc.right, others, GetDpiForWindow(lv) as i32))
+}
+
+// Asks the list for a fit once what goes on now is over; one waiting is enough (the subclass' own data says so).
+unsafe fn post_fit(lv: HWND, waits: bool) {
+    if !waits && FIT_ON.load(Ordering::Relaxed) && PostMessageW(Some(lv), WM_FIT_NAME, WPARAM(0), LPARAM(0)).is_ok() {
+        _ = SetWindowSubclass(lv, Some(list_floor_proc), 3, 1);
+    }
+}
+
+// Fits the name column of a list to what its other columns leave; whether its width had to change. Not while the mouse
+// holds the header: a border being dragged stays under it, and letting go asks again.
+unsafe fn fit_name_col(lv: HWND) -> bool {
+    if !FIT_ON.load(Ordering::Relaxed) || !fit_place(lv) {
+        return false;
+    }
+    let header = HWND(SendMessageW(lv, LVM_GETHEADER, None, None).0 as _);
+    if !header.0.is_null() && GetCapture() == header {
+        return false;
+    }
+    let fv = pane_of(lv).and_then(|i| view_of::<IFolderView2>(i)).filter(|fv| view_list(fv) == lv);
+    let Some(cm) = fv.and_then(|fv| fv.cast::<IColumnManager>().ok()) else { return false };
+    let (name, titles) = (col_info(&cm, &SORT_KEYS[0].0).0, list_titles(lv));
+    let Some(at) = titles.iter().position(|t| !name.is_empty() && *t == name) else { return false };
+    let width = |c: usize| SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(c)), None).0.max(0) as u32;
+    let others = (0..titles.len()).filter(|&c| c != at).map(width).sum();
+    let Some(w) = fit_room(lv, others).filter(|&w| w != width(at)) else { return false };
+    FITTING.store(true, Ordering::Relaxed);
+    SendMessageW(lv, LVM_SETCOLUMNWIDTH, Some(WPARAM(at)), Some(LPARAM(w as isize)));
+    FITTING.store(false, Ordering::Relaxed);
+    true
+}
+
+// The switch: on, every pane's name column is fitted now; off, each goes back to the width its pane keeps.
+pub(crate) unsafe fn toggle_fit_name() {
+    for i in 0..MAXP {
+        save_view(i); // the widths as they are, before the switch changes what is read
+    }
+    let on = app(|a| {
+        a.s.fit_name ^= true;
+        a.s.fit_name
+    });
+    FIT_ON.store(on, Ordering::Relaxed);
+    for i in 0..MAXP {
+        let Some(fv) = view_of::<IFolderView2>(i) else { continue };
+        let lv = view_list(&fv);
+        // off, icons too: a width fitted in Details before is still there, and save_view would keep it. Not the List
+        // view: a column's width is every cell's there
+        if on {
+            fit_name_col(lv);
+        } else if own_cols_view(lv).is_some_and(|v| v != LV_VIEW_LIST) && app(|a| a.panes[i].as_ref().is_some_and(|p| p.settle.is_none())) {
+            put_widths(&fv, &app(|a| a.s.cols[i].clone()), lv); // still settling: settle_cols puts them on
+        }
     }
 }
 
@@ -4328,7 +4412,7 @@ pub(crate) unsafe fn free_min_widths(lv: HWND) {
     }
     let mut was = 0usize;
     let first = !GetWindowSubclass(lv, Some(list_floor_proc), 3, Some(&mut was as *mut _)).as_bool();
-    _ = SetWindowSubclass(lv, Some(list_floor_proc), 3, 0);
+    _ = SetWindowSubclass(lv, Some(list_floor_proc), 3, was);
     if first {
         // the view puts its floor back on the first width change a list sees, and only then: spend that
         // change here (a pixel wider and back) so the user's first drag already goes below it
@@ -4338,6 +4422,7 @@ pub(crate) unsafe fn free_min_widths(lv: HWND) {
             SendMessageW(lv, LVM_SETCOLUMNWIDTH, Some(WPARAM(c)), Some(LPARAM(w + 1)));
             SendMessageW(lv, LVM_SETCOLUMNWIDTH, Some(WPARAM(c)), Some(LPARAM(w)));
         }
+        post_fit(lv, false); // a pane with no columns kept yet has none put on
     }
     // and no snapping to the floor or ideal width while dragging, no automatic sizing: the user's width
     let snap = LVS_EX_COLUMNSNAPPOINTS | LVS_EX_AUTOSIZECOLUMNS;
@@ -4358,7 +4443,7 @@ pub(crate) unsafe fn lower_floors(lv: HWND) {
     }
 }
 
-pub(crate) unsafe extern "system" fn list_floor_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+pub(crate) unsafe extern "system" fn list_floor_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, fit_waits: usize) -> LRESULT {
     let resize = match msg {
         LVM_SETCOLUMNWIDTH => true,
         WM_NOTIFY => matches!((*(lp.0 as *const NMHDR)).code, HDN_BEGINTRACKW | HDN_TRACKW | HDN_ITEMCHANGINGW),
@@ -4369,7 +4454,8 @@ pub(crate) unsafe extern "system" fn list_floor_proc(h: HWND, msg: u32, wp: WPAR
     }
     // the view stops a column coming down from above its floor at the floor (through its own channel,
     // not a message): the narrowing asked for goes on again right after, from the floor, where it isn't stopped
-    if msg == WM_NOTIFY && (*(lp.0 as *const NMHDR)).code == HDN_ITEMCHANGINGW {
+    // (not the fit's own change: it would cancel one still on its way)
+    if msg == WM_NOTIFY && (*(lp.0 as *const NMHDR)).code == HDN_ITEMCHANGINGW && !FITTING.load(Ordering::Relaxed) {
         let nm = &*(lp.0 as *const NMHEADERW);
         if !nm.pitem.is_null() && (*nm.pitem).mask.0 & HDI_WIDTH.0 != 0 {
             let floor = 20 * GetDpiForWindow(h) as i32 / 96; // never all the way to nothing
@@ -4389,8 +4475,31 @@ pub(crate) unsafe extern "system" fn list_floor_proc(h: HWND, msg: u32, wp: WPAR
         {
             NARROWING.store(-1, Ordering::Relaxed);
             SendMessageW(h, LVM_SETCOLUMNWIDTH, Some(WPARAM(col)), Some(LPARAM(want as isize)));
+            post_fit(h, fit_waits != 0);
         }
         return LRESULT(0);
+    }
+    if msg == WM_FIT_NAME {
+        if wp.0 == 0 {
+            _ = SetWindowSubclass(h, Some(list_floor_proc), 3, 0);
+        }
+        if fit_name_col(h) && wp.0 == 1 {
+            set_note(tr("The Name column fits the pane width · View menu (Alt) to turn it off", "이름 열은 패널 폭에 맞춰집니다 · 보기 메뉴(Alt)에서 끄기").into());
+        }
+        return LRESULT(0);
+    }
+    // the room or the other columns changed: resized, a scroll bar come or gone, a column added, taken out or let go
+    match msg {
+        WM_SIZE | LVM_INSERTCOLUMNW | LVM_DELETECOLUMN => post_fit(h, fit_waits != 0),
+        WM_NOTIFY if matches!((*(lp.0 as *const NMHDR)).code, HDN_ENDTRACKW | HDN_DIVIDERDBLCLICKW) => {
+            // the name's own border let go: fitted again, and the status line says why
+            if (*(lp.0 as *const NMHEADERW)).iItem == 0 && FIT_ON.load(Ordering::Relaxed) {
+                _ = PostMessageW(Some(h), WM_FIT_NAME, WPARAM(1), LPARAM(0));
+            } else {
+                post_fit(h, fit_waits != 0);
+            }
+        }
+        _ => {}
     }
     let r = DefSubclassProc(h, msg, wp, lp);
     // a name cut in its middle (cut_row) changes all along with its column, not just at its end, where the list redraws
@@ -4409,6 +4518,7 @@ pub(crate) unsafe extern "system" fn list_floor_proc(h: HWND, msg: u32, wp: WPAR
 }
 
 pub(crate) const WM_NARROW_AGAIN: u32 = WM_APP + 41;
+pub(crate) const WM_FIT_NAME: u32 = WM_APP + 97; // to a list: fit_name_col; wParam 1 = its name column was just dragged
 pub(crate) const WM_DROP_OPEN: u32 = WM_APP + 42;
 pub(crate) const WM_PEEK_DONE: u32 = WM_APP + 43; // wParam = gen; the picture itself stays in PEEK
 pub(crate) const WM_PANE_ICON: u32 = WM_APP + 44; // wParam = ticket, lParam = system image list index (-1: none)
@@ -4425,6 +4535,7 @@ pub(crate) const WM_EDITED: u32 = WM_APP + 64; // Ctrl+E's files were handed to 
 pub(crate) const WM_OPENED_WITH: u32 = WM_APP + 94; // Alt+Shift+Enter's files were handed to the app; lParam = Box<(note, failed)>
 pub(crate) const WM_FONT_SYNC: u32 = WM_APP + 58; // Windows' text size may have changed: refont if the UI font did
 pub(crate) static NARROWING: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1); // column << 32 | width
+static FITTING: AtomicBool = AtomicBool::new(false); // fit_name_col is setting its width
 
 
 // The view's visible columns with widths, put in on-screen order by name, then its sort columns.
@@ -4458,10 +4569,11 @@ pub(crate) unsafe fn read_cols(fv: &IFolderView2, lv: HWND) -> Option<String> {
 
 // The view keeps its own floor (Size: 90 px) under widths set through it, also when it builds a new
 // folder's columns: narrower ones go straight onto the list, which lets them through (list_floor_proc).
+// The name's is the fitted one where it is fitted (fit_room), so a folder change doesn't show the kept one first.
 pub(crate) unsafe fn put_widths(fv: &IFolderView2, text: &str, lv: HWND) {
     let Ok(cm) = fv.cast::<IColumnManager>() else { return };
     let titles = list_titles(lv);
-    for (k, w) in parse_cols(text).0 {
+    for (k, w) in parse_cols(&fitted(text, lv)).0 {
         let mut ci = CM_COLUMNINFO { cbSize: size_of::<CM_COLUMNINFO>() as u32, dwMask: CM_MASK_NAME.0 as u32, ..Default::default() };
         _ = cm.GetColumnInfo(&k, &mut ci);
         let name = String::from_utf16_lossy(&ci.wszName[..ci.wszName.iter().position(|&c| c == 0).unwrap_or(0)]);
@@ -4473,8 +4585,14 @@ pub(crate) unsafe fn put_widths(fv: &IFolderView2, text: &str, lv: HWND) {
     }
 }
 
+// `text` with the name's width fitted to the list; as it is where it isn't fitted.
+unsafe fn fitted(text: &str, lv: HWND) -> String {
+    let others = parse_cols(text).0.iter().filter(|c| c.0 != SORT_KEYS[0].0).fold(0u32, |n, c| n.saturating_add(c.1));
+    fit_room(lv, others).map_or_else(|| text.to_string(), |w| with_name_w(text, w))
+}
+
 pub(crate) unsafe fn apply_cols(fv: &IFolderView2, text: &str, lv: HWND) {
-    let (cols, sort) = parse_cols(text);
+    let (cols, sort) = parse_cols(&fitted(text, lv));
     if let (false, Ok(cm)) = (cols.is_empty(), fv.cast::<IColumnManager>()) {
         if cm.SetColumns(&cols.iter().map(|c| c.0).collect::<Vec<_>>()).is_ok() {
             for (k, w) in &cols {
@@ -4590,7 +4708,10 @@ unsafe fn cols_now(i: usize, fv: &IFolderView2) -> std::result::Result<String, F
         Some((going_on, _)) => kept
             .filter(|k| parse_cols(k).0 == parse_cols(&going_on).0 && parse_cols(k).0.iter().any(|c| c.0 == SORT_KEYS[0].0))
             .ok_or(Fail::ColsBusy),
-        None => read_cols(fv, view_list(fv)).ok_or(Fail::ColsHere),
+        None => {
+            let lv = view_list(fv);
+            read_cols(fv, lv).map(|c| unfitted(c, kept.as_deref().unwrap_or_default(), lv)).ok_or(Fail::ColsHere)
+        }
     }
 }
 
@@ -4798,6 +4919,9 @@ pub(crate) unsafe fn set_view(i: usize, n: usize) {
         return;
     }
     app(|a| a.s.views[i] = (m.0, z));
+    if let Some(fv) = view_of::<IFolderView2>(i) {
+        fit_name_col(view_list(&fv)); // back in Details: the pane may have been resized meanwhile
+    }
     set_note(tr(note[0], note[1]).into());
 }
 

@@ -926,6 +926,15 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         });
                     }
                 }
+                ID_FIT_NAME => {
+                    toggle_said(ID_FIT_NAME, false, || flip_view(h, ID_FIT_NAME));
+                    if app(|a| a.s.fit_name) && !(0..MAXP).any(|i| view_of::<IShellView>(i).is_some() && !dui_list(i)) {
+                        set_note(match KO.load(Ordering::Relaxed) {
+                            true => "이름 열 맞추기는 고전 파일 목록에서만 됩니다 (Windows 11 새 목록은 그대로)".into(),
+                            false => "The Name column fits in the classic file list only; Windows 11's newer list stays as it is".into(),
+                        });
+                    }
+                }
                 // the note says the setting, not the theme: WM_THEME_SYNC comes after (and high contrast keeps it)
                 ID_FOLLOW => toggle_said(ID_FOLLOW, false, || flip_view(h, ID_FOLLOW)),
                 // flips what is really registered, so after a failed start one click retries; that failure's note
@@ -1031,6 +1040,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_BIG, app(|a| a.s.big_buttons));
                 check(ID_KIND_INK, app(|a| a.s.kind_ink));
                 check(ID_DIM_IDLE, app(|a| a.s.dim_idle));
+                check(ID_FIT_NAME, app(|a| a.s.fit_name));
                 check(ID_HOTKEY, hot);
                 check(ID_BRING_HERE, app(|a| a.s.bring_here));
                 check(ID_TO_MOUSE, app(|a| a.s.to_mouse));
@@ -4385,7 +4395,7 @@ pub(crate) unsafe fn set_language(ko: bool) {
 // and the WM_COMMAND collision test read these, so a new item is checked against both READMEs.
 // Each has one underlined letter ('&'; Korean in a "(&X)" tail before the tab, the same letter), so Alt or F10
 // and then that letter picks it: the view_menu_letters test keeps them apart (see there for the shared ones).
-pub(crate) const VIEW_TOP: [(usize, &str, &str); 20] = [
+pub(crate) const VIEW_TOP: [(usize, &str, &str); 21] = [
     (ID_TREE, "Folder &tree\tCtrl+Shift+E", "폴더 트리(&T)\tCtrl+Shift+E"),
     (ID_TREE_QUICK, "Show Explorer &Quick access in the folder tree", "폴더 트리에 탐색기 빠른 액세스 표시(&Q)"),
     (ID_TABS, "Tabs in &panes", "패널 탭(&P)"),
@@ -4397,6 +4407,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 20] = [
     (ID_EXT, "Show file name e&xtensions", "파일 확장명 표시(&X)"),
     (ID_CHECKS, "&Item check boxes", "항목 확인란(&I)"),
     (ID_COLS, "Colu&mns in this pane…\tCtrl+Shift+K", "이 패널의 열 고르기(&M)…\tCtrl+Shift+K"),
+    (ID_FIT_NAME, "&Size the Name column to fit the pane", "이름 열을 패널 폭에 맞추기(&S)"),
     (ID_GROUPBY, "Group &files by…\tCtrl+F8", "묶어 보기(&F)…\tCtrl+F8"),
     (ID_VIEW_ALL, "Sho&w all panes like this one\tCtrl+Shift+9", "모든 패널을 이 패널처럼 보기(&W)\tCtrl+Shift+9"),
     (ID_KIND_INK, "Colori&ze file names by type", "파일 이름 종류별 색(&Z)"),
@@ -4475,7 +4486,7 @@ pub(crate) const TEXT_ITEMS: [(&str, &str); TEXT_SIZES.len()] =
 
 // View > Reset view settings…: the switches it puts back, each with its setting. What it leaves alone (Windows' own
 // settings, Windows integration, the language, update checks) is listed in the view_reset_changes test.
-pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 15] = [
+pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 16] = [
     (ID_TREE, |s| s.tree),
     (ID_TREE_QUICK, |s| s.tree_quick),
     (ID_TABS, |s| s.tabs_on),
@@ -4483,6 +4494,7 @@ pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 15] = [
     (ID_BIG, |s| s.big_buttons),
     (ID_KIND_INK, |s| s.kind_ink),
     (ID_DIM_IDLE, |s| s.dim_idle),
+    (ID_FIT_NAME, |s| s.fit_name),
     (ID_DBLUP, |s| s.dblup),
     (ID_SPOT, |s| s.spot),
     (ID_NET_REFRESH, |s| s.net_refresh),
@@ -4610,6 +4622,7 @@ unsafe fn flip_view(h: HWND, id: usize) {
         ID_BIG => toggle_spacing(true),
         ID_KIND_INK => toggle_kind_ink(),
         ID_DIM_IDLE => toggle_dim_idle(),
+        ID_FIT_NAME => toggle_fit_name(),
         ID_DBLUP => app(|a| a.s.dblup ^= true),
         ID_SPOT => app(|a| a.s.spot ^= true),
         ID_NET_REFRESH => app(|a| {

@@ -203,7 +203,7 @@ const VIEW_SKIP: [usize; 12] = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS,
 
 // As KEY_WORDS, for these rows by command: lower case, only words the item's name and help lack.
 const TEXT_WORDS: &str = "글씨 폰트 확대 font zoom";
-const VIEW_WORDS: [(usize, &str); 13] = [
+const VIEW_WORDS: [(usize, &str); 14] = [
     (ID_TEXT, TEXT_WORDS),
     (ID_TEXT + 1, TEXT_WORDS),
     (ID_TEXT + 2, TEXT_WORDS),
@@ -211,6 +211,7 @@ const VIEW_WORDS: [(usize, &str); 13] = [
     (ID_EXT, "확장자"),
     (ID_CHECKS, "checkbox 체크박스"),
     (ID_BIG, "touch 터치"),
+    (ID_FIT_NAME, "width 너비 자동"),
     (ID_TB_THEME as usize, "mode 다크모드"),
     (ID_AUTOSTART, "startup 자동실행"),
     (ID_TRAY, "tray 트레이"),
@@ -1463,7 +1464,7 @@ mod tests {
         let theme = ID_TB_THEME as usize;
         let finds = [
             ("확장자", ID_EXT), ("체크박스", ID_CHECKS), ("체크 박스", ID_CHECKS), ("checkbox", ID_CHECKS), ("확인란", ID_CHECKS),("다크모드", theme), ("다크 모드", theme), ("Dark mode", theme), ("startup", ID_AUTOSTART), ("시작 시 실행", ID_AUTOSTART), ("자동 실행", ID_AUTOSTART),
-            ("흐리게", ID_DIM_IDLE), ("dim", ID_DIM_IDLE), ("compact", ID_COMPACT), ("촘촘한", ID_COMPACT), ("큰 버튼", ID_BIG), ("터치", ID_BIG), ("touch", ID_BIG), ("bigger", ID_BIG), ("tray", ID_TRAY), ("기본 탐색기", ID_DEFOPEN), ("language", ID_LANG), ("업데이트 확인", ID_UPDATES), ("tutorial", ID_PRACTICE), ("따라 하기", ID_PRACTICE),
+            ("흐리게", ID_DIM_IDLE), ("dim", ID_DIM_IDLE), ("이름 열", ID_FIT_NAME), ("열 너비", ID_FIT_NAME), ("name column", ID_FIT_NAME), ("column width", ID_FIT_NAME), ("compact", ID_COMPACT), ("촘촘한", ID_COMPACT), ("큰 버튼", ID_BIG), ("터치", ID_BIG), ("touch", ID_BIG), ("bigger", ID_BIG), ("tray", ID_TRAY), ("기본 탐색기", ID_DEFOPEN), ("language", ID_LANG), ("업데이트 확인", ID_UPDATES), ("tutorial", ID_PRACTICE), ("따라 하기", ID_PRACTICE),
             ("글자 크기", ID_TEXT + 2), ("글씨", ID_TEXT + 2), ("폰트", ID_TEXT + 2), ("확대", ID_TEXT + 2), ("text size", ID_TEXT + 2), ("font", ID_TEXT + 2), ("zoom", ID_TEXT + 2),
         ];
         for (q, id) in finds {

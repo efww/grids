@@ -581,6 +581,7 @@ fn main() -> Result<()> {
         QUEUE_ON.store(s.queue_copies, Ordering::Relaxed);
         KIND_ON.store(s.kind_ink, Ordering::Relaxed);
         DIM_ON.store(s.dim_idle, Ordering::Relaxed);
+        FIT_ON.store(s.fit_name, Ordering::Relaxed);
         TONE_ON[0].store(s.tone_light, Ordering::Relaxed); // before set_caption below
         TONE_ON[1].store(s.tone_dark, Ordering::Relaxed);
         refresh_hc(); // a contrast theme already on: its colours from the first paint
@@ -952,7 +953,7 @@ mod tests {
             WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPENED_WITH, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
             WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE, WM_DBL_PRESS,
             WM_UNGROUPED, WM_MADE, WM_QUICK_PINS, WM_UNSYNCED, WM_CONFLICTS, WM_NET_MAPPED, WM_CHANGED, WM_LONGPATH,
-            WM_IMAGE, WM_IMAGE_DONE, WM_DEL_SEEN, WM_EJECT_BLOCKED, WM_CHECKS_SYNC,
+            WM_IMAGE, WM_IMAGE_DONE, WM_DEL_SEEN, WM_EJECT_BLOCKED, WM_CHECKS_SYNC, WM_FIT_NAME,
         ];
         distinct("main WM_APP messages", &msgs.map(|m| m as usize));
         // (e) the recent notes menu (TPM_RETURNCMD, its own space): never 0 (closed), Clear past every entry
@@ -5524,7 +5525,7 @@ mod tests {
     fn view_reset_changes() {
         let new = Session::new_install();
         assert!(new.follow && view_changes(&new, &new).is_empty());
-        let flips: [(usize, fn(&mut Session)); 15] = [
+        let flips: [(usize, fn(&mut Session)); 16] = [
             (ID_TREE, |s| s.tree ^= true),
             (ID_TREE_QUICK, |s| s.tree_quick ^= true),
             (ID_TABS, |s| s.tabs_on ^= true),
@@ -5532,6 +5533,7 @@ mod tests {
             (ID_BIG, |s| s.big_buttons ^= true),
             (ID_KIND_INK, |s| s.kind_ink ^= true),
             (ID_DIM_IDLE, |s| s.dim_idle ^= true),
+            (ID_FIT_NAME, |s| s.fit_name ^= true),
             (ID_DBLUP, |s| s.dblup ^= true),
             (ID_SPOT, |s| s.spot ^= true),
             (ID_NET_REFRESH, |s| s.net_refresh ^= true),

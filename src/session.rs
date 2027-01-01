@@ -59,6 +59,7 @@ pub(crate) struct Session {
     pub(crate) big_buttons: bool,      // Bigger buttons: toolbar, pane bar and gaps (View menu, geometry.rs); never with compact (flip_spacing), app-wide
     pub(crate) kind_ink: bool,         // file names coloured by kind in the classic list (View menu, panes.rs dark_view_proc), app-wide
     pub(crate) dim_idle: bool,         // the other panes' file lists dimmed (View menu, panes.rs dark_view_proc), app-wide
+    pub(crate) fit_name: bool,         // the name column takes the room the others leave (View menu, nav.rs fit_name_col), app-wide
     pub(crate) fav_quick: bool,        // favourites are pinned to Explorer's Quick access too (View menu, favourites.rs sync_quick_pins), app-wide
     pub(crate) tone_light: bool,       // the light theme's background is gray, not ivory (View menu, panes.rs set_tone), app-wide
     pub(crate) tone_dark: bool,        // the dark theme's is black, not charcoal
@@ -125,6 +126,7 @@ impl Default for Session {
             big_buttons: false,
             kind_ink: true,
             dim_idle: false,
+            fit_name: true, // as tabs_on: a new install's only, an ini without fit_name= keeps the widths as dragged (parse)
             fav_quick: false,
             tone_light: false,
             tone_dark: false,
@@ -366,8 +368,8 @@ impl Session {
     }
 
     pub(crate) fn parse(text: &str) -> Session {
-        // tabs= came later: a file without it reads as off, as it always did (the new-install default is on)
-        let mut s = Session { tabs_on: false, ..Session::default() };
+        // tabs= and fit_name= came later: a file without them reads as off, as it always did (the new-install default is on)
+        let mut s = Session { tabs_on: false, fit_name: false, ..Session::default() };
         let mut rowr: Vec<Vec<f64>> = Vec::new();
         // Notepad's "UTF-8 with BOM" (or PowerShell 5's -Encoding UTF8) would otherwise hide the first key (win=)
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -416,6 +418,7 @@ impl Session {
                 "follow_monitor" => s.to_mouse = v.trim() != "0",
                 "tray" => s.tray = v.trim() == "1",
                 "tabs" => s.tabs_on = v.trim() == "1",
+                "fit_name" => s.fit_name = v.trim() == "1",
                 "ev_here" => s.ev_here = v.trim() == "1",
                 "ev_sort" => s.ev_sort = ev_sort_ok(v.trim().parse().unwrap_or(1)),
                 "ev_cols" => s.ev_cols = ev_cols_parse(v),
@@ -523,6 +526,7 @@ impl Session {
         o += &format!("follow_monitor={}\n", self.to_mouse as u8);
         o += &format!("tray={}\n", self.tray as u8);
         o += &format!("tabs={}\n", self.tabs_on as u8);
+        o += &format!("fit_name={}\n", self.fit_name as u8); // older Grids skip the key
         o += &format!("ev_here={}\nev_sort={}\nupdate_check={}\n", self.ev_here as u8, self.ev_sort, self.updates as u8);
         if !self.update_skip.is_empty() && one(&self.update_skip) {
             o += &format!("update_skip={}\n", self.update_skip); // older Grids skip the key
@@ -1081,6 +1085,28 @@ pub(crate) fn with_col(text: &str, key: PROPERTYKEY, add: Option<u32>) -> String
         _ => {}
     }
     cols_text(&cols, &sort)
+}
+
+/// The fitted name column's width: what `others` px of other columns leave of a list `client` px wide, at least 160 DIP
+/// (a narrower pane scrolls sideways).
+pub(crate) fn name_col_w(client: i32, others: u32, dpi: i32) -> u32 {
+    (client.max(0) as u32).saturating_sub(others).max(160 * dpi.max(0) as u32 / 96)
+}
+
+/// `text` (cols_text) with the name column `w` px wide; everything else in it stays, also when it has no such column.
+pub(crate) fn with_name_w(text: &str, w: u32) -> String {
+    let (mut cols, sort) = parse_cols(text);
+    match cols.iter_mut().find(|c| c.0 == SORT_KEYS[0].0) {
+        Some(c) => c.1 = w,
+        None => return text.to_string(),
+    }
+    cols_text(&cols, &sort)
+}
+
+/// Columns just `read` from a list with its name column fitted, that width as in `kept`; as read when `kept` has none.
+pub(crate) fn keep_name_w(read: &str, kept: &str) -> String {
+    let w = parse_cols(kept).0.iter().find(|c| c.0 == SORT_KEYS[0].0).map(|c| c.1);
+    w.map_or_else(|| read.to_string(), |w| with_name_w(read, w))
 }
 
 // Existing relative paths become absolute; shell names like ::{GUID} pass through.
@@ -1808,6 +1834,7 @@ mod tests {
             big_buttons: false, // its default: never on together with compact (see ini_keys_documented)
             kind_ink: false,
             dim_idle: true,
+            fit_name: true,
             fav_quick: true,
             tone_light: true,
             tone_dark: true,
@@ -1824,7 +1851,43 @@ mod tests {
         assert_eq!(Session::parse(&s.to_ini()), s);
         let d = Session::default();
         assert_eq!(Session::parse(&d.to_ini()), d);
-        assert_eq!(Session::parse(""), Session { tabs_on: false, ..d }); // no tabs= : an older ini, strips off
+        assert_eq!(Session::parse(""), Session { tabs_on: false, fit_name: false, ..d }); // no tabs= or fit_name= : an older ini, both off
+        let off = Session { fit_name: false, ..Session::default() };
+        assert!(off.to_ini().contains("\nfit_name=0\n"));
+        assert_eq!(Session::parse(&off.to_ini()), off);
+    }
+
+    // View > Size the Name column to fit the pane: the width, and what of it is saved.
+    #[test]
+    fn name_column_fits() {
+        // others 250 DIP: the rest of a wide pane, 160 DIP in a narrow one, all of it with no other column
+        for dpi in [96, 144, 192] {
+            let s = |v: i32| v * dpi / 96;
+            let room = |client, others| name_col_w(s(client), s(others) as u32, dpi);
+            let got = [room(900, 250), room(410, 250), room(400, 250), room(200, 250), room(500, 0)];
+            assert_eq!(got, [650, 160, 160, 160, 500].map(|v| s(v) as u32), "dpi {dpi}");
+        }
+        assert_eq!((name_col_w(-5, 0, 96), name_col_w(900, u32::MAX, 96)), (160, 160));
+        // only the name's width goes back to the kept one: the other columns, the order and the sort as read
+        let name = SORT_KEYS[0].0;
+        let k = |pid| PROPERTYKEY { pid, ..name };
+        let sort = [(k(14), -1)];
+        let kept = cols_text(&[(name, 300), (k(14), 120), (k(12), 80)], &[(name, 1)]);
+        let read = cols_text(&[(k(14), 130), (name, 655), (k(12), 80)], &sort);
+        assert_eq!(keep_name_w(&read, &kept), cols_text(&[(k(14), 130), (name, 300), (k(12), 80)], &sort));
+        // nothing kept yet, or a sort alone: as read; columns without the name's stay too
+        for none in [String::new(), cols_text(&[], &sort)] {
+            assert_eq!(keep_name_w(&read, &none), read);
+        }
+        assert_eq!(with_name_w("junk", 9), "junk");
+        // fitted wider after a resize: nothing unsaved; another column dragged still is
+        let mut base = Session::default();
+        base.cols[0] = kept.clone();
+        let mut cur = base.clone();
+        cur.cols[0] = keep_name_w(&with_name_w(&kept, 655), &kept);
+        assert!(!layout_differs(&cur, &base));
+        cur.cols[0] = keep_name_w(&read, &kept);
+        assert!(layout_differs(&cur, &base));
     }
 
     #[test]
@@ -1856,6 +1919,7 @@ mod tests {
             "follow_monitor=0",
             "tray=1",
             "tabs=1",
+            "fit_name=1",
             "ev_here=1",
             "ev_sort=13",
             "update_check=0",
@@ -1926,6 +1990,7 @@ mod tests {
             "follow_monitor=1",
             "tray=0",
             "tabs=1",
+            "fit_name=1",
             "ev_here=0",
             "ev_sort=1",
             "update_check=1",
@@ -2163,6 +2228,7 @@ mod tests {
             dark: true,
             paths: slots(String::new(), &[(0, r"C:\".into()), (1, r"D:\Data".into())]),
             tabs_on: false,
+            fit_name: false,
             ..Default::default()
         };
         assert_eq!(s, want);
@@ -2172,6 +2238,7 @@ mod tests {
         assert_eq!((s.accent_dark, s.order.len(), s.tints.iter().all(|&t| t == 0)), (DARK.accents[1].1, 0, true));
         assert!(!s.accent_sys); // before accent_sys=: the saved colour, as always
         assert_eq!((s.key_tips, s.key_tips_seen), (true, [0; TIP_N]));
+        assert!(!s.fit_name); // before fit_name=: the name column as wide as it was dragged
         assert!(!s.tc_keys); // before tc_keys=: every key as it was
         assert!(s.ctrl_hints); // before ctrl_hints=: holding Ctrl shows the keycaps
         assert!(s.spot); // before last_item=: a folder come back to selects its last item
@@ -2239,6 +2306,7 @@ mod tests {
             rowr: vec![even(2), even(1)],
             paths: slots(String::new(), &[(0, r"C:\A".into()), (1, r"C:\B".into())]),
             tabs_on: false,
+            fit_name: false,
             ..Default::default()
         };
         assert_eq!(Session::parse(text), want);
@@ -2480,6 +2548,7 @@ mod tests {
             big_buttons: false,
             kind_ink: true,
             dim_idle: false,
+            fit_name: false,
             fav_quick: false,
             tone_light: false,
             tone_dark: false,

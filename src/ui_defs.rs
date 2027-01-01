@@ -78,6 +78,7 @@ pub(crate) const ID_BIG: usize = 1236; // view menu: bigger toolbar and pane bar
 pub(crate) const ID_CHECKS: usize = 1237; // view menu: Windows' item check boxes in the file lists (panes.rs toggle_item_checks)
 pub(crate) const ID_KIND_INK: usize = 1175; // view menu: file names coloured by kind (panes.rs dark_view_proc, KIND_INK)
 pub(crate) const ID_DIM_IDLE: usize = 1189; // view menu: the other panes' file lists dimmed (panes.rs dark_view_proc)
+pub(crate) const ID_FIT_NAME: usize = 1243; // view menu: the name column as wide as the pane has room for (nav.rs fit_name_col; 1242 is ID_NO_CAPTURE)
 pub(crate) const ID_FULL: usize = 1121; // view menu: full screen, F11 (window_ui.rs toggle_full)
 pub(crate) const ID_DLGJUMP: usize = 1140;
 pub(crate) const ID_EXPLORER_GRAB: usize = 1173; // view menu: Ctrl+Alt+G in an Explorer window moves it to Grids (dialog_jump.rs)
@@ -227,6 +228,7 @@ pub(crate) static DENSE_ON: AtomicBool = AtomicBool::new(false); // copy of Sess
 pub(crate) static BIG_ON: AtomicBool = AtomicBool::new(false); // copy of Session::big_buttons for pane_geo and bar_grow_now
 pub(crate) static KIND_ON: AtomicBool = AtomicBool::new(true); // copy of Session::kind_ink for the list's custom draw
 pub(crate) static DIM_ON: AtomicBool = AtomicBool::new(false); // copy of Session::dim_idle, the same
+pub(crate) static FIT_ON: AtomicBool = AtomicBool::new(false); // copy of Session::fit_name for the lists' columns
 // px the UI font is taller than Windows' default at this DPI (Settings > Accessibility > Text size, View > Text size): the toolbar,
 // pane bar, tab strip and status line grow by it so bigger text still fits. 0 at the default size. Set by apply_font.
 pub(crate) static TEXT_GROW: AtomicI32 = AtomicI32::new(0);
