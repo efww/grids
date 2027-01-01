@@ -53,8 +53,85 @@ pub(crate) fn initial_of(c: char) -> Option<char> {
     INITIALS.chars().nth((c as usize - 0xAC00) / 588)
 }
 
-fn has_initial(s: &str) -> bool {
+pub(crate) fn has_initial(s: &str) -> bool {
     s.contains(|c| ('ㄱ'..='ㅎ').contains(&c))
+}
+
+// The standard Korean keyboard (2-set) on QWERTY: the keys of INITIALS, and of the vowels ㅏ … ㅣ in Unicode's order.
+const INITIAL_KEYS: &str = "rRseEfaqQtTdwWczxvg";
+const VOWEL_KEYS: [&str; 21] = ["k", "o", "i", "O", "j", "p", "u", "P", "h", "hk", "ho", "hl", "y", "n", "nj", "np", "nl", "b", "m", "ml", "l"];
+const FINALS: &str = "ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"; // a syllable's last consonant, in Unicode's order
+
+fn place_in(list: &str, c: char) -> Option<usize> {
+    list.chars().position(|x| x == c)
+}
+
+/// The keys a Korean letter or syllable is typed with: 단 → eks. Anything else is itself.
+fn korean_keys(c: char) -> String {
+    if let Some(first) = initial_of(c) {
+        let k = c as usize - 0xAC00;
+        let last = (k % 28).checked_sub(1).and_then(|n| FINALS.chars().nth(n));
+        return korean_keys(first) + VOWEL_KEYS[k / 28 % 21] + &last.map(korean_keys).unwrap_or_default();
+    }
+    if let Some(j) = JOINED.iter().find(|j| j.0 == c) {
+        return j.1.chars().map(korean_keys).collect();
+    }
+    match place_in(INITIALS, c) {
+        Some(n) => INITIAL_KEYS[n..=n].into(),
+        None if ('ㅏ'..='ㅣ').contains(&c) => VOWEL_KEYS[c as usize - 'ㅏ' as usize].into(),
+        None => c.into(),
+    }
+}
+
+/// What the keys of `q` type in Korean mode: ekscnrzl → 단축키. A capital counts as Shift only where Shift types
+/// another letter (R → ㄲ).
+fn korean_typed(q: &str) -> String {
+    let letter = |c: char| {
+        let c = if "QWERTOP".contains(c) { c } else { c.to_ascii_lowercase() };
+        let vowel = || VOWEL_KEYS.iter().position(|k| k.chars().eq([c])).and_then(|n| char::from_u32('ㅏ' as u32 + n as u32));
+        place_in(INITIAL_KEYS, c).and_then(|n| INITIALS.chars().nth(n)).or_else(vowel).unwrap_or(c)
+    };
+    let t: Vec<char> = q.chars().map(letter).collect();
+    let vowel = |i: usize| t.get(i).filter(|c| ('ㅏ'..='ㅣ').contains(*c)).map(|&c| c as usize - 'ㅏ' as usize);
+    // the letter there, unless a vowel follows: then it starts the next syllable
+    let closing = |i: usize| t.get(i).copied().filter(|_| vowel(i + 1).is_none());
+    let (mut out, mut i) = (String::new(), 0);
+    while i < t.len() {
+        let (Some(first), Some(mut mid)) = (place_in(INITIALS, t[i]), vowel(i + 1)) else {
+            out.push(t[i]);
+            i += 1;
+            continue;
+        };
+        i += 2;
+        if let Some(both) = vowel(i).and_then(|v| VOWEL_KEYS.iter().position(|k| *k == [VOWEL_KEYS[mid], VOWEL_KEYS[v]].concat())) {
+            mid = both;
+            i += 1;
+        }
+        let mut last = closing(i).and_then(|c| place_in(FINALS, c)).map_or(0, |n| n + 1);
+        if last > 0 {
+            i += 1;
+            if let Some(j) = closing(i).and_then(|c| JOINED.iter().find(|j| j.1.chars().eq([t[i - 1], c]))) {
+                last = place_in(FINALS, j.0).map_or(last, |n| n + 1);
+                i += 1;
+            }
+        }
+        out.extend(char::from_u32((0xAC00 + (first * 21 + mid) * 28 + last) as u32));
+    }
+    out
+}
+
+/// What was meant when the Korean / English key was the wrong way round (`q` as typed, case kept): ㅔㅁㄴㅅㄷ → paste,
+/// wndqhr → 중복. None: fewer than two letter keys were pressed.
+pub(crate) fn other_keys(q: &str) -> Option<String> {
+    let korean = q.contains(|c| ('가'..='힣').contains(&c) || ('ㄱ'..='ㅣ').contains(&c));
+    let out = if korean { q.chars().map(korean_keys).collect::<String>().to_lowercase() } else { korean_typed(q) };
+    let keys = if korean { out.as_str() } else { q };
+    (keys.chars().filter(char::is_ascii_alphabetic).count() >= 2).then_some(out)
+}
+
+/// Says that other_keys' `words` were looked for instead.
+pub(crate) fn other_note(words: &str, ko: bool) -> String {
+    if ko { format!("한/영 바꿔 찾음: {words}") } else { format!("Showing results for '{words}'") }
 }
 
 /// `word` is in `hay` (both lower case) as typed, or with its lone Korean consonants standing for syllables that
@@ -1091,6 +1168,43 @@ mod tests {
         assert_eq!(quick_find(&h, "ㅂㄱㅅ", 0, 0), Some((1, 1, 2)));
         assert_eq!(quick_find(&h, "ㅊㅈ ㅂㄱㅅ", 0, 0), Some((1, 1, 1)));
         assert_eq!(quick_find(&h, "ㅎㅎ", 0, 0), None);
+    }
+
+    #[test]
+    fn other_keyboard_mode() {
+        for (typed, meant) in [
+            ("ㅔㅁㄴㅅㄷ", "paste"),
+            ("채ㅔㅛ", "copy"),
+            ("ㅔㅁㄴㅅㄷ 2", "paste 2"),
+            ("ㄳ", "rt"), // joined by the input method
+            ("ㅘㅢ", "hkml"),
+            ("닭", "ekfr"),
+            ("꺠ㅆ", "rot"), // Shift or not, lower case
+            ("나", "sk"),    // two keys
+            ("ekscnrzl", "단축키"),
+            ("wndqhr", "중복"),
+            ("qhrhtj", "보고서"), // ㄱ goes on to the next syllable
+            ("ekfr", "닭"),
+            ("ekfrdl", "닭이"),
+            ("ekfrl", "달기"), // of two, only the second goes on
+            ("dhkseho", "완돼"),
+            ("dmltk", "의사"),
+            ("Rhc", "꽃"),
+            ("dOQk", "얘빠"),
+            ("dlTek", "있다"),
+            ("DKSSUD", "안녕"), // a capital is Shift only where that types another letter
+            ("2024 rufrhk.hwp", "2024 결과.ㅗ제"),
+            ("rt", "ㄱㅅ"),
+        ] {
+            assert_eq!(other_keys(typed).as_deref(), Some(meant), "{typed}");
+        }
+        for typed in ["", "  ", "ㅁ", "a", "a 1", "2024", "-_."] {
+            assert_eq!(other_keys(typed), None, "{typed}");
+        }
+        // every syllable there and back
+        for c in '가'..='힣' {
+            assert_eq!(korean_typed(&korean_keys(c)), c.to_string());
+        }
     }
 
     #[test]

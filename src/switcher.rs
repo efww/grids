@@ -62,6 +62,23 @@ pub(crate) fn sw_filter(items: &[SwItem], query: &str) -> Vec<usize> {
     (0..items.len()).filter(|&k| words.iter().all(|w| name_has(&items[k].hay, w))).collect()
 }
 
+/// sw_filter, and when no row is left, once more with the words the same keys type in the other of Korean and English:
+/// those words come back too if they found any.
+pub(crate) fn sw_find(items: &[SwItem], query: &str) -> (Vec<usize>, Option<String>) {
+    let shown = sw_filter(items, query);
+    if shown.is_empty() {
+        // not two lone consonants (rt → ㄱㅅ): as initials they are in too many names, and nothing on screen says why
+        let enough = |t: &String| !has_initial(t) || t.contains(|c| initial_of(c).is_some()) || t.chars().filter(|c| c.is_alphabetic()).count() > 2;
+        if let Some(words) = other_keys(query.trim()).filter(enough) {
+            let again = sw_filter(items, &words);
+            if !again.is_empty() {
+                return (again, Some(words));
+            }
+        }
+    }
+    (shown, None)
+}
+
 /// The row picked first (its place in `shown`): with nothing typed the next pane's folder on display (its current
 /// tab, wrapping), so Ctrl+P, Enter goes on in pane order as Ctrl+Tab and browses nothing; with one pane only, the
 /// row after where you are. Once typed, the first match that isn't where you already are.
@@ -258,10 +275,14 @@ unsafe fn sw_fill() {
     let q = text_of(edit);
     let ko = ko_now();
     let (lines, first, say) = sw(|s| {
-        s.shown = sw_filter(&s.items, &q);
-        s.words = sw_words(&q);
+        let (shown, swapped) = sw_find(&s.items, &q);
+        s.shown = shown;
+        s.words = sw_words(swapped.as_deref().unwrap_or(&q));
         let first = sw_first(&s.items, &s.shown, !q.trim().is_empty());
-        let words = sw_speech(&s.items, &s.shown, first, &q, ko);
+        let words = sw_speech(&s.items, &s.shown, first, &q, ko).map(|t| match &swapped {
+            Some(w) => format!("{} · {t}", other_note(w, ko)),
+            None => t,
+        });
         let say = words.clone().filter(|_| s.said != words);
         s.said = words;
         (s.shown.iter().map(|&k| sw_line(&s.items[k], ko)).collect::<Vec<_>>(), first, say)
@@ -565,6 +586,23 @@ mod tests {
         assert_eq!(sw_first(&items, &[], true), None);
         let only_here = sw_filter(&items, r"me\downloads");
         assert_eq!(sw_first(&items, &only_here, true), Some(0));
+    }
+
+    // Typed with the Korean / English key the wrong way round
+    #[test]
+    fn switcher_other_keyboard_mode() {
+        let panes = [tabs(&[r"C:\Downloads"], 0), tabs(&[r"D:\보고서"], 0), tabs(&[r"D:\감사"], 0)];
+        let items = sw_items(&panes, 0, false, false);
+        let found = |q: &str| sw_find(&items, q);
+        assert_eq!(found("애주"), (vec![0], Some("down".into())));
+        assert_eq!(found("qhrhtj"), (vec![1], Some("보고서".into())));
+        assert_eq!(found("qrt"), (vec![1], Some("ㅂㄱㅅ".into())));
+        // two lone consonants are too few; found as typed, or neither way: as before
+        assert_eq!(found("rt"), (vec![], None));
+        assert_eq!(found("down"), (vec![0], None));
+        assert_eq!(found("ㄱㅅ"), (vec![1, 2], None));
+        assert_eq!(found("nowhere"), (vec![], None));
+        assert_eq!(found(" "), (vec![0, 1, 2], None));
     }
 
     #[test]

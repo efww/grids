@@ -752,6 +752,22 @@ pub(crate) fn keys_filter(query: &str, shown: &[Vec<KeyRow>; 2], other: &[Vec<Ke
     [sec(0), sec(1)]
 }
 
+// keys_filter, and when nothing matches, once more with the words the same keys type in the other of Korean and English:
+// those words come back too if they found any.
+pub(crate) fn keys_search(query: &str, shown: &[Vec<KeyRow>; 2], other: &[Vec<KeyRow>; 2]) -> ([Vec<usize>; 2], Option<String>) {
+    let any = |hit: &[Vec<usize>; 2]| hit.iter().any(|s| !s.is_empty());
+    let hit = keys_filter(query, shown, other);
+    if !any(&hit) {
+        if let Some(words) = other_keys(query.trim()) {
+            let again = keys_filter(&words, shown, other);
+            if any(&again) {
+                return (again, Some(words));
+            }
+        }
+    }
+    (hit, None)
+}
+
 // The row lit first among those found (hit: keys_filter's), by its place in the list: the first one, unless the words
 // are all in a ⇄ item's name and no keyboard row starts by saying them (its description up to a ':'). So "중복" lights
 // the duplicate finder, not F8 that only mentions it, and "copy" still the first shortcut. No Korean initials here.
@@ -798,6 +814,7 @@ struct KeysList {
     found: usize,             // the count last read out
     first: usize,             // the row lit first (keys_first)
     note: Option<&'static str>, // in the title's place: why the chosen row can't run
+    swapped: Option<String>,  // there too, when there is no note: the words found instead (other_note)
 }
 
 thread_local! {
@@ -875,7 +892,7 @@ pub(crate) unsafe fn open_keys() {
     let items = named_items(texts.clone(), &all, keys_sections());
     let found = rows.len();
     let width = keys_list_w(w, dpi);
-    KEYS_LIST.set(Some(KeysList { g, rows, bands, all, other, texts, width, stacked, field, none: None, found, first: 0, note: None }));
+    KEYS_LIST.set(Some(KeysList { g, rows, bands, all, other, texts, width, stacked, field, none: None, found, first: 0, note: None, swapped: None }));
     let title = HSTRING::from(title);
     let Ok(p) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsKeys"), &title, WS_POPUP | WS_CLIPCHILDREN, x, y, w, h, Some(main), None, None, None) else {
         KEYS_LIST.set(None);
@@ -948,13 +965,14 @@ unsafe fn keys_refilter(h: HWND) {
     let dpi = app(|a| a.dpi);
     let picked = KEYS_LIST.with_borrow(|kl| {
         let kl = kl.as_ref()?;
-        let hit = keys_filter(&q, &kl.all, &kl.other);
+        let (hit, words) = keys_search(&q, &kl.all, &kl.other);
         let rows = |s: usize| hit[s].iter().map(|&j| kl.all[s][j].clone()).collect::<Vec<_>>();
         let texts = |s: usize| hit[s].iter().map(|&j| kl.texts[s][j].clone()).collect::<Vec<_>>();
-        let first = keys_first(&q, &hit, &kl.all, &kl.other);
-        Some(([rows(0), rows(1)], [texts(0), texts(1)], kl.all[0].clone(), kl.width, kl.stacked, first))
+        let first = keys_first(words.as_deref().unwrap_or(&q), &hit, &kl.all, &kl.other);
+        let swapped = words.map(|w| other_note(&w, KO.load(Ordering::Relaxed)));
+        Some(([rows(0), rows(1)], [texts(0), texts(1)], kl.all[0].clone(), kl.width, kl.stacked, first, swapped))
     });
-    let Some((secs, texts, key_src, width, stacked, first)) = picked else { return };
+    let Some((secs, texts, key_src, width, stacked, first, swapped)) = picked else { return };
     let mut g = keys_geo(&secs, &key_src, width, dpi, stacked);
     // a long row first in its section takes the title above it too: if that outgrows an item, stack as when opened
     let mut st_now = stacked;
@@ -987,11 +1005,18 @@ unsafe fn keys_refilter(h: HWND) {
         kl.g = g;
         kl.none = none.clone();
         kl.first = first;
-        // read out only when the count changes, not at every keystroke (an IME sends one per syllable too)
-        let said = (kl.found != count && !q.is_empty()).then_some(count);
+        let retitled = kl.swapped != swapped;
+        kl.swapped = swapped.clone();
+        // read out only when the count or the words found instead change, not at every keystroke (an IME sends one per
+        // syllable too)
+        let said = ((kl.found != count || retitled) && !q.is_empty()).then_some(count);
         kl.found = count;
-        said
+        Some((said, retitled))
     });
+    let (said, retitled) = said.unwrap_or_default();
+    if retitled {
+        _ = InvalidateRect(Some(h), None, false); // the title bar
+    }
     SendMessageW(lb, LB_RESETCONTENT, None, None);
     for t in items {
         let t = HSTRING::from(t);
@@ -1006,6 +1031,10 @@ unsafe fn keys_refilter(h: HWND) {
             Some((t, _)) => t.clone(),
             None if KO.load(Ordering::Relaxed) => format!("{n}개 찾음"),
             None => format!("{n} found"),
+        };
+        let t = match &swapped {
+            Some(s) => format!("{s} · {t}"),
+            None => t,
         };
         keys_say(h, &t);
     }
@@ -1131,9 +1160,10 @@ pub(crate) unsafe fn paint_keys(h: HWND) {
         fill(dc, rc, pal().card);
         let bar = RECT { bottom: head, ..rc };
         fill(dc, RECT { top: head - 1, ..bar }, pal().line);
-        let shown = KEYS_LIST.with_borrow(|kl| kl.as_ref().map(|kl| (kl.field, kl.note)));
-        let right = shown.map_or(bar.right, |(field, _)| field.left - s(8));
-        text(dc, RECT { left: s(KEYS_PAD), right, ..bar }, shown.and_then(|(_, note)| note).unwrap_or(keys_title()), font, pal().text, DT_LEFT);
+        let shown = KEYS_LIST.with_borrow(|kl| kl.as_ref().map(|kl| (kl.field, kl.note.map(String::from).or_else(|| kl.swapped.clone()))));
+        let right = shown.as_ref().map_or(bar.right, |(field, _)| field.left - s(8));
+        let title = shown.as_ref().and_then(|(_, note)| note.as_deref()).unwrap_or(keys_title());
+        text(dc, RECT { left: s(KEYS_PAD), right, ..bar }, title, font, pal().text, DT_LEFT);
         // the find box's field (its borderless edit sits on the same colour)
         if let Some((field, _)) = shown {
             fill(dc, field, pal().pill);
@@ -1390,6 +1420,30 @@ mod tests {
         // read out with the group's name, after the section's when they are all that was found
         let items = named_items([vec![], vec!["a".into(), "b".into()]], &[vec![], en[..2].to_vec()], ["K", "M"]);
         assert_eq!(items, ["M. View menu settings. a", "b"]);
+    }
+
+    // Typed with the Korean / English key the wrong way round
+    #[test]
+    fn find_in_other_keyboard_mode() {
+        let (mut en, mut ko) = (key_rows(KEYS_EN), key_rows(KEYS_KO));
+        let [send_en, send_ko] = send_rows();
+        en[1].extend(send_en);
+        ko[1].extend(send_ko);
+        for (typed, meant) in [("ㅔㅁㄴㅅㄷ", "paste"), (" wndqhr ", "중복"), ("ekscnrzl", "단축키"), ("Qkfms", "빠른")] {
+            assert_eq!(keys_filter(typed, &ko, &en).map(|s| s.len()), [0, 0], "{typed}");
+            let (hit, words) = keys_search(typed, &ko, &en);
+            assert_eq!((words.as_deref(), &hit), (Some(meant), &keys_filter(meant, &ko, &en)), "{typed}");
+            assert!(hit.iter().any(|s| !s.is_empty()), "{typed}");
+        }
+        // the duplicate finder is lit, as for the word itself
+        let (hit, words) = keys_search("wndqhr", &ko, &en);
+        let at = keys_first(&words.unwrap(), &hit, &ko, &en) - hit[0].len();
+        assert_eq!(row_run(&ko[1][hit[1][at]]), RowRun::Send(mnemonic(M_DUPES.0).unwrap()));
+        // found as typed, or neither way: as before
+        for q in ["", "copy", "복사", "ㅇㄱ ㅇㄹ", "zip", "qqq zzz"] {
+            assert_eq!(keys_search(q, &ko, &en), (keys_filter(q, &ko, &en), None), "{q}");
+        }
+        assert_eq!([true, false].map(|ko| other_note("paste", ko)), ["한/영 바꿔 찾음: paste", "Showing results for 'paste'"]);
     }
 
     #[test]
