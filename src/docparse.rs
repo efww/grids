@@ -2508,7 +2508,7 @@ pub(crate) fn html_text(html: &str) -> String {
     let mut rest = html;
     let lower = |s: &str| s.to_ascii_lowercase();
     while let Some(i) = rest.find('<') {
-        out.push_str(&unescape(&rest[..i]).replace(['\r', '\n'], " "));
+        out.push_str(&unescape(&rest[..i]).replace(['\r', '\n', '\t'], " ")); // the tabs in `out` are the cells' own
         rest = &rest[i + 1..];
         if rest.starts_with("!--") {
             // from right after the '!': "<!-->" is a closed comment too
@@ -2542,9 +2542,9 @@ pub(crate) fn html_text(html: &str) -> String {
         }
     }
     out.push_str(&unescape(rest));
-    // trim each line, at most one empty line in a row
-    let mut lines: Vec<&str> = Vec::new();
-    for l in out.lines().map(str::trim) {
+    // trim each line, its runs of spaces one (here, as a run may go across a tag), at most one empty line in a row
+    let mut lines: Vec<String> = Vec::new();
+    for l in out.lines().map(|l| l.trim().split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")) {
         if !(l.is_empty() && lines.last().is_none_or(|p| p.is_empty())) {
             lines.push(l);
         }
@@ -2907,11 +2907,15 @@ pub(crate) fn eml_text(raw: &[u8], ko: bool) -> String {
     out
 }
 
-/// What Alt+F7 searches of an .eml: eml_text without its labels, or "Subject" would be found in every mail.
-/// None: not a mail (UTF-16 text, notes named .eml), to be searched as the text it is.
+/// What Alt+F7 searches of an .eml, or a saved web page (.mht, a mail inside): eml_text without its labels, or "Subject"
+/// would be found in every mail. None: not a mail (UTF-16 text, notes named .eml), to be searched as the text it is.
 pub(crate) fn mail_words(raw: &[u8]) -> Option<String> {
     let Eml { mail, head, files, body } = eml_parts(raw);
-    let lines: Vec<String> = head.into_iter().map(|(.., v)| v).chain(files).chain([body]).collect();
+    // the sender browsers give every page they save (<Saved by Blink>, "Saved by Windows Internet Explorer 8"), with no
+    // address in it: "saved" would find them all
+    let browser = |v: &str| v.trim_start_matches(['<', '"']).starts_with("Saved by ") && !v.contains('@');
+    let head = head.into_iter().filter(|(en, _, v)| *en != "From" || !browser(v)).map(|(.., v)| v);
+    let lines: Vec<String> = head.chain(files).chain([body]).collect();
     mail.then(|| lines.join("\n"))
 }
 
@@ -3053,6 +3057,60 @@ mod mail_tests {
         assert_eq!(mail_words(format!("Content-Type: {B64}\r\n\r\naGk=").as_bytes()).as_deref(), Some("hi"));
         let wide: Vec<u8> = "\u{FEFF}Subject: x\r\n\r\nhi".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!((mail_words(&wide), mail_words(b"notes\n10:30 lunch"), mail_words(b"")), (None, None, None));
+    }
+
+    // A page as Chrome and Edge save it (.mhtml): no charset on the HTML, its styles and pictures in parts after it.
+    #[test]
+    fn saved_page_words() {
+        let page = concat!(
+            "From: <Saved by Blink>\r\nSnapshot-Content-Location: https://example.com/a\r\nSubject: =?utf-8?Q?=EC=98=81=EC=88=98=EC=A6=9D?=\r\n",
+            "Date: Fri, 1 Jan 2027 00:00:00 -0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\ttype=\"text/html\";\r\n\tboundary=\"----MultipartBoundary--x----\"\r\n\r\n\r\n",
+            "------MultipartBoundary--x----\r\nContent-Type: text/html\r\nContent-ID: <frame-1@mhtml.blink>\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Location: https://example.com/a\r\n\r\n",
+            "<!DOCTYPE html><html><head><meta http-equiv=3D\"Content-Type\" content=3D\"text/html; charset=3DUTF-8\"></head><body><p class=3D\"x\">=EA=B3=84=EC=95=BD<b>=EC=84=\r\n=9C</b>\r\n  =ED=99=95=EC=9D=B8</p></body></html>\r\n",
+            "------MultipartBoundary--x----\r\nContent-Type: text/css\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Location: cid:css-1@mhtml.blink\r\n\r\n.x { color: red; }\r\n",
+            "------MultipartBoundary--x----\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\nContent-Location: https://example.com/a.png\r\n\r\niVBO\r\n",
+            "------MultipartBoundary--x------\r\n"
+        );
+        assert_eq!(mail_words(page.as_bytes()).unwrap(), "영수증\nFri, 1 Jan 2027 00:00:00 -0000\n계약서 확인");
+        // Internet Explorer's names for itself; a subject or a person that starts the same stays
+        for (head, want) in [
+            ("From: <Saved by Microsoft Internet Explorer 5>", "hi"),
+            ("From: \"Saved by Windows Internet Explorer 8\"", "hi"),
+            ("Subject: Saved by the bell", "Saved by the bell\nhi"),
+            ("From: \"Saved by Grace\" <a@b.c>", "\"Saved by Grace\" <a@b.c>\nhi"),
+        ] {
+            let t = mail_words(format!("{head}\r\nContent-Type: text/plain\r\n\r\nhi").as_bytes()).unwrap();
+            assert_eq!(t, want, "{head}");
+        }
+    }
+
+    #[cfg(windows)] // needs Windows' code pages
+    #[test]
+    fn saved_page_in_korean_code_page() {
+        // as Word and Internet Explorer save it
+        let page = concat!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"----=_NextPart_01D\"\r\n\r\nA single file web page.\r\n\r\n",
+            "------=_NextPart_01D\r\nContent-Location: file:///C:/a.htm\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Type: text/html; charset=\"ks_c_5601-1987\"\r\n\r\n",
+            "<html><body><p class=3DMsoNormal>=B9=D9=\r\n<span lang=3DEN-US>=B4=C3</span></p></body></html>\r\n\r\n------=_NextPart_01D--\r\n"
+        );
+        assert_eq!(mail_words(page.as_bytes()).as_deref(), Some("바늘"));
+    }
+
+    #[test]
+    fn html_spaces() {
+        for (html, want) in [
+            ("<p>계약 내용을\r\n확인</p>", "계약 내용을 확인"),
+            ("<p>a\r\n\t  b</p>", "a b"),
+            // across a tag
+            ("<p>a <b> b</b>\r\n <i>c</i></p>", "a b c"),
+            ("<p>a&nbsp;&nbsp;b</p>", "a b"),
+            // a cell's tabs stay, the source's own don't
+            ("<table><tr><td>a\tb</td><td>c</td></tr>\r\n<tr><td>d</td></tr></table>", "a b\t\tc\n\nd"),
+            // no tag after it: its lines stay
+            ("one\r\ntwo\r\n\r\nthree  four", "one\ntwo\n\nthree four"),
+        ] {
+            assert_eq!(html_text(html), want, "{html}");
+        }
     }
 
     #[test]

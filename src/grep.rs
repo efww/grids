@@ -37,8 +37,8 @@ const OFFICE: [&str; 15] = ["docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "ppt
 const BINARY: [&str; 26] = ["exe", "dll", "sys", "msi", "obj", "lib", "pdb", "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "ico", "mp3", "mp4", "mkv", "avi", "mov", "wav", "flac", "zip", "7z", "rar", "iso"]; // never opened
 
 /// A file found: its folder whole and under the searched one ("" for that folder), the first matching line's
-/// number (none for Word / Excel / PowerPoint / OpenDocument / HWP / RTF and mail: their lines mean nothing; a PDF's
-/// is the page) and words round the match (before, match, after), and how many more lines match.
+/// number (none for Word / Excel / PowerPoint / OpenDocument / HWP / RTF, mail and a web page's visible text: their
+/// lines mean nothing; a PDF's is the page) and words round the match (before, match, after), and how many more lines match.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GrHit { pub(crate) name: String, pub(crate) dir: String, pub(crate) rel: String, pub(crate) line: Option<usize>, pub(crate) cut: [String; 3], pub(crate) more: usize }
 
@@ -65,7 +65,7 @@ static GR_LIVE: AtomicUsize = AtomicUsize::new(0);
 
 fn job<R>(f: impl FnOnce(&mut Job) -> R) -> R { f(&mut GR_JOB.lock().unwrap_or_else(|e| e.into_inner())) }
 
-/// Mail: an .eml, decoded (mail_words). Large: a text read in pieces, after the others. Big: never opened.
+/// Mail: an .eml, or a web page saved as one (.mht), decoded (mail_words). Large: a text read in pieces, after the others. Big: never opened.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum GrKind { Text, Office, Pdf, Mail, Large, Big, Online, Skip }
 
@@ -79,7 +79,7 @@ pub(crate) fn gr_kind(name: &str, size: u64, attr: u32, show_hidden: bool) -> Gr
         _ if cloud_only(attr) => GrKind::Online,
         _ if OFFICE.contains(&ext.as_str()) => GrKind::Office,
         // decoded whole, never in pieces: a larger one is counted as skipped
-        _ if ext == "eml" => if size > GR_FILE_MAX { GrKind::Big } else { GrKind::Mail },
+        _ if matches!(ext.as_str(), "eml" | "mht" | "mhtml") => if size > GR_FILE_MAX { GrKind::Big } else { GrKind::Mail },
         _ if ext == "rtf" => if size > GR_RTF_MAX { GrKind::Big } else { GrKind::Text },
         _ if ext == "pdf" => if size > GR_PDF_MAX { GrKind::Big } else { GrKind::Pdf },
         _ if size > GR_HUGE_MAX => GrKind::Big,
@@ -258,17 +258,17 @@ fn gr_text(path: &Path) -> std::io::Result<Option<(String, bool)>> {
     Ok(Some(rtf_words(&b, legacy_cp()).map_or_else(|| (decode_text(&b), true), |t| (t, false))))
 }
 
-// An .eml's words. None: not a mail, or unreadable.
+// An .eml's or .mht's words. None: not a mail, or unreadable.
 fn gr_mail(path: &Path) -> Option<String> {
     let mut b = Vec::new();
     std::fs::File::open(path).ok()?.take(GR_FILE_MAX).read_to_end(&mut b).ok()?;
     mail_words(&b)
 }
 
-// A document's, PDF's or mail's size, last write and the UI language (legacy_cp goes by it) when its words were read.
+// A document's, PDF's, mail's or web page's size, last write and the UI language (legacy_cp goes by it) when its words were read.
 type Stamp = (u64, u64, bool);
 
-/// The words of the documents and mails read under `root`, for the next search there: in memory only, `bytes` of them.
+/// The words of the documents, mails and web pages read under `root`, for the next search there: in memory only, `bytes` of them.
 struct Words { root: Option<PathBuf>, bytes: usize, map: BTreeMap<PathBuf, (Stamp, Arc<String>)> }
 
 impl Words {
@@ -446,9 +446,16 @@ fn gr_late(it: Item, k: usize, of: usize, q: &str, gen: u64) -> bool {
 }
 
 fn gr_walk(root: PathBuf, q: String, hidden: bool, gen: u64, workers: usize) {
-    let plain = |it: &Item| gr_text(&it.path).map(|t| t.and_then(|(t, numbered)| gr_lines(&t, &q, numbered))).map_err(|_| ());
     // asked under GR_WORDS' lock: a stopped search neither empties the kept words nor adds to them
     let live = || GR_GEN.load(Ordering::Relaxed) == gen;
+    let plain = |it: &Item| {
+        let Some((t, numbered)) = gr_text(&it.path).map_err(|_| ())? else { return Ok(None) };
+        let hit = gr_lines(&t, &q, numbered);
+        let html = it.name.rsplit_once('.').is_some_and(|(_, e)| ["html", "htm", "xhtml"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        if hit.is_some() || !numbered || !html { return Ok(hit); }
+        // not in a web page's source: in the text it shows, where no tag, &#code; or line end cuts a sentence
+        Ok(gr_words(&GR_WORDS, &it.path, live, |_| Some(html_text(&t))).and_then(|t| gr_lines(&t, &q, false)))
+    };
     {
         let mut w = words(&GR_WORDS);
         if live() && w.root.as_ref() != Some(&root) { *w = Words { root: Some(root.clone()), ..Words::new() }; }
@@ -1125,6 +1132,7 @@ mod tests {
             assert_eq!((k(name, 1, 0x20), k(name, 50 << 20, 0x20), k(name, 1, 0x40_0000)), (Office, Office, Online), "{name}");
         }
         assert_eq!((k("a.eml", GR_FILE_MAX, 0x20), k("A.EML", GR_FILE_MAX + 1, 0x20), k("a.eml", 1, 0x40_0000), k("a.eml", 1, 0x22)), (Mail, Big, Online, Skip));
+        assert_eq!((k("a.mht", GR_FILE_MAX, 0x20), k("A.MHTML", GR_FILE_MAX + 1, 0x20), k("A.MHTML", 1, 0x40_0000), k("a.html", 1, 0x20)), (Mail, Big, Online, Text));
         assert_eq!((k("a.rtf", GR_FILE_MAX + 1, 0x20), k("A.RTF", GR_RTF_MAX, 0x20), k("a.rtf", GR_RTF_MAX + 1, 0x20), k("a.rtf", 1, 0x40_0000)), (Text, Text, Big, Online));
         assert_eq!((k("a.pdf", GR_FILE_MAX + 1, 0x20), k("A.PDF", GR_PDF_MAX, 0x20), k("a.pdf", GR_PDF_MAX + 1, 0x20), k("a.pdf", 1, 0x40_0000)), (Pdf, Pdf, Big, Online));
         assert_eq!((k(".env", 1, 0x22), gr_kind(".env", 1, 0x22, true)), (Skip, Text));
@@ -1318,6 +1326,10 @@ mod tests {
         put("n.pdf", &pdf_bytes(&[b"<</Type /Catalog /Pages 2 0 R>>", b"<</Kids [3 0 R 4 0 R 5 0 R] /Resources <</Font <</K 6 0 R /L 7 0 R>>>>>>", b"<</Type /Page>>", b"<</Contents 9 0 R>>", b"<</Contents 10 0 R>>",
             b"<</Subtype /Type0 /ToUnicode 8 0 R>>", b"<</Subtype /Type1 /Encoding /WinAnsiEncoding>>", &pdf_stream("", b"2 beginbfchar <0001> <BC14> <0002> <B298> endbfchar", true),
             &pdf_stream("", b"BT /K 9 Tf <00010002> Tj /L 9 Tf 9 0 Td (nee) Tj 0 -9 Td (dle) Tj ET", true), &pdf_stream("", b"BT /L 9 Tf (need) Tj 0 -9 Td (les) Tj ET", false)]));
+        // saved web pages: "바늘 needle" in quoted-printable, its style sheet no words of it; cut by tags and codes; in the source
+        put("o.mhtml", b"From: <Saved by Blink>\r\nContent-Type: multipart/related;\r\n\ttype=\"text/html\";\r\n\tboundary=\"----MultipartBoundary--x----\"\r\n\r\n\r\n------MultipartBoundary--x----\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>=EB=B0=94=EB=8A=98\r\nnee<b>d=\r\nle</b></p>\r\n------MultipartBoundary--x----\r\nContent-Type: text/css\r\n\r\n.needle { color: red }\r\n------MultipartBoundary--x------\r\n");
+        put("p.html", b"<html><body>\r\n<p>&#48148;&#45720;\r\nnee<b>dle</b></p></body></html>");
+        put("q.html", b"<html>\n<p class=\"needle\">nee<b>dle</b></p>\n</html>");
         put("bin.dat", b"needle\0\0\0"); // a NUL: opened, then left out
         put(r".git\config", b"needle"); // never entered
         put(r"hid\d.txt", b"needle");
@@ -1341,8 +1353,8 @@ mod tests {
         };
         let pair = |rel: &str, name: &str| (rel.to_string(), name.to_string());
         let (hits, n, end) = run(&root, false);
-        assert_eq!(names(&hits), [pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("", "n.pdf"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
-        assert_eq!((n, end), ([21, 1, 0, 0, 0, 1], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, d.hwpx, e.odt, f.ppsx, g.xlsx, h.ods, i.eml, j.eml, k.rtf, l.doc, m.rtf, n.pdf, tool.exe, x.pdf (no words), b.md, c.txt, cut.log, huge.log
+        assert_eq!(names(&hits), [pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("", "n.pdf"), pair("", "o.mhtml"), pair("", "p.html"), pair("", "q.html"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
+        assert_eq!((n, end), ([24, 1, 0, 0, 0, 1], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, d.hwpx, e.odt, f.ppsx, g.xlsx, h.ods, i.eml, j.eml, k.rtf, l.doc, m.rtf, n.pdf, o.mhtml, p.html, q.html, tool.exe, x.pdf (no words), b.md, c.txt, cut.log, huge.log
         let pdf = hits.iter().find(|h| h.name == "n.pdf").unwrap();
         assert_eq!((pdf.line, pdf.cut.concat().as_str(), pdf.cut[1].as_str(), pdf.more), (Some(2), "바늘 nee dle", "nee dle", 1));
         // the large ones after all the others, read to the end
@@ -1357,18 +1369,19 @@ mod tests {
         assert_eq!((c.cut[0].as_str(), c.cut[1].as_str()), (decode_text(b"\xB9\xD9\xB4\xC3 ").as_str(), "needle")); // in the system's code page
         let cut = hits.iter().find(|h| h.name == "cut.log").unwrap();
         assert_eq!((cut.line, cut.cut[0].as_str(), cut.cut[1].as_str()), (Some(2), "바늘 ", "needle")); // UTF-8 all the same
-        for name in ["d.hwpx", "e.odt", "f.ppsx", "g.xlsx", "h.ods", "i.eml", "k.rtf", "l.doc"] {
+        for name in ["d.hwpx", "e.odt", "f.ppsx", "g.xlsx", "h.ods", "i.eml", "k.rtf", "l.doc", "o.mhtml", "p.html"] {
             let d = hits.iter().find(|h| h.name == name).unwrap();
-            assert_eq!((d.line, d.cut[0].as_str(), d.cut[1].as_str(), d.more), (None, "바늘 ", "needle", 0), "{name}"); // a document or mail: no line number
+            assert_eq!((d.line, d.cut[0].as_str(), d.cut[1].as_str(), d.more), (None, "바늘 ", "needle", 0), "{name}"); // a document, mail or web page's text: no line number
         }
-        for name in ["j.eml", "m.rtf"] {
+        for name in ["j.eml", "m.rtf", "q.html"] {
             assert_eq!(hits.iter().find(|h| h.name == name).unwrap().line, Some(2), "{name}");
         }
         assert!(gr_status(GrState::Done, n, hits.len(), false).contains("skipped: 1 PDF with no readable text, 1 large")); // x.pdf, big.log
 
-        // the documents' and the mail's words are kept (j.eml is no mail): the same search again finds the same
+        // the documents', the mail's and the web pages' words are kept (j.eml is no mail, q.html matched in its source): the
+        // same search again finds the same
         let kept = || words(&GR_WORDS).map.keys().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert_eq!(kept(), ["d.hwpx", "e.odt", "f.ppsx", "g.xlsx", "h.ods", "i.eml", "n.pdf", "x.pdf"]);
+        assert_eq!(kept(), ["d.hwpx", "e.odt", "f.ppsx", "g.xlsx", "h.ods", "i.eml", "n.pdf", "o.mhtml", "p.html", "x.pdf"]);
         assert_eq!(run(&root, false), (hits, n, end));
         // a document saved since is found by its new words
         put("d.hwpx", &crate::tests::zip_bytes(&[(b"Contents/section0.xml", sec.replace("바늘", "새로 고친").as_bytes(), true, 0x800)]));
@@ -1376,8 +1389,8 @@ mod tests {
         // hidden items shown: the hidden file and folder join in
         let (hits, n, end) = run(&root, true);
         assert_eq!(hits.iter().find(|h| h.name == "d.hwpx").unwrap().cut[0], "새로 고친 ");
-        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("", "n.pdf"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
-        assert_eq!((n, end), ([22, 1, 0, 0, 0, 1], Some(GrState::Done)));
+        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("", "n.pdf"), pair("", "o.mhtml"), pair("", "p.html"), pair("", "q.html"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
+        assert_eq!((n, end), ([25, 1, 0, 0, 0, 1], Some(GrState::Done)));
 
         // a folder that can't be read is counted, and the search still ends; never in a newer search's job (below)
         assert_eq!(run(&root.join("gone"), false), (Vec::new(), [0, 0, 0, 1, 0, 0], Some(GrState::Done)));
