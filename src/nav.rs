@@ -678,7 +678,7 @@ pub(crate) fn live_paths(a: &App) -> Vec<String> {
 
 // Grids' own work that has drive `c`'s files open: a copy or move (COPYING counts them without their folders, and a
 // batch rename's too, so any one counts), a checksum, a duplicate search (or for files another pane has), a folder size or usage being summed,
-// a look for empty folders, junk files, split-up names or what the original lacks (LOOKING, without its folder too).
+// a look for empty folders, junk files, split-up names, what the original lacks or moved (LOOKING, without its folder too).
 fn drive_busy(c: u8) -> bool {
     if COPYING.load(Ordering::Relaxed) > 0 || LOOKING.load(Ordering::SeqCst) != 0 {
         return true;
@@ -1985,6 +1985,9 @@ pub(crate) const M_COMPOSE: (&str, &str) = ("Join split-up letters in names from
 // '"' in a tail: every letter and the other signs are taken. Its submenu: the pane digits, the original among them
 pub(crate) const M_EXTRA: (&str, &str) = ("Remove what the original pane no longer has  (&\")", "이 폴더에서 원본 패널에 없는 것 지우기(&\")");
 pub(crate) const M_EXTRA_STOP: (&str, &str) = ("Stop looking for what the original no longer has  (&\")", "원본에 없는 것 찾기 중지(&\")");
+// ')' in a tail: every letter and most signs are taken. Its submenu: as M_EXTRA's
+pub(crate) const M_MOVED: (&str, &str) = ("Move files here the way the original pane moved or renamed them  (&))", "원본 패널에서 옮기거나 이름 바꾼 파일, 여기서도 똑같이 옮기기(&))");
+pub(crate) const M_MOVED_STOP: (&str, &str) = ("Stop looking for files moved in the original  (&))", "원본에서 옮긴 파일 찾기 중지(&))");
 // '-' in a tail: every letter is taken; "휴지통에서" keeps it apart from T's "이전 선택 되살리기"
 pub(crate) const M_UNDELETE: (&str, &str) = ("Restore items deleted from this folder…  (&-)", "이 폴더에서 지운 항목 휴지통에서 되살리기…(&-)");
 // '^' in a tail: every letter and the other signs are taken
@@ -2040,8 +2043,8 @@ pub(crate) const M_WM_PAIR: (&str, &str) = ("Compa&re the 2 selected items with 
 pub(crate) const M_WM_PANE: (&str, &str) = ("Compa&re this folder with WinMerge", "이 폴더를 WinMerge로 비교(&R)");
 
 // The rows that stop a job under way, each in its item's place with the same letter.
-pub(crate) const M_STOPS: [(&str, &str); 15] =
-    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_EXTRA_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP, M_THUMBS_STOP, M_FASTCOPY_STOP];
+pub(crate) const M_STOPS: [(&str, &str); 16] =
+    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_EXTRA_STOP, M_MOVED_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP, M_THUMBS_STOP, M_FASTCOPY_STOP];
 
 // A row as the menu shows it is one of those, in either language.
 pub(crate) fn stop_row(text: &str) -> bool {
@@ -2308,6 +2311,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_keep_pick(p) => MI_KEEP,
             p if is_have_pick(p) => MI_DIFF,
             p if is_extra_pick(p) => MI_EMPTY, // Delete
+            p if is_moved_pick(p) => MI_MOVE,
             p if is_org_pick(p) => MI_ORG,
             p if is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || p == ID_THUMBS || p == ID_THUMBS_NEW || is_wall_pick(p) => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
@@ -2573,7 +2577,7 @@ unsafe fn open_in_menu_as(h: HWND, src: usize, keys: bool, want: Option<char>, o
     let mut chips = MenuSwatches::new(app(|a| a.dpi)); // dropped after DestroyMenu
     for (k, _, _, t) in &items {
         if let Some(c) = tint_color(*t) {
-            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_HAVE_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO, ID_KEEP_TO, ID_EXTRA_TO, ID_FASTCOPY_TO] {
+            for base in [ID_OPEN_TO, ID_SWAP_TO, ID_COPY_TO, ID_MOVE_TO, ID_DIFF_TO, ID_HAVE_TO, ID_LOCK_TO, ID_WM_PANE, ID_UNPACK_TO, ID_SKEL_TO, ID_PACK_TO, ID_NEWER_TO, ID_KEEP_TO, ID_EXTRA_TO, ID_MOVED_TO, ID_FASTCOPY_TO] {
                 chips.put(menu, base + k, Some(c));
             }
         }

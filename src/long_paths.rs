@@ -45,7 +45,7 @@ fn long_job() -> std::sync::MutexGuard<'static, LongJob> {
     LONG.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn path_len(p: &Path) -> usize {
+pub(crate) fn path_len(p: &Path) -> usize {
     p.to_string_lossy().encode_utf16().count()
 }
 

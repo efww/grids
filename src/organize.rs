@@ -64,7 +64,7 @@ pub(crate) fn org_level(p: usize) -> usize {
 
 // a run is under way: another ⇄ click meanwhile only beeps
 static ORGANIZING: AtomicBool = AtomicBool::new(false);
-// tidy's: the ⇄ command (ID_EMPTY, ID_JUNK, ID_COMPOSE; ID_EXTRA_TO whatever the panes) whose folder is being looked
+// tidy's: the ⇄ command (ID_EMPTY, ID_JUNK, ID_COMPOSE; ID_EXTRA_TO or ID_MOVED_TO whatever the panes) whose folder is being looked
 // through, 0 = none. Its row stops it.
 pub(crate) static LOOKING: AtomicUsize = AtomicUsize::new(0);
 // Set by that row, and as Grids closes (main.rs): the look ends at its next item, and nothing is asked or changed.
@@ -910,6 +910,7 @@ fn look_text(ko: bool, id: usize, seen: usize) -> String {
         ID_EMPTY => (("empty folders", "빈 폴더"), 'E'),
         ID_JUNK => (("junk files", "찌꺼기 파일"), '\\'),
         ID_EXTRA_TO => (("what the original no longer has", "원본에 없는 것"), '"'),
+        ID_MOVED_TO => (("files moved in the original", "원본에서 옮긴 파일"), ')'),
         _ => (("split-up names", "풀어진 이름"), '0'),
     };
     let n = crate::preview::group_digits(seen as u64);
@@ -921,7 +922,7 @@ fn look_text(ko: bool, id: usize, seen: usize) -> String {
 
 // The look is over: its row stops nothing from here on. True when it was stopped: what it found is only a part, so the
 // caller asks nothing and changes nothing.
-fn look_stopped(ko: bool) -> bool {
+pub(crate) fn look_stopped(ko: bool) -> bool {
     LOOKING.store(0, Ordering::SeqCst);
     let stopped = TIDY_STOP.load(Ordering::SeqCst);
     if stopped {
@@ -1238,6 +1239,11 @@ unsafe fn junk_work(root: &Path, ko: bool, stop: &mut dyn FnMut(usize) -> bool) 
     }
 }
 
+// Nothing by that name; false where it can't be told.
+pub(crate) fn not_there(p: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 // Junk files' and extra_work's delete of `paths` under `root`, out of `found` asked about: which are really gone, and
 // whether it failed (said in a box of its own). None: `root` can't be read any more, so nothing can be counted.
 unsafe fn delete_found(root: &Path, paths: &[&Path], found: usize) -> Option<(Vec<bool>, bool)> {
@@ -1255,8 +1261,7 @@ unsafe fn delete_found(root: &Path, paths: &[&Path], found: usize) -> Option<(Ve
     // a drive that dropped off makes every file look gone: nothing is counted then
     std::fs::read_dir(root).ok()?;
     // counted whether or not something was skipped or cancelled: the rest is gone all the same
-    let is_gone = |p: &&Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    let gone: Vec<bool> = paths.iter().map(is_gone).collect();
+    let gone: Vec<bool> = paths.iter().map(|p| not_there(p)).collect();
     if gone.iter().filter(|g| **g).count() < found {
         off_drop();
     }
@@ -1296,28 +1301,29 @@ pub(crate) struct ExtraPlan {
     pub(crate) cut: bool,     // past the cap or stopped. No items then
 }
 
-struct ExtraEntry {
-    name: String,
-    path: PathBuf,
-    dir: bool,
+pub(crate) struct ExtraEntry {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) dir: bool,
     hidden: bool, // or system
     link: bool,
-    stays: bool, // never removed nor entered
-    size: u64,
-    time: u64,
+    pub(crate) stays: bool, // never removed nor entered
+    pub(crate) size: u64,
+    pub(crate) time: u64,
 }
 
-struct ExtraWalk<'a> {
-    cap: usize, // for the backup's items
-    stop: &'a mut dyn FnMut(usize) -> bool,
-    seen: usize, // on both sides
-    held: usize, // in the backup
-    cut: bool,
+// Also moved.rs' walk.
+pub(crate) struct ExtraWalk<'a> {
+    pub(crate) cap: usize, // for the backup's items
+    pub(crate) stop: &'a mut dyn FnMut(usize) -> bool,
+    pub(crate) seen: usize, // on both sides
+    pub(crate) held: usize, // in the backup
+    pub(crate) cut: bool,
 }
 
 impl ExtraWalk<'_> {
     // All a folder holds, from the disk: a pane may filter or hide some. None: not read to its end.
-    fn list(&mut self, dir: &Path, backup: bool) -> Option<Vec<ExtraEntry>> {
+    pub(crate) fn list(&mut self, dir: &Path, backup: bool) -> Option<Vec<ExtraEntry>> {
         let mut out = Vec::new();
         for e in std::fs::read_dir(dir).ok()? {
             self.seen += 1;
@@ -1360,11 +1366,19 @@ impl ExtraWalk<'_> {
     }
 }
 
+pub(crate) fn extra_names(v: &[ExtraEntry]) -> Vec<(&str, Option<bool>)> {
+    v.iter().map(|e| (e.name.as_str(), Some(e.dir))).collect()
+}
+
+// At the top: the backup holds something, and none of its names matches. Hidden ones prove nothing: every drive has a
+// System Volume Information.
+pub(crate) fn wrong_pane(ours: &[ExtraEntry], theirs: &[ExtraEntry], pairs: &[Option<usize>]) -> bool {
+    let alike = ours.iter().zip(pairs).any(|(e, p)| !e.stays && p.is_some_and(|j| theirs[j].dir == e.dir));
+    !alike && ours.iter().any(|e| !e.stays)
+}
+
 // What is under `root` but not at the same place under `orig`, the names matched by pair_names.
 pub(crate) fn extra_plan(root: &Path, orig: &Path, cap: usize, stop: &mut dyn FnMut(usize) -> bool) -> ExtraPlan {
-    fn names(v: &[ExtraEntry]) -> Vec<(&str, Option<bool>)> {
-        v.iter().map(|e| (e.name.as_str(), Some(e.dir))).collect()
-    }
     let mut plan = ExtraPlan::default();
     let mut w = ExtraWalk { cap, stop, seen: 0, held: 0, cut: false };
     let mut todo = vec![(root.to_path_buf(), orig.to_path_buf())];
@@ -1378,10 +1392,8 @@ pub(crate) fn extra_plan(root: &Path, orig: &Path, cap: usize, stop: &mut dyn Fn
             plan.unread += 1;
             continue;
         };
-        let pairs = pair_names(&names(&ours), &names(&theirs));
-        // hidden ones prove nothing: every drive has a System Volume Information
-        let alike = ours.iter().zip(&pairs).any(|(e, p)| !e.stays && p.is_some_and(|j| theirs[j].dir == e.dir));
-        if here == root && !alike && ours.iter().any(|e| !e.stays) {
+        let pairs = pair_names(&extra_names(&ours), &extra_names(&theirs));
+        if here == root && wrong_pane(&ours, &theirs, &pairs) {
             plan.apart = true;
             break;
         }
@@ -1423,7 +1435,7 @@ pub(crate) fn extra_plan(root: &Path, orig: &Path, cap: usize, stop: &mut dyn Fn
 // Neither folder is the other or inside it, by their real places (through a junction, a subst or a mapped drive two
 // paths can be one). False too when a place can't be told.
 // shortcut: this PC's own share (\\thispc\x) isn't seen to be its local folder, compare file ids if that ever matters
-fn far_apart(a: &Path, b: &Path) -> bool {
+pub(crate) fn far_apart(a: &Path, b: &Path) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).ok().map(|c| PathBuf::from(c.to_string_lossy().to_lowercase()));
     matches!((real(a), real(b)), (Some(a), Some(b)) if !a.starts_with(&b) && !b.starts_with(&a))
 }
@@ -1509,25 +1521,31 @@ pub(crate) fn extra_done_text(ko: bool, gone: usize, bytes: u64, left: usize, pl
     text
 }
 
-// The ⇄ menu's submenu: this pane is the backup, the one picked the original. While it looks, a row that stops it.
+// The ⇄ menu's submenus of this and of moved.rs: this pane is the backup, the one picked the original. While one looks,
+// a row that stops it.
 pub(crate) unsafe fn extra_menu(menu: HMENU, src: usize, others: &[(usize, HSTRING, String)]) {
-    if LOOKING.load(Ordering::SeqCst) == ID_EXTRA_TO {
-        _ = AppendMenuW(menu, MF_STRING, ID_EXTRA_TO + src, &HSTRING::from(tr2(M_EXTRA_STOP)));
-    } else {
-        diff_submenu(menu, src, ID_EXTRA_TO, M_EXTRA, others, !ORGANIZING.load(Ordering::SeqCst));
+    for (base, label, stop) in [(ID_EXTRA_TO, M_EXTRA, M_EXTRA_STOP), (ID_MOVED_TO, M_MOVED, M_MOVED_STOP)] {
+        if LOOKING.load(Ordering::SeqCst) == base {
+            _ = AppendMenuW(menu, MF_STRING, base + src, &HSTRING::from(tr2(stop)));
+        } else {
+            diff_submenu(menu, src, base, label, others, !ORGANIZING.load(Ordering::SeqCst));
+        }
     }
 }
 
-// Picked there: only the folder the menu showed for pane k.
-pub(crate) unsafe fn extra_pick(src: usize, k: usize, others: &[(usize, HSTRING, String)]) {
+// Picked in one of them: only the folder the menu showed for that pane.
+pub(crate) unsafe fn extra_pick(src: usize, p: usize, others: &[(usize, HSTRING, String)]) {
+    let base = if is_moved_pick(p) { ID_MOVED_TO } else { ID_EXTRA_TO };
+    let k = p - base;
     // first of all: the Stop row has the number of the pane it is picked in, not of an original
-    if LOOKING.load(Ordering::SeqCst) == ID_EXTRA_TO {
+    if LOOKING.load(Ordering::SeqCst) == base {
         return TIDY_STOP.store(true, Ordering::SeqCst);
     }
     let now = app(|a| (src < a.s.panes() && k < a.s.panes()).then(|| (a.s.paths[src].clone(), a.s.paths[k].clone())));
     match (now, others.iter().find(|(i, ..)| *i == k)) {
         (Some((here, there)), Some((_, _, shown))) if *shown == there && diff_ok(&here, &there) => {
-            tidy(src, ID_EXTRA_TO, move |r, ko, s| unsafe { extra_work(r, Path::new(&there), ko, s) })
+            let work = if base == ID_MOVED_TO { moved_work } else { extra_work };
+            tidy(src, base, move |r, ko, s| unsafe { work(r, Path::new(&there), ko, s) })
         }
         _ => _ = MessageBeep(MB_ICONWARNING),
     }
@@ -3020,7 +3038,7 @@ mod tests {
     fn tidy_look_words() {
         assert_eq!(look_text(false, ID_EMPTY, 12345), "Looking for empty folders · 12,345 checked · Ctrl+M, E stops it");
         assert_eq!(look_text(true, ID_EMPTY, 12345), "빈 폴더 찾는 중 · 12,345개 확인 · Ctrl+M, E로 중지");
-        for (id, stop) in [(ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE_STOP), (ID_EXTRA_TO, M_EXTRA_STOP)] {
+        for (id, stop) in [(ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE_STOP), (ID_EXTRA_TO, M_EXTRA_STOP), (ID_MOVED_TO, M_MOVED_STOP)] {
             for (ko, label) in [(false, stop.0), (true, stop.1)] {
                 let key = label.split_once('&').unwrap().1[..1].to_uppercase();
                 assert!(look_text(ko, id, 0).contains(&format!("Ctrl+M, {key}")), "{label}");

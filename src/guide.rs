@@ -155,8 +155,8 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 16] = [
             ("The files that are only on one side or newer there are selected in both panes. Subfolders aren't compared.", "한쪽에만 있거나 더 새 파일이 양쪽 패널에서 선택됩니다. 하위 폴더는 비교하지 않습니다."),
             ("To copy them across, click the ⇄ button (`Ctrl+M`), choose copy, then the other pane.", "반대쪽으로 복사하려면 ⇄ 버튼(`Ctrl+M`)을 누르고 복사를 고른 뒤 다른 패널을 고릅니다."),
             (
-                "To clear a backup of files you've since deleted or renamed in the original, subfolders included: in the backup's pane click ⇄, choose “Remove what the original pane no longer has”, then the original's pane. It shows what it found and asks first.",
-                "원본에서 지웠거나 이름을 바꾼 파일이 백업에 남아 있으면 하위 폴더까지 한 번에 정리할 수 있습니다. 백업 패널에서 ⇄를 누르고 “이 폴더에서 원본 패널에 없는 것 지우기”를 고른 뒤 원본 패널을 고릅니다. 찾은 것을 보여 주고 먼저 물어봅니다.",
+                "To clear a backup of files you've since deleted or renamed in the original, subfolders included: in the backup's pane click ⇄, choose “Remove what the original pane no longer has”, then the original's pane. It shows what it found and asks first. If files were only moved or renamed there, choose “Move files here the way the original pane moved or renamed them” first: nothing is copied again.",
+                "원본에서 지웠거나 이름을 바꾼 파일이 백업에 남아 있으면 하위 폴더까지 한 번에 정리할 수 있습니다. 백업 패널에서 ⇄를 누르고 “이 폴더에서 원본 패널에 없는 것 지우기”를 고른 뒤 원본 패널을 고릅니다. 찾은 것을 보여 주고 먼저 물어봅니다. 원본에서 옮기거나 이름만 바꾼 파일이 있으면 먼저 “원본 패널에서 옮기거나 이름 바꾼 파일, 여기서도 똑같이 옮기기”를 고릅니다. 다시 복사하지 않고 백업 안에서 자리만 맞춥니다.",
             ),
         ],
     ),
