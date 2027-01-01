@@ -706,7 +706,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 id if (ID_WSL as usize..ID_WSL as usize + MAX_WSL).contains(&id) => wake_wsl(id - ID_WSL as usize, None),
                 id if (ID_NET as usize..ID_NET as usize + MAX_NET).contains(&id) => wake_net(id - ID_NET as usize, None),
                 // on / off switches: each says on the status line what it is now and how to undo it (toggle_said)
-                id @ (ID_TREE | ID_TREE_QUICK | ID_TABS | ID_COMPACT | ID_DBLUP | ID_SPOT | ID_NET_REFRESH | ID_QUEUE | ID_KEY_TIPS | ID_CTRL_HINTS) => {
+                id @ (ID_TREE | ID_TREE_QUICK | ID_TABS | ID_COMPACT | ID_DBLUP | ID_SPOT | ID_NET_REFRESH | ID_QUEUE | ID_KEY_TIPS | ID_CTRL_HINTS | ID_TC_KEYS) => {
                     toggle_said(id, false, || flip_view(h, id))
                 }
                 ID_FULL => toggle_said(ID_FULL, false, || toggle_full(h)),
@@ -860,6 +860,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_UPDATES, app(|a| a.s.updates));
                 check(ID_KEY_TIPS, app(|a| a.s.key_tips));
                 check(ID_CTRL_HINTS, app(|a| a.s.ctrl_hints));
+                check(ID_TC_KEYS, app(|a| a.s.tc_keys));
                 check(ID_LANG, KO.load(Ordering::Relaxed));
                 check(ID_STAR, starred());
                 // following Windows: only that item ticked (a preset of the same colour unticked too)
@@ -4212,13 +4213,14 @@ pub(crate) const VIEW_BUTTONS: [(usize, &str, &str); 2] = [
     (ID_TB_LAYOUT as usize, "Change &layout…", "레이아웃 바꾸기(&L)…"),
     (ID_TB_THEME as usize, "Light / &dark theme", "라이트/다크 테마(&D)"),
 ];
-pub(crate) const VIEW_END: [(usize, &str, &str); 13] = [
+pub(crate) const VIEW_END: [(usize, &str, &str); 14] = [
     (ID_TOUR, "&Getting started tour", "처음 사용 안내(&G)"),
     (ID_PRACTICE, "Practice folder  (&J)", "연습 폴더(&J)"), // a tail in English too: J is the only letter no other item has
     (ID_VIEW_RESET, "Re&set view settings…", "보기 설정 처음으로(&S)…"),
     (ID_NOTES, "R&ecent notifications…\tCtrl+Shift+I", "최근 알림(&E)…\tCtrl+Shift+I"),
     (ID_KEY_TIPS, "Show shortcut &tips on the status line", "상태줄에 단축키 팁 표시(&T)"),
     (ID_CTRL_HINTS, "Hold &Ctrl to show shortcut hints", "Ctrl을 길게 눌러 단축키 보기(&C)"),
+    (ID_TC_KEYS, "Total Co&mmander keys", "Total Commander 키로 쓰기(&M)"),
     (ID_WHATS, "&Quick help: what's this?\tShift+F1", "이건 무엇인가요?(&Q)\tShift+F1"),
     (ID_KEYS, "Ke&yboard shortcuts\tCtrl+/", "단축키(&Y)\tCtrl+/"),
     (ID_HELP, "Help t&opics\tF1", "도움말(&O)\tF1"),
@@ -4243,7 +4245,7 @@ pub(crate) const TONE_ITEMS: [(&str, &str); 4] =
 
 // View > Reset view settings…: the switches it puts back, each with its setting. What it leaves alone (Windows' own
 // settings, Windows integration, the language, update checks) is listed in the view_reset_changes test.
-pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 13] = [
+pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 14] = [
     (ID_TREE, |s| s.tree),
     (ID_TREE_QUICK, |s| s.tree_quick),
     (ID_TABS, |s| s.tabs_on),
@@ -4257,6 +4259,7 @@ pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 13] = [
     (ID_FOLLOW, |s| s.follow),
     (ID_KEY_TIPS, |s| s.key_tips),
     (ID_CTRL_HINTS, |s| s.ctrl_hints),
+    (ID_TC_KEYS, |s| s.tc_keys),
 ];
 
 /// The view settings that differ from a new install's, by command; ID_ACCENT_SYS stands for the selection colour as a
@@ -4386,6 +4389,7 @@ unsafe fn flip_view(h: HWND, id: usize) {
         }
         ID_KEY_TIPS => app(|a| a.s.key_tips ^= true),
         ID_CTRL_HINTS => app(|a| a.s.ctrl_hints ^= true),
+        ID_TC_KEYS => app(|a| a.s.tc_keys ^= true),
         _ => {}
     }
 }

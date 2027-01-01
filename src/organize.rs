@@ -3056,12 +3056,17 @@ mod tests {
     #[test]
     fn update_plan_threads() {
         const T: u64 = 133_000_000_000_000_000;
-        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (now, most, meet) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
         let fake = |p: &Path| -> std::io::Result<Vec<UpdItem>> {
             most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(1));
-            now.fetch_sub(1, Ordering::SeqCst);
             let src = p.starts_with(r"C:\s");
+            // on a busy PC one thread may read it all before the others start: the first folder waits for a second reader
+            let since = Instant::now();
+            while meet.load(Ordering::SeqCst) && src && p.components().count() == 4 && most.load(Ordering::SeqCst) < 2 && since.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            now.fetch_sub(1, Ordering::SeqCst);
             let item = |n: &str, dir: bool, time: u64, made: u64| UpdItem { name: n.into(), dir, size: Some(1), time: Some(time), made: Some(made), ..Default::default() };
             let mut v = vec![item("same", false, T, 7), item("newer", false, if src { T + 2 * DIFF_SLACK } else { T }, 1)];
             if src {
@@ -3077,7 +3082,9 @@ mod tests {
         for resume in [false, true] {
             let one = run(&fake, 1, usize::MAX, resume, &|_| false);
             assert_eq!(most.swap(0, Ordering::SeqCst), 1);
+            meet.store(true, Ordering::SeqCst);
             let four = run(&fake, 4, usize::MAX, resume, &|_| false);
+            meet.store(false, Ordering::SeqCst);
             assert!((2..=4).contains(&most.swap(0, Ordering::SeqCst)));
             assert_eq!(format!("{one:?}"), format!("{four:?}"));
             assert_eq!((four.new, four.unread), (1 + 2 * 40, 0)); // each folder of the target lacks one file

@@ -75,6 +75,27 @@ pub(crate) fn keys_text(base: &str, users: &[UserKey], ko: bool) -> String {
 
 pub(crate) const USER_KEYS_GROUP: (&str, &str) = ("Your shortcuts", "내 단축키");
 
+// On top of the list while View > Total Commander keys is on: (keycap, English, Korean). For reading only (row_run):
+// the rows below still run as they say, whatever these keys do now.
+const TC_GROUP: (&str, &str) = ("Total Commander keys (on)", "Total Commander 키 (켜짐)");
+const TC_ROWS: [(&str, &str, &str); 6] = [
+    ("F4", "Edit the selected files, as Ctrl+E (the address bar: Ctrl+L)", "선택한 파일 편집, Ctrl+E와 같음 (주소창은 Ctrl+L)"),
+    ("F5", "Copy the selected items to the other pane: the one used before, else the next. It asks first; Enter copies", "선택한 항목을 다른 패널(직전에 쓴 패널, 없으면 다음 패널)로 복사. 먼저 물어보고 Enter로 실행"),
+    ("F6", "Move them there, the same way (between the list, the boxes and the toolbar: Shift+F6)", "같은 방법으로 이동 (목록·입력 칸·도구줄 사이 이동은 Shift+F6)"),
+    ("F8", "Delete to the Recycle Bin, as Del", "휴지통으로 삭제, Del과 같음"),
+    ("Tab", "To the next pane, as Ctrl+Tab", "다음 패널로, Ctrl+Tab과 같음"),
+    ("Ctrl+R", "Refresh, unless it is one of your own shortcuts. All of these act in the file list only", "새로 고침 (내 단축키에 있으면 그것이 먼저). 이 묶음의 키는 모두 파일 목록에서만 동작"),
+];
+
+// KEYS_EN / KEYS_KO with that group first when `on`. Both languages row for row.
+pub(crate) fn tc_text(base: &str, on: bool, ko: bool) -> String {
+    if !on {
+        return base.into();
+    }
+    let rows: String = TC_ROWS.iter().map(|&(key, en, k)| format!("{key}\t{}\n", if ko { k } else { en })).collect();
+    format!("# {}\n{rows}{base}", if ko { TC_GROUP.1 } else { TC_GROUP.0 })
+}
+
 // A menu item's name as the menu shows it: no key after a tab or in a "  (Ctrl+…)" tail, no Korean "(&X)"
 // wherever it is, no '&' mark ("&&" is a plain '&'); a count {n} reads "N".
 pub(crate) fn menu_shown(s: &str) -> String {
@@ -229,7 +250,7 @@ unsafe fn view_state(id: usize) -> Option<bool> {
 // What Enter on a row does.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RowRun {
-    No,                // Explorer's keys, a range, a box's or the preview's own keys, a mouse row
+    No,                // Explorer's keys, a range, a box's or the preview's own keys, TC_ROWS, a mouse row
     Edit,              // grids-keys.txt in an editor
     User,              // the user's own key of that cap
     Keys(Vec<String>), // this key; several that do different things: one of them, picked from a menu
@@ -248,6 +269,9 @@ pub(crate) fn row_run(r: &KeyRow) -> RowRun {
     }
     if r.cmd != 0 {
         return RowRun::Cmd(r.cmd);
+    }
+    if r.group == TC_GROUP.0 || r.group == TC_GROUP.1 {
+        return RowRun::No;
     }
     if r.group == USER_KEYS_GROUP.0 || r.group == USER_KEYS_GROUP.1 {
         return if r.keys == ["Ctrl+E"] { RowRun::Edit } else { RowRun::User };
@@ -646,7 +670,8 @@ pub(crate) fn keys_html(rows: &[Vec<KeyRow>; 2], ko: bool, ver: &str) -> String 
 // browser, to print or keep beside. The window stays: it closes by itself once the browser takes the front.
 unsafe fn open_keys_sheet() {
     let ko = KO.load(Ordering::Relaxed);
-    let html = keys_html(&key_rows(&keys_text(tr(KEYS_EN, KEYS_KO), &user_keys(), ko)), ko, env!("CARGO_PKG_VERSION"));
+    let base = tc_text(tr(KEYS_EN, KEYS_KO), app(|a| a.s.tc_keys), ko);
+    let html = keys_html(&key_rows(&keys_text(&base, &user_keys(), ko)), ko, env!("CARGO_PKG_VERSION"));
     if let Err(why) = open_page(SHEET_FILE, &html, ko) {
         warn(if ko { format!("인쇄용 단축키 표를 열 수 없음: {why}") } else { format!("Can't open the printable shortcut sheet: {why}") });
     }
@@ -848,7 +873,8 @@ pub(crate) unsafe fn open_keys() {
     let max_w = (work.right - work.left) * 9 / 10;
     let mut w = (760 * dpi / 96).min(max_w);
     let (users, ko) = (user_keys(), KO.load(Ordering::Relaxed));
-    let (shown, other) = (keys_text(tr(KEYS_EN, KEYS_KO), &users, ko), keys_text(tr(KEYS_KO, KEYS_EN), &users, !ko));
+    let whole = |base: &str, ko: bool| keys_text(&tc_text(base, app(|a| a.s.tc_keys), ko), &users, ko);
+    let (shown, other) = (whole(tr(KEYS_EN, KEYS_KO), ko), whole(tr(KEYS_KO, KEYS_EN), !ko));
     let (mut all, mut other, mut texts) = (key_rows(&shown), key_rows(&other), key_texts(&shown));
     // a row that runs says so after its keys, as the drawn ▶ does
     let runs = tr(" (Enter runs it)", " (Enter로 실행)");
@@ -1363,6 +1389,21 @@ mod tests {
         for ko in [false, true] {
             let rows = key_rows(&keys_text(if ko { KEYS_KO } else { KEYS_EN }, &users, ko));
             assert_eq!(runs(&rows[0][rows[0].len() - 2..]), [RowRun::User, RowRun::Edit]);
+        }
+    }
+
+    // View > Total Commander keys: its rows first, none of them run, the rest as it was; off, nothing added.
+    #[test]
+    fn tc_rows_on_top() {
+        assert_eq!(tc_text(KEYS_EN, false, false), KEYS_EN);
+        for (base, ko, group) in [(KEYS_EN, false, TC_GROUP.0), (KEYS_KO, true, TC_GROUP.1)] {
+            let (was, now) = (key_rows(base), key_rows(&tc_text(base, true, ko)));
+            let (top, rest) = now[0].split_at(TC_ROWS.len());
+            assert_eq!(top.iter().map(|r| r.keys.join(" ")).collect::<Vec<_>>(), ["F4", "F5", "F6", "F8", "Tab", "Ctrl+R"]);
+            assert!(top.iter().all(|r| r.group == group && row_run(r) == RowRun::No));
+            let runs = |rows: &[KeyRow]| rows.iter().map(|r| (r.keys.clone(), row_run(r))).collect::<Vec<_>>();
+            assert_eq!(runs(rest), runs(&was[0]));
+            assert_eq!(now[1].len(), was[1].len());
         }
     }
 

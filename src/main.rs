@@ -5046,6 +5046,9 @@ mod tests {
         }
     }
 
+    // The keys View > Total Commander keys changes that key_words sees (not Tab).
+    const TC_KEY_CAPS: &str = "F4 F5 F6 F8 Ctrl+R";
+
     // Menu help on the status line: every view menu item and every fixed ⇄ menu command (and each of their
     // submenu headings) has an English and a Korean line, short enough for the note's chip, with no '&' (drawn
     // with DT_NOPREFIX) or {n}; a key it names (Ctrl+Z, Windows' undo, aside) is the menu item's own. The two menus
@@ -5073,6 +5076,8 @@ mod tests {
         view.extend((0..LIGHT.accents.len()).map(|k| (ID_ACCENT + k, "", "")));
         view.extend((0..TONE_ITEMS.len()).map(|k| (ID_TONE + k, "", "")));
         for (id, en, ko) in view {
+            // this one's help is the keys it turns on
+            let (en, ko) = if id == ID_TC_KEYS { (TC_KEY_CAPS, TC_KEY_CAPS) } else { (en, ko) };
             check(format!("view {id}"), (en, ko), &|ko| view_help(id, false, ko));
         }
         check("view: Selection colour".into(), ("", ""), &|ko| view_help(ID_ACCENT_SYS, true, ko));
@@ -5340,8 +5345,10 @@ mod tests {
                     assert!(!text.contains(['&', '{', '\t']), "{text}");
                     assert!(wide(text) <= 80, "too long for the note's chip ({}): {text}", wide(text));
                     let (k, own) = (keys(text), keys(label));
-                    // the item's own key, or no key and the view menu
-                    if own.is_empty() {
+                    // the item's own key, or no key and the view menu; Total Commander keys turned on: those keys
+                    if id == ID_TC_KEYS && on {
+                        assert_eq!(k, keys(TC_KEY_CAPS), "{text}");
+                    } else if own.is_empty() {
                         assert!(k.is_empty() && text.contains(menu), "{text}: no key of its own, so the view menu");
                     } else {
                         assert_eq!(k, own, "{text}: names other keys than {label:?}");
@@ -5373,7 +5380,7 @@ mod tests {
     fn view_reset_changes() {
         let new = Session::new_install();
         assert!(new.follow && view_changes(&new, &new).is_empty());
-        let flips: [(usize, fn(&mut Session)); 13] = [
+        let flips: [(usize, fn(&mut Session)); 14] = [
             (ID_TREE, |s| s.tree ^= true),
             (ID_TREE_QUICK, |s| s.tree_quick ^= true),
             (ID_TABS, |s| s.tabs_on ^= true),
@@ -5387,6 +5394,7 @@ mod tests {
             (ID_FOLLOW, |s| s.follow ^= true),
             (ID_KEY_TIPS, |s| s.key_tips ^= true),
             (ID_CTRL_HINTS, |s| s.ctrl_hints ^= true),
+            (ID_TC_KEYS, |s| s.tc_keys ^= true),
         ];
         assert_eq!(flips.map(|f| f.0), VIEW_RESET.map(|r| r.0));
         for ((id, flip), (_, get)) in flips.into_iter().zip(VIEW_RESET) {

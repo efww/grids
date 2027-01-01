@@ -94,6 +94,7 @@ pub(crate) const ID_DESK_BACK: usize = 1217; // view menu: the desktop icons put
 pub(crate) const ID_COLS: usize = 1209; // view menu: which columns the pane's list shows (nav.rs cols_menu; 1208 is ID_COPIES)
 pub(crate) const ID_GROUPBY: usize = 1218; // view menu: the pane's list under group titles (nav.rs group_menu; 1217 is ID_DESK_BACK)
 pub(crate) const ID_PRACTICE: usize = 1219; // view menu: a new folder of practice files (practice.rs; 1220 on are ID_WALL's)
+pub(crate) const ID_TC_KEYS: usize = 1231; // view menu: F5 copy, F6 move … as in Total Commander (keyboard.rs tc_route; 1230 is ID_FETCH)
 pub(crate) const ID_TRAY: usize = 1153; // view menu: minimize to the notification area (tray.rs)
 pub(crate) const HOME: &str = "https://github.com/efww/grids";
 pub(crate) const ID_ACCENT: usize = 1400; // + preset index

@@ -179,6 +179,8 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
     let ctx = KeyCtx { addr, filt, tabs: tabs_on(), panes: app(|x| x.s.panes()), typed_ago, slash, list: &list, in_main: &in_main, renaming: &renaming };
     // key_route picks where the key goes; the arms here do it (and say whether it was used)
     let route = key_route(vk, ctrl, shift, alt, &ctx);
+    let tc = !run && app(|x| x.s.tc_keys);
+    let route = tc_route(route, tc, vk, [ctrl, shift, alt], &list, &|| user_key(vk, ctrl, shift, alt).is_some());
     if !run {
         start_tip_used(route); // a key with a start tip: that tip is not needed any more
     }
@@ -496,6 +498,20 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
         KeyRoute::Edit => {
             if !repeat {
                 edit_files(a);
+            }
+        }
+        // held, it asks once
+        KeyRoute::TcSend(mv) => {
+            if !repeat {
+                tc_send(a, mv);
+            }
+        }
+        // Del itself from here on, down to the list getting it when the view doesn't take it: the same bin, questions
+        // and Ctrl+Z note. Held, it deletes once.
+        KeyRoute::TcDelete => {
+            let del = MSG { wParam: WPARAM(VK_DELETE.0 as usize), lParam: LPARAM(0x153_0001), ..*m }; // Del's scan code, pressed once
+            if !repeat && !pane_key(&del, false, false, false, false) {
+                DispatchMessageW(&del);
             }
         }
         KeyRoute::Usage => {
@@ -878,6 +894,63 @@ unsafe fn send_key(i: usize, key: &str, dst: &str, mv: bool, in_list: bool) {
     warn(format!("{key}: {why}"));
 }
 
+// What F5 / F6 ask before sending `srcs` to pane `n` (from 1): how many and where, then the first names and the folder.
+pub(crate) fn tc_ask_text(ko: bool, mv: bool, srcs: &[String], n: usize, dst: &str) -> String {
+    const SHOWN: usize = 3;
+    let c = srcs.len();
+    let mut names: Vec<String> = srcs.iter().take(SHOWN).map(|p| mid_cut(&short_name(p), 60)).collect();
+    if c > SHOWN {
+        names.push(if ko { format!("… 외 {}개", c - SHOWN) } else { format!("… and {} more", c - SHOWN) });
+    }
+    let head = if ko {
+        let to = if matches!(n % 10, 0 | 3 | 6) { "으로" } else { "로" }; // 3, 6 and 10 end in a consonant read out
+        format!("{c}개를 패널 {n}{to} {}할까요?", if mv { "이동" } else { "복사" })
+    } else {
+        format!("{} {c} item{} to pane {n}?", if mv { "Move" } else { "Copy" }, if c == 1 { "" } else { "s" })
+    };
+    format!("{head}\n\n{}\n\n→ {dst}", names.join("\n"))
+}
+
+// F5 / F6 with Total Commander keys on: pane src's whole selection to the other pane's folder (glance_target's pane),
+// after a question naming both, as the ⇄ menu sends it; or why not.
+unsafe fn tc_send(src: usize, mv: bool) {
+    let ko = KO.load(Ordering::Relaxed);
+    let key = if mv { "F6" } else { "F5" };
+    let (to, main) = app(|a| (glance_target(a.prev_active, src, a.s.panes(), |k| a.panes[k].is_some()), a.main));
+    let Some(k) = to else {
+        return warn(format!("{key}: {}", tr("no other pane to send to", "보낼 다른 패널이 없음")));
+    };
+    let n = k + 1;
+    let dst = app(|a| a.s.paths[k].clone());
+    if !is_fs(&dst) || stale(k) {
+        return warn(if ko { format!("{key}: 패널 {n}에 디스크 폴더가 열려 있지 않음") } else { format!("{key}: pane {n} has no folder on a disk open") });
+    }
+    let srcs = match pane_picked(src) {
+        Ok(srcs) => srcs,
+        Err(why) => return warn(format!("{key}: {}", pick_text(&why))),
+    };
+    if !send_key_ok(&srcs, &dst, mv) {
+        let why = fail_text(Fail::SendCant, "", ko);
+        return warn(if ko { format!("{key} → 패널 {n}: {why}") } else { format!("{key} → pane {n}: {why}") });
+    }
+    let yes = if mv { tr("&Yes, move", "이동(&Y)") } else { tr("&Yes, copy", "복사(&Y)") };
+    let go = ask_do(Some(main), "Grids", &tc_ask_text(ko, mv, &srcs, n, &dst), yes, tr2(NO_CANCEL), false, true);
+    // answered with Enter: its auto-repeats would open a file in the list that gets the focus next
+    if GetKeyState(VK_RETURN.0 as i32) < 0 {
+        app(|a| a.held = Some(VK_RETURN.0));
+    }
+    focus_view(src);
+    if !go {
+        return;
+    }
+    // only to the folder the question showed
+    if app(|a| k >= a.s.panes() || a.s.paths[k] != dst) || stale(k) {
+        fail(Fail::SendChanged, "");
+    } else if !send_elsewhere(srcs, &dst, mv) {
+        fail(Fail::SendCant, "");
+    }
+}
+
 // Ctrl / Shift / Alt (any order and case) + a letter, a digit or F1–F24, as (vk, ctrl, shift, alt).
 pub(crate) fn user_key_cap(s: &str) -> Option<(u16, bool, bool, bool)> {
     let parts: Vec<String> = s.split('+').map(|p| p.trim().to_ascii_uppercase()).collect();
@@ -1182,6 +1255,8 @@ pub(crate) enum KeyRoute {
     Arrived,
     Columns,
     GroupBy,
+    TcSend(bool), // tc_route's only, as the next: to the other pane, true: move
+    TcDelete,
     Shell,
 }
 
@@ -1416,6 +1491,32 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_K if ctrl && shift && !alt && list() => Columns,
         _ => Shell,
     }
+}
+
+// View > Total Commander keys (`on`; off for a key run from the shortcut list): where a few keys go instead while the
+// file list has the focus, never the boxes, the tree or a rename box. Ctrl+R stands in for F5's Refresh unless it is
+// the user's `own`. Every other key, and these with other modifiers, stay as key_route sent them.
+pub(crate) fn tc_route(route: KeyRoute, on: bool, vk: VIRTUAL_KEY, mods: [bool; 3], list: &dyn Fn() -> bool, own: &dyn Fn() -> bool) -> KeyRoute {
+    let [ctrl, shift, alt] = mods;
+    if !on || shift || alt || ctrl != (vk == VK_R) {
+        return route;
+    }
+    let to = match vk {
+        VK_F4 => KeyRoute::Edit,
+        VK_F5 => KeyRoute::TcSend(false),
+        VK_F6 => KeyRoute::TcSend(true),
+        VK_F8 => KeyRoute::TcDelete,
+        VK_TAB => KeyRoute::CyclePane(1),
+        VK_R if !own() => KeyRoute::Refresh,
+        _ => return route,
+    };
+    if list() { to } else { route }
+}
+
+// A status line that says to check a selection with F8: with the Total Commander keys `on` F8 would delete it, and
+// Shift+F8 still steps through it.
+pub(crate) fn tc_step(note: String, on: bool) -> String {
+    if on { note.replace("F8", "Shift+F8") } else { note }
 }
 
 // F6 ring: 0 file list, 1 address bar, 2 filter, 3 folder tree (skipped without one), 4 top toolbar.
@@ -2230,6 +2331,56 @@ mod tests {
         assert!(user_keys_note(0, &two, false).ends_with("(line 3) · 1 more line skipped"));
         assert!(user_keys_note(0, &two, true).ends_with("(3번째 줄) · 그 밖에 1줄 건너뜀"));
         assert_eq!(user_keys_note(4, &[], true), "사용자 단축키 4개 적용");
+    }
+
+    // View > Total Commander keys: off, every key goes where it did; on, just its six do something else, and only in the
+    // file list (`list` is false in the boxes, the tree and a rename box).
+    #[test]
+    fn tc_keys_route() {
+        use KeyRoute::*;
+        let (yes, no) = (|| true, || false);
+        let mut changed = Vec::new();
+        for (vk, bits) in (1..=255u16).flat_map(|vk| (0..8).map(move |b| (VIRTUAL_KEY(vk), b))) {
+            let mods = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let was = list_route(vk, mods[0], mods[1], mods[2], true);
+            assert_eq!(tc_route(was, false, vk, mods, &yes, &no), was, "off: {vk:?} {mods:?}");
+            assert_eq!(tc_route(was, true, vk, mods, &no, &no), was, "not in the list: {vk:?} {mods:?}");
+            let now = tc_route(was, true, vk, mods, &yes, &no);
+            if now != was {
+                changed.push((vk, mods, now));
+            }
+        }
+        // in the order of their key codes
+        let (plain, ctrl) = ([false; 3], [true, false, false]);
+        let want = [
+            (VK_TAB, plain, CyclePane(1)),
+            (VK_R, ctrl, Refresh),
+            (VK_F4, plain, Edit),
+            (VK_F5, plain, TcSend(false)),
+            (VK_F6, plain, TcSend(true)),
+            (VK_F8, plain, TcDelete),
+        ];
+        assert_eq!(changed, want);
+        // the user's own Ctrl+R comes first
+        assert_eq!(tc_route(Shell, true, VK_R, ctrl, &yes, &yes), Shell);
+        // the notes after an automatic selection never name the key that now deletes it
+        for ko in [false, true] {
+            for note in [photos::same_note(ko, 12, 9, 2048, 2, true), select_pattern::old_versions_note(ko, 7, 3, 2048, true)] {
+                assert_eq!(tc_step(note.clone(), false), note);
+                let on = tc_step(note, true);
+                assert!(on.contains("Shift+F8") && !on.replace("Shift+F8", "").contains("F8"), "{on}");
+            }
+        }
+    }
+
+    #[test]
+    fn tc_question() {
+        let s = |n: usize| (1..=n).map(|i| format!(r"D:\a\{i}.txt")).collect::<Vec<_>>();
+        assert_eq!(tc_ask_text(true, false, &s(3), 2, r"E:\b"), "3개를 패널 2로 복사할까요?\n\n1.txt\n2.txt\n3.txt\n\n→ E:\\b");
+        assert_eq!(tc_ask_text(false, true, &s(5), 3, r"E:\b"), "Move 5 items to pane 3?\n\n1.txt\n2.txt\n3.txt\n… and 2 more\n\n→ E:\\b");
+        assert!(tc_ask_text(false, false, &s(1), 2, r"E:\b").starts_with("Copy 1 item to pane 2?\n\n1.txt\n\n"));
+        let t = tc_ask_text(true, true, &s(5), 10, r"E:\b");
+        assert!(t.starts_with("5개를 패널 10으로 이동할까요?\n\n") && t.contains("\n… 외 2개\n"), "{t}");
     }
 
     // The shortcut list with the user's keys: both languages row for row, the keys and the edit row last in the

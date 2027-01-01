@@ -10,7 +10,7 @@ pub(crate) const GUIDE_FILE: &str = "grids-help.html";
 type Pair = (&'static str, &'static str); // English, Korean
 
 // (what you want to do, its steps)
-pub(crate) const GUIDE: [(Pair, &[Pair]); 14] = [
+pub(crate) const GUIDE: [(Pair, &[Pair]); 15] = [
     (
         ("Change how many panes there are", "패널 수와 배치 바꾸기"),
         &[
@@ -52,6 +52,20 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 14] = [
                 "또는 ⇄ 버튼(`Ctrl+M`)을 누르고 복사나 이동을 고른 뒤 패널을 고릅니다. 키보드로는 `C`나 `M`, 이어서 패널 번호를 누릅니다.",
             ),
             ("`Ctrl+Z` undoes it.", "`Ctrl+Z`를 누르면 되돌립니다."),
+        ],
+    ),
+    (
+        ("Use the keys you know from Total Commander", "Total Commander에서 쓰던 키 그대로 쓰기"),
+        &[
+            ("Turn on View > Total Commander keys. It is off at first.", "보기 > Total Commander 키로 쓰기를 켭니다. 처음에는 꺼져 있습니다."),
+            (
+                "In the file list, `F5` copies the selected files to the other pane and `F6` moves them. Grids first shows which pane and folder they go to; `Enter` goes ahead.",
+                "파일 목록에서 `F5`는 선택한 파일을 다른 패널로 복사하고 `F6`은 이동합니다. 먼저 어느 패널의 어느 폴더로 가는지 보여 주고, `Enter`를 누르면 실행합니다.",
+            ),
+            (
+                "`F4` edits a file, `F8` deletes to the Recycle Bin, `Tab` goes to the next pane and `Ctrl+R` refreshes. For the address bar, press `Ctrl+L`.",
+                "`F4`는 파일 편집, `F8`은 휴지통으로 삭제, `Tab`은 다음 패널, `Ctrl+R`은 새로 고침입니다. 주소창은 `Ctrl+L`로 갑니다.",
+            ),
         ],
     ),
     (

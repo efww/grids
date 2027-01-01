@@ -2008,6 +2008,7 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         ID_VIEW_RESET => ("Lists the view settings you changed, to put them all back at once", "처음 상태와 달라진 보기 설정을 보여 주고 한 번에 되돌립니다"),
         ID_KEY_TIPS => ("Keys for what the mouse did, and one hidden key at start, show here", "마우스로 한 일의 단축키와 켤 때 숨은 단축키 하나를 여기 알려 줍니다"),
         ID_CTRL_HINTS => ("Holding Ctrl about a second shows each button's shortcut", "Ctrl을 1초쯤 누르고 있으면 버튼마다 단축키를 보입니다"),
+        ID_TC_KEYS => ("F4 edit · F5 copy · F6 move · F8 delete · Tab other pane · Ctrl+R refresh", "F4 편집 · F5 복사 · F6 이동 · F8 삭제 · Tab 다른 패널 · Ctrl+R 새로 고침"),
         ID_KEYS => ("Every keyboard shortcut in one window", "모든 단축키를 한 창에 보여 줍니다"),
         ID_NOTES => ("The status line's last notes again, newest first; pick one to copy it", "지나간 상태줄 알림을 최근 순으로 다시 봅니다 (고르면 복사)"),
         ID_HELP => ("Grids' help page in your web browser", "웹 브라우저에서 Grids 도움말을 엽니다"),
@@ -2082,6 +2083,8 @@ pub(crate) fn toggle_note(id: usize, on: bool, ko: bool) -> Option<&'static str>
         (ID_KEY_TIPS, false) => ("Shortcut tips on the status line: off · View menu (Alt) to undo", "상태줄 단축키 팁 끔 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_CTRL_HINTS, true) => ("Hold Ctrl to show shortcut hints: on · View menu (Alt) to undo", "Ctrl을 길게 눌러 단축키 보기 켬 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_CTRL_HINTS, false) => ("Hold Ctrl to show shortcut hints: off · View menu (Alt) to undo", "Ctrl을 길게 눌러 단축키 보기 끔 · 보기 메뉴(Alt)에서 되돌리기"),
+        (ID_TC_KEYS, true) => return view_help(id, false, ko), // the keys it turned on
+        (ID_TC_KEYS, false) => ("Total Commander keys: off · View menu (Alt) to undo", "Total Commander 키로 쓰기 끔 · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_UPDATES, true) => ("Update checks on (GitHub) · View menu (Alt) to undo", "업데이트 확인 켬 (GitHub) · 보기 메뉴(Alt)에서 되돌리기"),
         (ID_UPDATES, false) => ("Update checks off: no network use · View menu (Alt) to undo", "업데이트 확인 끔: 네트워크 안 씀 · 보기 메뉴(Alt)에서 되돌리기"),
         _ => return None,
@@ -2123,6 +2126,7 @@ pub(crate) unsafe fn toggle_state(id: usize) -> Option<bool> {
                     ID_FOLLOW => a.s.follow,
                     ID_KEY_TIPS => a.s.key_tips,
                     ID_CTRL_HINTS => a.s.ctrl_hints,
+                    ID_TC_KEYS => a.s.tc_keys,
                     ID_UPDATES => a.s.updates,
                     _ => return None,
                 })

@@ -469,7 +469,8 @@ pub(crate) unsafe fn dupes_msg(gen: usize, fin: bool) {
             if !hits.is_empty() {
                 diff_apply(pane, &fv, &at_idx(&hits));
             }
-            set_note(same_note(KO.load(Ordering::Relaxed), hits.len(), groups, bytes, left, filtered));
+            let note = same_note(KO.load(Ordering::Relaxed), hits.len(), groups, bytes, left, filtered);
+            set_note(tc_step(note, app(|a| a.s.tc_keys)));
             return;
         }
         _ => {}

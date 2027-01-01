@@ -3771,7 +3771,11 @@ pub(crate) unsafe fn net_tick(h: HWND) {
     }
     ask_net(dirs);
     if watched && was == Some(false) && saver {
-        let text = tr("Energy saver: network folders refresh once a minute · F5 refreshes now", "에너지 절약 모드: 네트워크 폴더 자동 새로 고침 1분 간격 · F5로 바로 새로 고침");
+        let text = if app(|a| a.s.tc_keys) {
+            tr("Energy saver: network folders refresh once a minute · Ctrl+R refreshes now", "에너지 절약 모드: 네트워크 폴더 자동 새로 고침 1분 간격 · Ctrl+R로 바로 새로 고침")
+        } else {
+            tr("Energy saver: network folders refresh once a minute · F5 refreshes now", "에너지 절약 모드: 네트워크 폴더 자동 새로 고침 1분 간격 · F5로 바로 새로 고침")
+        };
         app(|a| a.note = Some((text.into(), Instant::now() + Duration::from_secs(5))));
         update_status();
     }

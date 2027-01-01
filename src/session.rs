@@ -51,6 +51,7 @@ pub(crate) struct Session {
     pub(crate) start_tips: [u8; START_N], // per start tip (START_TIPS): 0 not yet, START_SHOWN shown, START_USED its key was used; app-wide
     pub(crate) habit_tips: [u8; HABIT_N], // per Explorer habit tip (HABIT_TIPS): 1 = told once, never again; app-wide
     pub(crate) ctrl_hints: bool,       // Ctrl held alone shows each visible button's shortcut as a keycap (View menu), app-wide
+    pub(crate) tc_keys: bool,          // F4 … F8, Tab and Ctrl+R act in the file list as in Total Commander (View menu, keyboard.rs tc_route), app-wide
     pub(crate) spot: bool,             // a folder come back to selects the item last selected there (View menu), app-wide
     pub(crate) net_refresh: bool,      // a network folder changed elsewhere is read again on its own (View menu), app-wide
     pub(crate) queue_copies: bool,     // copies and moves to one drive or share go one at a time (View menu, paste.rs), app-wide
@@ -114,6 +115,7 @@ impl Default for Session {
             start_tips: [0; START_N],
             habit_tips: [0; HABIT_N],
             ctrl_hints: true,
+            tc_keys: false,
             spot: true,
             net_refresh: true,
             queue_copies: true,
@@ -426,6 +428,7 @@ impl Session {
                 "compact" => s.compact = v.trim() == "1",
                 "kind_ink" => s.kind_ink = v.trim() != "0",
                 "dim_idle" => s.dim_idle = v.trim() == "1",
+                "tc_keys" => s.tc_keys = v.trim() == "1",
                 "fav_quick" => s.fav_quick = v.trim() == "1",
                 "tone_light" => s.tone_light = v.trim() == "gray",
                 "tone_dark" => s.tone_dark = v.trim() == "black",
@@ -538,6 +541,9 @@ impl Session {
         if self.dim_idle {
             o += "dim_idle=1\n"; // only when on, as compact
         }
+        if self.tc_keys {
+            o += "tc_keys=1\n"; // only when on, as compact
+        }
         if self.fav_quick {
             o += "fav_quick=1\n"; // only when on, as compact
         }
@@ -599,11 +605,11 @@ impl Session {
 
     /// What goes into a named session file: no window position, no pointer to itself, no favourites (nor their Quick access pins), recent folders, commands or filters.
     pub(crate) fn snapshot(&self) -> String {
-        // shortcut tips and Ctrl hints are app-wide: a session file carries the default switches and no counts
+        // shortcut tips, Ctrl hints and Total Commander's keys are app-wide: a session file carries the default switches and no counts
         let (key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints) = (true, [0; TIP_N], [0; START_N], [0; HABIT_N], true);
         // the tree width is not part of a session's layout (take_layout), so no DPI for it either
         // nor the skipped update: this PC's, not the layout's
-        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), qa_pins: Vec::new(), recent: Vec::new(), cmd_hist: Vec::new(), filter_hist: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, update_skip: String::new(), ..self.clone() }.to_ini()
+        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), qa_pins: Vec::new(), recent: Vec::new(), cmd_hist: Vec::new(), filter_hist: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, tc_keys: false, update_skip: String::new(), ..self.clone() }.to_ini()
     }
 
     /// Takes grid + folders from a named session; window position and sidebar width stay as they are.
@@ -1766,6 +1772,7 @@ mod tests {
             start_tips: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
             habit_tips: [1, 0, 1],
             ctrl_hints: false,
+            tc_keys: true,
             spot: false,
             net_refresh: false,
             queue_copies: false,
@@ -1836,6 +1843,7 @@ mod tests {
             "compact=1",
             "kind_ink=0",
             "dim_idle=1",
+            "tc_keys=1",
             "fav_quick=1",
             "tone_light=gray",
             "tone_dark=black",
@@ -2131,6 +2139,7 @@ mod tests {
         assert_eq!((s.accent_dark, s.order.len(), s.tints.iter().all(|&t| t == 0)), (DARK.accents[1].1, 0, true));
         assert!(!s.accent_sys); // before accent_sys=: the saved colour, as always
         assert_eq!((s.key_tips, s.key_tips_seen), (true, [0; TIP_N]));
+        assert!(!s.tc_keys); // before tc_keys=: every key as it was
         assert!(s.ctrl_hints); // before ctrl_hints=: holding Ctrl shows the keycaps
         assert!(s.spot); // before last_item=: a folder come back to selects its last item
         assert!(s.net_refresh); // before net_refresh=: network folders are read again on their own
@@ -2269,6 +2278,9 @@ mod tests {
         // the other panes dimmed: off unless turned on, and written only then
         assert!(Session::parse("dim_idle=1\n").dim_idle && !Session::parse("").dim_idle && !Session::parse("dim_idle=yes\n").dim_idle);
         assert!(!Session::default().to_ini().contains("dim_idle="));
+        // Total Commander's keys: the same
+        assert!(Session::parse("tc_keys=1\n").tc_keys && !Session::parse("").tc_keys && !Session::parse("tc_keys=yes\n").tc_keys);
+        assert!(!Session::default().to_ini().contains("tc_keys="));
         let s = Session { key_tips_seen: [0, 0, 0, 0, 0, 0, 0, 2, 0], ..Session::default() };
         assert!(s.to_ini().contains("key_tips_seen=000000020\n"));
         assert_eq!(Session::parse(&s.to_ini()), s);
@@ -2411,6 +2423,7 @@ mod tests {
             start_tips: [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             habit_tips: [1, 1, 1],
             ctrl_hints: true,
+            tc_keys: false,
             spot: true,
             net_refresh: true,
             queue_copies: true,
@@ -2424,7 +2437,7 @@ mod tests {
             ext_tab: true,
         };
         let snap = b.snapshot();
-        for key in ["win=", "win_at=", "session=", "fav=", "qa_pin=", "recent=", "addr_cmd=", "filter_hist=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "side_dpi=", "update_skip="] {
+        for key in ["win=", "win_at=", "session=", "fav=", "qa_pin=", "recent=", "addr_cmd=", "filter_hist=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "tc_keys=", "side_dpi=", "update_skip="] {
             assert!(!snap.lines().any(|l| l.starts_with(key)), "{key} in a session file");
         }
         let mut got = a.clone();

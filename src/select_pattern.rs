@@ -2051,7 +2051,8 @@ pub(crate) unsafe fn select_old_versions(src: usize) {
     if !hits.is_empty() {
         diff_apply(src, &fv, &hits.iter().map(|&k| idx[k]).collect::<Vec<i32>>());
     }
-    set_note(old_versions_note(KO.load(Ordering::Relaxed), hits.len(), groups, bytes, narrowed(src)));
+    let note = old_versions_note(KO.load(Ordering::Relaxed), hits.len(), groups, bytes, narrowed(src));
+    set_note(tc_step(note, app(|a| a.s.tc_keys)));
 }
 
 #[cfg(test)]
