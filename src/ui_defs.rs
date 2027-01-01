@@ -106,6 +106,8 @@ pub(crate) const ID_ACCENT: usize = 1400; // + preset index
 pub(crate) const ID_ACCENT_PICK: usize = 1410;
 pub(crate) const ID_ACCENT_SYS: usize = 1411; // selection colour: follow Windows' accent colour
 pub(crate) const ID_TONE: usize = 1412; // + TONE_ITEMS index (1412–1415): the background tone of the light, then the dark theme
+pub(crate) const ID_TEXT: usize = 1416; // + TEXT_SIZES index (1416–1419): Grids' own text size (fonts.rs set_text_size)
+pub(crate) const TEXT_SIZES: [i32; 4] = [100, 115, 130, 150]; // percent of Windows' size
 pub(crate) const EM_SETSEL: u32 = 0xB1;
 pub(crate) const EM_GETSEL: u32 = 0xB0;
 pub(crate) const EM_SCROLLCARET: u32 = 0xB7;
@@ -131,6 +133,8 @@ pub(crate) const TVGN_CARET: usize = 9;
 pub(crate) const TVGN_PARENT: usize = 3;
 pub(crate) const TVM_SETBKCOLOR: u32 = 0x111D;
 pub(crate) const TVM_GETTOOLTIPS: u32 = 0x1119;
+pub(crate) const TVM_SETITEMHEIGHT: u32 = 0x111B;
+pub(crate) const TVM_GETITEMHEIGHT: u32 = 0x111C;
 // list-view messages (the Explorer list inside each pane)
 pub(crate) const LVM_GETBKCOLOR: u32 = 0x1000;
 pub(crate) const LVM_SETBKCOLOR: u32 = 0x1001;
@@ -221,7 +225,7 @@ pub(crate) static DENSE_ON: AtomicBool = AtomicBool::new(false); // copy of Sess
 pub(crate) static BIG_ON: AtomicBool = AtomicBool::new(false); // copy of Session::big_buttons for pane_geo and bar_grow_now
 pub(crate) static KIND_ON: AtomicBool = AtomicBool::new(true); // copy of Session::kind_ink for the list's custom draw
 pub(crate) static DIM_ON: AtomicBool = AtomicBool::new(false); // copy of Session::dim_idle, the same
-// px the UI font is taller than Windows' default at this DPI (Settings > Accessibility > Text size): the toolbar,
+// px the UI font is taller than Windows' default at this DPI (Settings > Accessibility > Text size, View > Text size): the toolbar,
 // pane bar, tab strip and status line grow by it so bigger text still fits. 0 at the default size. Set by apply_font.
 pub(crate) static TEXT_GROW: AtomicI32 = AtomicI32::new(0);
 

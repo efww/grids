@@ -4,7 +4,7 @@ use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_Size};
 use windows::Win32::System::SystemServices::SFGAO_GHOSTED;
 use windows::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, GetThemePartSize, OpenThemeData, BP_CHECKBOX, CBS_CHECKEDNORMAL, CBS_UNCHECKEDNORMAL, LVHITTESTINFO,
-    LVHT_ONITEMSTATEICON, LVIR_BOUNDS, LVIR_LABEL, LVIS_CUT, LVM_GETVIEW, LVM_HITTEST, LVS_EX_AUTOCHECKSELECT, LV_VIEW_DETAILS, TS_DRAW,
+    LVHT_ONITEMSTATEICON, LVIR_BOUNDS, LVIR_LABEL, LVIS_CUT, LVM_GETVIEW, LVM_HITTEST, LVM_SETVIEW, LVS_EX_AUTOCHECKSELECT, LV_VIEW_DETAILS, TS_DRAW,
 };
 
 // ---------- panes ----------
@@ -1482,6 +1482,11 @@ pub(crate) unsafe extern "system" fn dark_list_proc(h: HWND, msg: u32, wp: WPARA
             }
         }
     }
+    if msg == LVM_SETVIEW {
+        let r = DefSubclassProc(h, msg, wp, lp);
+        refont_list(h); // View > Text size: into Details or out of it
+        return r;
+    }
     name_box(msg, wp, lp).unwrap_or_else(|| DefSubclassProc(h, msg, wp, lp))
 }
 
@@ -1637,13 +1642,14 @@ pub(crate) unsafe fn draw_header_item(cd: &NMCUSTOMDRAW) {
 }
 
 // A pane's Explorer view(s) (new with each folder): hooked in either theme for the selection colour on the list
-// and round its name box.
+// and round its name box, and for View > Text size.
 pub(crate) unsafe fn hook_view(pane: HWND) {
     for v in children_of(pane, "SHELLDLL_DefView") {
         _ = SetWindowSubclass(v, Some(dark_view_proc), 1, 0);
     }
     for lv in children_of(pane, "SysListView32") {
         _ = SetWindowSubclass(lv, Some(dark_list_proc), 2, 0);
+        refont_list(lv);
     }
 }
 
@@ -2257,7 +2263,7 @@ pub(crate) unsafe fn draw_group_header(cd: &NMLVCUSTOMDRAW) -> bool {
         DT_LEFT
     };
     // the item count "(3)" is part of the shell's title string, so it is drawn as given
-    let font = HFONT(SendMessageW(lv, WM_GETFONT, None, None).0 as _);
+    let font = group_font(lv);
     text(dc, r, &String::from_utf16_lossy(&head[..n]), font, pal().text, align);
     let cy = (rc.top + rc.bottom) / 2;
     if align == DT_LEFT {

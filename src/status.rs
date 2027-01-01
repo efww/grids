@@ -2010,6 +2010,9 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         _ if head && (ID_TONE..ID_TONE + TONE_ITEMS.len()).contains(&id) => {
             ("The colour of the frame, toolbar, pane headers and tree, per theme", "테두리·도구줄·머리줄·트리의 색을 테마마다 고릅니다")
         }
+        _ if head && (ID_TEXT..ID_TEXT + TEXT_SIZES.len()).contains(&id) => {
+            ("Bigger text in Grids only: its bars, the tree, classic lists in Details view", "Grids만 글자를 키웁니다: 도구줄·탭·폴더 트리와 고전 목록의 자세히 보기")
+        }
         _ if head && VIEW_WIN.iter().any(|v| v.0 == id) => (
             "With Windows: calling Grids up, starting, tray icon, Explorer, desktop icons",
             "Windows와 함께 쓰기: 불러오기·시작 시 실행·알림 영역·탐색기·바탕 화면 아이콘",
@@ -2061,6 +2064,10 @@ pub(crate) fn view_help(id: usize, head: bool, ko: bool) -> Option<&'static str>
         id if id == ID_TONE + 1 => ("The light theme's frame and toolbar in gray, like Explorer's", "라이트 테마의 테두리·도구줄을 탐색기 같은 회색으로"),
         id if id == ID_TONE + 2 => ("The dark theme's frame, headers and tree in charcoal, as at first", "다크 테마의 테두리·머리줄·트리를 차콜로 (처음 색)"),
         id if id == ID_TONE + 3 => ("The dark theme's frame in black, its headers and tree darker too", "다크 테마의 테두리·도구줄은 검정, 머리줄·트리도 더 어둡게"),
+        id if id == ID_TEXT => ("Grids' text size as Windows sets it, as at first", "Grids 글자 크기를 Windows 설정 그대로 둡니다 (처음 크기)"),
+        id if id == ID_TEXT + 1 => ("Grids' own text size a little bigger; Windows and other apps stay", "Grids 글자 크기만 조금 키웁니다 (Windows와 다른 앱은 그대로)"),
+        id if id == ID_TEXT + 2 => ("Grids' own text size about a third bigger; Windows and other apps stay", "Grids 글자 크기만 3분의 1쯤 키웁니다 (Windows와 다른 앱은 그대로)"),
+        id if id == ID_TEXT + 3 => ("Grids' own text size half as big again; Windows and other apps stay", "Grids 글자 크기만 1.5배로 키웁니다 (Windows와 다른 앱은 그대로)"),
         ID_LANG => ("Menus and messages in Korean; pick again for English", "메뉴와 알림을 한국어로 (다시 누르면 영어)"),
         ID_TOUR => ("A short walk through Grids' main parts", "Grids의 주요 부분을 짧게 둘러봅니다"),
         ID_PRACTICE => ("Opens made-up files to try preview, copying, comparing and renaming on", "내 파일 대신 연습용 파일로 미리보기·복사·비교·이름 바꾸기를 해 봅니다"),

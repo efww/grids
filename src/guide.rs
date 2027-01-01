@@ -171,7 +171,10 @@ pub(crate) const GUIDE: [(Pair, &[Pair]); 15] = [
         &[
             ("Light or dark: View > Light / dark theme. The View button is on the top toolbar (`F10`).", "밝게·어둡게: 보기 > 라이트/다크 테마. 보기 버튼은 위쪽 도구줄에 있습니다(`F10`)."),
             ("Language: View > 한국어 (Korean). Pick it again for English.", "언어: 보기 > 한국어 (Korean). 다시 고르면 영어로 바뀝니다."),
-            ("Text size: in Windows, Settings > Accessibility > Text size. Grids follows it at once. For bigger buttons only: View > Bigger buttons.", "글자 크기: Windows의 설정 > 접근성 > 텍스트 크기. Grids에도 바로 적용됩니다. 버튼만 키우려면 보기 > 큰 버튼을 켭니다."),
+            (
+                "Text size, in Grids only: View > Text size. For every app: in Windows, Settings > Accessibility > Text size; Grids follows it at once. For bigger buttons only: View > Bigger buttons.",
+                "글자 크기: Grids만 키우려면 보기 > 글자 크기에서 고릅니다. 모든 앱을 함께 키우려면 Windows의 설정 > 접근성 > 텍스트 크기를 바꿉니다. Grids에도 바로 적용됩니다. 버튼만 키우려면 보기 > 큰 버튼을 켭니다.",
+            ),
             ("In the quick preview, `Ctrl+=` and `Ctrl+-` make the text bigger and smaller.", "미리보기에서는 `Ctrl+=`와 `Ctrl+-`로 글자를 키우고 줄입니다."),
         ],
     ),

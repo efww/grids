@@ -62,6 +62,7 @@ pub(crate) struct Session {
     pub(crate) fav_quick: bool,        // favourites are pinned to Explorer's Quick access too (View menu, favourites.rs sync_quick_pins), app-wide
     pub(crate) tone_light: bool,       // the light theme's background is gray, not ivory (View menu, panes.rs set_tone), app-wide
     pub(crate) tone_dark: bool,        // the dark theme's is black, not charcoal
+    pub(crate) text_size: i32,         // Grids' own text, percent of Windows' size: one of TEXT_SIZES (View menu, fonts.rs set_text_size), app-wide
     pub(crate) qa_pins: Vec<String>,   // the folders Grids itself pinned there, the only ones it unpins; app-wide
     pub(crate) ext_tab: bool,          // folders handed over by other apps open in a new tab or go to the pane showing them (View menu, sessions_ui.rs ext_open), app-wide
 }
@@ -127,6 +128,7 @@ impl Default for Session {
             fav_quick: false,
             tone_light: false,
             tone_dark: false,
+            text_size: 100,
             qa_pins: Vec::new(),
             ext_tab: true,
         }
@@ -435,6 +437,7 @@ impl Session {
                 "fav_quick" => s.fav_quick = v.trim() == "1",
                 "tone_light" => s.tone_light = v.trim() == "gray",
                 "tone_dark" => s.tone_dark = v.trim() == "black",
+                "text_size" => s.text_size = v.trim().parse().ok().filter(|p| TEXT_SIZES.contains(p)).unwrap_or(100),
                 "qa_pin" if !v.trim().is_empty() => s.qa_pins.push(v.trim().to_string()),
                 "lang" => s.ko = v.trim() == "ko",
                 "session" => s.file = v.trim().to_string(),
@@ -565,6 +568,9 @@ impl Session {
         if self.tone_dark {
             o += "tone_dark=black\n"; // only when not charcoal, as compact
         }
+        if self.text_size != 100 {
+            o += &format!("text_size={}\n", self.text_size); // only when not Windows' size, as compact
+        }
         o += &format!("lang={}\n", if self.ko { "ko" } else { "en" });
         if !self.file.is_empty() && one(&self.file) {
             o += &format!("session={}\n", self.file);
@@ -620,8 +626,8 @@ impl Session {
         // shortcut tips, Ctrl hints and Total Commander's keys are app-wide: a session file carries the default switches and no counts
         let (key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints) = (true, [0; TIP_N], [0; START_N], [0; HABIT_N], true);
         // the tree width is not part of a session's layout (take_layout), so no DPI for it either
-        // nor the skipped update: this PC's, not the layout's
-        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), qa_pins: Vec::new(), recent: Vec::new(), cmd_hist: Vec::new(), filter_hist: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, tc_keys: false, update_skip: String::new(), ..self.clone() }.to_ini()
+        // nor the skipped update and the text size: this PC's, not the layout's
+        Session { win: None, places: Vec::new(), side_dpi: 0, file: String::new(), favs: Vec::new(), qa_pins: Vec::new(), recent: Vec::new(), cmd_hist: Vec::new(), filter_hist: Vec::new(), order: Vec::new(), rn_presets: Vec::new(), key_tips, key_tips_seen, start_tips, habit_tips, ctrl_hints, tc_keys: false, text_size: 100, update_skip: String::new(), ..self.clone() }.to_ini()
     }
 
     /// Takes grid + folders from a named session; window position and sidebar width stay as they are.
@@ -1795,6 +1801,7 @@ mod tests {
             fav_quick: true,
             tone_light: true,
             tone_dark: true,
+            text_size: 130,
             qa_pins: strs(&[r"C:\Users\홍길동"]),
             ext_tab: false,
         }
@@ -1860,6 +1867,7 @@ mod tests {
             "fav_quick=1",
             "tone_light=gray",
             "tone_dark=black",
+            "text_size=130",
             "lang=ko",
             r"session=C:\Grids\sessions\일.grids",
             "order=15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0",
@@ -2292,6 +2300,14 @@ mod tests {
         assert_eq!(tones("tone_light=gray\r\n"), ["tone_light=gray"]);
         assert_eq!(tones("tone_dark=black\n"), ["tone_dark=black"]);
         assert!(tones("tone_light=black\ntone_dark=gray\n").is_empty() && tones("tone_light=1\ntone_dark=\n").is_empty() && tones("").is_empty());
+        // text size: only the menu's own sizes count, and 100 isn't written
+        for (v, want) in [("115", 115), ("130", 130), (" 150 ", 150), ("100", 100), ("120", 100), ("-130", 100), ("130%", 100), ("", 100), ("x", 100)] {
+            let s = Session::parse(&format!("text_size={v}\n"));
+            assert_eq!(s.text_size, want, "{v:?}");
+            assert_eq!(s.to_ini().contains("text_size="), want != 100, "{v:?}");
+            assert_eq!(Session::parse(&s.to_ini()).text_size, want);
+        }
+        assert_eq!(Session::parse("").text_size, 100);
         // name colours: on unless turned off, and written only then
         assert!(Session::default().kind_ink && Session::parse("").kind_ink && Session::parse("kind_ink=1\n").kind_ink);
         assert!(!Session::parse("kind_ink=0\n").kind_ink);
@@ -2457,11 +2473,12 @@ mod tests {
             fav_quick: false,
             tone_light: false,
             tone_dark: false,
+            text_size: 100,
             qa_pins: strs(&[r"F:\fav"]),
             ext_tab: true,
         };
         let snap = b.snapshot();
-        for key in ["win=", "win_at=", "session=", "fav=", "qa_pin=", "recent=", "addr_cmd=", "filter_hist=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "tc_keys=", "side_dpi=", "update_skip="] {
+        for key in ["win=", "win_at=", "session=", "fav=", "qa_pin=", "recent=", "addr_cmd=", "filter_hist=", "order=", "rename_preset=", "key_tips_seen=", "start_tips=", "habit_tips=", "key_tips=0", "ctrl_hints=0", "tc_keys=", "text_size=", "side_dpi=", "update_skip="] {
             assert!(!snap.lines().any(|l| l.starts_with(key)), "{key} in a session file");
         }
         let mut got = a.clone();

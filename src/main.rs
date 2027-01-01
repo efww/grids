@@ -925,6 +925,7 @@ mod tests {
         main.extend((0..LIGHT.accents.len()).map(|k| ID_ACCENT + k));
         main.extend([ID_ACCENT_PICK, ID_ACCENT_SYS]);
         main.extend((0..TONE_ITEMS.len()).map(|k| ID_TONE + k));
+        main.extend((0..TEXT_ITEMS.len()).map(|k| ID_TEXT + k));
         distinct("main WM_COMMAND", &main);
         // the view menu's copies of toolbar buttons send those buttons' commands, already counted once above
         assert!(VIEW_BUTTONS.iter().all(|v| main.iter().filter(|&&id| id == v.0).count() == 1));
@@ -4938,7 +4939,7 @@ mod tests {
         // The language item ("한국어 (Korean)") is not in these tables; the READMEs name it as English or Korean.
         let skip = [ID_HELP, ID_ABOUT];
         let mut names: Vec<(&str, &str)> = VIEW_TOP.iter().chain(&VIEW_END).chain(&VIEW_BUTTONS).filter(|v| !skip.contains(&v.0)).map(|v| (v.1, v.2)).collect();
-        names.extend([VIEW_COLOUR, VIEW_TONE]);
+        names.extend([VIEW_COLOUR, VIEW_TONE, VIEW_TEXT]);
         // the Windows integration submenu's items by their path: "View > Windows integration > <name>"
         let names = names.into_iter().map(|n| ("", n)).chain(VIEW_WIN.iter().map(|v| (" > ", (v.1, v.2))));
         let missing: Vec<String> = names
@@ -4975,6 +4976,7 @@ mod tests {
                 (p(&VIEW_WIN_ITEM), VIEW_WIN.iter().map(|v| p(&(v.1, v.2))).collect::<Vec<_>>()),
                 (p(&VIEW_COLOUR), [ACCENT_SYS_ITEM, ACCENT_PICK_ITEM].iter().chain(&ACCENT_ITEMS).map(&p).collect()),
                 (p(&VIEW_TONE), TONE_ITEMS.iter().map(&p).collect()),
+                (p(&VIEW_TEXT), TEXT_ITEMS.iter().map(&p).collect()),
             ];
             let mut top: Vec<String> = VIEW_TOP.iter().chain(&VIEW_BUTTONS).chain(&VIEW_END).map(|v| p(&(v.1, v.2))).collect();
             top.extend(subs.iter().map(|s| s.0.clone()));
@@ -5013,7 +5015,7 @@ mod tests {
             assert!(ko == en || ko.split('\t').next().unwrap().contains(&format!("(&{c})")), "{ko}");
             c
         };
-        // the top level as make_menus puts it up (Selection colour's heading as 0, Windows integration's as 1, the background tone's as 2)
+        // the top level as make_menus puts it up (Selection colour's heading as 0, Windows integration's as 1, the background tone's as 2, the text size's as 3)
         let mut top = vec![VIEW_BUTTONS[0]];
         for v in VIEW_TOP {
             if v.0 == ID_FOLLOW {
@@ -5021,7 +5023,7 @@ mod tests {
             }
             top.push(v);
         }
-        top.extend([(0, VIEW_COLOUR.0, VIEW_COLOUR.1), (2, VIEW_TONE.0, VIEW_TONE.1), (ID_LANG, VIEW_LANG, VIEW_LANG)]);
+        top.extend([(0, VIEW_COLOUR.0, VIEW_COLOUR.1), (2, VIEW_TONE.0, VIEW_TONE.1), (3, VIEW_TEXT.0, VIEW_TEXT.1), (ID_LANG, VIEW_LANG, VIEW_LANG)]);
         top.extend(VIEW_END);
         let of: std::collections::HashMap<usize, char> = top.iter().map(|&(id, en, ko)| (id, letter(en, ko))).collect();
         assert_eq!(of.len(), top.len());
@@ -5053,6 +5055,11 @@ mod tests {
         assert_eq!(sub.len(), n, "a Selection colour letter is used twice");
         let tones: std::collections::HashSet<char> = TONE_ITEMS.iter().map(|&(en, ko)| letter(en, ko)).collect();
         assert_eq!(tones.len(), TONE_ITEMS.len(), "a background tone letter is used twice");
+        let sizes: std::collections::HashSet<char> = TEXT_ITEMS.iter().map(|&(en, ko)| letter(en, ko)).collect();
+        assert_eq!(sizes.len(), TEXT_ITEMS.len(), "a text size letter is used twice");
+        for ((en, ko), pct) in TEXT_ITEMS.iter().zip(TEXT_SIZES) {
+            assert!(menu_shown(en).ends_with(&format!(" {pct}%")) && menu_shown(ko).ends_with(&format!(" {pct}%")), "{en} / {ko}");
+        }
         // the shortcut window's and both READMEs' Alt / F10 row give an example that picks at once: X
         let ext = VIEW_TOP.iter().find(|v| v.0 == ID_EXT).unwrap();
         let docs = [
@@ -5096,6 +5103,7 @@ mod tests {
         view.extend([(ID_ACCENT_SYS, "", ""), (ID_ACCENT_PICK, "", "")]);
         view.extend((0..LIGHT.accents.len()).map(|k| (ID_ACCENT + k, "", "")));
         view.extend((0..TONE_ITEMS.len()).map(|k| (ID_TONE + k, "", "")));
+        view.extend((0..TEXT_ITEMS.len()).map(|k| (ID_TEXT + k, "", "")));
         for (id, en, ko) in view {
             // this one's help is the keys it turns on
             let (en, ko) = if id == ID_TC_KEYS { (TC_KEY_CAPS, TC_KEY_CAPS) } else { (en, ko) };
@@ -5103,6 +5111,7 @@ mod tests {
         }
         check("view: Selection colour".into(), ("", ""), &|ko| view_help(ID_ACCENT_SYS, true, ko));
         check("view: background tone".into(), ("", ""), &|ko| view_help(ID_TONE, true, ko));
+        check("view: text size".into(), ("", ""), &|ko| view_help(ID_TEXT, true, ko));
         check("view: Windows integration".into(), ("", ""), &|ko| view_help(VIEW_WIN[0].0, true, ko));
         assert_eq!(view_help(0, false, false), None);
         // the ⇄ menu: pane rows, other folders, the shell helpers; (number, label, also a submenu's first item)
@@ -5455,6 +5464,11 @@ mod tests {
         s.tone_light = true;
         assert_eq!(view_changes(&s, &new), [ID_TONE]);
         assert!(reset_text(&s, &new, false).starts_with("Background tone of the theme: Light: gray, Dark: black → Light: ivory, Dark: charcoal\n\n"));
+        // the text size: from the size picked to Windows' own
+        let s = Session { text_size: 150, ..new.clone() };
+        assert_eq!(view_changes(&s, &new), [ID_TEXT]);
+        assert!(reset_text(&s, &new, true).starts_with("글자 크기: 아주 크게 150% → 보통 100%\n\n"));
+        assert!(reset_text(&s, &new, false).starts_with("Text size: Largest 150% → Normal 100%\n\n"));
         // favourites, the language, Windows integration, update checks and what the tips learned aren't view settings
         let s = Session { favs: vec!["C:".into()], ko: true, ext_tab: false, hotkey: false, updates: false, dark: true, key_tips_seen: [1; TIP_N], ..new.clone() };
         assert!(view_changes(&s, &new).is_empty());

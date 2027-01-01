@@ -590,6 +590,8 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     close_tour(false); // measured for the old font
                     apply_font();
                     fit_load();
+                } else {
+                    refont_views(); // Explorer's list and tree may have gone back to Windows' font on their own
                 }
             }
             // system colours changed (another contrast theme picked), or the window colour (Windows' accent)
@@ -939,6 +941,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ID_ACCENT_PICK => pick_accent(),
                 ID_ACCENT_SYS => follow_sys_accent(),
                 id if (ID_TONE..ID_TONE + TONE_ITEMS.len()).contains(&id) => set_tone(id - ID_TONE >= 2, (id - ID_TONE) % 2 == 1),
+                id if (ID_TEXT..ID_TEXT + TEXT_SIZES.len()).contains(&id) => set_text_size(TEXT_SIZES[id - ID_TEXT]),
                 ID_KEYS => open_keys(),
                 ID_NOTES => open_note_log(true), // posted: the view menu is closed by now
                 ID_TOUR => open_tour(),
@@ -1000,6 +1003,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let (gray, black) = app(|a| (a.s.tone_light, a.s.tone_dark));
                 for (k, on) in [!gray, gray, !black, black].into_iter().enumerate() {
                     check(ID_TONE + k, on);
+                }
+                let size = app(|a| a.s.text_size);
+                for (k, pct) in TEXT_SIZES.into_iter().enumerate() {
+                    check(ID_TEXT + k, pct == size);
                 }
                 let sub = HMENU(wp.0 as _);
                 let n = GetMenuItemCount(Some(sub));
@@ -1089,6 +1096,8 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 } else {
                     _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
+                // the lists and the tree hear of the new DPI after this, and may take Windows' font for it
+                _ = PostMessageW(Some(h), WM_FONT_SYNC, WPARAM(0), LPARAM(0));
             }
             WM_CLOSE => {
                 save_session();
@@ -4382,6 +4391,10 @@ pub(crate) const ACCENT_ITEMS: [(&str, &str); 6] =
 pub(crate) const VIEW_TONE: (&str, &str) = ("Background tone o&f the theme", "테마 바탕 톤(&F)");
 pub(crate) const TONE_ITEMS: [(&str, &str); 4] =
     [("Light: &ivory", "라이트: 아이보리(&I)"), ("Light: &gray", "라이트: 회색(&G)"), ("Dark: &charcoal", "다크: 차콜(&C)"), ("Dark: &black", "다크: 검정(&B)")];
+// The text size submenu under that: ID_TEXT + index, one for each of TEXT_SIZES.
+pub(crate) const VIEW_TEXT: (&str, &str) = ("Text si&ze", "글자 크기(&Z)");
+pub(crate) const TEXT_ITEMS: [(&str, &str); TEXT_SIZES.len()] =
+    [("&Normal 100%", "보통 100%(&N)"), ("&Large 115%", "크게 115%(&L)"), ("La&rger 130%", "더 크게 130%(&R)"), ("Lar&gest 150%", "아주 크게 150%(&G)")];
 
 // View > Reset view settings…: the switches it puts back, each with its setting. What it leaves alone (Windows' own
 // settings, Windows integration, the language, update checks) is listed in the view_reset_changes test.
@@ -4404,7 +4417,7 @@ pub(crate) const VIEW_RESET: [(usize, fn(&Session) -> bool); 15] = [
 ];
 
 /// The view settings that differ from a new install's, by command; ID_ACCENT_SYS stands for the selection colour as a
-/// whole (both themes' colours and following Windows' accent), ID_TONE for both themes' background tones.
+/// whole (both themes' colours and following Windows' accent), ID_TONE for both themes' background tones, ID_TEXT for the text size.
 pub(crate) fn view_changes(s: &Session, new: &Session) -> Vec<usize> {
     let colour = |s: &Session| (s.accent, s.accent_dark, s.accent_sys);
     let mut ids: Vec<usize> = VIEW_RESET.iter().filter(|(_, on)| on(s) != on(new)).map(|r| r.0).collect();
@@ -4413,6 +4426,9 @@ pub(crate) fn view_changes(s: &Session, new: &Session) -> Vec<usize> {
     }
     if (s.tone_light, s.tone_dark) != (new.tone_light, new.tone_dark) {
         ids.push(ID_TONE);
+    }
+    if s.text_size != new.text_size {
+        ids.push(ID_TEXT);
     }
     ids
 }
@@ -4456,6 +4472,10 @@ pub(crate) fn reset_text(s: &Session, new: &Session, ko: bool) -> String {
         let (from, to): (Vec<_>, Vec<_>) = changed.map(|(k, was, now)| (item(k + was as usize), item(k + now as usize))).unzip();
         out += &format!("{}: {} → {}\n", shown(VIEW_TONE.0, VIEW_TONE.1), from.join(", "), to.join(", "));
     }
+    if ids.contains(&ID_TEXT) {
+        let item = |pct: i32| TEXT_SIZES.iter().position(|&p| p == pct).map_or(String::new(), |k| shown(TEXT_ITEMS[k].0, TEXT_ITEMS[k].1));
+        out += &format!("{}: {} → {}\n", shown(VIEW_TEXT.0, VIEW_TEXT.1), item(s.text_size), item(new.text_size));
+    }
     out.push('\n');
     out + t(
         "Pane folders, layout, sessions, favourites, hidden files, extensions and item check boxes, the language, update checks and Windows integration stay as they are.",
@@ -4487,6 +4507,9 @@ unsafe fn reset_view(h: HWND) {
     if ids.contains(&ID_TONE) {
         put_tone(false, new.tone_light);
         put_tone(true, new.tone_dark);
+    }
+    if ids.contains(&ID_TEXT) {
+        put_text_size(new.text_size);
     }
     for &id in ids.iter().filter(|&&id| id != ID_ACCENT_SYS) {
         flip_view(h, id);
@@ -4593,6 +4616,11 @@ pub(crate) unsafe fn make_menus() -> Result<HMENU> {
         item(tones, MF_STRING, ID_TONE + k, tr(en, ko))?;
     }
     item(view, MF_POPUP, tones.0 as usize, tr(VIEW_TONE.0, VIEW_TONE.1))?;
+    let sizes = CreatePopupMenu()?;
+    for (k, (en, ko)) in TEXT_ITEMS.iter().enumerate() {
+        item(sizes, MF_STRING, ID_TEXT + k, tr(en, ko))?;
+    }
+    item(view, MF_POPUP, sizes.0 as usize, tr(VIEW_TEXT.0, VIEW_TEXT.1))?;
     AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null())?;
     item(view, MF_STRING, ID_LANG, VIEW_LANG)?;
     AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null())?;

@@ -200,7 +200,12 @@ const VIEW_GROUP: (&str, &str) = ("View menu settings", "보기 메뉴 설정");
 const VIEW_SKIP: [usize; 11] = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
 
 // As KEY_WORDS, for these rows by command: lower case, only words the item's name and help lack.
-const VIEW_WORDS: [(usize, &str); 9] = [
+const TEXT_WORDS: &str = "글씨 폰트 확대 font zoom";
+const VIEW_WORDS: [(usize, &str); 13] = [
+    (ID_TEXT, TEXT_WORDS),
+    (ID_TEXT + 1, TEXT_WORDS),
+    (ID_TEXT + 2, TEXT_WORDS),
+    (ID_TEXT + 3, TEXT_WORDS),
     (ID_EXT, "확장자"),
     (ID_CHECKS, "checkbox 체크박스"),
     (ID_BIG, "touch 터치"),
@@ -212,9 +217,10 @@ const VIEW_WORDS: [(usize, &str); 9] = [
     (ID_PRACTICE, "튜토리얼 tutorial 따라하기"),
 ];
 
-// Every plain View menu item, the language one too: (command, English, Korean).
+// Every plain View menu item, the text sizes and the language one too: (command, English, Korean).
 pub(crate) fn view_items() -> impl Iterator<Item = (usize, &'static str, &'static str)> {
-    VIEW_BUTTONS.into_iter().chain(VIEW_TOP).chain(VIEW_WIN).chain([(ID_LANG, VIEW_LANG, VIEW_LANG)]).chain(VIEW_END)
+    let sizes = TEXT_ITEMS.into_iter().enumerate().map(|(k, (en, ko))| (ID_TEXT + k, en, ko));
+    VIEW_BUTTONS.into_iter().chain(VIEW_TOP).chain(VIEW_WIN).chain(sizes).chain([(ID_LANG, VIEW_LANG, VIEW_LANG)]).chain(VIEW_END)
 }
 
 // A View item's command by its name on the menu, in either language: any case, with or without its last "…".
@@ -245,6 +251,7 @@ unsafe fn view_state(id: usize) -> Option<bool> {
         ID_DEFOPEN => Some(default_open_on()),
         ID_WINE => Some(wine_on()),
         ID_ASSOC => Some(assoc_on()),
+        _ if (ID_TEXT..ID_TEXT + TEXT_SIZES.len()).contains(&id) => Some(app(|a| a.s.text_size) == TEXT_SIZES[id - ID_TEXT]),
         _ => toggle_state(id),
     }
 }
@@ -1422,6 +1429,7 @@ mod tests {
         let skip = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
         let mut want: Vec<usize> = VIEW_BUTTONS.iter().chain(&VIEW_TOP).chain(&VIEW_WIN).chain(&VIEW_END).map(|v| v.0).filter(|id| !skip.contains(id)).collect();
         want.push(ID_LANG);
+        want.extend((0..TEXT_SIZES.len()).map(|k| ID_TEXT + k));
         want.sort();
         let ids = |rows: &[KeyRow]| rows.iter().map(|r| r.cmd).collect::<Vec<_>>();
         let mut got = ids(&en);
@@ -1454,6 +1462,7 @@ mod tests {
         let finds = [
             ("확장자", ID_EXT), ("체크박스", ID_CHECKS), ("체크 박스", ID_CHECKS), ("checkbox", ID_CHECKS), ("확인란", ID_CHECKS),("다크모드", theme), ("다크 모드", theme), ("Dark mode", theme), ("startup", ID_AUTOSTART), ("시작 시 실행", ID_AUTOSTART), ("자동 실행", ID_AUTOSTART),
             ("흐리게", ID_DIM_IDLE), ("dim", ID_DIM_IDLE), ("compact", ID_COMPACT), ("촘촘한", ID_COMPACT), ("큰 버튼", ID_BIG), ("터치", ID_BIG), ("touch", ID_BIG), ("bigger", ID_BIG), ("tray", ID_TRAY), ("기본 탐색기", ID_DEFOPEN), ("language", ID_LANG), ("업데이트 확인", ID_UPDATES), ("tutorial", ID_PRACTICE), ("따라 하기", ID_PRACTICE),
+            ("글자 크기", ID_TEXT + 2), ("글씨", ID_TEXT + 2), ("폰트", ID_TEXT + 2), ("확대", ID_TEXT + 2), ("text size", ID_TEXT + 2), ("font", ID_TEXT + 2), ("zoom", ID_TEXT + 2),
         ];
         for (q, id) in finds {
             let hit = keys_filter(q, &all_en, &all_ko);
