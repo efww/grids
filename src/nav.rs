@@ -1919,12 +1919,16 @@ pub(crate) const M_INUSE: (&str, &str) = ("&Which program is using this?", "어�
 pub(crate) const M_HASH: (&str, &str) = ("Chec&ksum (SHA-256) of the selected files", "선택한 파일의 체크섬(SHA-256)(&K)");
 pub(crate) const M_HASH_STOP: (&str, &str) = ("Stop the chec&ksum ({p}%)", "체크섬 계산 중지(&K) ({p}%)");
 pub(crate) const M_ORG: (&str, &str) = ("Sort the selected files into &date, kind, name, count or size folders", "선택한 파일을 날짜·종류·이름·개수·용량별 폴더로 정리(&D)");
-pub(crate) const M_PHOTO: (&str, &str) = ("P&hotos: smaller copies, one PDF, desktop background, out of documents, find the same photo", "사진: 크기 줄인 사본 · PDF로 묶기 · 바탕 화면 배경 · 문서에서 꺼내기 · 같은 사진 찾기(&H)");
+pub(crate) const M_PHOTO: (&str, &str) = ("P&hotos: smaller copies, one PDF, desktop background, out of documents, find the same photo, thumbnails", "사진: 크기 줄인 사본 · PDF로 묶기 · 바탕 화면 배경 · 문서에서 꺼내기 · 같은 사진 찾기 · 썸네일(&H)");
 // in its submenu, under S / M / L
 pub(crate) const M_PHOTO_PDF: (&str, &str) = ("Combine into one &PDF — one photo per page, by name", "PDF 하나로 묶기 — 한 장에 한 쪽, 이름순(&P)");
 pub(crate) const M_WALL: (&str, &str) = ("Set as desktop &background", "바탕 화면 배경으로(&B)");
 pub(crate) const M_DOC_PICS: (&str, &str) = ("Save the pictures inside &documents", "문서에 든 사진 꺼내기(&D)");
 pub(crate) const M_SAME: (&str, &str) = ("&Find the same photo in other sizes and select the smaller ones", "크기·화질만 다른 같은 사진 찾아 선택(&F)");
+// one row: the whole folder, or with pictures or videos selected those
+pub(crate) const M_THUMBS: (&str, &str) = ("Prepare &thumbnails for this folder — subfolders too", "이 폴더 썸네일 미리 만들기 — 하위 폴더까지(&T)");
+pub(crate) const M_THUMBS_NEW: (&str, &str) = ("Make new &thumbnails for the selected files", "고른 파일 썸네일 새로 만들기(&T)");
+pub(crate) const M_THUMBS_STOP: (&str, &str) = ("Stop making &thumbnails ({p}%)", "썸네일 만들기 중지(&T) ({p}%)");
 // '!' in a tail: every letter and the signs the other rows use are taken
 pub(crate) const M_RECODE: (&str, &str) = ("Fix garbled text files (UTF-8 copies)  (&!)", "글자 깨지는 텍스트 파일 고치기(&!) (UTF-8 사본)");
 // '>' in a tail: every letter and most signs are taken. "CSV" first, to tell it from M_SPLIT, which joins one file's pieces
@@ -2033,8 +2037,8 @@ pub(crate) const M_WM_PAIR: (&str, &str) = ("Compa&re the 2 selected items with 
 pub(crate) const M_WM_PANE: (&str, &str) = ("Compa&re this folder with WinMerge", "이 폴더를 WinMerge로 비교(&R)");
 
 // The rows that stop a job under way, each in its item's place with the same letter.
-pub(crate) const M_STOPS: [(&str, &str); 13] =
-    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_EXTRA_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP];
+pub(crate) const M_STOPS: [(&str, &str); 14] =
+    [M_HASH_STOP, M_DUPES_STOP, M_HAVE_STOP, M_SAME_STOP, M_SPLIT_STOP, M_EMPTY_STOP, M_JUNK_STOP, M_COMPOSE_STOP, M_EXTRA_STOP, M_PRINT_STOP, M_CHANGED_STOP, M_LONGPATH_STOP, M_FETCH_STOP, M_THUMBS_STOP];
 
 // A row as the menu shows it is one of those, in either language.
 pub(crate) fn stop_row(text: &str) -> bool {
@@ -2301,7 +2305,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
             p if is_have_pick(p) => MI_DIFF,
             p if is_extra_pick(p) => MI_EMPTY, // Delete
             p if is_org_pick(p) => MI_ORG,
-            p if is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || is_wall_pick(p) => MI_PHOTO,
+            p if is_photo_pick(p) || p == ID_PHOTO_PDF || p == ID_DOC_PICS || p == ID_SAME || p == ID_THUMBS || p == ID_THUMBS_NEW || is_wall_pick(p) => MI_PHOTO,
             p if is_touch_pick(p) => MI_TOUCH,
             p if is_split_pick(p) => MI_SPLIT,
             _ => MI_WINMERGE, // ID_WM_PAIR and ID_WM_PANE's rows: is_shell_pick's last

@@ -1162,11 +1162,15 @@ fn list_icons<'a>(items: impl Iterator<Item = (&'a str, bool)>) -> Vec<i32> {
         .collect()
 }
 
+/// Pictures and videos by extension (lower case), for their thumbnails: not .ts (often TypeScript) or icons.
+pub(crate) fn thumb_ext(e: &str) -> bool {
+    !matches!(e, "ts" | "ico" | "cur") && (PICS.contains(&e) || VIDEOS.contains(&e))
+}
+
 /// Which of a folder's files (name, attributes), in the list's order, get a tile: the first pictures and videos, none
-/// when there is only one. Not online-only ones (a thumbnail would download them), .ts (often TypeScript) or icons.
+/// when there is only one. Not online-only ones: a thumbnail would download them.
 fn tile_files<'a>(files: impl Iterator<Item = (&'a str, u32)>) -> Vec<usize> {
-    let shown = |e: &str| !matches!(e, "ts" | "ico" | "cur") && (PICS.contains(&e) || VIDEOS.contains(&e));
-    let found: Vec<usize> = files.enumerate().filter(|(_, (n, attr))| !cloud_only(*attr) && shown(&ext_of(n))).map(|(k, _)| k).take(TILES_MAX).collect();
+    let found: Vec<usize> = files.enumerate().filter(|(_, (n, attr))| !cloud_only(*attr) && thumb_ext(&ext_of(n))).map(|(k, _)| k).take(TILES_MAX).collect();
     if found.len() < 2 { Vec::new() } else { found }
 }
 

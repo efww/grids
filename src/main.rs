@@ -109,6 +109,7 @@ mod conflicts;
 mod recent_changes;
 mod long_paths;
 mod fetch;
+mod thumbs;
 mod freeup;
 mod split;
 mod fastdel;
@@ -187,6 +188,7 @@ use conflicts::*;
 use recent_changes::*;
 use long_paths::*;
 use fetch::*;
+use thumbs::*;
 use freeup::*;
 use split::*;
 use fastdel::*;
@@ -793,6 +795,7 @@ fn main() -> Result<()> {
         PACK_STOP.store(true, Ordering::Relaxed); // a ZIP being written: stopped and removed
         SPLIT_STOP.store(true, Ordering::Relaxed); // a file being split or joined: stopped, its new files removed
         fetch_stop(); // online-only files being downloaded: it only reads, so it isn't waited for
+        THUMBS_STOP.store(true, Ordering::SeqCst); // thumbnails being made: the same
         TIDY_STOP.store(true, Ordering::SeqCst); // a look for empty folders, junk files, split-up names or what the original lacks: ended, nothing asked
         TOUCH_STOP.store(true, Ordering::SeqCst); // a look for the folders' newest files: the same
         for job in JOBS.take() {
@@ -874,7 +877,7 @@ mod tests {
             assert_eq!(open_in_pick(ID_EXTRA_TO + k), OpenPick::Shell);
             menu.extend([ID_OPEN_TO + k, ID_COPY_TO + k, ID_MOVE_TO + k, ID_SWAP_TO + k, ID_WM_PANE + k, ID_DIFF_TO + k, ID_LOCK_TO + k, ID_UNPACK_TO + k, ID_SKEL_TO + k, ID_PACK_TO + k, ID_NEWER_TO + k, ID_KEEP_TO + k, ID_HAVE_TO + k, ID_EXTRA_TO + k]);
         }
-        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_REPLACE, ID_LOGIN, ID_ORG,ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_ORG_MATCH, ID_ORG_PART,ID_ORG_PART + 1, ID_ORG_PART + 2, ID_ORG_PART + 3, ID_ORG_PART + 4, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FETCH, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_NEWER_STOP, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
+        let shell = [ID_INUSE, ID_WM_PAIR, ID_DOCCMP, ID_RECODE, ID_MERGE, ID_PRINT, ID_HASH, ID_GROUP, ID_UNGROUP, ID_STAMP, ID_COPIES, ID_REPLACE, ID_LOGIN, ID_ORG,ID_ORG + 1, ID_ORG + 2, ID_ORG_KIND, ID_ORG_NAME, ID_ORG_MATCH, ID_ORG_PART,ID_ORG_PART + 1, ID_ORG_PART + 2, ID_ORG_PART + 3, ID_ORG_PART + 4, ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_USAGE, ID_LIST, ID_CLIPADD, ID_RESTORE, ID_PAIRS, ID_CLIPSEL, ID_MKLIST, ID_EXPLORER, ID_WT_TABS, ID_LINK, ID_PHOTO, ID_PHOTO + 1, ID_PHOTO + 2, ID_PHOTO_PDF, ID_DOC_PICS, ID_SAME, ID_THUMBS, ID_THUMBS_NEW, ID_DUPES, ID_OLDVER, ID_GREP, ID_TOUCH, ID_TOUCH + 1, ID_TOUCH + 2, ID_TOUCH_DIRS, ID_UNBLOCK, ID_UNDELETE, ID_UNSYNCED, ID_CONFLICTS, ID_FETCH, ID_FREEUP, ID_CHANGED, ID_LONGPATH, ID_SKEL_CHOOSE, ID_NEWER_CHOOSE, ID_NEWER_STOP, ID_KEEP_CHOOSE, ID_SPLIT, ID_SPLIT + 4, ID_JOIN, ID_SPLIT_STOP];
         for p in shell.into_iter().chain(ID_WALL..ID_WALL + WALL_ROWS) {
             assert_eq!(open_in_pick(p), OpenPick::Shell, "{p}");
             menu.push(p);
@@ -5133,7 +5136,7 @@ mod tests {
         let shell = [
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
-            (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_COPIES, M_COPIES), (ID_REPLACE, M_REPLACE), (ID_LOGIN, M_LOGIN), (ID_EMPTY, M_EMPTY), (ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE), (ID_COMPOSE, M_COMPOSE_STOP), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_DUPES, M_SAME_STOP), (ID_SAME, M_SAME), (ID_OLDVER, M_OLDVER), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
+            (ID_STAMP, M_STAMP), (ID_STAMP, M_STAMP_N), (ID_COPIES, M_COPIES), (ID_REPLACE, M_REPLACE), (ID_LOGIN, M_LOGIN), (ID_EMPTY, M_EMPTY), (ID_EMPTY, M_EMPTY_STOP), (ID_JUNK, M_JUNK), (ID_JUNK, M_JUNK_STOP), (ID_COMPOSE, M_COMPOSE), (ID_COMPOSE, M_COMPOSE_STOP), (ID_DUPES, M_DUPES), (ID_DUPES, M_DUPES_STOP), (ID_DUPES, M_HAVE_STOP), (ID_DUPES, M_SAME_STOP), (ID_SAME, M_SAME), (ID_THUMBS, M_THUMBS), (ID_THUMBS, M_THUMBS_STOP), (ID_THUMBS_NEW, M_THUMBS_NEW), (ID_OLDVER, M_OLDVER), (ID_GREP, M_GREP), (ID_USAGE, M_USAGE),
             (ID_LIST, M_LIST), (ID_LIST, M_LIST_N), (ID_CLIPADD, M_CLIPADD), (ID_CLIPADD, M_CLIPADD_N), (ID_RESTORE, M_RESTORE), (ID_PAIRS, M_PAIRS), (ID_CLIPSEL, M_CLIPSEL), (ID_MKLIST, M_MKLIST),
             (ID_EXPLORER, M_EXPLORER), (ID_EXPLORER, M_EXPLORER_SEL), (ID_WT_TABS, M_WT_TABS), (ID_LINK, M_LINK), (ID_LINK, M_LINK_PLACE), (ID_UNBLOCK, M_UNBLOCK), (ID_UNDELETE, M_UNDELETE), (ID_UNSYNCED, M_UNSYNCED), (ID_CONFLICTS, M_CONFLICTS), (ID_FETCH, M_FETCH), (ID_FETCH, M_FETCH_STOP), (ID_FREEUP, M_FREEUP), (ID_CHANGED, M_CHANGED), (ID_CHANGED, M_CHANGED_STOP), (ID_LONGPATH, M_LONGPATH), (ID_LONGPATH, M_LONGPATH_STOP),
             (ID_NEWER_STOP, M_NEWER_STOP), (ID_SPLIT_STOP, M_SPLIT_STOP), (ID_DOCCMP, M_DOCCMP), (ID_RECODE, M_RECODE), (ID_MERGE, M_MERGE), (ID_PRINT, M_PRINT), (ID_PRINT, M_PRINT_STOP),
@@ -5220,9 +5223,10 @@ mod tests {
         assert_eq!(ko(ID_SKEL_CHOOSE, true, OpenInState { no_dirs: false, ..fine }), "");
         // This PC, the Recycle Bin: the place comes before the selection, but not where only the selection counts
         let away = OpenInState { on_disk: false, ..none };
-        for id in [ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_UNDELETE, ID_CHANGED, ID_LONGPATH, ID_OLDVER, ID_GREP, ID_USAGE, ID_CLIPSEL, ID_MKLIST, ID_DUPES, ID_SAME, ID_GROUP, ID_UNBLOCK] {
+        for id in [ID_EMPTY, ID_JUNK, ID_COMPOSE, ID_UNDELETE, ID_CHANGED, ID_LONGPATH, ID_OLDVER, ID_GREP, ID_USAGE, ID_CLIPSEL, ID_MKLIST, ID_DUPES, ID_SAME, ID_THUMBS, ID_GROUP, ID_UNBLOCK] {
             assert!(ko(id, false, away).starts_with("여기서는 못 씀"), "{id}");
         }
+        assert!(ko(ID_THUMBS, false, fine).contains("네트워크 폴더는 안 됨"));
         assert!(ko(ID_PHOTO, true, away).starts_with("여기서는 못 씀"));
         assert!(ko(ID_INUSE, false, away).starts_with("지금은 고른 항목이 없음"));
         // the other pane: only the headings, a grey row inside keeps its own line
@@ -5254,7 +5258,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 20);
+        assert_eq!(seen.len(), 21);
         for (en, ko) in seen {
             assert!(!en.chars().any(hangul) && ko.chars().any(hangul), "{en} / {ko}");
             for text in [en, ko] {
@@ -5538,7 +5542,7 @@ mod tests {
 
         let (md, md_ko) = (include_str!("../README.md"), include_str!("../README.ko.md"));
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
-        let mut open_in = vec![M_FIT, M_CHOOSE, M_SAME, M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_COPY_ALL, M_MOVE_LINK, M_LINK_BACK];
+        let mut open_in = vec![M_FIT, M_CHOOSE, M_SAME, M_THUMBS, M_THUMBS_NEW, M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_COPY_ALL, M_MOVE_LINK, M_LINK_BACK];
         for slot in menu_slots() {
             let plain: Vec<_> = slot.iter().filter(|t| !M_STOPS.contains(t) && !t.0.contains("{n}")).copied().collect();
             open_in.extend(if plain.is_empty() { slot.to_vec() } else { plain });
@@ -5823,6 +5827,7 @@ mod tests {
             (format!("PATH_LIMIT={PATH_LIMIT}, XLS_LIMIT={XLS_LIMIT}"), "- **Files whose path is too long**", format!("over {PATH_LIMIT} characters, or {XLS_LIMIT} for an Excel file"), "- **경로가 너무 긴 파일 찾기**", format!("{PATH_LIMIT}자(엑셀 파일은 {XLS_LIMIT}자)를 넘는")),
             (format!("UNSYNCED_SHOWN={UNSYNCED_SHOWN}"), "- **Files whose path is too long**", format!("up to {UNSYNCED_SHOWN} folders"), "- **경로가 너무 긴 파일 찾기**", format!("폴더 {UNSYNCED_SHOWN}곳까지")),
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Files whose path is too long**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **경로가 너무 긴 파일 찾기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
+            (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Thumbnails made ahead**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **썸네일 미리 만들기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
             (format!("RECODE_MAX={RECODE_MAX}"), "- **Fix garbled text files**", format!("files over {} MB", exact(RECODE_MAX, 1 << 20, "RECODE_MAX")), "- **글자 깨지는 텍스트 파일 고치기**", format!("{}MB가 넘는 파일", RECODE_MAX >> 20)),
             (format!("MERGE_MAX={MERGE_MAX}"), "- **Combine CSV or text files**", format!("up to {} files", commas(MERGE_MAX as u64)), "- **CSV·텍스트 파일 하나로 합치기**", format!("파일 {}개까지", commas(MERGE_MAX as u64))),
             (format!("RECODE_MAX={RECODE_MAX}, MERGE_TOTAL={MERGE_TOTAL}"), "- **Combine CSV or text files**", format!("over {} MB, or {} MB together", RECODE_MAX >> 20, exact(MERGE_TOTAL, 1 << 20, "MERGE_TOTAL")), "- **CSV·텍스트 파일 하나로 합치기**", format!("하나가 {}MB, 합계 {}MB를 넘으면", RECODE_MAX >> 20, MERGE_TOTAL >> 20)),
@@ -6084,7 +6089,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 80] = [
+    const SOURCES: [(&str, &str); 81] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -6147,6 +6152,7 @@ mod tests {
         ("recent_changes.rs", include_str!("recent_changes.rs")),
         ("long_paths.rs", include_str!("long_paths.rs")),
         ("fetch.rs", include_str!("fetch.rs")),
+        ("thumbs.rs", include_str!("thumbs.rs")),
         ("freeup.rs", include_str!("freeup.rs")),
         ("split.rs", include_str!("split.rs")),
         ("fastdel.rs", include_str!("fastdel.rs")),

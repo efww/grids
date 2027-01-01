@@ -2331,9 +2331,11 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
             p if is_part_pick(p) => ("New numbered folders filled in name order up to that; pairs stay together", "이름순으로 그만큼씩 묶음 01, 02 … 새 폴더에 담습니다 (짝 파일은 함께)"),
             p if is_org_pick(p) => ("Moves the selected files (no folders) by date, kind, name, count or size", "선택한 파일을 날짜·종류·이름별로, 또는 개수·용량씩 폴더로 옮깁니다 (파일만)"),
             ID_SAME => ("Selects smaller or converted copies of a photo; the biggest of each stays", "가장 큰 사진만 남기고 작은 사본·형식만 바꾼 사본을 선택합니다"),
+            ID_THUMBS => ("Kept in this PC's Windows cache, USB photos too; again stops after this file", "이 PC의 Windows 썸네일 저장소에 둠(USB 사진도), 다시 누르면 지금 파일까지만"),
+            ID_THUMBS_NEW => ("For a black or out-of-date thumbnail: asks Windows to make it again", "검게 나오거나 옛 그림이 남은 썸네일을 Windows에 다시 만들게 합니다"),
             ID_PHOTO_PDF => ("The selected photos in name order as one A4 PDF beside them; originals stay", "고른 사진을 이름순으로 한 쪽씩 담은 A4 PDF를 옆에 만듭니다 (원본 그대로)"),
             ID_DOC_PICS => ("Pictures in Word, PowerPoint, Excel or HWP files, as they are, to a new folder", "워드·파워포인트·엑셀·한글 문서 속 사진을 그대로 새 폴더에 저장합니다"),
-            p if is_photo_pick(p) && head => ("Photos: smaller copies, PDF, desktop background, out of documents, find copies", "사진의 작은 사본·PDF, 바탕 화면 배경, 문서 속 사진 꺼내기, 같은 사진 찾기"),
+            p if is_photo_pick(p) && head => ("Photos: small copies, PDF, background, out of documents, same photo, thumbnails", "사진의 작은 사본·PDF, 배경, 문서 속 사진 꺼내기, 같은 사진 찾기, 썸네일"),
             p if is_photo_pick(p) => ("Smaller copies of the selected photos beside them; originals stay", "선택한 사진의 작은 사본을 옆에 만듭니다 (원본은 그대로)"),
             p if is_wall_pick(p) && head => ("The selected photo as the desktop background, on every monitor or just one", "고른 사진을 바탕 화면 배경으로: 모든 모니터 또는 고른 모니터에만"),
             ID_WALL => ("Every monitor gets the photo (of several, the first by name)", "모든 모니터의 배경을 그 사진으로 바꿉니다 (여러 장이면 이름순 첫 장)"),
@@ -2396,6 +2398,8 @@ pub(crate) fn grey_why(id: usize, head: bool, s: &OpenInState, ko: bool) -> Opti
             // the folder, whatever is selected
             ID_EMPTY | ID_JUNK | ID_COMPOSE | ID_UNDELETE | ID_CHANGED | ID_LONGPATH | ID_OLDVER | ID_GREP | ID_USAGE | ID_CLIPSEL | ID_MKLIST => when(!s.on_disk, off_disk),
             ID_DUPES | ID_SAME => when(!s.on_disk, off_disk).or(when(s.busy, busy)),
+            // grey nowhere else
+            ID_THUMBS | ID_THUMBS_NEW => when(!s.on_disk, off_disk).or(Some(("Only in folders on this PC's drives or a USB drive, not on a network", "이 PC나 USB 드라이브의 폴더에서만 쓸 수 있음 (네트워크 폴더는 안 됨)"))),
             // the selection, wherever it is
             ID_INUSE | ID_CLIPADD | ID_PRINT => unpicked,
             ID_LOGIN => unpicked
@@ -2567,7 +2571,7 @@ pub(crate) unsafe fn taskbar_button_created() {
 
 /// All of Grids' long jobs in one value (combine), for the taskbar button and the status line's bar. Outside app().
 pub(crate) fn jobs_progress() -> Option<Option<u64>> {
-    combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress(), fastdel_progress(), fetch_progress()])
+    combine(&[hash_progress(), dupes_progress(), photos_progress(), rename_progress(), split_progress(), fastdel_progress(), fetch_progress(), thumbs_progress()])
 }
 
 /// The status line's updates and every TIMER_STATUS tick (minimized too): the jobs' progress onto the button.

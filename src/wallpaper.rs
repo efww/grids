@@ -254,8 +254,8 @@ mod tests {
         assert!(wall_photos(&picked, false, r"C:\p").is_empty() && wall_photos(&Err(Pick::Empty), true, r"C:\p").is_empty());
         assert!(is_wall_pick(ID_WALL) && is_wall_pick(ID_WALL + 9) && !is_wall_pick(ID_WALL + 10) && !is_wall_pick(ID_WALL - 1));
         // its letter among the rows beside it (S, M, L are the sizes')
-        let letters = [M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_SAME].map(|m| (mnemonic(m.0), mnemonic(m.1)));
-        assert_eq!(letters, ['P', 'B', 'D', 'F'].map(|c| (Some(c), Some(c))));
+        let letters = [M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_SAME, M_THUMBS].map(|m| (mnemonic(m.0), mnemonic(m.1)));
+        assert_eq!(letters, ['P', 'B', 'D', 'F', 'T'].map(|c| (Some(c), Some(c))));
     }
 
     #[test]
