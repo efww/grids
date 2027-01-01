@@ -1101,6 +1101,15 @@ pub(crate) fn office_words_lost(path: &str, lost: &mut bool) -> Option<String> {
     }
 }
 
+/// A Word 97–2003 .doc's words, for find in files; None as doc_words', or a stream over GR_DOC_MAX. Needs COM on the
+/// calling thread.
+pub(crate) unsafe fn doc_file_words(path: &str) -> Option<String> {
+    let stg = hwp_open(path)?;
+    let read = |name: &str| stream_bytes(&stg, name, GR_DOC_MAX);
+    // most documents have only one of the tables
+    doc_words(&read("WordDocument")?, &read("0Table").unwrap_or_default(), &read("1Table").unwrap_or_default())
+}
+
 #[cfg(test)]
 pub(crate) fn office_words(path: &str) -> Option<String> { office_words_lost(path, &mut false) }
 

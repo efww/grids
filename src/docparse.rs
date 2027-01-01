@@ -3206,6 +3206,140 @@ mod mail_tests {
     }
 }
 
+// ---------- Word 97–2003's own .doc ([MS-DOC]) ----------
+
+const DOC_CHARS: usize = 32 << 20; // Word's own limit for a document's text
+// bytes 0x80 to 0x9F of an 8-bit piece ([MS-DOC] FcCompressed); any other byte is its own character
+const DOC_HIGH: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8D}Ž\u{8F}\u{90}‘’“”•–—˜™š›œ\u{9D}žŸ";
+
+/// A Word 97–2003 document's words from its WordDocument, 0Table and 1Table streams: body, footnotes, headers, comments
+/// and text boxes in the order stored; text deleted under change tracking and hidden text too, as only the formatting
+/// tells them apart. None: a password, Word 95 or earlier, or damaged.
+pub(crate) fn doc_words(word: &[u8], table0: &[u8], table1: &[u8]) -> Option<String> {
+    let flags = le16(word, 0x0A);
+    // 0xC0: made by Explorer's New menu; Word 97 itself writes 0xC1
+    if le16(word, 0) != 0xA5EC || le16(word, 2) < 0xC0 || flags & 0x100 != 0 {
+        return None;
+    }
+    let table = if flags & 0x200 != 0 { table1 } else { table0 };
+    let mut clx = table.get(le32(word, 0x1A2) as usize..)?.get(..le32(word, 0x1A6) as usize)?;
+    while let [1, rest @ ..] = clx {
+        clx = rest.get(2 + le16(rest, 0) as usize..)?; // formatting
+    }
+    let [2, rest @ ..] = clx else { return None };
+    // n + 1 character positions, then where each of the n pieces is
+    let plc = rest.get(4..)?.get(..le32(rest, 0) as usize)?;
+    let n = Some(plc.len().checked_sub(4)? / 12).filter(|&n| n > 0)?;
+    let mut left = DOC_CHARS;
+    let mut out = String::new();
+    let mut fields: Vec<Option<usize>> = Vec::new(); // the open ones: where the command starts in `out`, None past it
+    for i in 0..n {
+        let len = le32(plc, i * 4 + 4).checked_sub(le32(plc, i * 4))? as usize;
+        left = left.checked_sub(len)?;
+        let fc = le32(plc, (n + 1) * 4 + i * 8 + 2) as usize;
+        let at = fc & 0x3FFF_FFFF;
+        let text = if fc & 0x4000_0000 != 0 {
+            let high = |b: u8| DOC_HIGH.chars().nth((b - 0x80) as usize).unwrap_or(b as char);
+            word.get(at / 2..)?.get(..len)?.iter().map(|&b| if matches!(b, 0x80..=0x9F) { high(b) } else { b as char }).collect()
+        } else {
+            utf16(word.get(at..)?.get(..len * 2)?, false)
+        };
+        for c in text.chars() {
+            match c {
+                // a field: its command goes once its result, or its end, is there
+                '\x13' => fields.push(Some(out.len())),
+                '\x14' => if let Some(at) = fields.last_mut().and_then(Option::take) { out.truncate(at) },
+                '\x15' => if let Some(Some(at)) = fields.pop() { out.truncate(at) },
+                // a cell's end; the row has one more of its own
+                '\x07' if out.ends_with('\t') => {
+                    out.pop();
+                    out.push('\n');
+                }
+                '\x07' => out.push('\t'),
+                '\r' | '\x0B' | '\x0C' | '\x0E' => out.push('\n'),
+                '\x1E' => out.push('-'),
+                '\t' => out.push(c),
+                c if c < ' ' => {} // pictures, note marks, optional hyphens
+                c => out.push(c),
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+pub(crate) use doc_tests::streams as doc_streams;
+
+#[cfg(test)]
+mod doc_tests {
+    use super::doc_words;
+
+    /// The WordDocument and 1Table streams of a document of these pieces, each UTF-16 (true) or a byte a character.
+    pub(crate) fn streams(pieces: &[(&str, bool)]) -> (Vec<u8>, Vec<u8>) {
+        let (mut word, mut plc, mut places, mut cp) = (vec![0u8; 0x200], vec![0u8; 4], Vec::new(), 0u32);
+        for &(t, wide) in pieces {
+            let at = word.len() as u32;
+            if wide { word.extend(t.encode_utf16().flat_map(u16::to_le_bytes)) } else { word.extend(t.chars().map(|c| c as u8)) }
+            cp += t.encode_utf16().count() as u32;
+            plc.extend(cp.to_le_bytes());
+            places.extend([0, 0]);
+            places.extend(if wide { at } else { at * 2 | 1 << 30 }.to_le_bytes());
+            places.extend([0, 0]);
+        }
+        plc.extend(places);
+        // something else, then a block of formatting before the pieces
+        let mut table = vec![9, 9, 9, 9, 9, 1, 3, 0, 7, 7, 7, 2];
+        table.extend((plc.len() as u32).to_le_bytes());
+        table.extend(plc);
+        word[..4].copy_from_slice(&[0xEC, 0xA5, 0xC1, 0]);
+        word[0x0B] = 2; // 1Table
+        word[0x1A2] = 5;
+        word[0x1A6..0x1AA].copy_from_slice(&(table.len() as u32 - 5).to_le_bytes());
+        (word, table)
+    }
+
+    fn words(pieces: &[(&str, bool)]) -> Option<String> {
+        let (word, table) = streams(pieces);
+        doc_words(&word, b"", &table)
+    }
+
+    #[test]
+    fn doc_text() {
+        let mixed = [("계약 금액은 ", true), ("\u{93}12,000\u{94} caf\u{E9}\r", false), ("바늘\x0B끝\x1E말\x1F줄\r", true)];
+        assert_eq!(words(&mixed).as_deref(), Some("계약 금액은 “12,000” café\n바늘\n끝-말줄\n"));
+        // fields: the result shows, not the command, nor a field inside it; one without a result shows nothing
+        let field = "보기 \x13 HYPERLINK \"http://x\" \x13 DATE \x14 2020 \x15 \x14누리\x15집\x13 PAGE \x15 끝";
+        assert_eq!(words(&[(field, true)]).as_deref(), Some("보기 누리집 끝"));
+        // across pieces; one that never ends loses no text
+        assert_eq!(words(&[("\x13 REF a", false), (" \x14가\x15나", true), ("\x15\x14\x13 IF b", false)]).as_deref(), Some("가나 IF b"));
+        assert_eq!(words(&[("\x07단가\x07\x07볼펜\x07500\x07\x07끝", true)]).as_deref(), Some("\t단가\n볼펜\t500\n끝"));
+        // a footnote's mark doesn't cut the sentence, its text comes after the body
+        assert_eq!(words(&[("금액은 \x02천만\x01 원\r\x02부가세 별도\x05\r", true)]).as_deref(), Some("금액은 천만 원\n부가세 별도\n"));
+    }
+
+    #[test]
+    fn doc_unreadable() {
+        let (word, table) = streams(&[("needle ", false), ("바늘", true)]);
+        let with = |at: usize, v: u8| { let mut w = word.clone(); w[at] = v; w };
+        assert_eq!(doc_words(&word, b"", &table).as_deref(), Some("needle 바늘"));
+        assert_eq!(doc_words(&with(0x0B, 0), &table, b"").as_deref(), Some("needle 바늘")); // 0Table
+        assert!(doc_words(&with(2, 0xC0), b"", &table).is_some()); // Explorer's New menu
+        assert_eq!(doc_words(&with(0x0B, 3), b"", &table), None); // a password
+        assert_eq!(doc_words(&with(2, 0x68), b"", &table), None); // Word 95
+        assert_eq!((doc_words(&with(0, 0), b"", &table), doc_words(&word, &table, b""), doc_words(b"", b"", b"")), (None, None, None));
+        // cut anywhere: unreadable, never a shorter text passed off as the whole
+        for n in 0..word.len() { assert_eq!(doc_words(&word[..n], b"", &table), None, "{n}"); }
+        for n in 0..table.len() { assert_eq!(doc_words(&word, b"", &table[..n]), None, "{n}"); }
+        // positions that go back
+        let mut back = table.clone();
+        back[20] = 0xFF;
+        assert_eq!(doc_words(&word, b"", &back), None);
+        // any four bytes as large as can be: no panic
+        for k in 0..word.len() - 3 { let mut w = word.clone(); w[k..k + 4].fill(0xFF); _ = doc_words(&w, &table, &table); }
+        for k in 0..table.len() - 3 { let mut t = table.clone(); t[k..k + 4].fill(0xFF); _ = doc_words(&word, b"", &t); }
+    }
+}
+
 // ---------- RTF: WordPad, Word and business programs write it, often under .doc ----------
 
 const RTF_DEPTH: usize = 256; // groups in groups; a file of nothing but '{' would fill the memory

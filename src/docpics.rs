@@ -14,7 +14,7 @@ pub(crate) const ID_DOC_PICS: usize = 1207; // ⇄ menu (1206 is ID_LONGPATH)
 const PIC_MAX: u64 = 64 << 20; // one picture: packed and unpacked are in memory together
 const DOC_PICS: usize = 5000; // from one document
 const DOC_TOTAL: u64 = 2 << 30;
-const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+pub(crate) const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const DOING: (&str, &str) = ("Taking pictures out of documents", "문서에서 사진 꺼내는 중");
 
 // Where a document of this type keeps its pictures; None: not one this reads.
@@ -112,7 +112,7 @@ unsafe fn embedded(path: &str, each: &mut dyn FnMut(Option<Vec<u8>>) -> bool) ->
 }
 
 // A stream's bytes; None: it can't be read, or is longer than `max`.
-unsafe fn stream_bytes(stg: &IStorage, name: &str, max: u64) -> Option<Vec<u8>> {
+pub(crate) unsafe fn stream_bytes(stg: &IStorage, name: &str, max: u64) -> Option<Vec<u8>> {
     let st = stg.OpenStream(&HSTRING::from(name), None, STGM_READ | STGM_SHARE_EXCLUSIVE, 0).ok()?;
     let (mut out, mut buf) = (Vec::new(), vec![0u8; 64 * 1024]);
     loop {
