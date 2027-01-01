@@ -2119,6 +2119,7 @@ pub(crate) enum OpenPick {
     Elsewhere,                   // send_pick's: a favourite / recent folder or "Choose another folder…"
     Send { mv: bool, k: usize }, // copy / move the selection to pane k's folder
     SendAll,                     // copy the selection to every other pane's folder (ID_COPY_ALL)
+    MoveLink,                    // the folder to another drive with a link left here, or back (ID_MOVE_LINK)
     Again,                       // the selection to the folder the menu last sent one to (ID_AGAIN)
     Unknown,                     // nothing the menu puts up: a beep, never a copy / move
 }
@@ -2133,6 +2134,8 @@ pub(crate) fn open_in_pick(p: usize) -> OpenPick {
         OpenPick::Again
     } else if p == ID_COPY_ALL {
         OpenPick::SendAll
+    } else if p == ID_MOVE_LINK {
+        OpenPick::MoveLink
     } else if let Some(k) = row(ID_OPEN_TO) {
         OpenPick::Open(k)
     } else if let Some(k) = row(ID_SWAP_TO) {
@@ -2162,7 +2165,7 @@ pub(crate) fn menu_glyph(p: usize) -> Option<&'static str> {
         OpenPick::Swap(_) => MI_SWAP,
         OpenPick::Diff(_) => MI_DIFF,
         OpenPick::Lock(_) => ICON_LINK,
-        OpenPick::Send { mv: true, .. } => MI_MOVE,
+        OpenPick::Send { mv: true, .. } | OpenPick::MoveLink => MI_MOVE,
         OpenPick::Send { mv: false, .. } | OpenPick::SendAll => MI_COPY,
         OpenPick::Elsewhere => match send_pick(p)? {
             SendPick::To(true, _) | SendPick::Choose(true) => MI_MOVE,
@@ -2425,6 +2428,9 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<
                 }
                 let choose = if mv { ID_CHOOSE_MOVE } else { ID_CHOOSE_COPY };
                 _ = AppendMenuW(sub, MF_STRING, choose, &HSTRING::from(tr2(M_CHOOSE)));
+                if let Some(row) = picked.as_ref().ok().filter(|_| mv).and_then(|srcs| link_row(srcs, all_dirs)) {
+                    _ = AppendMenuW(sub, MF_STRING, ID_MOVE_LINK, &HSTRING::from(tr2(row)));
+                }
                 _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(title));
             }
         }
@@ -2563,6 +2569,8 @@ pub(crate) unsafe fn open_in_menu(h: HWND, src: usize, keys: bool, want: Option<
                 send_all(srcs, all.into_iter().map(|t| t.1).collect());
             }
         }
+        (OpenPick::MoveLink, Ok(srcs)) => move_link_pick(src, srcs),
+        (OpenPick::MoveLink, Err(_)) => {}
         // the folder the row named (gone since, or not reachable: the copy says so, as any send)
         (OpenPick::Again, Ok(srcs)) => match again {
             Some((mv, true, dst)) if send_elsewhere(srcs, &dst, mv) => {}

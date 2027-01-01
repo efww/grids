@@ -2266,6 +2266,7 @@ pub(crate) fn open_in_help(id: usize, head: bool, ko: bool) -> Option<&'static s
         OpenPick::Lock(_) => ("Links this pane with that one; the checked one again unlinks", "이 패널과 그 패널을 묶습니다 (체크된 패널을 다시 고르면 풀기)"),
         OpenPick::Send { mv, .. } => send(mv),
         OpenPick::SendAll => ("Copies the selection to every other pane's folder at once, one Ctrl+Z each", "선택한 항목을 다른 패널 폴더 모두에 한 번에 복사합니다 (Ctrl+Z는 폴더마다)"),
+        OpenPick::MoveLink => ("Programs still open it at the old path; on such a link, brings it back", "옛 경로로도 그대로 열립니다. 이미 옮긴 연결이면 폴더를 제자리로 되돌립니다"),
         OpenPick::Again => ("Sends the selection where the last one went (grey: can't go there)", "선택한 항목을 방금 보낸 폴더로 다시 보냅니다 (회색: 보낼 수 없는 곳)"),
         OpenPick::Elsewhere => match send_pick(id) {
             Some(SendPick::Choose(false)) if !head => ("Copies the selected items to a folder you pick", "선택한 항목을 직접 고른 폴더로 복사합니다"),

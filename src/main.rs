@@ -124,6 +124,7 @@ mod wallpaper;
 mod practice;
 mod relocate;
 mod eject_block;
+mod movelink;
 
 use ui_defs::*;
 // explicit, so it wins over the same name glob-imported from windows (a glob clash would turn match patterns into bindings)
@@ -200,6 +201,7 @@ use wallpaper::*;
 use practice::*;
 use relocate::*;
 use eject_block::*;
+use movelink::*;
 
 /// Let a drive with no disk (empty card reader slot, DVD drive, pulled USB stick) just fail the file call,
 /// instead of Windows' "No Disk" system box freezing the calling thread until it is answered.
@@ -890,6 +892,8 @@ mod tests {
         menu.push(ID_AGAIN);
         assert_eq!((open_in_pick(ID_COPY_ALL), send_pick(ID_COPY_ALL)), (OpenPick::SendAll, None));
         menu.push(ID_COPY_ALL);
+        assert_eq!((open_in_pick(ID_MOVE_LINK), send_pick(ID_MOVE_LINK)), (OpenPick::MoveLink, None));
+        menu.push(ID_MOVE_LINK);
         distinct("⇄ menu", &menu);
         // every row but the pane rows (a colour chip there) has its icon, a submenu heading by its rows' numbers
         for &p in &menu {
@@ -2677,6 +2681,10 @@ mod tests {
         // the copy submenu's other letter: not O, a pane's digit, nor the P of "Pane 10"
         assert_eq!((mnemonic(M_COPY_ALL.0), mnemonic(M_COPY_ALL.1)), (Some('A'), Some('A')));
         assert!(M_COPY_ALL.1.ends_with("(&A)"));
+        // the move submenu's: not O either
+        for m in [M_MOVE_LINK, M_LINK_BACK] {
+            assert_eq!((mnemonic(m.0), mnemonic(m.1)), (Some('L'), Some('L')));
+        }
         // the ⇄ menu's "Again" row: hidden with nothing sent yet, to a shell place, or to the folder shown here;
         // grey for a folder into itself or a move where the items already are. Strings only, no disk.
         let again = |last: Option<(bool, &str)>, here: &str| again_row(last.map(|(m, d)| (m, d.to_string())).as_ref(), here, &sel, &keys);
@@ -5111,7 +5119,7 @@ mod tests {
             open.extend([(ID_SEND_COPY + n, M_COPY, true), (ID_SEND_MOVE + n, M_MOVE, true)]);
         }
         open.extend([(ID_CHOOSE_COPY, M_CHOOSE, true), (ID_CHOOSE_MOVE, M_CHOOSE, true)]);
-        open.extend([(ID_AGAIN, M_AGAIN_COPY, false), (ID_AGAIN, M_AGAIN_MOVE, false), (ID_COPY_ALL, M_COPY_ALL, false)]);
+        open.extend([(ID_AGAIN, M_AGAIN_COPY, false), (ID_AGAIN, M_AGAIN_MOVE, false), (ID_COPY_ALL, M_COPY_ALL, false), (ID_MOVE_LINK, M_MOVE_LINK, false), (ID_MOVE_LINK, M_LINK_BACK, false)]);
         let shell = [
             (ID_INUSE, M_INUSE), (ID_WM_PAIR, M_WM_PAIR), (ID_HASH, M_HASH), (ID_HASH, M_HASH_STOP), (ID_GROUP, M_GROUP), (ID_GROUP, M_GROUP_N),
             (ID_UNGROUP, M_UNGROUP), (ID_UNGROUP, M_UNGROUP_N),
@@ -5512,7 +5520,7 @@ mod tests {
 
         let (md, md_ko) = (include_str!("../README.md"), include_str!("../README.ko.md"));
         let line = |doc: &'static str, start: &str| -> &'static str { doc.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} line")) };
-        let mut open_in = vec![M_CHOOSE, M_SAME, M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_COPY_ALL];
+        let mut open_in = vec![M_CHOOSE, M_SAME, M_PHOTO_PDF, M_WALL, M_DOC_PICS, M_COPY_ALL, M_MOVE_LINK, M_LINK_BACK];
         for slot in menu_slots() {
             let plain: Vec<_> = slot.iter().filter(|t| !M_STOPS.contains(t) && !t.0.contains("{n}")).copied().collect();
             open_in.extend(if plain.is_empty() { slot.to_vec() } else { plain });
@@ -6058,7 +6066,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 79] = [
+    const SOURCES: [(&str, &str); 80] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),
@@ -6137,6 +6145,7 @@ mod tests {
         ("practice.rs", include_str!("practice.rs")),
         ("relocate.rs", include_str!("relocate.rs")),
         ("eject_block.rs", include_str!("eject_block.rs")),
+        ("movelink.rs", include_str!("movelink.rs")),
         ("window_ui.rs", include_str!("window_ui.rs")),
     ];
 

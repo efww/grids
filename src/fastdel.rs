@@ -175,7 +175,7 @@ fn force(p: &Path, rm: fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> 
 
 // Every item in turn, `each` told of it first; the shell hears of an item once, not of each file in it. Gives the
 // items not (wholly) deleted and the first failure.
-fn delete_items(all: &[String], stop: &dyn Fn() -> bool, each: &mut dyn FnMut(usize, &str)) -> (Vec<String>, Bad) {
+pub(crate) fn delete_items(all: &[String], stop: &dyn Fn() -> bool, each: &mut dyn FnMut(usize, &str)) -> (Vec<String>, Bad) {
     let mut w = Wipe { stop, root: PathBuf::new(), bad: None };
     let (mut left, mut gone) = (Vec::new(), Vec::<&Path>::new());
     for (k, p) in all.iter().enumerate() {

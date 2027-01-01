@@ -100,7 +100,7 @@ fn fits(free: Option<u64>, need: u64) -> bool {
     free.map_or(true, |f| f >= need.saturating_add(FETCH_ROOM))
 }
 
-fn free_on(dir: &Path) -> Option<u64> {
+pub(crate) fn free_on(dir: &Path) -> Option<u64> {
     let mut free = 0u64;
     unsafe { GetDiskFreeSpaceExW(&HSTRING::from(long_path(&dir.to_string_lossy())), Some(&mut free), None, None) }.ok()?;
     Some(free)
