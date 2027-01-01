@@ -246,6 +246,7 @@ pub(crate) struct App {
     pub(crate) arranged: Option<RECT>, // snapped to a half or quarter when last shown: that rect (workspace coordinates)
     pub(crate) full: Option<FullSaved>, // F11's full screen is on: the window from before it
     pub(crate) full_busy: bool,         // toggle_full / full_fit moving the window: its WM_MOVEs don't fit it again
+    pub(crate) on_top: bool, // View > Keep Grids on top of other windows (apply_top); not saved, as full screen
     pub(crate) place_sig: String, // monitor setup (mon_sig) at the last save; set at start to the one Grids opened on
     pub(crate) place_hold: Option<[i32; 5]>, // where Windows left the window when that setup appeared (remember_place)
     pub(crate) place_settle: Option<Instant>, // until then the hold follows the window: Windows may move it in steps
@@ -418,6 +419,7 @@ thread_local! {
         arranged: None,
         full: None,
         full_busy: false,
+        on_top: false,
         place_sig: String::new(),
         place_hold: None,
         place_settle: None,

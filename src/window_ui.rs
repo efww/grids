@@ -1,6 +1,7 @@
 use crate::*;
 use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::{
     TTF_ABSOLUTE, TTF_TRACK, TTF_TRANSPARENT, TTM_GETBUBBLESIZE, TTM_GETTEXTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
 };
@@ -81,6 +82,7 @@ pub(crate) unsafe fn toggle_full(h: HWND) {
         None => full_on(h),
         Some(f) => full_off(h, f),
     }
+    apply_top(h);
 }
 
 unsafe fn full_on(h: HWND) {
@@ -201,6 +203,111 @@ pub(crate) unsafe fn mon_dpi(mon: HMONITOR) -> Option<u32> {
     (GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() && x != 0).then_some(x)
 }
 
+// ---------- View > Windows integration > Keep Grids on top of other windows ----------
+// Dragging files into a browser or mail window: clicking it no longer hides Grids behind it. Resting while maximized or
+// full screen, where it would cover every other app. Windows of this process that main doesn't own (a file's Properties,
+// a worker's message box) would open behind a topmost Grids: while it is on top, they are put there too.
+
+#[derive(Default)]
+struct OnTop {
+    main: HWND, // null while off or resting
+    kept: bool, // another app (PowerToys) had main on top already: not taken down by us
+    hooks: [HWINEVENTHOOK; 2],
+    raised: Vec<HWND>, // this process' other windows put on top too: back down with Grids
+}
+
+thread_local! {
+    static ON_TOP: RefCell<OnTop> = RefCell::new(OnTop::default());
+}
+
+pub(crate) fn top_now(on: bool, maximized: bool, full: bool) -> bool {
+    on && !maximized && !full
+}
+
+unsafe fn is_topmost(h: HWND) -> bool {
+    GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+}
+
+// False for a window gone since, or its handle now another app's.
+unsafe fn is_ours(h: HWND) -> bool {
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    pid == GetCurrentProcessId()
+}
+
+// Main on top or not, as the switch, its size and full screen have it now. It sends main messages: never inside app().
+unsafe fn apply_top(main: HWND) {
+    let (on, full) = app(|a| (a.on_top, a.full.is_some()));
+    let want = top_now(on, IsZoomed(main).as_bool(), full);
+    if want == ON_TOP.with(|t| !t.borrow().main.is_invalid()) {
+        return;
+    }
+    let kept = if want { is_topmost(main) } else { ON_TOP.with(|t| t.borrow().kept) };
+    let mut raised = vec![];
+    if want {
+        // two hooks: one over both events would bring every event numbered between them
+        let hook = |ev: u32| SetWinEventHook(ev, ev, None, Some(top_event), GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+        let hooks = [hook(EVENT_SYSTEM_FOREGROUND), hook(EVENT_OBJECT_SHOW)];
+        ON_TOP.set(OnTop { main, kept, hooks, raised: vec![] });
+    } else {
+        raised = top_release();
+    }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if !kept && is_topmost(main) != want {
+        _ = SetWindowPos(main, Some(if want { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, flags);
+    }
+    // after main, so they stay in front of it
+    for h in raised {
+        if is_ours(h) {
+            _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags | SWP_ASYNCWINDOWPOS);
+        }
+    }
+    // the ones open already (taken down for a rest, or opened during it) would be left behind main; the front one last
+    if want {
+        unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+            if is_ours(h) {
+                (*(lp.0 as *mut Vec<HWND>)).push(h);
+            }
+            TRUE
+        }
+        let mut open: Vec<HWND> = vec![];
+        _ = EnumWindows(Some(each), LPARAM(&mut open as *mut _ as isize));
+        for h in open.into_iter().rev() {
+            top_event(HWINEVENTHOOK::default(), 0, h, OBJID_WINDOW.0, 0, 0, 0);
+        }
+    }
+}
+
+// The hooks off (also in WM_DESTROY: they would outlive main); gives back the windows they had put on top.
+unsafe fn top_release() -> Vec<HWND> {
+    let t = ON_TOP.take();
+    for hook in t.hooks {
+        if !hook.is_invalid() {
+            _ = UnhookWinEvent(hook);
+        }
+    }
+    t.raised
+}
+
+// A window of this process came to the front, or was shown behind another app (a copy failing meanwhile). Cheapest
+// tests first: every control shown comes by here.
+unsafe extern "system" fn top_event(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+    let main = ON_TOP.with(|t| t.borrow().main);
+    if main.is_invalid() || obj != OBJID_WINDOW.0 || h.is_invalid() || h == main || GetAncestor(h, GA_ROOT) != h {
+        return;
+    }
+    if !IsWindowVisible(h).as_bool() || is_topmost(h) || GetAncestor(h, GA_ROOTOWNER) == main {
+        return;
+    }
+    ON_TOP.with(|t| {
+        let raised = &mut t.borrow_mut().raised;
+        raised.retain(|&w| w != h && is_ours(w));
+        raised.push(h);
+    });
+    // may be another thread's window, busy or not: not waited for
+    _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+}
+
 // Same timer id: SetTimer only changes the interval (WM_DESTROY's KillTimer still ends it).
 unsafe fn set_tick(h: HWND, ms: u32) {
     app(|a| a.tick_ms = ms);
@@ -250,6 +357,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if wp.0 as u32 != SIZE_MINIMIZED {
                     copy_done_back(); // restored while another Grids window had the front: no WM_ACTIVATEAPP
                     tick_wake(h); // back from minimized: the status tick fast again, one right away
+                    apply_top(h); // maximized: on top rests; back to a window: on top again
                 }
                 // last: was_max, the minimized save and quiet_size above need this WM_SIZE as it was
                 if wp.0 as u32 == SIZE_MINIMIZED {
@@ -806,6 +914,10 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                 }
                 ID_TRAY => toggle_said(ID_TRAY, false, || toggle_tray(h)),
+                ID_ON_TOP => toggle_said(ID_ON_TOP, false, || {
+                    app(|a| a.on_top ^= true);
+                    apply_top(h);
+                }),
                 ID_LANG => set_language(!KO.load(Ordering::Relaxed)),
                 ID_HELP => open_help(),
                 ID_NEWS => open_news(),
@@ -852,6 +964,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 check(ID_SENDTO, sendto_on()); // the Send to shortcut, not a setting
                 check(ID_FAV_QUICK, app(|a| a.s.fav_quick));
                 check(ID_TRAY, app(|a| a.tray_on)); // the icon really there, as Win+Alt+E above
+                check(ID_ON_TOP, app(|a| a.on_top));
                 check(ID_DLGJUMP, jump);
                 check(ID_EXPLORER_GRAB, app(|a| a.s.explorer_grab));
                 check(ID_CTXMENU, ctx_menu_on()); // read from the registry, not a setting
@@ -1010,6 +1123,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 drop_status();
                 unwatch_folders();
                 dialog_jump::shutdown();
+                top_release();
                 if app(|a| a.hot_on) {
                     set_hotkey(h, false);
                 }
@@ -4190,7 +4304,7 @@ pub(crate) const VIEW_TOP: [(usize, &str, &str); 17] = [
 // set once and seldom touched again: the Windows integration submenu, just above the theme item. Its letters are all its own.
 // The last two are commands, not switches: make_menus puts a separator above them.
 pub(crate) const VIEW_WIN_ITEM: (&str, &str) = ("Wi&ndows integration", "Windows 연동(&N)");
-pub(crate) const VIEW_WIN: [(usize, &str, &str); 17] = [
+pub(crate) const VIEW_WIN: [(usize, &str, &str); 18] = [
     (ID_HOTKEY, "Bring Grids to &front from anywhere\tWin+Alt+E", "어디서나 Grids 불러오기(&F)\tWin+Alt+E"),
     (ID_BRING_HERE, "&Bring Grids to the desktop I'm using", "Grids를 지금 쓰는 데스크톱으로 불러오기(&B)"),
     (ID_TO_MOUSE, "Win+Alt+E brings Grids to the &monitor with the mouse", "Win+Alt+E로 부르면 마우스가 있는 모니터로(&M)"),
@@ -4206,6 +4320,7 @@ pub(crate) const VIEW_WIN: [(usize, &str, &str); 17] = [
     (ID_WINE, "Win+E opens Grids instead of &Explorer", "Win+E로 탐색기 대신 Grids 열기(&E)"),
     (ID_EXT_TAB, "Open folders from other a&pps in a new tab", "다른 앱에서 연 폴더는 새 탭으로(&P)"),
     (ID_ASSOC, "&Open session files (.grids) with Grids", "세션 파일(.grids)을 Grids로 열기(&O)"),
+    (ID_ON_TOP, "&Keep Grids on top of other windows", "Grids를 항상 다른 창 위에(&K)"),
     (ID_DESK_SAVE, "Save &desktop icon positions", "바탕 화면 아이콘 자리 저장(&D)"),
     (ID_DESK_BACK, "P&ut desktop icons back where saved", "저장한 아이콘 자리로 되돌리기(&U)"),
 ];

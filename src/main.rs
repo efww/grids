@@ -10485,6 +10485,14 @@ mod tests { tr("in", "안") }
         }
     }
 
+    // Keep Grids on top: only while switched on and neither maximized nor full screen.
+    #[test]
+    fn on_top_rests_when_it_fills_the_screen() {
+        for (on, max, full) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+            assert_eq!(top_now(on, max, full), (on, max, full) == (true, false, false), "{on} {max} {full}");
+        }
+    }
+
     // F11's full screen saves the window from before it (win_to_save): its restore rect and maximized flag, or the
     // half / quarter snap it showed, never the full screen rect; without full screen, as before.
     #[test]
