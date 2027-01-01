@@ -561,6 +561,7 @@ pub(crate) unsafe fn load_session_file(path: &Path) -> bool {
         a.prev_active = None; // nor Ctrl+`'s pane: a number in the last layout
         a.lock = None; // nor two panes navigating together
         a.glance = None; // nor a quick view
+        a.view_all = None; // nor Ctrl+Shift+9's undo: the kept panes' windows are the same, their views this session's
         a.s.file = path.to_string_lossy().into_owned();
         (a.base, a.dirty) = (Some(a.s.clone()), false);
         dropped

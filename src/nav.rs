@@ -4792,6 +4792,165 @@ pub(crate) unsafe fn set_view(i: usize, n: usize) {
     set_note(tr(note[0], note[1]).into());
 }
 
+// ---------- Ctrl+Shift+9: every other pane shown as this one ----------
+// Explorer's "Apply to Folders", Excel's format painter; the name filter's Ctrl+Enter does the same for filters.
+
+// A pane's view mode and icon size, and its columns and sort (cols_text); None: those were left alone.
+pub(crate) type PaneLook =((i32, i32), Option<String>);
+
+// What Ctrl+Shift+9 did, for the same key to take back.
+pub(crate) struct ViewAll {
+    pub(crate) src: (HWND, PaneLook),
+    pub(crate) panes: Vec<(HWND, PaneLook, PaneLook)>, // each pane changed: before, after
+}
+
+// The same view, columns in the same order and sort. Not the widths: the view moves them by a pixel or two.
+pub(crate) fn same_look(a: &PaneLook, b: &PaneLook) -> bool {
+    let cols = |l: &PaneLook| {
+        l.1.as_deref().map(|t| {
+            let (cols, sort) = parse_cols(t);
+            (cols.into_iter().map(|c| c.0).collect::<Vec<_>>(), sort)
+        })
+    };
+    let ((ma, za), (mb, zb)) = (a.0, b.0);
+    ma == mb && (ma != FVM_ICON.0 || za == zb) && cols(a) == cols(b)
+}
+
+// The panes (slot, the look to go back to) the key puts back: pressed again in the same pane, itself unchanged, those
+// still looking as it left them. Empty: it applies afresh. `live`: the other panes now (slot, window, view, columns).
+pub(crate) fn view_undo(did: Option<&ViewAll>, src: HWND, now: &PaneLook, live: &[(usize, HWND, (i32, i32), String)]) -> Vec<(usize, PaneLook)> {
+    let Some(did) = did.filter(|d| d.src.0 == src && same_look(&d.src.1, now)) else { return Vec::new() };
+    let back = |(h, before, after): &(HWND, PaneLook, PaneLook)| {
+        let (j, _, view, cols) = live.iter().find(|l| l.1 == *h)?;
+        same_look(&(*view, after.1.is_some().then(|| cols.clone())), after).then(|| (*j, before.clone()))
+    };
+    did.panes.iter().filter_map(back).collect()
+}
+
+// The status line after it: `n` panes done, `bad` that wouldn't change, `cols`: columns and sort went along.
+pub(crate) fn view_all_note(ko: bool, undo: bool, n: usize, bad: usize, cols: bool) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    let mut t = match (n, bad, ko) {
+        (0, 0, false) => return "Only one pane is open · no other pane to match".into(),
+        (0, 0, true) => return "패널이 하나뿐 · 맞출 다른 패널이 없음".into(),
+        (0, _, false) => return format!("The view couldn't be changed in the other panes ({bad})"),
+        (0, _, true) => return format!("다른 패널 {bad}개의 보기를 바꾸지 못함"),
+        _ if undo && ko => format!("패널 {n}개를 원래 보기로 되돌림"),
+        _ if undo => format!("{n} pane{s} back to the view before"),
+        (.., true) => format!("다른 패널 {n}개를 이 패널처럼 맞춤 ({})", if cols { "보기·열·정렬" } else { "보기" }),
+        (.., false) => format!("{n} other pane{s} set like this one ({})", if cols { "view, columns, sort" } else { "view" }),
+    };
+    if bad > 0 {
+        t += &if ko { format!(" · {bad}개는 못 바꿈") } else { format!(" · {bad} couldn't change") };
+    }
+    if !undo {
+        t += if ko { " · Ctrl+Shift+9로 되돌리기" } else { " · Ctrl+Shift+9 to undo" };
+    }
+    t
+}
+
+// Shows pane j as `look`, kept as the pane's; the view as it reads back, None: it wouldn't change. One still opening
+// its folder only has it noted: on_nav puts it on. Outside a folder on disk the columns are kept, not shown.
+unsafe fn put_look(j: usize, (view, cols): &PaneLook) -> Option<(i32, i32)> {
+    let waits = app(|a| {
+        let pending = a.panes[j].as_mut()?.pending.as_mut()?;
+        if let Some(c) = cols {
+            (*pending, a.s.cols[j]) = (c.clone(), c.clone());
+        }
+        a.s.views[j] = *view;
+        Some(*view)
+    });
+    if waits.is_some() {
+        return waits;
+    }
+    let fv = view_of::<IFolderView2>(j)?;
+    // no view noted yet (a new pane's): it opened in Details
+    let (mode, size) = if view.0 == 0 { (FVM_DETAILS, 16) } else { (FOLDERVIEWMODE(view.0), view.1) };
+    let (mut m, mut z) = (FOLDERVIEWMODE(0), 0);
+    if fv.SetViewModeAndIconSize(mode, size).is_err() || fv.GetViewModeAndIconSize(&mut m, &mut z).is_err() || !view_took((mode, size), (m, z)) {
+        return None;
+    }
+    app(|a| a.s.views[j] = (m.0, z));
+    if let Some(text) = cols {
+        let fs = app(|a| {
+            a.s.cols[j] = text.clone();
+            is_fs(&a.s.paths[j])
+        });
+        if fs && !text.is_empty() {
+            let lv = view_list(&fv);
+            free_min_widths(lv);
+            apply_cols(&fv, text, lv);
+            let h = app(|a| {
+                let p = a.panes[j].as_mut()?;
+                p.settle = Some((text.clone(), 4));
+                Some(p.hwnd)
+            });
+            if let Some(h) = h {
+                SetTimer(Some(h), TIMER_SETTLE, 50, None);
+            }
+        }
+    }
+    Some((m.0, z))
+}
+
+// Ctrl+Shift+9 in pane i: its view, columns and sort on every other open pane (also those a zoom hides); again: undone.
+// Columns go only between folders on disk, as save_view keeps them. Folders, selections, filters and focus stay.
+pub(crate) unsafe fn view_all(i: usize) {
+    let Some((h, fs, pending)) = app(|a| a.panes[i].as_ref().map(|p| (p.hwnd, is_fs(&a.s.paths[i]), p.pending.is_some()))) else { return };
+    if pending {
+        return fail(Fail::ColsBusy, ""); // still opening its first folder: there may be no view to read yet
+    }
+    let (mut m, mut z) = (FOLDERVIEWMODE(0), 0);
+    let Some(fv) = view_of::<IFolderView2>(i).filter(|fv| fv.GetViewModeAndIconSize(&mut m, &mut z).is_ok()) else {
+        return fail(Fail::ViewHere, "");
+    };
+    let cols = match cols_now(i, &fv) {
+        Err(Fail::ColsBusy) => return fail(Fail::ColsBusy, ""),
+        now => now.ok().filter(|c| fs && !parse_cols(c).0.is_empty()),
+    };
+    let src: PaneLook =((m.0, z), cols);
+    let others: Vec<usize> = app(|a| (0..a.s.panes()).filter(|&j| j != i && a.panes[j].is_some()).collect());
+    for &j in &others {
+        save_view(j);
+    }
+    let (did, live) = app(|a| {
+        let now = |&j: &usize| {
+            let p = a.panes[j].as_ref()?;
+            let kept = &a.s.cols[j];
+            // just put on by "open in": not the pane's kept ones until they have settled
+            let going_on = p.settle.as_ref().map(|s| &s.0).filter(|s| parse_cols(s).0 != parse_cols(kept).0);
+            Some((j, p.hwnd, a.s.views[j], p.pending.as_ref().or(going_on).unwrap_or(kept).clone()))
+        };
+        let live: Vec<_> = others.iter().filter_map(now).collect();
+        (a.view_all.take(), live)
+    });
+    let back = view_undo(did.as_ref(), h, &src, &live);
+    let undo = !back.is_empty();
+    let (n, bad, with_cols);
+    if undo {
+        n = back.iter().filter(|(j, look)| put_look(*j, look).is_some()).count();
+        (bad, with_cols) = (back.len() - n, false);
+    } else {
+        let mut panes = Vec::new();
+        let all = live.len();
+        for (j, hj, view, cols) in live {
+            let want: PaneLook =(src.0, src.1.clone().filter(|_| app(|a| is_fs(&a.s.paths[j]))));
+            if let Some(got) = put_look(j, &want) {
+                panes.push((hj, (view, want.1.is_some().then_some(cols)), (got, want.1)));
+            }
+        }
+        n = panes.len();
+        (bad, with_cols) = (all - n, panes.iter().any(|p| p.2 .1.is_some()));
+        app(|a| a.view_all = Some(ViewAll { src: (h, src), panes }));
+    }
+    let note = view_all_note(KO.load(Ordering::Relaxed), undo, n, bad, with_cols);
+    if n == 0 {
+        warn(note);
+    } else {
+        set_note(note);
+    }
+}
+
 // A few passes after a folder change (50, 150, 400, 1000 ms) put narrow widths back as the view builds
 // its columns at its own floor; then the pane's columns are read from the view again.
 pub(crate) unsafe fn settle_cols(h: HWND) {

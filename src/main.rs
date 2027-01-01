@@ -2071,6 +2071,46 @@ mod tests {
         assert_eq!(nav::group_note(false, 1, true), "Grouped by date modified (reverse order) · Ctrl+F8, 0 to ungroup");
     }
 
+    // Ctrl+Shift+9: pressed again it puts back only the panes still as it left them, else it applies afresh.
+    #[test]
+    fn view_all_undo() {
+        let k = |pid| PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid };
+        let w = |n: usize| HWND(n as _);
+        let text = |wide, dir| cols_text(&[(k(10), wide), (k(14), 130)], &[(k(14), dir)]);
+        let (details, icons) = ((4, 16), (1, 96));
+        let old = cols_text(&[(k(10), 300)], &[(k(10), 1)]);
+        let src: PaneLook =(details, Some(text(220, -1)));
+        // pane 2 on a disk, pane 3 on This PC (its view only)
+        let did = ViewAll { src: (w(1), src.clone()), panes: vec![(w(2), (icons, Some(old.clone())), src.clone()), (w(3), (icons, None), (details, None))] };
+        let undo = |h, now: &PaneLook, live: &[_]| view_undo(Some(&did), h, now, live);
+        let (two, three) = ((1, w(2), details, text(221, -1)), (2, w(3), details, old.clone()));
+        let (back2, back3) = ((1, (icons, Some(old.clone()))), (2, (icons, None)));
+        // a width that settled a pixel off is no change; a pane that swapped places is found by its window
+        assert_eq!(undo(w(1), &src, &[two.clone(), three.clone()]), [back2.clone(), back3.clone()]);
+        assert_eq!(undo(w(1), &(details, Some(text(90, -1))), &[(5, two.1, two.2, two.3.clone())]), [(5, back2.1)]);
+        // sorted or viewed otherwise since: that pane stays; a closed one is passed over; none left: afresh
+        assert_eq!(undo(w(1), &src, &[(1, w(2), details, text(220, 1)), three.clone()]), [back3]);
+        assert_eq!(undo(w(1), &src, &[(1, w(2), icons, text(220, -1))]), []);
+        // another pane, or this one changed since (view, sort, off the disk), or nothing done yet: afresh
+        assert_eq!(undo(w(2), &src, &[two.clone(), three.clone()]), []);
+        for now in [(icons, src.1.clone()), (details, Some(text(220, 1))), (details, None)] {
+            assert_eq!(undo(w(1), &now, &[two.clone(), three.clone()]), []);
+        }
+        assert_eq!(view_undo(None, w(1), &src, &[two]), []);
+        // the icon size tells large from medium icons, and nothing in the other views
+        assert!(!same_look(&((1, 96), None), &((1, 48), None)) && same_look(&((4, 16), None), &((4, 0), None)));
+    }
+
+    #[test]
+    fn view_all_notes() {
+        assert_eq!(view_all_note(true, false, 5, 0, true), "다른 패널 5개를 이 패널처럼 맞춤 (보기·열·정렬) · Ctrl+Shift+9로 되돌리기");
+        assert_eq!(view_all_note(false, false, 1, 2, false), "1 other pane set like this one (view) · 2 couldn't change · Ctrl+Shift+9 to undo");
+        assert_eq!(view_all_note(true, true, 3, 1, false), "패널 3개를 원래 보기로 되돌림 · 1개는 못 바꿈");
+        assert_eq!(view_all_note(false, true, 2, 0, false), "2 panes back to the view before");
+        assert!(view_all_note(true, false, 0, 0, false).starts_with("패널이 하나뿐") && view_all_note(false, false, 0, 0, false).starts_with("Only one pane"));
+        assert!(view_all_note(true, false, 0, 2, false).contains("2개") && view_all_note(false, false, 0, 2, false).contains("(2)"));
+    }
+
     #[test]
     fn columns() {
         let k = |pid| PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid };
@@ -5359,7 +5399,7 @@ mod tests {
     #[test]
     fn toggle_notes() {
         // not switches, or switches that say how it went either way themselves (src/shellx.rs)
-        let quiet = [ID_GATHER, ID_COLS, ID_GROUPBY, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK, ID_MOVE_APPS];
+        let quiet = [ID_GATHER, ID_COLS, ID_GROUPBY, ID_VIEW_ALL, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_KEYS, ID_WHATS, ID_HELP, ID_NEWS, ID_ABOUT, ID_STAR, ID_CTXMENU, ID_DEFOPEN, ID_WINE, ID_ASSOC, ID_DESK_SAVE, ID_DESK_BACK, ID_MOVE_APPS];
         let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
         let keys = |s: &str| key_words(s).into_iter().collect::<std::collections::BTreeSet<_>>();
         let listed = |table: &str| -> std::collections::BTreeSet<String> {
@@ -5452,7 +5492,7 @@ mod tests {
                 assert_eq!(text.split("\n\n").next().unwrap().lines().count(), 1, "{text}");
             }
         }
-        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_EXT, ID_CHECKS, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
+        let left = [ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_VIEW_ALL, ID_EXT, ID_CHECKS, ID_TOUR, ID_PRACTICE, ID_VIEW_RESET, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_NEWS, ID_UPDATES, ID_ABOUT, ID_STAR];
         for (id, en, _) in VIEW_TOP.iter().chain(&VIEW_END) {
             assert!(left.contains(id) != VIEW_RESET.iter().any(|r| r.0 == *id), "{en}: put back or left out?");
         }
@@ -10321,16 +10361,17 @@ mod tests { tr("in", "안") }
         // F2 in a pane's rename box: its selection steps on; the box's Shift+F2 / Ctrl+F2 stay its own
         assert_eq!((route("rename", "F2"), route("rename", "Shift+F2"), route("rename", "Ctrl+F2"), route("addr", "F2")), (RenameCycle, Shell, Shell, BoxKey));
         assert_eq!((l("Ctrl+F3"), l("Ctrl+F5"), l("Ctrl+F6")), (Sort(0), Sort(1), Sort(2)));
-        // Ctrl+Shift+1 … 8: the list's view; 9, 0 and the number pad are not ours, the boxes and a rename box keep theirs
+        // Ctrl+Shift+1 … 8: the list's view, 9: every pane's; 0 and the number pad are not ours, the boxes and a rename box keep theirs
         for n in 0..8 {
             assert_eq!(route("", &format!("Ctrl+Shift+{}", n + 1)), View(n));
         }
-        assert_eq!((l("Ctrl+Shift+9"), l("Ctrl+Shift+0"), l("Ctrl+Alt+Shift+2")), (Shell, Shell, Typing));
+        assert_eq!((l("Ctrl+Shift+9"), l("Ctrl+Shift+0"), l("Ctrl+Alt+Shift+2")), (ViewAll, Shell, Typing));
+        assert_eq!((route("addr", "Ctrl+Shift+9"), route("filter", "Ctrl+Shift+9"), route("rename", "Ctrl+Shift+9")), (BoxKey, BoxKey, Shell));
         assert_eq!((route("addr", "Ctrl+Shift+2"), route("filter", "Ctrl+Shift+2"), route("rename", "Ctrl+Shift+2")), (BoxKey, BoxKey, Shell));
         assert_eq!((l("Ctrl+2"), l("Alt+Shift+2")), (Pane(1), SendTab(1)));
         let (yes, no) = (|| true, || false);
         let c = KeyCtx { addr: false, filt: false, tabs: true, panes: 9, typed_ago: None, slash: true, list: &yes, in_main: &yes, renaming: &no };
-        assert_eq!(key_route(VK_NUMPAD2, true, true, false, &c), Shell);
+        assert_eq!([VK_NUMPAD2, VK_NUMPAD9].map(|k| key_route(k, true, true, false, &c)), [Shell, Shell]);
         // Ctrl+.: the list's menu of what fits the selection; the boxes and a rename box keep theirs, '.' alone types
         assert_eq!((l("Ctrl+."), route("addr", "Ctrl+."), route("filter", "Ctrl+."), route("rename", "Ctrl+.")), (FitMenu, BoxKey, BoxKey, Shell));
         assert_eq!((l("."), route("addr", "."), l("Ctrl+Shift+."), l("Ctrl+Alt+.")), (Shell, BoxKey, Shell, Typing));

@@ -197,7 +197,7 @@ pub(crate) fn send_rows() -> [Vec<KeyRow>; 2] {
 const VIEW_GROUP: (&str, &str) = ("View menu settings", "보기 메뉴 설정");
 
 // Not among them: what has a keyboard row of its own, and the star (no setting, and one Enter would send it to GitHub).
-const VIEW_SKIP: [usize; 11] = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
+const VIEW_SKIP: [usize; 12] = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_VIEW_ALL, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
 
 // As KEY_WORDS, for these rows by command: lower case, only words the item's name and help lack.
 const TEXT_WORDS: &str = "글씨 폰트 확대 font zoom";
@@ -1426,7 +1426,7 @@ mod tests {
             ID_DIM_IDLE => Some(false),
             _ => None,
         });
-        let skip = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
+        let skip = [ID_TREE, ID_FULL, ID_HIDDEN, ID_GATHER, ID_COLS, ID_GROUPBY, ID_VIEW_ALL, ID_NOTES, ID_WHATS, ID_KEYS, ID_HELP, ID_STAR];
         let mut want: Vec<usize> = VIEW_BUTTONS.iter().chain(&VIEW_TOP).chain(&VIEW_WIN).chain(&VIEW_END).map(|v| v.0).filter(|id| !skip.contains(id)).collect();
         want.push(ID_LANG);
         want.extend((0..TEXT_SIZES.len()).map(|k| ID_TEXT + k));

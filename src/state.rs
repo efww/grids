@@ -337,6 +337,7 @@ pub(crate) struct App {
     pub(crate) prev_active: Option<usize>,      // the pane active before this one, for Ctrl+` (runtime only)
     pub(crate) lock: Option<Lock>,              // two panes navigating together (Ctrl+Shift+Y; runtime only)
     pub(crate) glance: Option<Glance>,          // quick view: a pane shows the folder focused in another (Ctrl+Q; runtime only)
+    pub(crate) view_all: Option<ViewAll>,       // what Ctrl+Shift+9 changed, for the same key to undo (runtime only)
     pub(crate) drop_hover: HWND,                         // pane whose top bar something openable is being dragged over
     pub(crate) app_away: bool,                           // another app has the keyboard (WM_ACTIVATEAPP; runtime only)
     pub(crate) help_pick: bool,                          // Shift+F1: the next click is explained, not done (window_ui.rs help_pick_start)
@@ -504,6 +505,7 @@ thread_local! {
         prev_active: None,
         lock: None,
         glance: None,
+        view_all: None,
         drop_hover: HWND::default(),
         app_away: false,
         help_pick: false,

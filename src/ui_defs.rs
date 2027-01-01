@@ -96,6 +96,7 @@ pub(crate) const ID_DESK_SAVE: usize = 1216; // view menu: the desktop icons' pl
 pub(crate) const ID_DESK_BACK: usize = 1217; // view menu: the desktop icons put back there (desk_icons.rs)
 pub(crate) const ID_COLS: usize = 1209; // view menu: which columns the pane's list shows (nav.rs cols_menu; 1208 is ID_COPIES)
 pub(crate) const ID_GROUPBY: usize = 1218; // view menu: the pane's list under group titles (nav.rs group_menu; 1217 is ID_DESK_BACK)
+pub(crate) const ID_VIEW_ALL: usize = 1241; // view menu: the other panes' view, columns and sort as this one's (nav.rs view_all; 1240 is ID_FIT)
 pub(crate) const ID_PRACTICE: usize = 1219; // view menu: a new folder of practice files (practice.rs; 1220 on are ID_WALL's)
 pub(crate) const ID_TC_KEYS: usize = 1231; // view menu: F5 copy, F6 move … as in Total Commander (keyboard.rs tc_route; 1230 is ID_FETCH)
 pub(crate) const ID_ON_TOP: usize = 1233; // view menu: Grids stays above other apps' windows (window_ui.rs apply_top; 1232 is ID_ORG_MATCH)
@@ -677,6 +678,7 @@ Ctrl+Shift+X\tShow only the selected items, the rest hidden for now, to see at a
 Ctrl+Shift+Del\tDelete the selected items for good, without the Recycle Bin: much faster than Explorer for folders of many thousand files such as node_modules (asks first; press again to stop; can't be undone)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\tSort by name / date modified / size (again: reverse; the pane keeps it)\n\
 Ctrl+Shift+1 … Ctrl+Shift+8\tView as extra large / large / medium / small icons, list, details, tiles, content (Explorer's numbers; the pane keeps it)\n\
+Ctrl+Shift+9\tAll other open panes take this pane's view, columns and sort; their folders and selections stay. Again in the same pane: back as they were\n\
 Ctrl+Shift+K\tColumns in this pane: a menu to show or hide date created, photo size, length and other columns in Details view (the pane keeps them)\n\
 Ctrl+F8\tGroup files by type, date modified, size, name or date created, under titles (Explorer's Group by): 1 … 5 picks, the ticked one again reverses the order, 0 ungroups. Grouped by type, Alt+End goes to the next type; another folder may not keep it\n\
 F7\tNew folder\n\
@@ -801,6 +803,7 @@ Ctrl+Shift+X\t선택한 항목만 남기고 나머지는 잠시 숨기기: 비�
 Ctrl+Shift+Del\t선택한 항목을 휴지통 없이 영구 삭제: node_modules처럼 파일이 수만 개인 폴더를 탐색기보다 훨씬 빨리 지움 (먼저 물어봄, 다시 누르면 중지, 되돌릴 수 없음)\n\
 Ctrl+F3 / Ctrl+F5 / Ctrl+F6\t이름 / 수정한 날짜 / 크기순 정렬 (다시 누르면 반대 순서, 패널이 기억)\n\
 Ctrl+Shift+1 … Ctrl+Shift+8\t보기 바꾸기: 아주 큰 / 큰 / 보통 / 작은 아이콘, 목록, 자세히, 타일, 내용 (탐색기와 같은 번호, 패널이 기억)\n\
+Ctrl+Shift+9\t열린 다른 패널을 모두 이 패널과 같은 보기·열·정렬로 맞추기 (보던 폴더와 선택은 그대로). 같은 패널에서 다시 누르면 원래대로\n\
 Ctrl+Shift+K\t이 패널의 열 고르기: 자세히 보기에서 만든 날짜, 사진 크기, 재생 시간 같은 열을 메뉴에서 켜고 끄기 (패널이 기억)\n\
 Ctrl+F8\t묶어 보기: 파일을 유형·수정한 날짜·크기·이름·만든 날짜별 제목 아래로 나누기 (탐색기의 '분류 방법'). 1 … 5로 고르고, 체크된 것을 다시 고르면 반대 순서, 0은 묶지 않음. 유형별로 묶으면 Alt+End가 다음 유형으로 감. 다른 폴더로 가면 유지되지 않을 수 있음\n\
 F7\t새 폴더\n\

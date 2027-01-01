@@ -664,8 +664,8 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
         }
         // a key of the user's own (grids-keys.txt): in the list or the tree only, never an Edit box (renaming in
         // the list or the tree …) or another Grids window (the boxes' keys are BoxKey above); held, it goes once.
-        // It comes before Ctrl+Shift+1 … 8's view change, Ctrl+J, Ctrl+Shift+G, Ctrl+Shift+K and Ctrl+F8 (user_key_skip lets those be a user's).
-        KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns | KeyRoute::GroupBy => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
+        // It comes before Ctrl+Shift+1 … 8's view change, Ctrl+Shift+9, Ctrl+J, Ctrl+Shift+G, Ctrl+Shift+K and Ctrl+F8 (user_key_skip lets those be a user's).
+        KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::ViewAll | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns | KeyRoute::GroupBy => match (user_key(vk, ctrl, shift, alt).filter(|_| in_main() && !in_edit()), route) {
             // one of Grids' own items runs when the keys are let go: held on, the key would pick in the menu that opens
             (Some(u), _) if !repeat && own_action(&u.what).is_some() => {
                 app(|x| x.held = Some(vk.0));
@@ -678,6 +678,12 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
             (None, KeyRoute::View(n)) => {
                 if !repeat {
                     set_view(a, n);
+                }
+            }
+            // held, it applies (or undoes) once
+            (None, KeyRoute::ViewAll) => {
+                if !repeat {
+                    view_all(a);
                 }
             }
             (None, KeyRoute::Arrived) => {
@@ -1010,9 +1016,9 @@ pub(crate) fn user_key_skip(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Opti
     if (k == VK_F10 && !ctrl && !alt) || (k == VK_F4 && alt) {
         return Some(KeySkip::Taken);
     }
-    // Ctrl+Shift+1 … 8 (View), Ctrl+J, Ctrl+Shift+G, Ctrl+Shift+K and Ctrl+F8 could be a user's before Grids had them: a user's still comes
+    // Ctrl+Shift+1 … 9 (View, ViewAll), Ctrl+J, Ctrl+Shift+G, Ctrl+Shift+K and Ctrl+F8 could be a user's before Grids had them: a user's still comes
     // first (key())
-    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns | KeyRoute::GroupBy)).then_some(KeySkip::Taken)
+    (!matches!(list_route(k, ctrl, shift, alt, true), KeyRoute::Shell | KeyRoute::View(_) | KeyRoute::ViewAll | KeyRoute::Arrived | KeyRoute::SubFolder | KeyRoute::Columns | KeyRoute::GroupBy)).then_some(KeySkip::Taken)
 }
 
 // The file's keys, and the lines left out as (line number, the key or line, why). A UTF-8 BOM, blank lines and
@@ -1278,6 +1284,7 @@ pub(crate) enum KeyRoute {
     Arrived,
     Columns,
     GroupBy,
+    ViewAll,
     TcSend(bool), // tc_route's only, as the next: to the other pane, true: move
     TcDelete,
     Shell,
@@ -1459,6 +1466,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // Ctrl+Shift+1 … 8: the list as large icons … details … content, Explorer's own numbers (VIEW_KEYS); the number
         // pad stays out
         k if ctrl && shift && !alt && (VK_1.0..=VK_8.0).contains(&k.0) && list() => View((k.0 - VK_1.0) as usize),
+        // Ctrl+Shift+9: every other pane's view, columns and sort as this one's; again: back
+        VK_9 if ctrl && shift && !alt && list() => ViewAll,
         VK_C if ctrl && shift && !alt && list() => CopyPaths,
         // Ctrl+E: the chosen files in an editor, never run (Total Commander's F4, which is the address bar's here);
         // a pane has no Explorer search box for it to reach. Ctrl+Shift+E stays the tree's (above).

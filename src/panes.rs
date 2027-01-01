@@ -263,6 +263,10 @@ pub(crate) unsafe fn destroy_pane(i: usize) {
         }
         if let Some(p) = p.as_ref() {
             a.load_q.retain(|&h| h != p.hwnd); // a reused window handle must not open in its place
+            a.view_all = a.view_all.take().filter(|v| v.src.0 != p.hwnd); // nor get its view back (Ctrl+Shift+9)
+            if let Some(v) = a.view_all.as_mut() {
+                v.panes.retain(|v| v.0 != p.hwnd);
+            }
         }
         if a.head_hot.is_some_and(|(w, _)| p.as_ref().is_some_and(|p| p.hwnd == w)) {
             a.head_hot = None;
