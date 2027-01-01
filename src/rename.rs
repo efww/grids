@@ -197,7 +197,7 @@ fn spec_in(k: Kind, ko: bool) -> Spec {
             fields: [tr("Pattern", "형식"), tr("Separator", "구분자"), "", ""],
             mode: tr("Place", "자리"),
             modes: place(),
-            flags: [tr("Photos: date taken (else modified)", "사진은 찍은 날짜 (없으면 수정한 날짜)"), ""],
+            flags: [tr("Photos, videos: date taken (else modified)", "사진·동영상은 찍은 날짜 (없으면 수정한 날짜)"), ""],
             hint: tr("Date: yyyy yy MM dd HH mm ss", "날짜: yyyy yy MM dd HH mm ss"),
             ..none
         },
@@ -1049,7 +1049,7 @@ fn new_batch(r: &mut Rn) {
     (r.taken_read, r.reading) = ([false; 3], None);
 }
 
-// What the rules that are on need read: dates taken (a date rule with "Photos: date taken" ticked), song info,
+// What the rules that are on need read: dates taken (a date rule with "Photos, videos: date taken" ticked), song info,
 // real types; by Want.
 fn wants_taken(rules: &[Rule]) -> [bool; 3] {
     [Kind::Date, Kind::Song, Kind::RealExt].map(|k| rules.iter().any(|r| r.on && r.kind == k && (k != Kind::Date || r.x)))
@@ -1120,7 +1120,7 @@ unsafe fn start_taken() {
                 .iter()
                 .enumerate()
                 .filter(|(_, (_, s))| match want {
-                    Want::Taken => !s.is_dir && photo_ext(&s.name),
+                    Want::Taken => !s.is_dir && shot_ext(&s.name),
                     Want::Song => is_music(s),
                     Want::Real => asks_real(s),
                 })
@@ -3159,8 +3159,8 @@ mod tests {
             assert!(!spec_in(Kind::Date, ko).hint.contains(lang(ko, "Modified", "수정한")));
             assert_eq!(check_name(ID_FY, Some(&ticked), false, ko), None);
         }
-        assert_eq!(check_name(ID_FX, Some(&ticked), false, false).as_deref(), Some("Photos: date taken (else modified): on"));
-        assert_eq!(check_name(ID_FX, Some(&date), false, true).as_deref(), Some("사진은 찍은 날짜 (없으면 수정한 날짜): 끔"));
+        assert_eq!(check_name(ID_FX, Some(&ticked), false, false).as_deref(), Some("Photos, videos: date taken (else modified): on"));
+        assert_eq!(check_name(ID_FX, Some(&date), false, true).as_deref(), Some("사진·동영상은 찍은 날짜 (없으면 수정한 날짜): 끔"));
         assert_eq!(summary_in(&date, false), "Date: yyyyMMdd · Before the name");
         assert_eq!(summary_in(&ticked, false), "Date: yyyyMMdd · Before the name · date taken");
         assert_eq!(summary_in(&ticked, true), "날짜: yyyyMMdd · 이름 앞 · 찍은 날짜");

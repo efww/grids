@@ -16,7 +16,7 @@ pub(crate) enum Kind {
     Insert,  // f0 text, f1 position; mode start / end / at position
     Remove,  // f0 count, f1 position; mode counted from start / from end
     Number,  // f0 start, f1 step, f2 digits (empty: as many as the count needs), f3 separator; mode before / after / instead of the name
-    Date,    // f0 pattern (yyyy yy MM dd HH mm ss), f1 separator; mode as Number; x photos by their date taken
+    Date,    // f0 pattern (yyyy yy MM dd HH mm ss), f1 separator; mode as Number; x photos and videos by their date taken
     Case,    // mode lower / UPPER / Title
     Trim,    // spaces at both ends and doubled ones
     List,    // f0 names, one per line ('|' between them in the field: no name can hold one); see list_names
@@ -72,7 +72,7 @@ pub(crate) struct Src {
     pub(crate) name: String,
     pub(crate) is_dir: bool,
     pub(crate) date: [u16; 6], // modified, local: year, month, day, hour, minute, second
-    pub(crate) taken: Option<[u16; 6]>, // a photo's date taken, once read (only when a date rule asks for it)
+    pub(crate) taken: Option<[u16; 6]>, // a photo's or video's date taken, once read (only when a date rule asks for it)
     pub(crate) song: Option<Song>, // a music file's info, once read (only when a song rule asks for it)
     pub(crate) real: Option<&'static str>, // the extension of what the file holds, once read and sure (only when a real-type rule asks for it)
     pub(crate) path: String, // full path ("" when not known): a "From a list" table is matched by it

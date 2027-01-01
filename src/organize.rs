@@ -1,6 +1,6 @@
 use crate::*;
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use windows::Win32::Globalization::{NormalizationC, NormalizeString};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Photo_DateTaken;
@@ -8,8 +8,8 @@ use windows::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformatio
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 // ---------- ⇄ menu: the selected files into year / month / day folders, kind folders, one folder per name, or numbered ones ----------
-// Photos go by the date they were taken, and so do the picked files named like one (a Live Photo's MOV, a raw file's
-// XMP: pair_dates); everything else (and photos without one) by the date modified.
+// Photos and videos go by the date they were taken, and so do the picked files named like one (a raw file's XMP, a
+// clip's subtitles: pair_dates); everything else (and photos or videos without one) by the date modified.
 // By kind, the extension picks one of FILE_KINDS' folders (Pictures, Documents …); no date is read.
 // By name, each file goes to a folder of its own name, the files that belong together to one (name_buckets).
 // By an existing folder's name, each file goes to the folder already there that its name names (match_folders).
@@ -292,20 +292,30 @@ pub(crate) fn pick_date(taken: Option<[u16; 6]>, modified: [u16; 6]) -> [u16; 6]
 }
 
 // The date each (path, date taken, date modified) goes by: its own date taken, else that of the first photo listed
-// that it pairs with (pair_keys, as Alt+Num* pairs them), else its date modified. From the names alone, so nothing more
-// is read: an online-only file stays online.
+// that it pairs with (pair_keys, as Alt+Num* pairs them), else that of such a video, else its date modified. A video
+// asks its photo before itself: a Live Photo's two clocks (local, UTC) could part it at midnight. From the names
+// alone, so nothing more is read: an online-only file stays online.
 pub(crate) fn pair_dates(files: &[(String, Option<[u16; 6]>, [u16; 6])]) -> Vec<[u16; 6]> {
     let own = |taken: Option<[u16; 6]>| taken.filter(|t| t[0] != 0);
-    let mut photos = HashMap::<String, [u16; 6]>::new();
+    let video = |path: &str| shot_ext(path) && !photo_ext(path);
+    let (mut photos, mut videos) = (HashMap::<String, [u16; 6]>::new(), HashMap::new());
     for (path, taken, _) in files {
         if let Some(t) = own(*taken) {
+            let dates = if video(path) { &mut videos } else { &mut photos };
             for key in pair_keys(path) {
-                photos.entry(key).or_insert(t);
+                dates.entry(key).or_insert(t);
             }
         }
     }
-    let pair = |path: &str| pair_keys(path).iter().find_map(|k| photos.get(k).copied());
-    files.iter().map(|(path, taken, modified)| pick_date(own(*taken).or_else(|| pair(path)), *modified)).collect()
+    let pair = |dates: &HashMap<String, [u16; 6]>, path: &str| pair_keys(path).iter().find_map(|k| dates.get(k).copied());
+    let date = |(path, taken, modified): &(String, Option<[u16; 6]>, [u16; 6])| {
+        let shot = match video(path) {
+            true => pair(&photos, path).or(own(*taken)),
+            false => own(*taken).or_else(|| pair(&photos, path)),
+        };
+        pick_date(shot.or_else(|| pair(&videos, path)), *modified)
+    };
+    files.iter().map(date).collect()
 }
 
 // Extensions whose date taken is worth asking for (camera JPEG / HEIF / PNG / TIFF and raw files).
@@ -313,6 +323,12 @@ pub(crate) fn photo_ext(path: &str) -> bool {
     const EXTS: [&str; 18] = ["jpg", "jpeg", "jpe", "heic", "heif", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "srw"];
     let name = path.rsplit('\\').next().unwrap_or(path);
     name.rsplit_once('.').is_some_and(|(_, e)| EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+// What date_taken is asked of: those photos, and the videos that say when they were made (video_made).
+pub(crate) fn shot_ext(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or(path);
+    photo_ext(path) || name.rsplit_once('.').is_some_and(|(_, e)| ["mp4", "m4v", "mov", "3gp"].iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
 // The folder every path sits in (compared without case), None for none or several.
@@ -401,8 +417,8 @@ pub(crate) fn ask_text(ko: bool, files: usize, folders: &[String], undated: usiz
         return text;
     }
     text.push_str(match ko {
-        true => "\n\n사진과 그 짝 파일(이름이 같은 영상·XMP 등)은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.",
-        false => "\n\nPhotos and the files that go with them (same name: videos, XMP …) go by the date taken, other files by the date modified.",
+        true => "\n\n사진·동영상과 그 짝 파일(이름이 같은 XMP·자막 등)은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.",
+        false => "\n\nPhotos, videos and the files that go with them (same name: XMP, subtitles …) go by the date taken, other files by the date modified.",
     });
     if undated > 0 {
         text.push_str(&match ko {
@@ -489,7 +505,7 @@ pub(crate) unsafe fn org_menu(menu: HMENU, ok: bool) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let t = GetLocalTime();
     let today = [t.wYear, t.wMonth, t.wDay, 0, 0, 0];
-    let hint = tr("Photos and their pairs by date taken, others by date modified", "사진과 짝 파일은 찍은 날짜, 나머지는 수정한 날짜 기준");
+    let hint = tr("Photos, videos and their pairs by date taken, others by date modified", "사진·동영상과 짝 파일은 찍은 날짜, 나머지는 수정한 날짜 기준");
     _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(hint));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     // One underlined letter each (Y / M / D) so the keyboard picks them in one press.
@@ -620,7 +636,7 @@ unsafe fn organize_work(srcs: &[String], parent: &str, level: usize, ko: bool) {
             continue;
         }
         // online-only cloud files: the date taken would download the whole file
-        let taken = (photo_ext(s) && !held_cloud_only(m.file_attributes())).then(|| date_taken(s)).flatten();
+        let taken = (shot_ext(s) && !held_cloud_only(m.file_attributes())).then(|| date_taken(s)).flatten();
         dated.push((s.clone(), taken, local_date(m.last_write_time())));
         places.push(k);
         items.push((s.clone(), None));
@@ -2833,19 +2849,64 @@ pub(crate) unsafe fn keep_pick(src: usize, p: usize, picked: std::result::Result
     });
 }
 
-// The photo's date taken (EXIF), as a local date; None when it has none. COM must be on in the calling thread
-// (also batch rename's date rule, rename.rs read_taken).
+// The photo's date taken (EXIF) or the video's (video_made), as a local date; None when it has none. COM must be on in
+// the calling thread (also batch rename's date rule, rename.rs read_taken).
 pub(crate) unsafe fn date_taken(path: &str) -> Option<[u16; 6]> {
     date_taken_ft(path).map(local_date).filter(|d| d[0] != 0)
 }
 
-// The same date taken as the shell gives it (a UTC FILETIME, the moment Explorer's Date taken shows), before
-// any local conversion: what "Set the date modified ▸ Photos: to the date taken" writes (touch.rs).
+// The same date taken as a UTC FILETIME, before any local conversion: a photo's as the shell gives it (the moment
+// Explorer's Date taken shows), a video's own. What "Photos, videos: to the date taken" writes (touch.rs).
 pub(crate) unsafe fn date_taken_ft(path: &str) -> Option<u64> {
+    if !photo_ext(path) {
+        return video_made(&mut std::fs::File::open(path).ok()?);
+    }
     let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
     let ft = item.GetFileTime(&PKEY_Photo_DateTaken).ok()?;
     let ft = (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64;
     (ft != 0).then_some(ft)
+}
+
+// When an MP4 / MOV / 3GP file says it was made (a UTC FILETIME): the time in moov's mvhd box, what Explorer shows as
+// Media created. Box headers are read and their contents skipped, so a big video takes a few short reads. None: no
+// such file, cut off, or no time a camera would write (0, before 1990, after tomorrow).
+// shortcut: a camera that writes its local time there, not UTC, comes out hours off, as it does in Explorer.
+pub(crate) fn video_made(f: &mut (impl Read + Seek)) -> Option<u64> {
+    // the n bytes at `at` as a big-endian number, never past `end`
+    fn be(f: &mut (impl Read + Seek), at: u64, n: usize, end: u64) -> Option<u64> {
+        at.checked_add(n as u64).filter(|&e| e <= end)?;
+        let mut b = [0; 8];
+        f.seek(SeekFrom::Start(at)).ok()?;
+        f.read_exact(&mut b[8 - n..]).ok()?;
+        Some(u64::from_be_bytes(b))
+    }
+    let (mut at, mut end) = (0, f.seek(SeekFrom::End(0)).ok()?);
+    for _ in 0..1000 {
+        // a 32-bit size and the name; size 1: a 64-bit one follows, size 0: up to the end
+        let head = be(f, at, 8, end)?;
+        let (mut size, mut body) = (head >> 32, at + 8);
+        if size == 1 {
+            size = be(f, body, 8, end)?;
+            body += 8;
+        }
+        let next = if size == 0 { end } else { at.checked_add(size).filter(|n| (body..=end).contains(n))? };
+        match &(head as u32).to_be_bytes() {
+            b"moov" => (at, end) = (body, next),
+            b"mvhd" => {
+                let wide = match be(f, body, 1, next)? {
+                    0 => 4,
+                    1 => 8,
+                    _ => return None,
+                };
+                // seconds since 1904, FILETIME since 1601
+                let ft = be(f, body + 4, wide, next)?.checked_add(9_561_628_800)?.checked_mul(10_000_000)?;
+                let (y1990, day) = (122_756_256_000_000_000, 864_000_000_000);
+                return (y1990..=time_ft(std::time::SystemTime::now()) + day).contains(&ft).then_some(ft);
+            }
+            _ => at = next,
+        }
+    }
+    None
 }
 
 // One shell operation for every file, each into its own folder: one progress window, one undo record.
@@ -2920,6 +2981,68 @@ mod tests {
         // a date modified that couldn't be read: the photo's folder all the same
         let unread = [("C:\\a.jpg".to_string(), Some(shot), copied), ("C:\\a.mov".to_string(), None, [0; 6])];
         assert_eq!(pair_dates(&unread), [shot, shot]);
+        // a video: its photo's date first (a Live Photo stays together), then its own, then the date modified
+        for two in [[("a.heic", Some(shot)), ("a.mov", Some(other))], [("a.mov", Some(other)), ("a.heic", Some(shot))]] {
+            assert_eq!(dates(&two), [shot, shot], "{two:?}");
+        }
+        assert_eq!(dates(&[("a.mp4", Some(shot)), ("b.mp4", None), ("c.mp4", Some([0; 6]))]), [shot, copied, copied]);
+        // the files beside a video go with it, unless a photo of the name says otherwise
+        assert_eq!(dates(&[("D_1.SRT", None), ("D_1.MP4", Some(shot)), ("D_1.THM", None), ("D_1.ko.srt", None)]), [shot; 4]);
+        assert_eq!(dates(&[("a.mp4", Some(other)), ("a.xmp", None), ("a.jpg", Some(shot))]), [shot; 3]);
+        assert_eq!(dates(&[("a.mp4", Some(other)), ("a.jpg", None)]), [other, other]);
+    }
+
+    #[test]
+    fn video_made_times() {
+        let boxed = |name: &[u8], body: &[u8]| [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat();
+        // the same with a 64-bit size, and with size 0 (to the end)
+        let boxed64 = |name: &[u8], body: &[u8]| [&[0, 0, 0, 1][..], name, &(body.len() as u64 + 16).to_be_bytes(), body].concat();
+        let to_end = |name: &[u8], body: &[u8]| [&[0; 4][..], name, body].concat();
+        let v0 = |t: u32| boxed(b"mvhd", &[&[0; 4][..], &t.to_be_bytes(), &[0; 92]].concat());
+        let v1 = |t: u64| boxed(b"mvhd", &[&[1, 0, 0, 0][..], &t.to_be_bytes(), &[0; 100]].concat());
+        // 2024-07-14 00:12:00 UTC, in seconds since 1904 and as a FILETIME
+        let (t, ft) = (3_803_760_720u32, 133_653_895_200_000_000);
+        let (ftyp, mdat) = (boxed(b"ftyp", b"isom"), boxed(b"mdat", &[7; 50]));
+        let moov = boxed(b"moov", &v0(t));
+        let now = (time_ft(std::time::SystemTime::now()) / 10_000_000 - 9_561_628_800) as u32;
+        let cases: Vec<(&str, Vec<u8>, Option<u64>)> = vec![
+            ("moov first", [&ftyp[..], &moov, &mdat].concat(), Some(ft)),
+            ("moov last", [&ftyp[..], &mdat, &moov].concat(), Some(ft)),
+            ("version 1", [&ftyp[..], &boxed(b"moov", &v1(t as u64))].concat(), Some(ft)),
+            ("64-bit sizes", [&ftyp[..], &boxed64(b"mdat", &[7; 50]), &boxed64(b"moov", &v0(t))].concat(), Some(ft)),
+            ("moov to the end", [&ftyp[..], &to_end(b"moov", &v0(t))].concat(), Some(ft)),
+            ("another box before mvhd", boxed(b"moov", &[boxed(b"free", b""), v0(t)].concat()), Some(ft)),
+            ("video data cut off after moov", [&moov[..], &mdat[..20]].concat(), Some(ft)),
+            ("video data to the end", [&ftyp[..], &to_end(b"mdat", &moov)].concat(), None),
+            ("cut off in moov", moov[..moov.len() - 1].to_vec(), None),
+            ("cut off in a header", [&ftyp[..], &moov[..5]].concat(), None),
+            ("mvhd longer than moov", [&boxed(b"moov", &v0(t)[..14])[..], &[0; 99]].concat(), None),
+            ("mvhd too short for its time", [&boxed(b"moov", &boxed(b"mvhd", &[0; 6]))[..], &[200; 99]].concat(), None),
+            ("a size under the header's", [&[0, 0, 0, 7][..], b"free", &moov].concat(), None),
+            ("a 64-bit size under the header's", [&[0, 0, 0, 1][..], b"free", &15u64.to_be_bytes(), &moov].concat(), None),
+            ("a 64-bit size that overflows", [&ftyp[..], &[0, 0, 0, 1], b"free", &u64::MAX.to_be_bytes(), &moov].concat(), None),
+            ("an unknown version", boxed(b"moov", &boxed(b"mvhd", &[9; 100])), None),
+            ("no time", boxed(b"moov", &v0(0)), None),
+            ("before 1990", boxed(b"moov", &v0(2_713_996_799)), None),
+            ("1990", boxed(b"moov", &v0(2_713_996_800)), Some(122_756_256_000_000_000)),
+            ("in two days", boxed(b"moov", &v0(now + 2 * 86_400)), None),
+            ("a time that overflows", boxed(b"moov", &v1(u64::MAX)), None),
+            ("no moov", [&ftyp[..], &mdat].concat(), None),
+            ("too many boxes", [boxed(b"free", b"").repeat(1000), moov.clone()].concat(), None),
+            ("text", b"not a video, whatever its name says".to_vec(), None),
+            ("empty", Vec::new(), None),
+        ];
+        for (what, bytes, want) in cases {
+            assert_eq!(video_made(&mut std::io::Cursor::new(bytes)), want, "{what}");
+        }
+        // a real file, by its extension
+        let p = std::env::temp_dir().join(format!("grids-test-{}-made.MP4", std::process::id()));
+        std::fs::write(&p, [&ftyp[..], &mdat, &moov].concat()).unwrap();
+        let got = unsafe { (date_taken_ft(&p.to_string_lossy()), date_taken(&p.to_string_lossy())) };
+        _ = std::fs::remove_file(&p);
+        assert_eq!(got, (Some(ft), Some(local_date(ft))));
+        assert!(["a.mp4", r"C:\v\A.MOV", "a.m4v", "a.3GP", "a.jpg"].iter().all(|f| shot_ext(f)));
+        assert!(["a.avi", "a.mkv", "a.txt", "mp4", r"C:\a.mp4\noext"].iter().all(|f| !shot_ext(f)) && !photo_ext("a.mp4"));
     }
 
     #[test]
@@ -3361,9 +3484,9 @@ mod tests {
         assert!(ask_text(true, 6, &six, 2, 1).contains("날짜를 읽을 수 없는 파일 2개는 그대로 둡니다."));
         assert!(!ask_text(false, 6, &six, 0, 1).contains("readable"));
         // the date wording, whole
-        let date = "Move 37 files into 3 folders (2026-09, 2026-10, 2026-11)?\n\nPhotos and the files that go with them (same name: videos, XMP …) go by the date taken, other files by the date modified.\n2 file(s) without a readable date stay where they are.";
+        let date = "Move 37 files into 3 folders (2026-09, 2026-10, 2026-11)?\n\nPhotos, videos and the files that go with them (same name: XMP, subtitles …) go by the date taken, other files by the date modified.\n2 file(s) without a readable date stay where they are.";
         assert_eq!(ask_text(false, 37, &three, 2, 1), date);
-        assert_eq!(ask_text(true, 37, &three, 0, 1), "파일 37개를 폴더 3개(2026-09, 2026-10, 2026-11)로 옮길까요?\n\n사진과 그 짝 파일(이름이 같은 영상·XMP 등)은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.");
+        assert_eq!(ask_text(true, 37, &three, 0, 1), "파일 37개를 폴더 3개(2026-09, 2026-10, 2026-11)로 옮길까요?\n\n사진·동영상과 그 짝 파일(이름이 같은 XMP·자막 등)은 찍은 날짜, 나머지는 수정한 날짜를 따릅니다.");
         // by kind: no word of dates
         let kinds = f(&["사진", "문서"]);
         let ko = "파일 5개를 폴더 2개(사진, 문서)로 옮길까요?\n\n확장명으로 종류를 나눕니다.\n어느 종류에도 들지 않는 파일 2개는 그대로 둡니다.";

@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // ---------- ⇄ menu: the selected files' or folders' date modified ----------
 // Photos copied off a phone, a cloud folder, a mail or a ZIP carry the day they were copied as their date modified,
 // so every sort by date mixes them up. This sets the date modified (only it: created and accessed stay) to each
-// photo's date taken, or to now (touch), after one question (Cancel by default). SetFileTime has no Explorer undo, so
+// photo's or video's date taken, or to now (touch), after one question (Cancel by default). SetFileTime has no Explorer undo, so
 // the last run is kept in memory until Grids closes: "Undo" puts back only the files still at the date Grids wrote.
 // Like Directory Opus' Set date from metadata, XYplorer's Timestamp, Total Commander's Change attributes, Unix touch.
 // Folders, which often carry the day they were unpacked, synced or copied, get the date of the newest file in them,
@@ -75,7 +75,7 @@ pub(crate) fn touch_live(ok: bool, photos: bool, dirs: bool, undo: usize, busy: 
     [ok && photos && !busy, ok && !busy, undo > 0 && !busy, dirs && !busy]
 }
 
-// "Change the date modified of the selected items ▸ Photos: to the date taken / To now / Folders: to the newest file's
+// "Change the date modified of the selected items ▸ Photos, videos: to the date taken / To now / Folders: to the newest file's
 // date inside / Undo the dates just changed (34)"
 pub(crate) unsafe fn touch_menu(menu: HMENU, ok: bool, photos: bool, dirs: bool, here: &str) {
     let Ok(sub) = CreatePopupMenu() else { return };
@@ -86,7 +86,7 @@ pub(crate) unsafe fn touch_menu(menu: HMENU, ok: bool, photos: bool, dirs: bool,
     _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(hint));
     _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     let names = [
-        (ID_TOUCH, tr("&Photos: to the date taken", "사진은 찍은 날짜로(&P)").to_string()),
+        (ID_TOUCH, tr("&Photos, videos: to the date taken", "사진·동영상은 찍은 날짜로(&P)").to_string()),
         (ID_TOUCH + 1, tr("To &now", "지금 시각으로(&N)").to_string()),
         (ID_TOUCH_DIRS, tr("&Folders: to the newest file's date inside", "폴더는 안의 최근 파일 날짜로(&F)").to_string()),
         (ID_TOUCH + 2, match (undo, KO.load(Ordering::Relaxed)) {
@@ -107,7 +107,7 @@ pub(crate) unsafe fn touch_menu(menu: HMENU, ok: bool, photos: bool, dirs: bool,
 pub(crate) struct TouchCount {
     pub(crate) dirs: bool,     // folders, not files
     pub(crate) done: usize,
-    pub(crate) no_date: usize, // not a photo, or one without a date taken
+    pub(crate) no_date: usize, // not a photo or video, or one without a date taken
     pub(crate) online: usize,  // online-only cloud files: the date taken would download them
     pub(crate) same: usize,    // already at that date
     pub(crate) empty: usize,   // this and the next two: FolderPlan's
@@ -141,8 +141,8 @@ pub(crate) fn touch_ask_text(ko: bool, n: usize, from: Option<(&str, &str)>, to:
     let mut t = match (from, ko) {
         (Some(_), true) if c.dirs => format!("폴더 {n}개(하위 폴더 포함)의 수정한 날짜를 안의 가장 최근 파일 날짜로 바꿀까요?"),
         (Some(_), false) if c.dirs => format!("Change the date modified of {n} {} (subfolders included) to the date of the newest file inside?", c.noun(n)),
-        (Some(_), true) => format!("사진 {n}개의 수정한 날짜를 찍은 날짜로 바꿀까요?"),
-        (Some(_), false) => format!("Change the date modified of {n} {} to the date taken?", if n == 1 { "photo" } else { "photos" }),
+        (Some(_), true) => format!("사진·동영상 {n}개의 수정한 날짜를 찍은 날짜로 바꿀까요?"),
+        (Some(_), false) => format!("Change the date modified of {n} {} to the date taken?", if n == 1 { "photo or video" } else { "photos and videos" }),
         (None, true) => format!("파일 {n}개의 수정한 날짜를 지금 시각({to})으로 바꿀까요?"),
         (None, false) => format!("Change the date modified of {n} {} to now ({to})?", c.noun(n)),
     };
@@ -319,7 +319,7 @@ pub(crate) unsafe fn touch_pick(src: usize, k: usize, picked: std::result::Resul
     // undo: the folder of the last run, which the pane shows now
     let ok = match k {
         2 => undo_count(&here) > 0,
-        _ => org_ok(&picked, true, &here) && (k != 0 ||picked.as_ref().is_ok_and(|p| p.iter().any(|f| photo_ext(f)))),
+        _ => org_ok(&picked, true, &here) && (k != 0 ||picked.as_ref().is_ok_and(|p| p.iter().any(|f| shot_ext(f)))),
     };
     if !ok || TOUCHING.swap(true, Ordering::SeqCst) {
         _ = MessageBeep(MB_ICONWARNING);
@@ -410,7 +410,7 @@ unsafe fn touch_work(files: &[String], dir: &str, taken: bool, dirs: bool, ko: b
             plan.push((f.clone(), now, None));
             continue;
         }
-        match photo_ext(f).then(|| date_taken_ft(f)).flatten() {
+        match shot_ext(f).then(|| date_taken_ft(f)).flatten() {
             None => c.no_date += 1,
             Some(t) if t == now => same.push((f.clone(), now)),
             Some(t) => plan.push((f.clone(), now, Some(t))),
@@ -420,7 +420,7 @@ unsafe fn touch_work(files: &[String], dir: &str, taken: bool, dirs: bool, ko: b
     if plan.is_empty() {
         let why = match (taken, c.same > 0) {
             _ if dirs => &touch_done_text(ko, false, &c), // how many were left alone, and why
-            (true, true) => tr("The selected photos' date modified is already their date taken", "선택한 사진의 수정한 날짜가 이미 찍은 날짜와 같습니다"),
+            (true, true) => tr("The selected photos' and videos' date modified is already their date taken", "선택한 사진·동영상의 수정한 날짜가 이미 찍은 날짜와 같습니다"),
             (true, false) => tr("None of the selected files has a date taken", "선택한 파일 가운데 찍은 날짜가 있는 것이 없습니다"),
             (false, _) => tr("None of the selected files can be changed here", "선택한 파일 가운데 바꿀 수 있는 것이 없습니다"),
         };
@@ -536,10 +536,10 @@ mod tests {
     fn touch_question() {
         let c = TouchCount { no_date: 3, ..Default::default() };
         let ko = touch_ask_text(true, 37, Some(("IMG_1234.jpg", "2026-11-28 10:03")), "2024-07-14 09:12", &c, 0);
-        assert!(ko.starts_with("사진 37개의 수정한 날짜를 찍은 날짜로 바꿀까요?\n(예: IMG_1234.jpg  2026-11-28 10:03 → 2024-07-14 09:12)\n\n찍은 날짜가 없는 파일 3개는 그대로 둡니다.\n\n"), "{ko}");
+        assert!(ko.starts_with("사진·동영상 37개의 수정한 날짜를 찍은 날짜로 바꿀까요?\n(예: IMG_1234.jpg  2026-11-28 10:03 → 2024-07-14 09:12)\n\n찍은 날짜가 없는 파일 3개는 그대로 둡니다.\n\n"), "{ko}");
         assert!(ko.contains("Ctrl+Z로는 되돌릴 수 없고") && ko.contains("‘방금 바꾼 날짜 되돌리기’") && !ko.contains("앞서"));
         let en = touch_ask_text(false, 1, Some(("a.jpg", "2026-11-28 10:03")), "2024-07-14 09:12", &TouchCount::default(), 2);
-        assert!(en.starts_with("Change the date modified of 1 photo to the date taken?\n(e.g. a.jpg  2026-11-28 10:03 → 2024-07-14 09:12)\n\nThe 2 date(s) changed earlier can't be undone after this.\n\n"), "{en}");
+        assert!(en.starts_with("Change the date modified of 1 photo or video to the date taken?\n(e.g. a.jpg  2026-11-28 10:03 → 2024-07-14 09:12)\n\nThe 2 date(s) changed earlier can't be undone after this.\n\n"), "{en}");
         assert!(en.contains("“Undo the dates just changed”") && !en.contains("without a date taken"));
         let c = TouchCount { online: 2, ..Default::default() };
         let now = touch_ask_text(false, 12, None, "2026-12-10 14:30", &c, 0);

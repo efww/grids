@@ -2770,7 +2770,7 @@ pub(crate) unsafe fn shell_menu(menu: HMENU, src: usize, picked: &std::result::R
     photo_menu(menu, photo_ok(picked, no_dirs, &here), wall_photos(picked, no_dirs, &here).len(), docpics_ok(picked, no_dirs, &here), is_fs(&here), !thumb_picks(picked, no_dirs, &here).is_empty(), on_local_drive(&here));
     recode_menu(menu, recode_ok(picked, no_dirs, &here));
     merge_menu(menu, merge_ok(picked, no_dirs, &here));
-    let photos = picked.as_ref().is_ok_and(|p| p.iter().any(|f| photo_ext(f)));
+    let photos = picked.as_ref().is_ok_and(|p| p.iter().any(|f| shot_ext(f)));
     touch_menu(menu, org_ok(picked, no_dirs, &here), photos, org_ok(picked, all_dirs, &here), &here);
     print_menu(menu, picked, no_dirs); // while it sends, the same place stops it
     split_menu(menu, picked.as_ref().ok().filter(|p| p.len() == 1 && no_dirs && !stale(src)).map(|p| p[0].as_str()));
