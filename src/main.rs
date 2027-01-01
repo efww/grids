@@ -10123,6 +10123,78 @@ mod tests { tr("in", "안") }
         assert_eq!(rename_cycle("photo.jpg", false, (9, 6)), (0, 5));
     }
 
+    // Ctrl+↑ / Ctrl+↓ while renaming: which number steps, its zeros, dates, and what stays selected.
+    #[test]
+    fn rename_steps() {
+        // the name after the presses ('+' up, '-' down), each from the selection the one before left, and that selection
+        let walk = |name: &str, whole: bool, sel: (usize, usize), keys: &str| {
+            let (mut u, mut sel): (Vec<u16>, _) = (name.encode_utf16().collect(), sel);
+            for k in keys.chars() {
+                let now = String::from_utf16(&u).unwrap();
+                let ((a, b), new, pick) = rename_step(&now, whole, sel, k == '+').unwrap_or_else(|e| panic!("{now:?}: {e:?}"));
+                u.splice(a..b, new.encode_utf16());
+                sel = pick;
+            }
+            (String::from_utf16(&u).unwrap(), String::from_utf16(&u[sel.0.min(sel.1)..sel.0.max(sel.1)]).unwrap())
+        };
+        // as F2 leaves it: the name without its extension selected
+        for (name, keys, want, picked) in [
+            ("보고서_v3.hwp", "+", "보고서_v4.hwp", "4"),
+            ("a09.txt", "+", "a10.txt", "10"),
+            ("a001", "+", "a002", "002"),
+            ("a99", "++", "a101", "101"),
+            ("a010", "-", "a009", "009"),
+            ("a10", "-", "a9", "9"),
+            ("a100", "-", "a99", "99"),
+            ("a-5", "-", "a-4", "4"), // the '-' is a separator
+            ("track 1.mp3", "+", "track 2.mp3", "2"),
+            ("사진😀7.png", "+++", "사진😀10.png", "10"),
+            // the day, over the ends of months and years
+            ("회의록 2026-12-31.hwp", "+", "회의록 2027-01-01.hwp", "01"),
+            ("회의록 2026-12-31.hwp", "+-", "회의록 2026-12-31.hwp", "31"),
+            ("2024.02.28.hwp", "+", "2024.02.29.hwp", "29"),
+            ("2026_02_28", "+", "2026_03_01", "01"),
+            ("20240301", "-", "20240229", "29"),
+            ("20261231", "++", "20270102", "02"),
+            ("2026-12", "+", "2027-01", "01"),
+            ("2026년 12월 31일", "+", "2027년 1월 1일", "1"),
+            ("2026년 01월 31일", "+", "2026년 02월 01일", "01"),
+            ("2026년 9월 보고", "+", "2026년 10월 보고", "10"),
+            ("😀2026년 1월", "-", "😀2025년 12월", "12"),
+            ("12월 회의", "+", "1월 회의", "1"),
+            ("1월 회의", "-", "12월 회의", "12"),
+            // no such date, too long for one, or no such format: plain numbers
+            ("2026-02-30", "+", "2026-02-31", "31"),
+            ("12345678", "+", "12345679", "12345679"),
+            ("20261231235959", "+", "20261231235960", "20261231235960"),
+            ("2026.12.hwp", "+", "2026.13.hwp", "13"),
+        ] {
+            assert_eq!(walk(name, false, (0, stem_len(name, false)), keys), (want.to_string(), picked.to_string()), "{name:?} {keys}");
+        }
+        // the caret's number, or the part of a date it is in; pressed again, the same one
+        for (name, at, keys, want) in [
+            ("S01E05", 3, "++", "S03E05"),
+            ("S01E05", 1, "+", "S02E05"),
+            ("a1 b c2", 5, "+", "a2 b c2"), // none there: the nearest to the left
+            ("ab 1 2", 0, "+", "ab 2 2"),   // none to the left: the first
+            ("a1.mp3", 6, "+", "a2.mp3"),   // from the extension too
+            ("2026-01-31", 7, "++", "2026-03-28"), // the day cut to the month's last
+            ("2026-12-15", 6, "+", "2027-01-15"),
+            ("2024-02-29", 4, "+", "2025-02-28"),
+            ("20240229", 4, "++", "20260228"),
+            ("20261231", 6, "+-", "20261231"),
+        ] {
+            assert_eq!(walk(name, false, (at, at), keys).0, want, "{name:?} at {at}");
+        }
+        // a selection, either way round; a folder has no extension to leave out
+        assert_eq!(walk("1 2 3", false, (3, 0), "+").0, "1 3 3");
+        assert_eq!(walk("v1.9", true, (0, 4), "+").0, "v1.10");
+        // nothing to step: the name stays
+        let stop = |name: &str, up: bool| rename_step(name, false, (0, 0), up).unwrap_err();
+        assert_eq!((stop("song.mp3", true), stop("", true), stop("a0", false), stop("a00", false)), (StepStop::NoNumber, StepStop::NoNumber, StepStop::Zero, StepStop::Zero));
+        assert_eq!((stop("99999999999999999999999", false), stop("18446744073709551615", true)), (StepStop::Long, StepStop::Long));
+    }
+
     // Tab in the preview: the words put in the read-only box, by kind of content.
     #[test]
     fn peek_read_text() {
@@ -10434,6 +10506,10 @@ mod tests { tr("in", "안") }
         assert_eq!((l("Shift+F2"), l("F2"), route("addr", "Shift+F2"), l("Ctrl+Shift+F2")), (Diff, Shell, BoxKey, Shell));
         // F2 in a pane's rename box: its selection steps on; the box's Shift+F2 / Ctrl+F2 stay its own
         assert_eq!((route("rename", "F2"), route("rename", "Shift+F2"), route("rename", "Ctrl+F2"), route("addr", "F2")), (RenameCycle, Shell, Shell, BoxKey));
+        // Ctrl+↑ / Ctrl+↓ there: its number steps; the list, the tree, the boxes and other modifiers as they were
+        assert_eq!((route("rename", "Ctrl+↑"), route("rename", "Ctrl+↓"), route("rename", "↓")), (RenameStep(true), RenameStep(false), Shell));
+        assert_eq!((l("Ctrl+↑"), route("tree", "Ctrl+↓"), route("addr", "Ctrl+↑"), route("filter", "Ctrl+↓")), (Shell, Shell, BoxKey, BoxKey));
+        assert_eq!((route("rename", "Ctrl+Shift+↑"), route("rename", "Alt+↑"), route("rename", "Ctrl+Alt+↑")), (Shell, Up, Nudge(0, -1)));
         assert_eq!((l("Ctrl+F3"), l("Ctrl+F5"), l("Ctrl+F6")), (Sort(0), Sort(1), Sort(2)));
         // Ctrl+Shift+1 … 8: the list's view, 9: every pane's; 0 and the number pad are not ours, the boxes and a rename box keep theirs
         for n in 0..8 {

@@ -267,6 +267,7 @@ The exe is not code-signed, so Windows SmartScreen may warn the first time: choo
 | Ctrl+U (preview) | An SVG file: show its code, again: its picture |
 | F2, Del, Ctrl+C / X / V, F5 | Same as Explorer: rename, delete (to the Recycle Bin; the status line then says what went there, `Moved to the Recycle Bin: Report.docx and 2 more · Ctrl+Z undoes`, and screen readers read it out; nothing is said when it didn't go to the bin), copy / cut / paste, refresh (on F5 the pane's ↑ turns into a spinning ↻ for a moment) |
 | F2 (while renaming) | Select the name without its extension → the whole name → only the extension, in turn, as in Directory Opus and XYplorer (a folder, or a name whose extension isn't shown, keeps the whole name) |
+| Ctrl+↑ / Ctrl+↓ (while renaming) | The number or date at the caret one up / down: `Report_v3` → `Report_v4`, `09` → `10`, `2026-12-31` → `2027-01-01` (month ends and leap years too). In a selection it is the last number, with none at the caret the nearest to its left; the extension is left alone. The changed part stays selected, so press again or type over it; Enter renames, Esc cancels |
 
 Double-clicking empty space in a pane goes up a folder (View > Double-click empty space: parent folder turns it off).
 

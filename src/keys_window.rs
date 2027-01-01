@@ -1385,7 +1385,7 @@ mod tests {
         }
         // Explorer's, ranges, the boxes', the rename box's, the preview's, this window's own, Windows-wide
         let pressed = [
-            "Ctrl+1 … Ctrl+9", "Enter", "Ctrl+Backspace", "Alt+1 … Alt+9", "Alt+Shift+1 … Alt+Shift+9", "Ctrl+Shift+1 … Ctrl+Shift+8", "F2", "F2", "↓",
+            "Ctrl+1 … Ctrl+9", "Enter", "Ctrl+Backspace", "Alt+1 … Alt+9", "Alt+Shift+1 … Alt+Shift+9", "Ctrl+Shift+1 … Ctrl+Shift+8", "F2", "F2", "Ctrl+↑", "↓",
             "Alt+↓ in the filter", "Ctrl+Enter in the filter", "Shift+Enter in the filter", "Del", "Insert", "Ctrl+wheel", "Tab", "Ctrl+F in the preview", "Ctrl+R", "Ctrl+U", "Ctrl+/", "Alt", "Ctrl", "Win+Alt+E", "Ctrl+Alt+G",
         ];
         assert_eq!(no, pressed);

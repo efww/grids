@@ -613,6 +613,8 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
                 rename_cycle_key(a, m.hwnd);
             }
         }
+        // held, it keeps stepping
+        KeyRoute::RenameStep(up) => rename_step_key(a, m.hwnd, up, repeat),
         KeyRoute::Recent => recent_menu(a),
         KeyRoute::NewFolder => {
             if !repeat {
@@ -1277,6 +1279,7 @@ pub(crate) enum KeyRoute {
     Lock,
     Glance,
     RenameCycle,
+    RenameStep(bool),
     Recent,
     NewFolder,
     NewText,
@@ -1512,6 +1515,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         // F2 again while renaming in the list: the selection steps name → whole name → extension (Directory Opus,
         // XYplorer); Explorer does nothing with it there
         VK_F2 if !ctrl && !shift && !alt && (c.renaming)() => RenameCycle,
+        // Ctrl+↑ / Ctrl+↓ there: the number or date at the caret one up / down (Vim's Ctrl+A / Ctrl+X)
+        k @ (VK_UP | VK_DOWN) if ctrl && !shift && !alt && (c.renaming)() => RenameStep(k == VK_UP),
         VK_A if ctrl && shift && !alt && list() => Match(false),
         VK_DOWN if alt && !ctrl && !shift => Recent,
         VK_F3 if !ctrl && !shift && !alt && list() => Peek,
@@ -2239,9 +2244,125 @@ pub(crate) fn rename_cycle(name: &str, whole: bool, sel: (usize, usize)) -> (usi
     }
 }
 
-// F2 in the active pane's rename box (`edit`): its selection steps on (rename_cycle). The extension step only when
-// the box shows the focused item's extension: a file whose editing name is its parsing name (not a .lnk, nor with
-// extensions hidden); a folder, or an item that can't be read, selects the whole name.
+/// Why rename_step leaves the name as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum StepStop {
+    NoNumber,
+    Zero, // already 0
+    Long, // more than a u64 holds
+}
+
+fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+// The date run `k` of the digit `runs` in `u` is part of: its year, month and (if it has one) day, each with its place.
+// 2026-12-31, 2026.12.31, 2026_12_31, 20261231, 2026-12, 2026년 12월 31일, 2026년 12월; only real dates, 1900 to 2099.
+fn date_parts(u: &[u16], runs: &[(usize, usize)], k: usize) -> Option<Vec<((usize, usize), i64)>> {
+    let text = |a: usize, b: usize| String::from_utf16_lossy(&u[a..b]);
+    let (a, b) = runs[k];
+    let parts = if b - a == 8 {
+        vec![(a, a + 4), (a + 4, a + 6), (a + 6, b)]
+    } else {
+        let i = (k.saturating_sub(2)..=k).rev().find(|&i| runs[i].1 - runs[i].0 == 4)?;
+        let after = |j: usize| text(runs[j].1, runs.get(j + 1).map_or(u.len(), |r| r.0));
+        let sep = after(i);
+        let ko = sep.trim_end() == "년";
+        let two = |j: usize| runs.get(j).is_some_and(|r| r.1 - r.0 == 2 || (ko && r.1 - r.0 == 1));
+        if !two(i + 1) {
+            return None;
+        }
+        let next = after(i + 1);
+        let day = two(i + 2) && if ko { next.trim_end() == "월" && after(i + 2).starts_with('일') } else { next == sep };
+        let known = if ko { next.starts_with('월') } else { sep == "-" || (day && [".", "_"].contains(&sep.as_str())) };
+        let n = if day { 3 } else { 2 };
+        if !known || k >= i + n {
+            return None;
+        }
+        runs[i..i + n].to_vec()
+    };
+    let parts: Vec<_> = parts.into_iter().map(|r| Some((r, text(r.0, r.1).parse::<i64>().ok()?))).collect::<Option<_>>()?;
+    let (y, m) = (parts[0].1, parts[1].1);
+    let real = (1900..=2099).contains(&y) && (1..=12).contains(&m) && parts.get(2).is_none_or(|d| (1..=month_days(y, m)).contains(&d.1));
+    real.then_some(parts)
+}
+
+/// Ctrl+↑ / Ctrl+↓ in a rename box: the number at the selection one `up` or down, as (what to replace, the new text,
+/// the new selection), in UTF-16 units as the edit counts them. Which number: the last one in the selection, else the
+/// one the caret touches, else the nearest to the left, else the first; never the extension's (`whole` as in
+/// rename_cycle). In a date its year, month or day steps and the rest follows. Only the part stepped is selected, so
+/// the next press steps the same one.
+pub(crate) fn rename_step(name: &str, whole: bool, sel: (usize, usize), up: bool) -> std::result::Result<((usize, usize), String, (usize, usize)), StepStop> {
+    let u: Vec<u16> = name.encode_utf16().collect();
+    let text = |a: usize, b: usize| String::from_utf16_lossy(&u[a..b]);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for i in (0..stem_len(name, whole)).filter(|&i| (0x30..=0x39).contains(&u[i])) {
+        match runs.last_mut() {
+            Some(r) if r.1 == i => r.1 = i + 1,
+            _ => runs.push((i, i + 1)),
+        }
+    }
+    if runs.is_empty() {
+        return Err(StepStop::NoNumber);
+    }
+    let (s, e) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    let k = runs.iter().rposition(|r| r.0 < e && s < r.1).or_else(|| runs.iter().rposition(|r| r.0 <= s)).unwrap_or(0);
+    let (a, b) = runs[k];
+    if let Some(mut parts) = date_parts(&u, &runs, k) {
+        let digit = e.clamp(a + 1, b) - 1; // the last digit selected, or the one left of the caret
+        let f = parts.iter().position(|p| digit < p.0.1).unwrap_or(0);
+        let (from, to) = (parts[0].0.0, parts[parts.len() - 1].0.1);
+        // always two digits but in "1월 5일", unless written "01월 05일"
+        let w = if u[parts[0].0.1] != '년' as u16 || parts[1..].iter().any(|p| u[p.0.0] == '0' as u16) { 2 } else { 1 };
+        let by = if up { 1 } else { -1 };
+        let mut months = 0;
+        match f {
+            0 => parts[0].1 += by,
+            1 => months = by,
+            _ => match parts[2].1 + by {
+                0 => (months, parts[2].1) = (-1, 31), // cut to the month's last day below
+                d if d > month_days(parts[0].1, parts[1].1) => (months, parts[2].1) = (1, 1),
+                d => parts[2].1 = d,
+            },
+        }
+        let t = parts[0].1 * 12 + parts[1].1 - 1 + months;
+        (parts[0].1, parts[1].1) = (t / 12, t % 12 + 1);
+        let last = month_days(parts[0].1, parts[1].1);
+        if let Some(d) = parts.get_mut(2) {
+            d.1 = d.1.min(last);
+        }
+        let (mut out, mut pick, mut done) = (String::new(), (0, 0), from);
+        for (j, &(r, n)) in parts.iter().enumerate() {
+            out += &text(done, r.0);
+            done = r.1;
+            let at = from + out.encode_utf16().count();
+            let n = format!("{n:0w$}");
+            if j == f {
+                pick = (at, at + n.len());
+            }
+            out += &n;
+        }
+        return Ok(((from, to), out, pick));
+    }
+    let old = text(a, b);
+    let n: u64 = old.parse().map_err(|_| StepStop::Long)?;
+    let n = match up {
+        // "12월" with no year: January comes next
+        _ if b - a <= 2 && (1..=12).contains(&n) && u.get(b) == Some(&('월' as u16)) => (n + if up { 0 } else { 10 }) % 12 + 1,
+        true => n.checked_add(1).ok_or(StepStop::Long)?,
+        false => n.checked_sub(1).ok_or(StepStop::Zero)?,
+    };
+    let w = if old.starts_with('0') { b - a } else { 0 };
+    let new = format!("{n:0w$}");
+    let pick = (a, a + new.len());
+    Ok(((a, b), new, pick))
+}
+
 // A Korean syllable still being composed in `edit` is finished; true: there was one (the key that asked does only
 // that: a selection or text changed under it would put the syllable somewhere else).
 pub(crate) unsafe fn ime_finish(edit: HWND) -> bool {
@@ -2258,10 +2379,13 @@ pub(crate) unsafe fn ime_finish(edit: HWND) -> bool {
     composing
 }
 
-unsafe fn rename_cycle_key(i: usize, edit: HWND) {
-    // a Korean syllable still being composed is finished first, and this F2 does only that
+// Pane i's rename box (`edit`): its text, whether that is a name with no extension to leave out, and its selection.
+// The extension counts only when the box shows the focused item's: a file whose editing name is its parsing name (not
+// a .lnk, nor with extensions hidden); never a folder's, nor that of an item that can't be read.
+// None: a Korean syllable was still being composed; it is finished first, and the key pressed does only that.
+unsafe fn rename_box(i: usize, edit: HWND) -> Option<(String, bool, (usize, usize))> {
     if ime_finish(edit) {
-        return;
+        return None;
     }
     let mut buf = vec![0u16; GetWindowTextLengthW(edit).max(0) as usize + 1];
     let got = GetWindowTextW(edit, &mut buf).max(0) as usize;
@@ -2276,9 +2400,44 @@ unsafe fn rename_cycle_key(i: usize, edit: HWND) {
         let parsing = pwstr(it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()?);
         Some(!real_folder(attr) && editing == parsing)
     };
-    let (a, b) = rename_cycle(&name, !shows_ext().unwrap_or(false), (s as usize, e as usize));
+    Some((name, !shows_ext().unwrap_or(false), (s as usize, e as usize)))
+}
+
+unsafe fn edit_select(edit: HWND, (a, b): (usize, usize)) {
     SendMessageW(edit, EM_SETSEL, Some(WPARAM(a)), Some(LPARAM(b as isize)));
     SendMessageW(edit, EM_SCROLLCARET, None, None);
+}
+
+// F2 in the active pane's rename box (`edit`): its selection steps on (rename_cycle).
+unsafe fn rename_cycle_key(i: usize, edit: HWND) {
+    if let Some((name, whole, sel)) = rename_box(i, edit) {
+        edit_select(edit, rename_cycle(&name, whole, sel));
+    }
+}
+
+// Ctrl+↑ / Ctrl+↓ there: a number or date in the name one up or down (rename_step), as if typed (Ctrl+Z undoes it);
+// the file keeps its name until Enter. Nothing to step: the status line says why (a held key beeps once).
+unsafe fn rename_step_key(i: usize, edit: HWND, up: bool, repeat: bool) {
+    let Some((name, whole, sel)) = rename_box(i, edit) else { return };
+    match rename_step(&name, whole, sel, up) {
+        Ok((range, new, pick)) => {
+            edit_select(edit, range);
+            SendMessageW(edit, windows::Win32::UI::Controls::EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(HSTRING::from(new).as_ptr() as isize)));
+            edit_select(edit, pick);
+        }
+        Err(why) => {
+            let note = match why {
+                StepStop::NoNumber => tr("No number in the name to raise or lower (the extension is left alone)", "이름에 올리거나 내릴 숫자가 없음 (확장명은 그대로 둠)"),
+                StepStop::Zero => tr("Already 0 — it can't go lower", "이미 0이라 더 내릴 수 없음"),
+                StepStop::Long => tr("The number is too long to raise or lower", "숫자가 너무 길어 올리거나 내릴 수 없음"),
+            };
+            if repeat {
+                warn_note(note.into(), 5);
+            } else {
+                warn(note.into());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
