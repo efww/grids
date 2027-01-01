@@ -1182,8 +1182,9 @@ pub(crate) fn edited_note(ko: bool, opened: usize, picked: usize, total: Option<
 
 // The files Ctrl+E opens: the selected ones when the focused item is among them (or nothing has the focus), else
 // the focused one, in view order. Real folders (not ZIPs) and items without a file path (This PC, inside a ZIP)
-// are left out. The first EDIT_MAX, and how many there were (None: the selection is longer than EDIT_SCAN_MAX).
-unsafe fn edit_targets(i: usize) -> (Vec<String>, Option<usize>) {
+// are left out. The first `max`, and how many there were (None: the selection is longer than EDIT_SCAN_MAX).
+// Alt+Shift+Enter's too.
+unsafe fn edit_targets(i: usize, max: usize) -> (Vec<String>, Option<usize>) {
     let Some(fv) = view_of::<IFolderView2>(i) else { return (Vec::new(), Some(0)) };
     let file = |it: &IShellItem| {
         let attr = it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).unwrap_or_default().0;
@@ -1202,7 +1203,7 @@ unsafe fn edit_targets(i: usize) -> (Vec<String>, Option<usize>) {
     for k in 0..n.min(EDIT_SCAN_MAX) {
         if let Some(p) = arr.GetItemAt(k).ok().and_then(|it| file(&it)) {
             count += 1;
-            if paths.len() < EDIT_MAX {
+            if paths.len() < max {
                 paths.push(p);
             }
         }
@@ -1223,7 +1224,7 @@ pub(crate) struct Edited {
 // Ctrl+E in a file list: the files go to a worker thread (it reads their heads and waits on the shell), the
 // status line hears back once.
 pub(crate) unsafe fn edit_files(i: usize) {
-    let (paths, total) = edit_targets(i);
+    let (paths, total) = edit_targets(i, EDIT_MAX);
     if paths.is_empty() {
         return warn(with_habit(fail_text(Fail::EditNone, "", KO.load(Ordering::Relaxed))));
     }
@@ -1369,6 +1370,195 @@ unsafe fn with_habit(note: String) -> String {
         Some(tip) => format!("{note} · {tip}"),
         None => note,
     }
+}
+
+// ---------- Alt+Shift+Enter: the chosen files in an app picked from a menu ----------
+// (Finder's and Explorer's Open with; Enter is the default app's, which Grids never changes)
+
+pub(crate) const OPEN_WITH_MAX: usize = 15; // some apps open a window per file
+
+/// The menu's rows (text, can be picked): the apps, 1 … 9 by digit, then 0, Windows' own dialog, which takes one file.
+pub(crate) fn open_with_rows(apps: &[String], files: usize, ko: bool) -> Vec<(String, bool)> {
+    let mut rows: Vec<_> = apps.iter().enumerate().map(|(n, a)| (col_label(n, a), true)).collect();
+    rows.push((format!("&0  {}", if ko { "다른 앱 고르기…" } else { "Choose another app…" }), files == 1));
+    rows
+}
+
+pub(crate) fn open_with_note(ko: bool, app: &str, n: usize) -> String {
+    match (ko, n) {
+        (true, _) => format!("{app}(으)로 {n}개 열기"),
+        (false, 1) => format!("Opening 1 file with {app}"),
+        (false, _) => format!("Opening {n} files with {app}"),
+    }
+}
+
+// An app Windows recommends for a file type. `name` (its exe's path, or an id) and `ui` find it again on the worker.
+struct AssocApp {
+    handler: IAssocHandler,
+    name: String,
+    ui: String,
+}
+
+// Those apps, in Windows' order; none for a file without an extension.
+unsafe fn assoc_apps(path: &str) -> Vec<AssocApp> {
+    let Some(ext) = Path::new(path).extension() else { return Vec::new() };
+    let Ok(all) = SHAssocEnumHandlers(&HSTRING::from(format!(".{}", ext.to_string_lossy())), ASSOC_FILTER_RECOMMENDED) else { return Vec::new() };
+    let mut apps = Vec::new();
+    loop {
+        let mut one = [None];
+        if all.Next(&mut one, None).is_err() {
+            break;
+        }
+        let [Some(handler)] = one else { break };
+        if let (Ok(name), Ok(ui)) = (handler.GetName().map(|p| pwstr(p)), handler.GetUIName().map(|p| pwstr(p))) {
+            if !ui.is_empty() {
+                apps.push(AssocApp { handler, name, ui });
+            }
+        }
+    }
+    apps
+}
+
+// Its icon as a system image list index; -1 when it has none. A Store app's "@{…}" is no file: a wrong stock icon
+// would come back for it.
+unsafe fn assoc_icon(h: &IAssocHandler) -> i32 {
+    let (mut p, mut at) = (PWSTR::null(), 0);
+    if h.GetIconLocation(&mut p, &mut at).is_err() || p.is_null() {
+        return -1;
+    }
+    let file = pwstr(p);
+    if file.is_empty() || file.starts_with('@') {
+        return -1;
+    }
+    Shell_GetCachedImageIndexW(&HSTRING::from(file), at, 0).max(-1)
+}
+
+// The apps for pane i's focused file as a menu under its address bar; the pick opens every chosen file.
+pub(crate) unsafe fn open_with_menu(i: usize) {
+    let Some(h) = app(|a| a.panes[i].as_ref().map(|p| p.hwnd)) else { return };
+    let (paths, total) = edit_targets(i, OPEN_WITH_MAX);
+    if total.is_none_or(|t| t > OPEN_WITH_MAX) {
+        return fail(Fail::OpenWithTooMany, "");
+    }
+    let Some(first) = paths.first() else { return fail(Fail::OpenWithNone, "") };
+    let focus = view_of::<IFolderView2>(i).and_then(|fv| {
+        let k = fv.GetFocusedItem().ok().filter(|&k| k >= 0)?;
+        fv.GetItem::<IShellItem>(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p))
+    });
+    // the focused item may be a folder among the chosen files
+    let lead = focus.filter(|f| paths.contains(f)).unwrap_or_else(|| first.clone());
+    let mut apps = assoc_apps(&lead);
+    if apps.is_empty() && paths.len() > 1 {
+        return fail(Fail::OpenWithNoApp, "");
+    }
+    let names: Vec<String> = apps.iter().map(|a| a.ui.clone()).collect();
+    let mut icons = MenuIcons::new(app(|a| a.dpi)); // dropped after DestroyMenu
+    let Ok(menu) = CreatePopupMenu() else { return };
+    for (n, (label, on)) in open_with_rows(&names, paths.len(), KO.load(Ordering::Relaxed)).iter().enumerate() {
+        if n > 0 && n == apps.len() {
+            _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        _ = AppendMenuW(menu, if *on { MF_STRING } else { MF_STRING | MF_GRAYED }, n + 1, &HSTRING::from(label.as_str()));
+        if let Some(a) = apps.get(n) {
+            icons.put(menu, n + 1, assoc_icon(&a.handler));
+        }
+    }
+    let mut rc = RECT::default();
+    if let Some(e) = pane_ctl(i, ID_EDIT) {
+        _ = GetWindowRect(e, &mut rc);
+    }
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, None, h, None).0 as usize;
+    _ = DestroyMenu(menu);
+    focus_view(i);
+    if pick == 0 {
+        return;
+    }
+    // the app's two names, or none for Windows' dialog
+    let to = (pick <= apps.len()).then(|| apps.swap_remove(pick - 1)).map(|a| (a.name, a.ui));
+    open_with(paths, lead, to);
+}
+
+// On a worker, so an app slow to start (or the dialog) never holds the window up. A handler stays in the thread that
+// made it: the worker finds the app again by its names.
+unsafe fn open_with(paths: Vec<String>, lead: String, to: Option<(String, String)>) {
+    let main = app(|a| a.main.0 as usize);
+    let dialog = to.is_none();
+    let job = std::thread::Builder::new().spawn(move || {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let ko = KO.load(Ordering::Relaxed);
+        let went = match &to {
+            Some((name, ui)) => invoke_app(&paths, &lead, name, ui).map(|_| Some(open_with_note(ko, ui, paths.len()))),
+            None => choose_app(HWND(main as _), &lead).map(|_| None),
+        };
+        let said = match went {
+            Ok(note) => note.map(|n| (n, false)),
+            Err(e) if is_cancel(e.code()) => None,
+            Err(_) => Some((fail_text(Fail::AddrCantOpen, base_of(&lead), ko), true)),
+        };
+        if let Some(said) = said {
+            // the box comes back if the message can't be posted (the window is gone)
+            let ptr = Box::into_raw(Box::new(said));
+            if PostMessageW(Some(HWND(main as _)), WM_OPENED_WITH, WPARAM(0), LPARAM(ptr as isize)).is_err() {
+                drop(Box::from_raw(ptr));
+            }
+        }
+        if !dialog {
+            settle_calls();
+        }
+        if com {
+            CoUninitialize();
+        }
+    });
+    match job {
+        Ok(_) if dialog => {} // not waited for when Grids closes: the dialog may stay open
+        Ok(job) => keep_job(job),
+        Err(_) => _ = MessageBeep(MB_ICONWARNING),
+    }
+}
+
+// The shell may finish starting the app on a thread of its own, which asks this one for the files: COM calls keep
+// being answered a little longer.
+// shortcut: a fixed 2 s, as Invoke has no "done" to wait on; longer if a slow app ever starts without its files
+unsafe fn settle_calls() {
+    let Ok(ev) = CreateEventW(None, true, false, None) else { return };
+    _ = CoWaitForMultipleHandles((COWAIT_DISPATCH_CALLS | COWAIT_DISPATCH_WINDOW_MESSAGES).0 as u32, 2000, &[ev]);
+    _ = CloseHandle(ev);
+}
+
+// Worker thread: the files, as one bundle, to the app of those names among `lead`'s. One gone meanwhile: none is opened.
+unsafe fn invoke_app(paths: &[String], lead: &str, name: &str, ui: &str) -> Result<()> {
+    let to = assoc_apps(lead).into_iter().find(|a| a.name == name && a.ui == ui).ok_or_else(|| Error::from(E_FAIL))?;
+    let mut ids: Vec<*const ITEMIDLIST> = Vec::new();
+    let mut run = || -> Result<()> {
+        for p in paths {
+            let mut pidl = std::ptr::null_mut();
+            SHParseDisplayName(&HSTRING::from(p.as_str()), None, &mut pidl, 0, None)?;
+            ids.push(pidl);
+        }
+        let data: IDataObject = SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject)?;
+        to.handler.Invoke(&data)
+    };
+    let done = run();
+    for id in ids {
+        CoTaskMemFree(Some(id as _));
+    }
+    done
+}
+
+// Worker thread: Windows' "How do you want to open this file?". OAIF_EXEC alone: no "always use this app" box, so the
+// default app can't change here.
+unsafe fn choose_app(main: HWND, path: &str) -> Result<()> {
+    let file = HSTRING::from(path);
+    SHOpenWithDialog(Some(main), &OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC })
+}
+
+// WM_OPENED_WITH on the main window: the app was given the files (not whether it is up yet), or couldn't be.
+pub(crate) unsafe fn opened_with_msg(lp: LPARAM) {
+    if lp.0 == 0 {
+        return;
+    }
+    let (note, failed) = *Box::from_raw(lp.0 as *mut (String, bool));
+    if failed { warn(note) } else { set_note(note) }
 }
 
 // Select the new file, then open the list's own label edit, as F2 does; true once the box is open.

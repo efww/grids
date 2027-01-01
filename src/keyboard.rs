@@ -277,6 +277,13 @@ unsafe fn pane_key(m: &MSG, ctrl: bool, shift: bool, alt: bool, run: bool) -> bo
                 step_size();
             }
         }
+        // the menu opens when the keys are let go: the Enter still down would pick its first row
+        KeyRoute::OpenWith => {
+            if !repeat {
+                app(|x| x.held = Some(VK_RETURN.0));
+                OPENWITH_KEY.set(Some(a));
+            }
+        }
         KeyRoute::Back => {
             key_used(TIP_BACK);
             browse(a, SBSP_NAVIGATEBACK);
@@ -1174,6 +1181,7 @@ pub(crate) enum KeyRoute {
     Swap(i32, i32),
     Nudge(i32, i32),
     Size,
+    OpenWith,
     Split(bool),
     ClosePane,
     Back,
@@ -1413,6 +1421,8 @@ pub(crate) fn key_route(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, c: 
         VK_RETURN if ctrl && !alt && tabs && list() => OpenTabs(shift),
         // Ctrl+Alt+Enter: this pane wide, all even, the sizes before (VS Code's Toggle Editor Group Sizes)
         VK_RETURN if ctrl && alt && !shift && list() => Size,
+        // Alt+Shift+Enter: which app opens the chosen files (Finder's and Explorer's Open with); plain Enter is the default app
+        VK_RETURN if alt && shift && !ctrl && list() => OpenWith,
         // Insert: flip the focused item's selection and step down, as in Total Commander; held, it auto-repeats
         // (Ctrl+Insert / Shift+Insert stay Explorer's copy / paste)
         VK_INSERT if !ctrl && !shift && !alt && list() => Mark,
@@ -1821,6 +1831,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         UP_KEY.set(None);
         COLS_KEY.set(None);
         GROUPBY_KEY.set(None);
+        OPENWITH_KEY.set(None);
         OWN_KEY.set(None);
         ctrl_hint_off(); // Ctrl+click, Ctrl+drag, Ctrl+wheel: no keycaps, and the input goes on as ever
         kbd_tip_hide(); // nor the tooltip of a toolbar button picked from the keys
@@ -1897,6 +1908,10 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             // and Ctrl+F8's menu of groupings
             if !((vk == VK_F8.0 && (repeat || mods[0])) || (vk == VK_CONTROL.0 && repeat)) {
                 GROUPBY_KEY.set(None);
+            }
+            // and Alt+Shift+Enter's menu of apps
+            if !((vk == VK_RETURN.0 && (repeat || mods[1] || mods[2])) || ((vk == VK_SHIFT.0 || vk == VK_MENU.0) && repeat)) {
+                OPENWITH_KEY.set(None);
             }
             // and a user's key for one of Grids' own items: only its repeats and its Ctrl, Shift or Alt's keep it
             OWN_KEY.set(OWN_KEY.take().filter(|(_, u, _)| own_key_waits(u.vk, vk, repeat)));
@@ -2020,6 +2035,20 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
                     return up == VK_F8;
                 }
             }
+            // Alt+Shift+Enter: the apps once Enter, Alt and Shift are all up, so a digit picked there isn't Alt+digit. An
+            // Alt let go on the way is swallowed too: it would start the hidden system menu.
+            if let Some(i) = OPENWITH_KEY.get().filter(|_| matches!(up, VK_RETURN | VK_MENU | VK_SHIFT)) {
+                if ![VK_RETURN, VK_MENU, VK_SHIFT].into_iter().any(down) {
+                    OPENWITH_KEY.set(None);
+                    if app(|a| i < a.s.panes() && a.panes[i].is_some()) {
+                        open_with_menu(i);
+                    }
+                    return true;
+                }
+                if up == VK_MENU {
+                    return true;
+                }
+            }
             // a user's key for one of Grids' own items: once it, Ctrl, Shift and Alt are all up. That release is
             // swallowed whichever it is: an Alt's would start the hidden system menu.
             if let Some((i, u, in_list)) = OWN_KEY.take() {
@@ -2084,6 +2113,8 @@ thread_local! {
     pub(crate) static COLS_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // the pane Ctrl+F8 was pressed in: its menu of groupings opens once Ctrl and F8 are both up
     pub(crate) static GROUPBY_KEY: Cell<Option<usize>> = const { Cell::new(None) };
+    // the pane Alt+Shift+Enter was pressed in: its menu of apps opens once Enter, Alt and Shift are all up
+    pub(crate) static OPENWITH_KEY: Cell<Option<usize>> = const { Cell::new(None) };
     // a user's key for one of Grids' own items (own_action): the pane it was pressed in, the key, whether in the
     // file list; it runs once the key, Ctrl, Shift and Alt are all up
     pub(crate) static OWN_KEY: Cell<Option<(usize, UserKey, bool)>> = const { Cell::new(None) };

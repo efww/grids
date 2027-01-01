@@ -4247,6 +4247,7 @@ pub(crate) const WM_STAMPED: u32 = WM_APP + 61; // Shift+F5's dated copies or Ct
 pub(crate) const WM_UNGROUPED: u32 = WM_APP + 80; // Ctrl+Shift+F7's folders are taken apart; the details stay in UNGROUPED
 pub(crate) const WM_MADE: u32 = WM_APP + 81; // Ctrl+M, +'s folders are made; the details stay in MADE
 pub(crate) const WM_EDITED: u32 = WM_APP + 64; // Ctrl+E's files were handed to their editors; lParam = Box<Edited>
+pub(crate) const WM_OPENED_WITH: u32 = WM_APP + 94; // Alt+Shift+Enter's files were handed to the app; lParam = Box<(note, failed)>
 pub(crate) const WM_FONT_SYNC: u32 = WM_APP + 58; // Windows' text size may have changed: refont if the UI font did
 pub(crate) static NARROWING: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1); // column << 32 | width
 

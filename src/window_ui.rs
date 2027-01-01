@@ -508,6 +508,7 @@ pub(crate) extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_UNGROUPED => ungrouped_msg(),
             WM_MADE => made_msg(),
             WM_EDITED => edited_msg(lp),
+            WM_OPENED_WITH => opened_with_msg(lp),
             WM_COPY_DONE => copy_done_msg(h),
             WM_USAGE => usage_msg(),
             WM_UNDELETE => undelete_msg(wp.0),

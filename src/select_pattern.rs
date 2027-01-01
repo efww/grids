@@ -158,6 +158,9 @@ pub(crate) enum Fail {
     StampBusy,
     EditNone,
     EditOnline,
+    OpenWithNone,
+    OpenWithTooMany,
+    OpenWithNoApp,
     DragCant,
     ClipNoPath,
     CloudNotSynced,
@@ -185,7 +188,7 @@ pub(crate) enum Fail {
 }
 
 #[cfg(test)] // every kind, for the fail_texts test
-pub(crate) const FAILS: [Fail; 60] = {
+pub(crate) const FAILS: [Fail; 63] = {
     use Fail::*;
     [
         AddrNotFound, AddrMake, AddrQuotes, AddrCantOpen, FolderCantOpen, LastTab, DriveCantOpen, DriveLocked, SortHere, ViewHere, PaneMin, NoBorder, GroupEmpty, GroupTooMany,
@@ -193,7 +196,7 @@ pub(crate) const FAILS: [Fail; 60] = {
         EditNone, EditOnline, DragCant, ClipNoPath, NoClosedTab, NoClosedPane, DlgBusy, ExplorerCant, PatternCond, SessionCantSave,
         SessionKept, AddrElevateCancelled, NotLink, LinkNoPath, TabNoMatch, TabSlow, TabEmpty, RunSelNone, RunSelNoPath,
         RunSelTooMany, RunSelTooLong, RunSelPercent, RunSelNotProg, SameExtNone, WtMissing, TabSamePane, CloudNotSynced, CloudNoPlace,
-        ColsHere, ColsDetails, ColsBusy, GroupByHere,
+        ColsHere, ColsDetails, ColsBusy, GroupByHere, OpenWithNone, OpenWithTooMany, OpenWithNoApp,
     ]
 };
 
@@ -238,6 +241,9 @@ pub(crate) fn fail_pair(kind: Fail) -> (&'static str, &'static str) {
         Fail::StampBusy => ("Already making copies · wait until it's done", "이미 사본을 만드는 중 · 끝날 때까지 기다리세요"),
         Fail::EditNone => ("No text file to edit · folders and binary files (programs, archives …) aren't opened", "편집할 글자 파일이 없음 · 폴더와 이진 파일(프로그램·압축 파일 등)은 열지 않음"),
         Fail::EditOnline => ("Online-only files are skipped · keep them on this device first", "온라인 전용 파일은 건너뜀 · 먼저 이 장치에 내려받으세요"),
+        Fail::OpenWithNone => ("No file to open with an app · pick a file first (not a folder)", "앱으로 열 파일이 없음 · 폴더가 아닌 파일을 먼저 고르세요"),
+        Fail::OpenWithTooMany => ("Not opened: too many files for one app (over 15)", "열지 않음: 한 앱으로 열기엔 파일이 너무 많음 (15개 초과)"),
+        Fail::OpenWithNoApp => ("Windows suggests no app for this file type · pick just one file to choose any app", "이 형식에 추천되는 앱이 없음 · 파일을 하나만 고르면 다른 앱을 고를 수 있음"),
         Fail::DragCant => ("This place can't be dragged out · drag a folder from the file list instead", "이 위치는 끌어 낼 수 없음 · 파일 목록에서 폴더를 끌어 보세요"),
         Fail::ClipNoPath => ("No folder or file path on the clipboard · copy a path, then Ctrl+Shift+V", "클립보드에 폴더·파일 경로가 없음 · 경로를 복사한 뒤 Ctrl+Shift+V"),
         Fail::CloudNotSynced => ("This link's folder isn't in a folder OneDrive syncs to this PC · works only for a library synced whole", "이 링크의 폴더를 이 PC의 OneDrive 동기화 폴더에서 찾지 못함 · 라이브러리 전체를 동기화한 경우만 됨"),

@@ -919,7 +919,7 @@ mod tests {
         let msgs = [
             WM_NARROW_AGAIN, WM_DROP_OPEN, WM_PEEK_DONE, WM_PANE_ICON, WM_DRIVES, WM_KIDS, WM_THEME_SYNC, WM_PEEK_LOST, WM_PEEK_HOSTED,
             WM_HASH, WM_SHELL_CHANGE, WM_GROUPED, WM_TOUR, WM_TRAY, WM_COPY_DONE, WM_USAGE, WM_FONT_SYNC, WM_BIN_COUNT, WM_BIN_CHANGE,
-            WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
+            WM_STAMPED, WM_SIZE_DONE, WM_DISK_DONE, WM_EDITED, WM_OPENED_WITH, WM_OPEN_ARGS, WM_UPDATE, WM_STAR, WM_DUPES, WM_DEVICES, WM_LOCK_GO,
             WM_MENDED, WM_WSL_UP, WM_PANE_REDO, WM_DRIVE_SPACE, WM_NET_STAMP, WM_EJECT_GO, WM_EJECT_SYNC, WM_UNDELETE, WM_DBL_PRESS,
             WM_UNGROUPED, WM_MADE, WM_QUICK_PINS, WM_UNSYNCED, WM_CONFLICTS, WM_NET_MAPPED, WM_CHANGED, WM_LONGPATH,
             WM_IMAGE, WM_IMAGE_DONE, WM_DEL_SEEN,
@@ -5751,6 +5751,7 @@ mod tests {
             (format!("GR_FILES_MAX={GR_FILES_MAX}, GR_HITS_MAX={GR_HITS_MAX}"), grep_en, format!("after {} files or {GR_HITS_MAX} results", commas(GR_FILES_MAX as u64)), grep_ko, format!("파일 {} 개나 결과 {GR_HITS_MAX}개", man(GR_FILES_MAX as u64))),
             (format!("WORDS_ROWS={WORDS_ROWS}, WORDS_COLS={WORDS_COLS}"), grep_en, format!("first {} rows and {WORDS_COLS} columns", commas(WORDS_ROWS as u64)), grep_ko, format!("앞 {}행·{WORDS_COLS}열", commas(WORDS_ROWS as u64))),
             (format!("EDIT_MAX={EDIT_MAX}"), "| Ctrl+E |", format!("Up to {EDIT_MAX} at a time"), "| Ctrl+E |", format!("한 번에 {EDIT_MAX}개까지")),
+            (format!("OPEN_WITH_MAX={OPEN_WITH_MAX}"), "| Alt+Shift+Enter |", format!("Up to {OPEN_WITH_MAX} files at a time"), "| Alt+Shift+Enter |", format!("한 번에 {OPEN_WITH_MAX}개까지")),
             (format!("TIP_MAX={TIP_MAX}"), "Shortcut tips:", format!("at most {TIP_MAX} times in all"), "단축키 팁:", format!("모두 합쳐 {TIP_MAX}번까지")),
             (format!("START_N={START_N}"), "Start tips:", format!("one of {START_N} keys that have no button ({})", START_TIPS.map(|t| t.0).join(", ")),
                 "시작 팁:", format!("단축키 {START_N}개({})", START_TIPS.map(|t| t.0).join(", "))),
@@ -10100,6 +10101,9 @@ mod tests { tr("in", "안") }
         // Ctrl+Alt+Enter: the list's pane sizes, tabs on or off; the boxes and a rename box keep their Enter
         assert_eq!((l("Ctrl+Alt+Enter"), route_with("", "Ctrl+Alt+Enter", false, 9, None), l("Ctrl+Alt+Shift+Enter")), (Size, Size, Shell));
         assert_eq!((route("filter", "Ctrl+Alt+Enter"), route("rename", "Ctrl+Alt+Enter")), (FilterApply, Shell));
+        // Alt+Shift+Enter: the list's app menu, tabs on or off; the boxes and a rename box keep their Enter
+        assert_eq!((l("Alt+Shift+Enter"), route_with("", "Alt+Shift+Enter", false, 9, None)), (OpenWith, OpenWith));
+        assert_eq!((route("addr", "Alt+Shift+Enter"), route("filter", "Alt+Shift+Enter"), route("rename", "Alt+Shift+Enter")), (AddrGo(false), FilterApply, Shell));
         // the filter's Shift+Enter: a Windows search of the folder and its subfolders; every other Enter but Ctrl+Enter applies
         assert_eq!((route("filter", "Shift+Enter"), route("filter", "Enter")), (FilterSearch, FilterApply));
         assert_eq!((route("filter", "Alt+Shift+Enter"), route("filter", "Ctrl+Alt+Shift+Enter")), (FilterApply, FilterApply));
@@ -10618,6 +10622,26 @@ mod tests { tr("in", "안") }
         assert_eq!(edited_note(false, 10, 10, Some(10), 0), "Opened 10 in an editor");
         assert_eq!(edited_note(true, 10, 10, None, 0), "편집기로 10개만 열었습니다 (한 번에 10개까지)");
         assert_eq!(edited_note(true, 1, 2, Some(2), 1), "편집기로 1개를 열었습니다 · 1개 건너뜀");
+    }
+
+    // Alt+Shift+Enter: the app menu's rows, the status line, and the limit its refusal names.
+    #[test]
+    fn open_with_texts() {
+        let apps: Vec<String> = (1..=11).map(|n| if n == 2 { "Cut & Paste".into() } else { format!("App {n}") }).collect();
+        let rows = open_with_rows(&apps, 1, false);
+        let text = |n: usize| rows[n].0.as_str();
+        assert_eq!((rows.len(), text(0), text(1), text(8)), (12, "&1  App 1", "&2  Cut && Paste", "&9  App 9"));
+        assert_eq!((text(9), text(10), text(11)), ("\u{2007}  App 10", "\u{2007}  App 11", "&0  Choose another app…"));
+        assert!(rows.iter().all(|r| r.1));
+        // several files: Windows' dialog takes only one
+        let many = open_with_rows(&apps[..1], 3, true);
+        assert_eq!(many, [("&1  App 1".to_string(), true), ("&0  다른 앱 고르기…".to_string(), false)]);
+        assert_eq!(open_with_rows(&[], 1, true), [("&0  다른 앱 고르기…".to_string(), true)]);
+        assert_eq!(open_with_note(true, "포토샵", 3), "포토샵(으)로 3개 열기");
+        assert_eq!(open_with_note(false, "Paint", 1), "Opening 1 file with Paint");
+        assert_eq!(open_with_note(false, "Paint", 3), "Opening 3 files with Paint");
+        assert!(fail_text(Fail::OpenWithTooMany, "", false).contains(&format!("(over {OPEN_WITH_MAX})")));
+        assert!(fail_text(Fail::OpenWithTooMany, "", true).contains(&format!("({OPEN_WITH_MAX}개 초과)")));
     }
 
     // The file list / main window are asked only by the arms that need them (a shell view lookup per key otherwise).
