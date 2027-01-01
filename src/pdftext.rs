@@ -2,6 +2,10 @@ use crate::{ansi, ansi_strict, utf16};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use windows::Win32::Security::Cryptography::{
+    BCryptDecrypt, BCryptDestroyKey, BCryptEncrypt, BCryptGenerateSymmetricKey, BCryptHash, BCRYPT_AES_CBC_ALG_HANDLE, BCRYPT_ALG_HANDLE, BCRYPT_FLAGS,
+    BCRYPT_KEY_HANDLE, BCRYPT_MD5_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_SHA384_ALG_HANDLE, BCRYPT_SHA512_ALG_HANDLE,
+};
 
 // ---------- the words of a PDF, for find in files (grep.rs): read only, no Windows UI here ----------
 // Objects are found by going through the file, not by its cross-reference table: a slightly damaged one reads too. Only
@@ -19,11 +23,12 @@ const DEEP: usize = 32; // values in values, page folders in page folders
 /// be read as text (a scan, a password, no PDF at all). `lost` is set when not all of it was read: a limit, or `live`
 /// said to stop.
 pub(crate) fn pdf_words(b: &[u8], lost: &mut bool, live: &dyn Fn() -> bool) -> String {
-    let mut pdf = Pdf { file: b, packs: Vec::new(), objs: BTreeMap::new(), root: None, locked: false, left: Cell::new(WORK_MAX), lost: Cell::new(false), live, fonts: RefCell::default() };
+    let mut pdf = Pdf { file: b, packs: Vec::new(), objs: BTreeMap::new(), root: None, lock: None, id: Vec::new(), key: None, left: Cell::new(WORK_MAX), lost: Cell::new(false), live, fonts: RefCell::default() };
     let mut out = String::new();
     pdf.scan();
+    let open = pdf.lock.is_none() || pdf.unlock();
     // no trailer: the file was cut off, or its trailer is damaged
-    let root = pdf.root.or_else(|| pdf.objs.keys().copied().find(|&n| pdf.at(&pdf.get(n), "Type").is("Catalog"))).filter(|_| !pdf.locked);
+    let root = pdf.root.or_else(|| pdf.objs.keys().copied().find(|&n| pdf.at(&pdf.get(n), "Type").is("Catalog"))).filter(|_| open);
     if let Some(V::Ref(n)) = root.and_then(|n| pdf.get(n).key("Pages").cloned()) { pdf.pages(n, &V::Null, 0, &mut BTreeSet::new(), &mut out); }
     *lost |= pdf.lost.get();
     out
@@ -129,18 +134,24 @@ impl<'a> Lex<'a> {
     }
 }
 
-// objs: where each object's value starts, in the file (0) or an unpacked object stream (its number in `packs` + 1).
+// objs: where each object's value starts, in the file (0) or an unpacked object stream (its number in `packs` + 1), and
+// its generation. lock, id: /Encrypt and the first /ID of the trailers; key: what opens the streams once `unlock` found it.
 // left: how much more may be gone through (WORK_MAX).
-struct Pdf<'f> { file: &'f [u8], packs: Vec<Vec<u8>>, objs: BTreeMap<u32, (usize, usize)>, root: Option<u32>, locked: bool, left: Cell<usize>, lost: Cell<bool>, live: &'f dyn Fn() -> bool, fonts: RefCell<BTreeMap<u32, Rc<Font>>> }
+struct Pdf<'f> { file: &'f [u8], packs: Vec<Vec<u8>>, objs: BTreeMap<u32, (usize, usize, u32)>, root: Option<u32>, lock: Option<V<'f>>, id: Vec<u8>, key: Option<(Cipher, Vec<u8>)>, left: Cell<usize>, lost: Cell<bool>, live: &'f dyn Fn() -> bool, fonts: RefCell<BTreeMap<u32, Rc<Font>>> }
 
-// The number of the object whose "obj" comes right after `b`: "12 0 ".
-fn obj_no(b: &[u8]) -> Option<u32> {
+// What a PDF's streams are encrypted with. Aes128 and Rc4 take a key made for each object, Aes256 the file's own.
+#[derive(Clone, Copy, PartialEq)]
+enum Cipher { Identity, Rc4, Aes128, Aes256 }
+
+// The number and the generation of the object whose "obj" comes right after `b`: "12 0 ".
+fn obj_no(b: &[u8]) -> Option<(u32, u32)> {
     let cut = |b: &[u8], of: fn(&u8) -> bool| b.iter().rposition(|c| !of(c)).map_or(0, |k| k + 1);
     let b = &b[..cut(b, blank)];
     let gen = cut(b, u8::is_ascii_digit);
     let end = cut(&b[..gen], blank);
     if gen == b.len() || end == gen { return None; }
-    std::str::from_utf8(&b[cut(&b[..end], u8::is_ascii_digit)..end]).ok()?.parse().ok()
+    let num = |b: &[u8]| std::str::from_utf8(b).ok()?.parse().ok();
+    Some((num(&b[cut(&b[..end], u8::is_ascii_digit)..end])?, num(&b[gen..]).unwrap_or(0)))
 }
 
 // Where the stream whose dictionary `d` ends at `at` is; None: it has none. /Length counts only where the stream does end.
@@ -173,44 +184,109 @@ impl<'f> Pdf<'f> {
                 if let Some(d) = l.next() { self.tail(&d); }
                 if !self.work(l.i - i) { return; }
             }
-            let Some(n) = b[i - 1..].starts_with(b"obj").then(|| obj_no(&b[..i - 1])).flatten() else { continue };
+            let Some((n, gen)) = b[i - 1..].starts_with(b"obj").then(|| obj_no(&b[..i - 1])).flatten() else { continue };
             let mut l = Lex::new(b, i + 2);
             let v = l.next();
             if !self.work(l.i - i) { return; }
-            self.add(n, (0, i + 2));
+            self.add(n, (0, i + 2, gen));
             let Some(v) = v else { continue };
             i = l.i;
             let Some((from, end)) = body(b, i, &v) else { continue };
             i = end; // a stream may hold anything, "1 0 obj" too
             let is = |t: &str| v.key("Type").is_some_and(|k| k.is(t));
             if is("XRef") { self.tail(&v); }
-            if is("ObjStm") { self.pack(&v, &b[from..end]); }
+            if is("ObjStm") { self.pack(&v, n, gen, &b[from..end]); }
         }
     }
 
-    fn add(&mut self, n: u32, at: (usize, usize)) {
+    fn add(&mut self, n: u32, at: (usize, usize, u32)) {
         if self.objs.len() < COUNT_MAX { self.objs.insert(n, at); } else { self.lost.set(true); }
     }
 
-    fn tail(&mut self, d: &V) {
-        self.locked |= d.key("Encrypt").is_some_and(|v| !matches!(v, V::Null));
+    fn tail(&mut self, d: &V<'f>) {
+        if let Some(v) = d.key("Encrypt").filter(|v| !matches!(v, V::Null)) { self.lock = Some(v.clone()); }
+        if let Some(V::Arr(a)) = d.key("ID") { if let Some(V::Str(s)) = a.first() { self.id = s.clone(); } }
         if let Some(V::Ref(n)) = d.key("Root") { self.root = Some(*n); }
     }
 
+    // Whether the PDF opens without a password: then everything is found anew, its object streams can be read now.
+    fn unlock(&mut self) -> bool {
+        self.key = self.lock.clone().and_then(|d| self.blank_key(&self.res(d)));
+        if self.key.is_none() { return false; }
+        (self.objs, self.packs, self.root) = Default::default();
+        self.fonts.take();
+        self.scan();
+        true
+    }
+
+    // The key an empty password gives, checked against /U; no other one is ever tried. None: it needs a password or a
+    // certificate, or is encrypted in a way not known here.
+    fn blank_key<'a>(&'a self, d: &V<'a>) -> Option<(Cipher, Vec<u8>)> {
+        let num = |k: &str| if let V::Num(n) = self.at(d, k) { n as i64 } else { 0 }; // /P is below zero
+        let text = |k: &str| if let V::Str(s) = self.at(d, k) { s } else { Vec::new() };
+        if !self.at(d, "Filter").is("Standard") { return None; }
+        let (v, r, u) = (num("V"), num("R"), text("U"));
+        let cipher = if v < 4 { Cipher::Rc4 } else {
+            let name = self.at(d, "StmF");
+            let how = match name { V::Name(n) if n != b"Identity" => self.at(&self.at(&self.at(d, "CF"), std::str::from_utf8(n).ok()?), "CFM"), _ => V::Name(b"None") };
+            match how { V::Name(b"None") => Cipher::Identity, V::Name(b"V2") if v == 4 => Cipher::Rc4, V::Name(b"AESV2") if v == 4 => Cipher::Aes128, V::Name(b"AESV3") if v == 5 => Cipher::Aes256, _ => return None }
+        };
+        // the key's length; with V 4 always 16: its /Length is often left out or wrong
+        let len = match (v, r) { (1, 2 | 3) | (2, 2) => 5, (2, 3) => (num("Length") / 8).clamp(5, 16) as usize, (4, 4) => 16, (5, 5 | 6) => 32, _ => return None };
+        if v == 5 {
+            let hash = |salt: &[u8]| if r == 5 { hash(BCRYPT_SHA256_ALG_HANDLE, 32, salt) } else { hash_r6(salt) };
+            if hash(u.get(32..40)?)? != u[..32] { return None; }
+            return Some((cipher, aes(&hash(u.get(40..48)?)?, &[0; 16], text("UE").get(..32)?, false)?));
+        }
+        let md5 = |b: &[u8]| hash(BCRYPT_MD5_ALG_HANDLE, 16, b);
+        let open = matches!(self.at(d, "EncryptMetadata"), V::Op(b"false")) && r == 4;
+        let mut key = md5(&[&PAD[..], text("O").get(..32)?, &(num("P") as u32).to_le_bytes(), &self.id, if open { &[0xFF; 4] } else { &[] }].concat())?;
+        if r > 2 { for _ in 0..50 { key = md5(&key[..len])?; } }
+        key.truncate(len);
+        let (mut want, mut n) = (PAD.to_vec(), 32);
+        if r > 2 { (want, n) = (md5(&[&PAD[..], &self.id].concat())?, 16); }
+        for x in 0..if r > 2 { 20 } else { 1 } { want = rc4(&key.iter().map(|k| k ^ x).collect::<Vec<_>>(), &want); }
+        (u.get(..n)? == want).then_some((cipher, key))
+    }
+
+    // A stream of object `n` as it was before the file was encrypted.
+    fn decrypt(&self, raw: &[u8], n: u32, gen: u32) -> Option<Vec<u8>> {
+        let (cipher, key) = self.key.as_ref()?;
+        if *cipher == Cipher::Identity { return Some(raw.to_vec()); }
+        if !self.work(raw.len()) { return None; }
+        let own = if *cipher == Cipher::Aes256 { key.clone() } else {
+            let salt: &[u8] = if *cipher == Cipher::Aes128 { b"sAlT" } else { b"" };
+            let mut own = hash(BCRYPT_MD5_ALG_HANDLE, 16, &[key, &n.to_le_bytes()[..3], &gen.to_le_bytes()[..2], salt].concat())?;
+            own.truncate(key.len() + 5);
+            own
+        };
+        if *cipher == Cipher::Rc4 { return Some(rc4(&own, raw)); }
+        // the line break before "endstream", taken along where /Length is an object of its own (body)
+        let (raw, over) = raw.split_at(raw.len() / 16 * 16);
+        if over.iter().any(|c| !matches!(c, b'\r' | b'\n')) { return None; }
+        let Some((iv, b)) = raw.split_first_chunk::<16>().filter(|(_, b)| !b.is_empty()) else { return Some(Vec::new()) };
+        let mut out = aes(&own, iv, b, false)?;
+        // its padding; a wrong one doesn't cost the stream
+        if let Some(&pad @ 1..=16) = out.last() { out.truncate(out.len() - pad as usize); }
+        Some(out)
+    }
+
     // An object stream: the numbers and places of its objects, then the objects.
-    fn pack(&mut self, d: &V, raw: &[u8]) {
-        let Some(b) = self.unpack(d, raw) else { return };
+    fn pack(&mut self, d: &V, n: u32, gen: u32, raw: &[u8]) {
+        let Some(b) = self.unpack(d, n, gen, raw) else { return };
         if self.packs.iter().map(Vec::len).sum::<usize>() + b.len() > PACKS_MAX { return self.lost.set(true); }
         let (mut l, first) = (Lex::new(&b, 0), d.key("First").map_or(0, V::num));
         for _ in 0..d.key("N").map_or(0, V::num) {
             let (Some(V::Num(n)), Some(at)) = (l.next(), l.next()) else { break };
-            self.add(n as u32, (self.packs.len() + 1, first.saturating_add(at.num())));
+            self.add(n as u32, (self.packs.len() + 1, first.saturating_add(at.num()), 0));
         }
         self.packs.push(b);
     }
 
     // shortcut: only FlateDecode without a predictor, ASCII85 and LZW if old Ghostscript or reportlab files turn out common
-    fn unpack(&self, d: &V, raw: &[u8]) -> Option<Vec<u8>> {
+    fn unpack(&self, d: &V, n: u32, gen: u32, raw: &[u8]) -> Option<Vec<u8>> {
+        let plain;
+        let raw = if self.key.is_some() { plain = self.decrypt(raw, n, gen)?; &plain } else { raw };
         let one = |k: &str| match self.at(d, k) { V::Arr(a) if a.len() < 2 => a.into_iter().next().map_or(V::Null, |v| self.res(v)), v => v };
         let filter = one("Filter");
         if self.at(&one("DecodeParms"), "Predictor").num() > 1 { return None; }
@@ -223,7 +299,7 @@ impl<'f> Pdf<'f> {
     }
 
     fn get(&self, n: u32) -> V<'_> {
-        let Some(&(k, at)) = self.objs.get(&n) else { return V::Null };
+        let Some(&(k, at, _)) = self.objs.get(&n) else { return V::Null };
         let mut l = Lex::new(if k == 0 { self.file } else { &self.packs[k - 1] }, at);
         let v = l.next();
         v.filter(|_| self.work(l.i.saturating_sub(at).max(64))).unwrap_or(V::Null)
@@ -237,11 +313,11 @@ impl<'f> Pdf<'f> {
     fn at<'a>(&'a self, d: &V<'a>, k: &str) -> V<'a> { d.key(k).map_or(V::Null, |v| self.res(v.clone())) }
 
     fn stream(&self, n: u32) -> Option<Vec<u8>> {
-        let &(0, at) = self.objs.get(&n)? else { return None };
+        let &(0, at, gen) = self.objs.get(&n)? else { return None };
         let mut l = Lex::new(self.file, at);
         let d = l.next()?;
         let (from, end) = body(self.file, l.i, &d)?;
-        self.work(end - from).then(|| self.unpack(&d, &self.file[from..end]))?
+        self.work(end - from).then(|| self.unpack(&d, n, gen, &self.file[from..end]))?
     }
 
     // Page `n`, or the pages of the folder `n`; `res`: the resources of the folders over it.
@@ -365,6 +441,54 @@ impl<'f> Pdf<'f> {
     }
 }
 
+// What an empty password is filled up with (PDF's standard security handler).
+const PAD: [u8; 32] = *b"\x28\xBF\x4E\x5E\x4E\x75\x8A\x41\x64\x00\x4E\x56\xFF\xFA\x01\x08\x2E\x2E\x00\xB6\xD0\x68\x3E\x80\x2F\x0C\xA9\xFE\x64\x53\x69\x7A";
+
+fn hash(alg: BCRYPT_ALG_HANDLE, len: usize, b: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0; len];
+    unsafe { BCryptHash(alg, None, b, &mut out) }.is_ok().then_some(out)
+}
+
+// Revision 6's hash of an empty password and `salt` (ISO 32000-2, algorithm 2.B), 32 bytes. Ends: a byte is 255 at most.
+fn hash_r6(salt: &[u8]) -> Option<Vec<u8>> {
+    let mut k = hash(BCRYPT_SHA256_ALG_HANDLE, 32, salt)?;
+    for round in 1.. {
+        let e = aes(&k[..16], &k[16..32], &k.repeat(64), true)?;
+        // the first 16 bytes as one number, modulo 3: 256 leaves 1, so their sum does
+        k = match e[..16].iter().map(|&c| c as u32).sum::<u32>() % 3 { 0 => hash(BCRYPT_SHA256_ALG_HANDLE, 32, &e), 1 => hash(BCRYPT_SHA384_ALG_HANDLE, 48, &e), _ => hash(BCRYPT_SHA512_ALG_HANDLE, 64, &e) }?;
+        if round >= 64 && *e.last()? as i32 <= round - 32 { break; }
+    }
+    k.truncate(32);
+    Some(k)
+}
+
+// AES-CBC of whole blocks, no padding added or taken away.
+fn aes(key: &[u8], iv: &[u8], b: &[u8], encrypt: bool) -> Option<Vec<u8>> {
+    let (mut k, mut iv, mut out, mut n) = (BCRYPT_KEY_HANDLE::default(), iv.to_vec(), vec![0; b.len()], 0); // BCrypt writes to the iv
+    unsafe {
+        if !BCryptGenerateSymmetricKey(BCRYPT_AES_CBC_ALG_HANDLE, &mut k, None, key, 0).is_ok() { return None; }
+        let run = if encrypt { BCryptEncrypt } else { BCryptDecrypt };
+        let done = run(k, Some(b), None, Some(&mut iv), Some(&mut out), &mut n, BCRYPT_FLAGS(0));
+        _ = BCryptDestroyKey(k);
+        done.is_ok().then_some(out)
+    }
+}
+
+fn rc4(key: &[u8], b: &[u8]) -> Vec<u8> {
+    let (mut s, mut i, mut j): ([u8; 256], u8, u8) = (std::array::from_fn(|k| k as u8), 0, 0);
+    for k in 0..256 {
+        j = j.wrapping_add(s[k]).wrapping_add(key[k % key.len()]);
+        s.swap(k, j as usize);
+    }
+    j = 0;
+    b.iter().map(|c| {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[i as usize]);
+        s.swap(i as usize, j as usize);
+        c ^ s[s[i as usize].wrapping_add(s[j as usize]) as usize]
+    }).collect()
+}
+
 // One space between words, none at a page's start.
 fn gap(out: &mut String) {
     if !out.is_empty() && !out.ends_with([' ', '\n']) { out.push(' '); }
@@ -414,6 +538,33 @@ pub(crate) fn pdf_bytes(objs: &[&[u8]]) -> Vec<u8> {
 pub(crate) fn pdf_stream(dict: &str, data: &[u8], flate: bool) -> Vec<u8> {
     let (data, filter) = if flate { (miniz_oxide::deflate::compress_to_vec_zlib(data, 6), "/Filter /FlateDecode") } else { (data.to_vec(), "") };
     [format!("<<{dict} {filter} /Length {}>>\nstream\r\n", data.len()).as_bytes(), &data, b"\nendstream"].concat()
+}
+
+/// Encryption dictionaries an empty password opens, with a page's code and an object stream (its font) encrypted for them, in
+/// hex: RC4 twice, AES-128, AES-256. /O, /U, /UE and /ID are sample values after pdf.js' crypto tests. A second implementation,
+/// not built on this code, found that they fit (/U, and /Perms for AES-256) and encrypted the streams.
+#[cfg(test)]
+pub(crate) const LOCKED: [(&str, &str, &str); 4] = [
+    ("/V 2 /R 3 /Length 128 /O <734614762E793527DB970A3522B3E1D4ADBD9B3CB4A5897515B259F168D9E9F4> /U <930489A9BF8A45A688A2DBC2A0A8676E00000000000000000000000000000000> /P -1084",
+        "42271614F1FC78346B0873EA533FACCEBD0D35EF212BAE652CFB", "D3FA2C95A811252D1B90BB7A61015F46B716426631EA"),
+    ("/V 4 /R 4 /StmF /S /CF <</S <</CFM /V2>>>> /O <734614762E793527DB970A3522B3E1D4ADBD9B3CB4A5897515B259F168D9E9F4> /U <930489A9BF8A45A688A2DBC2A0A8676E00000000000000000000000000000000> /P 4294966212",
+        "42271614F1FC78346B0873EA533FACCEBD0D35EF212BAE652CFB", "D3FA2C95A811252D1B90BB7A61015F46B716426631EA"),
+    ("/V 4 /R 4 /Length 40 /StmF /S /CF <</S <</CFM /AESV2 /Length 16>>>> /O <734614762E793527DB970A3522B3E1D4ADBD9B3CB4A5897515B259F168D9E9F4> /U <930489A9BF8A45A688A2DBC2A0A8676E00000000000000000000000000000000> /P -1084",
+        "000102030405060708090A0B0C0D0E0F7BA95D7395DDA46E57963D6AB817593A6882B149B61535337C2934E721F592FD",
+        "000102030405060708090A0B0C0D0E0F4223895074A937EF080EDDE92DF46B50D131E776C8E16D2DFA321734BB087398"),
+    ("/V 5 /R 6 /Length 256 /StmF /S /CF <</S <</CFM /AESV3>>>> /U <1AA9DC913883936B295B1137B136DBE88EFE28E589D40EAD123B7D4E5F3666657A8B471805594F687D5A48A35A87172A> /UE <A00A5A55271D272C0BFE0EA24CF9625EA1B9D6763762B236A94E99F1A4446571>",
+        "000102030405060708090A0B0C0D0E0FCC13AFBD01E3E7552D6F7DFD1A18414CB9CA844151BAAD27EEEC25ED06727803",
+        "000102030405060708090A0B0C0D0E0F33F64FEACA87920710F39EC97210C5425D163ED0FC996D5733C85A8C79C0F820"),
+];
+
+/// One page, "the needle here", with the encryption dictionary and the streams of a row of LOCKED.
+#[cfg(test)]
+pub(crate) fn pdf_locked((dict, page, pack): (&str, &str, &str)) -> Vec<u8> {
+    let raw = |hex: &str| -> Vec<u8> { hex.as_bytes().chunks(2).map(|d| u8::from_str_radix(std::str::from_utf8(d).unwrap(), 16).unwrap()).collect() };
+    let (page, pack) = (pdf_stream("", &raw(page), false), pdf_stream("/Type /ObjStm /N 1 /First 4", &raw(pack), false));
+    [b"%PDF-1.7\n1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj\n2 0 obj <</Kids [3 0 R]>> endobj\n3 0 obj <</Contents 5 1 R /Resources <</Font <</F 4 0 R>>>>>> endobj\n5 1 obj ",
+        &page[..], b" endobj\n6 0 obj ", &pack, format!(" endobj\n7 0 obj <</Filter /Standard {dict}>> endobj\n").as_bytes(),
+        b"trailer <</Root 1 0 R /Encrypt 7 0 R /ID [<3C4C5F3A4496AF409A9DB33C781C76AC> <00>]>>\n"].concat()
 }
 
 #[cfg(test)]
@@ -506,6 +657,38 @@ mod tests {
         // no trailer: the catalog is named by the cross-reference stream, or found by its type
         assert_eq!([with("/Type /XRef /Root 11 0 R", ""), with("", ""), with("", "trailer <</Root 11 0 R /Encrypt null>>")], ["packed \n"; 3]);
         assert_eq!([with("", "trailer <</Root 11 0 R /Encrypt 9 0 R>>"), with("/Type /XRef /Root 11 0 R /Encrypt 9 0 R", "")], [""; 2]);
+    }
+
+    #[cfg(windows)] // needs Windows' cryptography
+    #[test]
+    fn pdf_that_only_restricts_copying() {
+        let want = "the needle here \n";
+        for (dict, page, pack) in LOCKED {
+            let mut whole = pdf_locked((dict, page, pack));
+            assert_eq!(text(&whole), want, "{dict}");
+            // a later trailer without /Encrypt changes nothing
+            assert_eq!(text(&[&whole[..], b"trailer <</Root 1 0 R>>"].concat()), want, "{dict}");
+            // another password's /U, one cut short, a version not known: nothing is read
+            for (from, to) in [("/U <", "/U <0"), ("/U <", "/U <41> /X <"), ("/V ", "/V 9 /X "), ("/R ", "/R 9 /X ")] {
+                assert_eq!(text(&pdf_locked((&dict.replacen(from, to, 1), page, pack))), "", "{dict} {to}");
+            }
+            // cut off or damaged anywhere: no panic
+            for n in 0..whole.len() { text(&whole[..n]); text(&[&whole[..n], b"9", &whole[n + 1..]].concat()); }
+            // another security handler (a certificate)
+            let at = whole.windows(9).position(|w| w == b"/Standard").unwrap();
+            whole[at + 8] = b'X';
+            assert_eq!(text(&whole), "", "{dict}");
+        }
+        let (dict, page, pack) = LOCKED[2];
+        for (from, to) in [("/O <", "/O <41> /X <"), ("/P ", "/P 7 /X "), ("/AESV2", "/AESV9")] { assert_eq!(text(&pdf_locked((&dict.replace(from, to), page, pack))), "", "{to}"); }
+        // AES that isn't whole blocks is left out; a line break after it, where /Length isn't there to tell, is none of it
+        assert_eq!(text(&pdf_locked((dict, &page[..94], pack))), "\n");
+        let long = pdf_locked((dict, page, pack));
+        let at = long.windows(10).position(|w| w == b"/Length 48").unwrap();
+        assert_eq!(text(&[&long[..at], b"/Length 8 0 R", &long[at + 10..]].concat()), want);
+        // streams said not to be encrypted
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        assert_eq!(text(&pdf_locked((&dict.replace("/StmF /S", "/StmF /Identity"), &hex(b"/F 9 Tf(the needle here)Tj"), &hex(b"4 0 <</Subtype/Type1>>")))), want);
     }
 
     #[test]

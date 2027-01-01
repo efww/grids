@@ -1421,7 +1421,8 @@ mod tests {
         put("tool.exe", b"needle"); // known binaries: never opened
         put("x.pdf", b"needle"); // no PDF: never searched as text
         // three pages: the second has "바늘 needle", the word broken across lines on it, the third again
-        use crate::pdftext::{pdf_bytes, pdf_stream};
+        use crate::pdftext::{pdf_bytes, pdf_locked, pdf_stream, LOCKED};
+        put("w.pdf", &pdf_locked(LOCKED[3])); // copying restricted, no password to open it
         put("n.pdf", &pdf_bytes(&[b"<</Type /Catalog /Pages 2 0 R>>", b"<</Kids [3 0 R 4 0 R 5 0 R] /Resources <</Font <</K 6 0 R /L 7 0 R>>>>>>", b"<</Type /Page>>", b"<</Contents 9 0 R>>", b"<</Contents 10 0 R>>",
             b"<</Subtype /Type0 /ToUnicode 8 0 R>>", b"<</Subtype /Type1 /Encoding /WinAnsiEncoding>>", &pdf_stream("", b"2 beginbfchar <0001> <BC14> <0002> <B298> endbfchar", true),
             &pdf_stream("", b"BT /K 9 Tf <00010002> Tj /L 9 Tf 9 0 Td (nee) Tj 0 -9 Td (dle) Tj ET", true), &pdf_stream("", b"BT /L 9 Tf (need) Tj 0 -9 Td (les) Tj ET", false)]));
@@ -1452,10 +1453,12 @@ mod tests {
         };
         let pair = |rel: &str, name: &str| (rel.to_string(), name.to_string());
         let (hits, n, end) = run(&root, false);
-        assert_eq!(names(&hits), [pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("", "n.pdf"), pair("", "o.mhtml"), pair("", "p.html"), pair("", "q.html"), pair("", "r.doc"), pair("", "s.msg"), pair("", "t.msg"), pair("", "u.xls"), pair("", "v.xls"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
-        assert_eq!((n, end), ([29, 1, 0, 0, 0, 1], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, d.hwpx, e.odt, f.ppsx, g.xlsx, h.ods, i.eml, j.eml, k.rtf, l.doc, m.rtf, n.pdf, o.mhtml, p.html, q.html, r.doc, s.msg, t.msg, tool.exe, u.xls, v.xls, x.pdf (no words), b.md, c.txt, cut.log, huge.log
+        assert_eq!(names(&hits), [pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("", "n.pdf"), pair("", "o.mhtml"), pair("", "p.html"), pair("", "q.html"), pair("", "r.doc"), pair("", "s.msg"), pair("", "t.msg"), pair("", "u.xls"), pair("", "v.xls"), pair("", "w.pdf"),pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
+        assert_eq!((n, end), ([30, 1, 0, 0, 0, 1], Some(GrState::Done))); // .env, a.txt, big.log, bin.dat, d.hwpx, e.odt, f.ppsx, g.xlsx, h.ods, i.eml, j.eml, k.rtf, l.doc, m.rtf, n.pdf, o.mhtml, p.html, q.html, r.doc, s.msg, t.msg, tool.exe, u.xls, v.xls, w.pdf, x.pdf (no words), b.md, c.txt, cut.log, huge.log
         let pdf = hits.iter().find(|h| h.name == "n.pdf").unwrap();
         assert_eq!((pdf.line, pdf.cut.concat().as_str(), pdf.cut[1].as_str(), pdf.more), (Some(2), "바늘 nee dle", "nee dle", 1));
+        let pdf = hits.iter().find(|h| h.name == "w.pdf").unwrap();
+        assert_eq!((pdf.line, pdf.cut[1].as_str(), pdf.more), (Some(1), "needle", 0));
         // the large ones after all the others, read to the end
         let huge = hits.last().unwrap();
         assert_eq!((huge.name.as_str(), huge.line, huge.cut.concat().as_str(), huge.more), ("huge.log", Some(180_001), "the needle", 0));
@@ -1480,7 +1483,7 @@ mod tests {
         // the documents', the mail's and the web pages' words are kept (j.eml is no mail, q.html matched in its source): the
         // same search again finds the same
         let kept = || words(&GR_WORDS).map.keys().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert_eq!(kept(), ["d.hwpx", "e.odt", "f.ppsx", "g.xlsx", "h.ods", "i.eml", "n.pdf", "o.mhtml", "p.html", "r.doc", "s.msg", "u.xls", "x.pdf"]);
+        assert_eq!(kept(), ["d.hwpx", "e.odt", "f.ppsx", "g.xlsx", "h.ods", "i.eml", "n.pdf", "o.mhtml", "p.html", "r.doc", "s.msg", "u.xls", "w.pdf", "x.pdf"]);
         assert_eq!(run(&root, false), (hits, n, end));
         // a document saved since is found by its new words
         put("d.hwpx", &crate::tests::zip_bytes(&[(b"Contents/section0.xml", sec.replace("바늘", "새로 고친").as_bytes(), true, 0x800)]));
@@ -1488,8 +1491,8 @@ mod tests {
         // hidden items shown: the hidden file and folder join in
         let (hits, n, end) = run(&root, true);
         assert_eq!(hits.iter().find(|h| h.name == "d.hwpx").unwrap().cut[0], "새로 고친 ");
-        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("", "n.pdf"), pair("", "o.mhtml"), pair("", "p.html"), pair("", "q.html"), pair("", "r.doc"), pair("", "s.msg"), pair("", "t.msg"), pair("", "u.xls"), pair("", "v.xls"), pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
-        assert_eq!((n, end), ([30, 1, 0, 0, 0, 1], Some(GrState::Done)));
+        assert_eq!(names(&hits), [pair("", ".env"), pair("", "a.txt"), pair("", "d.hwpx"), pair("", "e.odt"), pair("", "f.ppsx"), pair("", "g.xlsx"), pair("", "h.ods"), pair("", "i.eml"), pair("", "j.eml"), pair("", "k.rtf"), pair("", "l.doc"), pair("", "m.rtf"), pair("", "n.pdf"), pair("", "o.mhtml"), pair("", "p.html"), pair("", "q.html"), pair("", "r.doc"), pair("", "s.msg"), pair("", "t.msg"), pair("", "u.xls"), pair("", "v.xls"), pair("", "w.pdf"),pair("hid", "d.txt"), pair("sub", "b.md"), pair("sub", "c.txt"), pair("sub", "cut.log"), pair("sub", "huge.log")]);
+        assert_eq!((n, end), ([31, 1, 0, 0, 0, 1], Some(GrState::Done)));
 
         // a folder that can't be read is counted, and the search still ends; never in a newer search's job (below)
         assert_eq!(run(&root.join("gone"), false), (Vec::new(), [0, 0, 0, 1, 0, 0], Some(GrState::Done)));
