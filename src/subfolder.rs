@@ -7,7 +7,8 @@ use windows::Win32::UI::Controls::{EM_SETCUEBANNER, MEASUREITEMSTRUCT};
 // ---------- Ctrl+Shift+G: go to a folder any number of levels below this one by part of its name ----------
 // Total Commander's and Far's Alt+F10 (find a folder in the tree), fzf's Alt+C. One worker walks the pane's folder,
 // nearest levels first, from the folder listings alone (no file opened) and only gathers paths; typing filters what
-// it has, so no key reads the disk. The popup, its worker's generations and its lock are Alt+F7's (grep.rs).
+// it has, so no key reads the disk. The list is kept in memory as the popup closes: opened again in the same folder it
+// is there at once, and the worker looks again behind it (Everything, VS Code's quick open). The popup, its worker's generations and its lock are Alt+F7's (grep.rs).
 // F5 / F6 (Total Commander's copy / move) send the pane's selection to the folder picked; the pane stays where it is.
 
 const SF_EDIT: i32 = 1;
@@ -16,21 +17,23 @@ const TIMER_START: usize = 1; // on the popup: a wait for a stuck worker
 const TIMER_POLL: usize = 2; // on the popup: the folders found since the last look
 const SF_DIRS_MAX: usize = 50_000;
 const SF_SHOWN: usize = 200;
+const SF_SEEN_MAX: usize = 4; // folders whose list is kept, SF_DIRS_MAX found in all
 const SF_STUCK_MAX: usize = 2; // workers left hanging on a dead share before a new one waits for them
 
 /// A folder found: its path under the pane's folder, and that path as it is compared (find_key).
 struct SfDir { rel: String, key: String }
 
-/// Capped: stopped at SF_DIRS_MAX. Wait: earlier workers still hang, this one starts once one lets go.
+/// Again: as Run, over the list kept from last time. Capped: stopped at SF_DIRS_MAX. Wait: earlier workers still hang,
+/// this one starts once one lets go.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum SfState { #[default] Run, Done, Capped, Wait }
+enum SfState { #[default] Run, Again, Done, Capped, Wait }
 
 /// What the worker leaves for the popup: `new` is taken at each look; `n` counts every folder, `unread` the ones not
-/// read (to their end).
+/// read (to their end), `top` that the pane's folder itself is one of them.
 #[derive(Default)]
-struct Job { gen: u64, new: Vec<SfDir>, n: usize, unread: usize, end: Option<SfState> }
+struct Job { gen: u64, new: Vec<SfDir>, n: usize, unread: usize, top: bool, end: Option<SfState> }
 
-static SF_JOB: Mutex<Job> = Mutex::new(Job { gen: 0, new: Vec::new(), n: 0, unread: 0, end: None });
+static SF_JOB: Mutex<Job> = Mutex::new(Job { gen: 0, new: Vec::new(), n: 0, unread: 0, top: false, end: None });
 static SF_GEN: AtomicU64 = AtomicU64::new(0);
 static SF_LIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -67,6 +70,64 @@ fn sf_row(shown: &mut [usize], picked: Option<usize>) -> Option<usize> {
     })
 }
 
+/// A list kept from an earlier popup; `unread`: the folders its last look to the end couldn't read (MAX: none yet).
+struct Seen { root: String, hidden: bool, dirs: Vec<SfDir>, unread: usize }
+
+/// The list kept for this folder, taken out: there is one popup, and it puts the list back as it closes (seen_put).
+fn seen_take(mem: &mut Vec<Seen>, root: &str, hidden: bool) -> Option<Seen> {
+    let k = mem.iter().position(|m| m.hidden == hidden && same_dir(&m.root, root))?;
+    Some(mem.remove(k))
+}
+
+/// Keeps a list, the newest first; the oldest go past SF_SEEN_MAX lists or `max` folders in all.
+fn seen_put(mem: &mut Vec<Seen>, s: Seen, max: usize) {
+    if s.dirs.is_empty() { return; }
+    mem.insert(0, s);
+    mem.truncate(SF_SEEN_MAX);
+    let mut n = 0;
+    mem.retain(|m| {
+        n += m.dirs.len();
+        n <= max
+    });
+}
+
+/// The places in `dirs` in the order of their paths, for sf_join to look one up.
+fn sf_index(dirs: &[SfDir]) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..dirs.len()).collect();
+    v.sort_unstable_by(|&a, &b| dirs[a].rel.cmp(&dirs[b].rel));
+    v
+}
+
+/// Folders the worker found join the list: one of last time's (`old`, their sf_index) keeps its place, the others go
+/// behind. `fresh`: the places of all this look found, in its order.
+fn sf_join(dirs: &mut Vec<SfDir>, old: &[usize], fresh: &mut Vec<usize>, new: Vec<SfDir>) {
+    for d in new {
+        let at = old.binary_search_by(|&k| dirs[k].rel.cmp(&d.rel));
+        fresh.push(match at {
+            Ok(p) => old[p],
+            Err(_) => {
+                dirs.push(d);
+                dirs.len() - 1
+            }
+        });
+    }
+}
+
+/// Whether a look that ended can replace last time's list. Not one cut short: at the limit, the pane's folder itself
+/// unread, or more folders unread than last time (a share that went away meanwhile).
+fn sf_whole(end: SfState, top: bool, unread: usize, last: usize) -> bool { end == SfState::Done && !top && unread <= last }
+
+/// The list becomes what this look found, in its order; `keep`: then the others too, `max` in all. Returns the picked
+/// folder's new place, None: gone.
+fn sf_settle(dirs: &mut Vec<SfDir>, fresh: &[usize], keep: bool, picked: Option<usize>, max: usize) -> Option<usize> {
+    let mut met = vec![false; dirs.len()];
+    let rest = 0..if keep { dirs.len() } else { 0 };
+    let order: Vec<usize> = fresh.iter().copied().chain(rest).filter(|&k| !std::mem::replace(&mut met[k], true)).take(max).collect();
+    let mut all: Vec<Option<SfDir>> = std::mem::take(dirs).into_iter().map(Some).collect();
+    *dirs = order.iter().filter_map(|&k| all[k].take()).collect();
+    order.iter().position(|&k| Some(k) == picked)
+}
+
 // Every folder under `root`, a level at a time. is_dir is false for junctions and links: never followed (a loop, or
 // another drive's tree). Hidden ones as the panes show them, hidden+system ($RECYCLE.BIN …) never, as in Explorer.
 fn sf_walk(root: PathBuf, hidden: bool, gen: u64, max: usize) {
@@ -97,17 +158,24 @@ fn sf_walk(root: PathBuf, hidden: bool, gen: u64, max: usize) {
                 queue.push_back(rel);
             },
         }
-        if cut { job(|j| j.unread += (j.gen == gen) as usize); }
+        if cut {
+            job(|j| if j.gen == gen {
+                j.unread += 1;
+                j.top |= at.is_empty();
+            });
+        }
     }
     job(|j| if j.gen == gen { j.end = Some(SfState::Done) });
 }
 
-/// The line under the rows. `found`: how many match what is typed (None: nothing typed).
+/// The line under the rows. `n`: the folders so far (Again: last time's). `found`: how many match what is typed (None: nothing typed).
 fn sf_status(st: SfState, n: usize, unread: usize, found: Option<usize>, ko: bool) -> String {
     let d = |v: usize| group_digits(v as u64);
     let mut v = vec![match (st, ko) {
         (SfState::Run, false) => format!("Looking… {} folders so far", d(n)),
         (SfState::Run, true) => format!("찾는 중… 지금까지 폴더 {}개", d(n)),
+        (SfState::Again, false) => format!("{} folder{} from last time · checking again…", d(n), if n == 1 { "" } else { "s" }),
+        (SfState::Again, true) => format!("지난번 목록 {}개 · 새로 확인하는 중…", d(n)),
         (SfState::Done, false) => format!("{} folder{} below this one", d(n), if n == 1 { "" } else { "s" }),
         (SfState::Done, true) => format!("하위 폴더 {}개", d(n)),
         (SfState::Capped, false) => format!("Stopped at the limit ({} folders)", d(n)),
@@ -144,20 +212,25 @@ fn sf_line(rel: &str) -> String {
     }
 }
 
-// the popup; `dirs` only grows, so a place in it names a folder: `shown` the rows, `picked` where ↑/↓ went;
+// the popup; `dirs` only grows until the look ends (sf_settle), so a place in it names a folder: `shown` the rows,
+// `picked` where ↑/↓ went, `old` (sf_index) last time's while they are checked, `fresh` those this look found;
+// `last` the folders the last look to the end couldn't read (MAX: none got there yet, so the first that does counts);
 // `sel` how many items the pane had selected at the start, `why` F5 / F6 sent nothing (until the next input)
 #[derive(Default)]
-struct Sf { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, w: i32, gen: u64, dirs: Vec<SfDir>, words: Vec<String>, shown: Vec<usize>, found: usize, picked: Option<usize>, st: SfState, unread: usize, sel: usize, why: String }
+struct Sf { h: HWND, edit: HWND, list: HWND, prev: HWND, pane: usize, root: String, w: i32, gen: u64, hidden: bool, dirs: Vec<SfDir>, old: Vec<usize>, fresh: Vec<usize>, last: usize, words: Vec<String>, shown: Vec<usize>, found: usize, picked: Option<usize>, st: SfState, unread: usize, sel: usize, why: String }
 
 impl Sf {
     fn status(&self, ko: bool) -> String {
-        sf_status(self.st, self.dirs.len(), self.unread, (!self.words.is_empty()).then_some(self.found), ko)
+        let n = if self.st == SfState::Again { self.old.len() } else { self.dirs.len() };
+        sf_status(self.st, n, self.unread, (!self.words.is_empty()).then_some(self.found), ko)
     }
+    fn running(&self) -> SfState { if self.old.is_empty() { SfState::Run } else { SfState::Again } }
     fn line(&self, row: usize) -> Option<String> { self.shown.get(row).map(|&k| sf_line(&self.dirs[k].rel)) }
 }
 
 thread_local! {
     static SF: RefCell<Sf> = RefCell::new(Sf::default());
+    static SF_SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
 }
 fn sf<R>(f: impl FnOnce(&mut Sf) -> R) -> R { SF.with(|s| f(&mut s.borrow_mut())) }
 pub(crate) fn subfolder_hwnd() -> HWND { sf(|s| s.h) }
@@ -187,7 +260,9 @@ pub(crate) unsafe fn open_subfolder(i: usize) {
     let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("GridsSubfolder"), w!(""), WS_POPUP | WS_CLIPCHILDREN, at.left, at.top, at.right - at.left, at.bottom - at.top, Some(main), None, None, None) else { return };
     popup_chrome(h);
     let cue = HSTRING::from(format!("{}  ({})", tr("Part of a subfolder's name, any level down", "하위 폴더 이름 일부 (몇 단계 아래든)"), short_name(&root)));
-    sf(|x| *x = Sf { h, prev, pane: i, root, w: g.w, sel, ..Sf::default() });
+    let hidden = hidden();
+    let (dirs, last) = SF_SEEN.with(|m| seen_take(&mut m.borrow_mut(), &root, hidden)).map_or((Vec::new(), usize::MAX), |s| (s.dirs, s.unread));
+    sf(|x| *x = Sf { h, prev, pane: i, root, w: g.w, sel, hidden, old: sf_index(&dirs), dirs, last, ..Sf::default() });
     let edit = child(h, w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), SF_EDIT, font);
     _ = MoveWindow(edit, g.edit.left, g.edit.top, g.edit.right - g.edit.left, g.edit.bottom - g.edit.top, false);
     SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
@@ -210,11 +285,11 @@ pub(crate) unsafe fn open_subfolder(i: usize) {
 
 // The worker, once per popup; while too many earlier ones hang, tried again until one lets go.
 unsafe fn sf_start() {
-    let (h, root) = sf(|s| (s.h, s.root.clone()));
+    let (h, root, hidden) = sf(|s| (s.h, s.root.clone(), s.hidden));
     if h.0.is_null() { return; }
     _ = KillTimer(Some(h), TIMER_START);
     let wait = SF_LIVE.load(Ordering::Relaxed) > SF_STUCK_MAX;
-    sf(|s| s.st = if wait { SfState::Wait } else { SfState::Run });
+    sf(|s| s.st = if wait { SfState::Wait } else { s.running() });
     _ = InvalidateRect(Some(h), None, false);
     if wait {
         SetTimer(Some(h), TIMER_START, 500, None);
@@ -223,7 +298,6 @@ unsafe fn sf_start() {
     let gen = SF_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     job(|j| *j = Job { gen, ..Job::default() });
     sf(|s| s.gen = gen);
-    let hidden = hidden();
     SF_LIVE.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("grids-subfolder".into()).spawn(move || {
         sf_walk(PathBuf::from(root), hidden, gen, SF_DIRS_MAX);
@@ -231,30 +305,40 @@ unsafe fn sf_start() {
     });
     if spawned.is_err() {
         SF_LIVE.fetch_sub(1, Ordering::Relaxed);
-        job(|j| j.end = Some(SfState::Done));
+        job(|j| (j.unread, j.top, j.end) = (1, true, Some(SfState::Done))); // nothing was read
     }
     SetTimer(Some(h), TIMER_POLL, 150, None);
 }
 
-// TIMER_POLL: the folders found since the last look join the list; at the end the count is read out.
+// TIMER_POLL: the folders found since the last look join the list; at the end last time's folders that are gone leave
+// it, and the count is read out (with the row now picked, if the one picked is gone).
 unsafe fn sf_poll() {
     let (h, gen) = sf(|s| (s.h, s.gen));
-    let Some((new, unread, end)) = job(|j| (j.gen == gen).then(|| (std::mem::take(&mut j.new), j.unread, j.end))) else { return };
-    sf(|s| {
-        s.dirs.extend(new);
-        (s.unread, s.st) = (unread, end.unwrap_or(SfState::Run));
+    let Some((new, unread, top, end)) = job(|j| (j.gen == gen).then(|| (std::mem::take(&mut j.new), j.unread, j.top, j.end))) else { return };
+    let (swapped, gone) = sf(|s| {
+        sf_join(&mut s.dirs, &s.old, &mut s.fresh, new);
+        (s.unread, s.st) = (unread, end.unwrap_or(s.running()));
+        let Some(end) = end else { return (false, false) };
+        let (had, keep) = (s.picked.is_some(), !sf_whole(end, top, unread, s.last));
+        if end == SfState::Done && !top { s.last = unread; }
+        if s.old.is_empty() { return (false, false); }
+        s.picked = sf_settle(&mut s.dirs, &s.fresh, keep, s.picked, SF_DIRS_MAX);
+        (s.old, s.fresh, s.shown) = Default::default();
+        (true, had && s.picked.is_none())
     });
-    sf_fill(false);
+    sf_fill(false, swapped);
     if end.is_some() {
         _ = KillTimer(Some(h), TIMER_POLL);
         let ko = KO.load(Ordering::Relaxed);
-        if let Some(t) = sf(|s| (!s.words.is_empty()).then(|| s.status(ko))) { say_only(&t); }
+        let say = |s: &Sf| s.line(0).filter(|_| gone).into_iter().chain([s.status(ko)]).collect::<Vec<_>>().join(" · ");
+        if let Some(t) = sf(|s| (!s.words.is_empty()).then(|| say(s))) { say_only(&t); }
     }
 }
 
 // The rows for what is typed. typed: the text changed, so the first row is picked and read out; else only more folders
-// came in, and the picked row and the scrolling stay where they are.
-unsafe fn sf_fill(typed: bool) {
+// came in, and the picked row and the scrolling stay where they are. swapped: the places in `dirs` are new ones, so
+// the rows are filled again even if they look the same.
+unsafe fn sf_fill(typed: bool, swapped: bool) {
     let (h, edit, list) = sf(|s| (s.h, s.edit, s.list));
     if list.0.is_null() { return; }
     let words = sf_words(&text_of(edit));
@@ -266,7 +350,7 @@ unsafe fn sf_fill(typed: bool) {
         }
         let (mut shown, found) = sf_filter(&s.dirs, &words);
         let row = sf_row(&mut shown, s.picked);
-        let same = !typed && shown == s.shown;
+        let same = !typed && !swapped && shown == s.shown;
         (s.words, s.shown, s.found) = (words, shown, found);
         let lines = (!same).then(|| (0..s.shown.len()).filter_map(|k| s.line(k)).collect::<Vec<_>>());
         let say = (typed && !s.words.is_empty()).then(|| s.line(0).into_iter().chain([s.status(ko)]).collect::<Vec<_>>().join(" · "));
@@ -436,7 +520,7 @@ unsafe fn sf_paint(h: HWND) {
         text(dc, g.glass, ICON_SEARCH, icon_font, pal().sub, DT_CENTER);
         let empty = match st {
             _ if !typed => tr("Type part of a folder's name", "폴더 이름 일부를 입력하세요"),
-            SfState::Run => tr("Looking…", "찾는 중…"),
+            SfState::Run | SfState::Again => tr("Looking…", "찾는 중…"),
             SfState::Wait => "",
             _ => tr("No folder below this one has that name", "그런 이름의 하위 폴더가 없음"),
         };
@@ -469,17 +553,21 @@ pub(crate) extern "system" fn sf_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 sf_draw(&*(lp.0 as *const DRAWITEMSTRUCT));
                 return LRESULT(1);
             }
-            WM_COMMAND if (wp.0 & 0xffff) as i32 == SF_EDIT && (wp.0 >> 16 & 0xffff) as u32 == EN_CHANGE => sf_fill(true),
+            WM_COMMAND if (wp.0 & 0xffff) as i32 == SF_EDIT && (wp.0 >> 16 & 0xffff) as u32 == EN_CHANGE => sf_fill(true, false),
             WM_TIMER if wp.0 == TIMER_START => sf_start(),
             WM_TIMER if wp.0 == TIMER_POLL => sf_poll(),
             WM_SW_PICK => sf_go(wp.0, false),
             WM_SW_REFOCUS => _ = SetFocus(Some(sf(|s| s.edit))),
             WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             WM_DESTROY => {
-                SF_GEN.fetch_add(1, Ordering::Relaxed); // the worker stops at its next entry; what it finds goes nowhere
-                job(|j| *j = Job::default());
+                SF_GEN.fetch_add(1, Ordering::Relaxed); // the worker stops at its next entry; what it found so far is kept
+                let left = job(std::mem::take);
                 for c in sf(|s| [s.edit, s.list]) { a11y_name(c, None); }
-                sf(|s| *s = Sf::default());
+                let mut s = sf(std::mem::take);
+                if left.gen == s.gen { sf_join(&mut s.dirs, &s.old, &mut s.fresh, left.new); }
+                sf_settle(&mut s.dirs, &s.fresh, true, None, SF_DIRS_MAX);
+                let seen = Seen { root: s.root, hidden: s.hidden, dirs: s.dirs, unread: s.last };
+                SF_SEEN.with(|m| seen_put(&mut m.borrow_mut(), seen, SF_DIRS_MAX));
             }
             _ => return DefWindowProcW(h, msg, wp, lp),
         }
@@ -532,6 +620,69 @@ mod tests {
         // cut short never reads as finished
         assert_eq!(sf_status(Capped, 50_000, 0, Some(1500), false), "Stopped at the limit (50,000 folders) · 1,500 found · first 200 shown");
         assert!(sf_status(Capped, 50_000, 0, None, true).starts_with("상한에서 멈춤"));
+        // last time's list: said to be that until it is checked
+        assert_eq!((sf_status(Again, 1234, 0, None, false), sf_status(Again, 1234, 0, Some(3), true)), ("1,234 folders from last time · checking again…".into(), "지난번 목록 1,234개 · 새로 확인하는 중… · 3개 찾음".into()));
+    }
+
+    fn rels(d: &[SfDir]) -> Vec<&str> { d.iter().map(|d| d.rel.as_str()).collect() }
+
+    #[test]
+    fn subfolder_checks_last_list() {
+        // while it is checked: last time's keep their places, each once, new ones behind
+        let again = |new: &[&str]| {
+            let mut all = dirs(&["b", "a", r"b\old", r"a\x"]);
+            let (old, mut fresh) = (sf_index(&all), Vec::new());
+            for part in new.chunks(2) { sf_join(&mut all, &old, &mut fresh, dirs(part)); }
+            (all, fresh)
+        };
+        let (mut all, fresh) = again(&["a", "b", "c", r"a\x"]);
+        assert_eq!((rels(&all), &fresh[..]), (vec!["b", "a", r"b\old", r"a\x", "c"], &[1, 0, 4, 3][..]));
+        // looked through to the end: the gone one leaves, the picked folder is found at its new place
+        assert_eq!(sf_settle(&mut all, &fresh, false, Some(4), 9), Some(2));
+        assert_eq!(rels(&all), ["a", "b", "c", r"a\x"]);
+        // the picked one is gone: none, so the first row
+        let (mut all, fresh) = again(&["a", "b"]);
+        assert_eq!((sf_settle(&mut all, &fresh, false, Some(2), 9), rels(&all)), (None, vec!["a", "b"]));
+        // cut short: nothing leaves, the picked one neither; past the limit the unchecked ones go first
+        let (mut all, fresh) = again(&["a", "c"]);
+        assert_eq!((sf_settle(&mut all, &fresh, true, Some(2), 9), rels(&all)), (Some(3), vec!["a", "c", "b", r"b\old", r"a\x"]));
+        let (mut all, fresh) = again(&["a", "c"]);
+        assert_eq!((sf_settle(&mut all, &fresh, true, Some(2), 3), rels(&all)), (None, vec!["a", "c", "b"]));
+        // nothing read at all (no worker): as it was; a folder listed twice is there once, the picked place still right
+        let (mut all, fresh) = again(&[]);
+        assert_eq!((sf_settle(&mut all, &fresh, true, Some(1), 9), rels(&all)), (Some(1), vec!["b", "a", r"b\old", r"a\x"]));
+        let (mut all, fresh) = again(&["a", "a", "b"]);
+        assert_eq!((sf_settle(&mut all, &fresh, false, Some(0), 9), rels(&all)), (Some(1), vec!["a", "b"]));
+        // what counts as looked through: not the limit, the top folder unread, or more unread than last time
+        use SfState::*;
+        assert!(sf_whole(Done, false, 2, 2) && sf_whole(Done, false, 0, 2));
+        // never looked through before (closed halfway): the first look to the end counts, whatever it couldn't read
+        assert!(sf_whole(Done, false, 3, usize::MAX) && !sf_whole(Done, true, 1, usize::MAX));
+        assert!(!sf_whole(Capped, false, 0, 0) && !sf_whole(Done, true, 1, 1) && !sf_whole(Done, false, 3, 2));
+    }
+
+    #[test]
+    fn subfolder_keeps_lists() {
+        let seen = |root: &str, hidden: bool, d: &[&str]| Seen { root: root.into(), hidden, dirs: dirs(d), unread: 1 };
+        let roots = |m: &[Seen]| m.iter().map(|s| s.root.clone()).collect::<Vec<_>>();
+        let mut mem = Vec::new();
+        // closed halfway, opened again: what was found is there, once; the same folder however it is written
+        seen_put(&mut mem, seen(r"C:\Work", false, &["a", "b"]), 9);
+        assert!(seen_take(&mut mem, r"C:\Work", true).is_none() && seen_take(&mut mem, r"C:\Work2", false).is_none());
+        let s = seen_take(&mut mem, r"c:\work\", false).unwrap();
+        assert_eq!((rels(&s.dirs), s.unread, mem.len()), (vec!["a", "b"], 1, 0));
+        let (old, mut all, mut fresh) = (sf_index(&s.dirs), s.dirs, Vec::new());
+        sf_join(&mut all, &old, &mut fresh, dirs(&["a", "c"]));
+        sf_settle(&mut all, &fresh, true, None, 9);
+        seen_put(&mut mem, Seen { root: s.root, hidden: false, dirs: all, unread: s.unread }, 9);
+        assert_eq!(rels(&mem[0].dirs), ["a", "c", "b"]);
+        // four lists, the oldest goes; an empty one isn't kept
+        for r in ["1", "2", "3", "4"] { seen_put(&mut mem, seen(r, false, &["a"]), 9); }
+        seen_put(&mut mem, seen("5", false, &[]), 9);
+        assert_eq!(roots(&mem), ["4", "3", "2", "1"]);
+        // and so many folders in all
+        seen_put(&mut mem, seen("6", false, &["a", "b", "c"]), 5);
+        assert_eq!(roots(&mem), ["6", "4", "3"]);
     }
 
     #[test]
@@ -582,6 +733,7 @@ mod tests {
         assert_eq!(run(&root, false, 4).2, Some(SfState::Done));
         // a folder that isn't there is counted, and the walk still ends
         assert_eq!(run(&root.join("gone"), false, 100), (vec![], 1, Some(SfState::Done)));
+        assert!(job(|j| j.top));
         // closed: an old walk stops and leaves nothing
         let g = SF_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         job(|j| *j = Job { gen: g, ..Job::default() });
