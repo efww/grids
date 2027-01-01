@@ -2807,30 +2807,42 @@ fn file_param(v: &str, name: &str) -> Option<String> {
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-/// The readable body of a MIME part and its rank: text/plain 2, HTML as text 1, any other text (a calendar) 0;
-/// None when blank. Attachments' names listed, "" for one without.
-/// `depth`: how many multiparts deep; past MIME_DEPTH the nesting is someone's stack-overflow bomb, not mail.
+/// A mail's Subject, From, To, Cc and Date, each as (English label, Korean label, value).
+fn mail_head(all: &[(String, String)]) -> Vec<(&'static str, &'static str, String)> {
+    let get = |key: &str| all.iter().find(|(n, _)| n == key).map(|(_, v)| v);
+    [("subject", "Subject", "제목"), ("from", "From", "보낸 사람"), ("to", "To", "받는 사람"), ("cc", "Cc", "참조"), ("date", "Date", "날짜")]
+        .into_iter()
+        .filter_map(|(key, en, ko)| Some((en, ko, mime_words(&latin_bytes_as_text(get(key)?)))))
+        .collect()
+}
+
+/// The readable body of a MIME part and its rank: text/plain 2, HTML as text or a mail inside this one 1, any other
+/// text (a calendar) 0; None when blank. Attachments' names listed, "" for one without.
+/// `depth`: how many multiparts and mails deep; past MIME_DEPTH the nesting is someone's stack-overflow bomb, not mail.
 fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, depth: u32) -> Option<(u8, String)> {
     let get = |k: &str| head.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let ctype = get("content-type").unwrap_or("text/plain");
     let kind = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let disp = get("content-disposition").unwrap_or("");
     let is_text = kind.starts_with("text/");
+    let headers_only = kind == "text/rfc822-headers"; // how many servers return a mail
+    let mail = headers_only || kind == "message/rfc822" || kind == "message/global";
     let attached = disp.to_ascii_lowercase().starts_with("attachment");
     if attached || !is_text {
         let unnamed = || (attached && depth > 0).then(String::new);
         if let Some(name) = file_param(disp, "filename").or_else(|| file_param(ctype, "name")).or_else(unnamed) {
             files.push(name);
             // a mail that is nothing but one text "attachment" still shows that text
-            if depth > 0 || !is_text {
+            if !mail && (depth > 0 || !is_text) {
                 return None;
             }
         }
     }
-    if kind.starts_with("multipart/") {
-        if depth >= MIME_DEPTH {
-            return None;
-        }
+    let multipart = kind.starts_with("multipart/");
+    if (multipart || mail) && depth >= MIME_DEPTH {
+        return None;
+    }
+    if multipart {
         let b = param(ctype, "boundary")?;
         let mark = format!("--{b}");
         let one_of = kind == "multipart/alternative";
@@ -2854,14 +2866,25 @@ fn mime_body(head: &[(String, String)], body: &str, files: &mut Vec<String>, dep
         }
         return best;
     }
-    if !is_text {
+    if !is_text && !mail {
         return None;
     }
-    let raw = match get("content-transfer-encoding").map(|e| e.to_ascii_lowercase()) {
-        Some(e) if e == "base64" => b64(body),
-        Some(e) if e == "quoted-printable" => qp(&latin(body), false),
-        _ => latin(body),
+    let decoded = match get("content-transfer-encoding").map(|e| e.to_ascii_lowercase()) {
+        Some(e) if e == "base64" => Some(b64(body)),
+        Some(e) if e == "quoted-printable" => Some(qp(&latin(body), false)),
+        _ => None,
     };
+    if mail {
+        let decoded: Option<String> = decoded.map(|b| b.into_iter().map(char::from).collect());
+        let (h, b) = split_head(decoded.as_deref().unwrap_or(body).trim_start_matches(['\r', '\n']));
+        let all = headers(h);
+        // values without labels: mail_words would find "Subject" in every forwarded mail
+        let head: Vec<String> = mail_head(&all).into_iter().map(|(.., v)| v).filter(|v| !v.is_empty()).collect();
+        let text = if headers_only { None } else { mime_body(&all, b, files, depth + 1) }.map(|(_, t)| t);
+        let parts: Vec<String> = (!head.is_empty()).then(|| head.join("\n")).into_iter().chain(text).collect();
+        return (!parts.is_empty()).then(|| (1, format!("────────\n{}", parts.join("\n\n"))));
+    }
+    let raw = decoded.unwrap_or_else(|| latin(body));
     let text = charset_text(&raw, &param(ctype, "charset").unwrap_or_default());
     let (rank, text) = match kind.as_str() {
         "text/plain" => (2, text.trim_end().to_string()),
@@ -2880,14 +2903,10 @@ fn eml_parts(raw: &[u8]) -> Eml {
     let m: String = raw.iter().map(|&b| b as char).collect();
     let (h, body) = split_head(&m);
     let all = headers(h);
-    let get = |key: &str| all.iter().find(|(n, _)| n == key).map(|(_, v)| v);
-    let head: Vec<_> = [("subject", "Subject", "제목"), ("from", "From", "보낸 사람"), ("to", "To", "받는 사람"), ("cc", "Cc", "참조"), ("date", "Date", "날짜")]
-        .into_iter()
-        .filter_map(|(key, en, ko)| Some((en, ko, mime_words(&latin_bytes_as_text(get(key)?)))))
-        .collect();
+    let head = mail_head(&all);
     let mut files = Vec::new();
     let body = mime_body(&all, body, &mut files, 0).map(|(_, t)| t).unwrap_or_default();
-    Eml { mail: !head.is_empty() || get("content-type").is_some(), head, files, body }
+    Eml { mail: !head.is_empty() || all.iter().any(|(n, _)| n == "content-type"), head, files, body }
 }
 
 /// An .eml as readable text: Subject, From, To, Cc, Date, attachments, then the body.
@@ -3033,6 +3052,54 @@ mod mail_tests {
             let t = eml_text(format!("Subject: s\r\nContent-Type: {ctype}\r\n\r\n{body}").as_bytes(), false);
             assert_eq!(t, format!("Subject: s\n\n{want}"), "{what}");
         }
+    }
+
+    // A mail inside a mail: forwarded as an attachment, returned by a server, several sent in one.
+    #[test]
+    fn mail_in_mail() {
+        const P: (&str, &str) = ("text/plain; charset=utf-8", "outer");
+        const NAMED: &str = "message/rfc822; name=\"fw.eml\"\r\nContent-Disposition: attachment; filename=\"fw.eml\"";
+        const HEAD: &str = "Subject: =?UTF-8?B?6rOE7JW97ISc?=\r\nFrom: a@b.c\r\nTo: d@e.f\r\nCc: g@h.i\r\nDate: Fri, 1 Jan 2027\r\n";
+        const TOP: &str = "────────\n계약서\na@b.c\nd@e.f\ng@h.i\nFri, 1 Jan 2027";
+        const PDF: (&str, &str) = ("application/pdf; name=r.pdf", "JVBE");
+        let inner = format!("\r\n{HEAD}Content-Type: text/plain; charset=utf-8\r\n\r\n안녕");
+        let (ctype, body) = multi("mixed", "IN", &[PDF]);
+        let only_file = format!("{HEAD}Content-Type: {ctype}\r\n\r\n{body}");
+        let mail = |parts: &[(&str, &str)]| {
+            let (ctype, body) = multi("mixed", "X", parts);
+            format!("Subject: s\r\nContent-Type: {ctype}\r\n\r\n{body}").into_bytes()
+        };
+        for (what, parts, files, want) in [
+            ("forwarded", vec![P, (NAMED, inner.as_str())], "fw.eml", format!("outer\n\n{TOP}\n\n안녕")),
+            ("no name", vec![P, ("message/rfc822", &inner)], "", format!("outer\n\n{TOP}\n\n안녕")),
+            ("no outer body", vec![(P.0, ""), ("message/global", &inner)], "", format!("{TOP}\n\n안녕")),
+            // "Subject: 안녕", a blank line, "hi"
+            ("base64", vec![P, ("message/rfc822\r\nContent-Transfer-Encoding: base64", "U3ViamVjdDog7JWI\r\n64WVDQoNCmhp")], "", "outer\n\n────────\n안녕\n\nhi".into()),
+            ("quoted-printable", vec![P, ("message/rfc822\r\nContent-Transfer-Encoding: quoted-printable", "Subject: a=3Db\r\n\r\none =\r\nline")], "", "outer\n\n────────\na=b\n\none line".into()),
+            ("only a file in it", vec![P, (NAMED, &only_file)], "fw.eml, r.pdf", format!("outer\n\n{TOP}")),
+            ("headers returned", vec![P, ("message/delivery-status", "Action: failed"), ("text/rfc822-headers", HEAD)], "", format!("outer\n\n{TOP}")),
+            ("blank", vec![P, ("message/rfc822", "")], "", "outer".into()),
+            ("other files", vec![P, PDF, ("text/plain\r\nContent-Disposition: attachment; filename=a.txt", "file")], "r.pdf, a.txt", "outer".into()),
+        ] {
+            let files = if files.is_empty() { String::new() } else { format!("Attachments: {files}\n") };
+            assert_eq!(eml_text(&mail(&parts), false), format!("Subject: s\n{files}\n{want}"), "{what}");
+        }
+        // no "Subject" of ours
+        assert_eq!(mail_words(&mail(&[P, (NAMED, &inner)])).unwrap(), format!("s\nfw.eml\nouter\n\n{TOP}\n\n안녕"));
+    }
+
+    #[test]
+    fn mail_in_mail_nesting() {
+        let nested = |n: usize| eml_text(("Content-Type: message/rfc822\r\n\r\n".repeat(n) + "Subject: x\r\n\r\ndeep").as_bytes(), false);
+        assert!(nested(16).ends_with("deep"));
+        assert!(!nested(17).contains("deep") && !nested(20_000).contains("deep"));
+        // in turn with multiparts: one count for both
+        let turns = |n: usize| {
+            let m: String = (0..n).map(|k| format!("Content-Type: multipart/mixed; boundary=L{k:05}\r\n\r\n--L{k:05}\r\nContent-Type: message/rfc822\r\n\r\n")).collect();
+            eml_text((m + "Subject: x\r\n\r\ndeep").as_bytes(), false)
+        };
+        assert!(turns(8).ends_with("deep"));
+        assert!(!turns(9).contains("deep") && !turns(20_000).contains("deep"));
     }
 
     #[test]
