@@ -10,7 +10,7 @@ pub(crate) struct PeekReq {
     pub(crate) w: i32,
     pub(crate) h: i32,
     pub(crate) hwnd: isize, // popup told by WM_PEEK_DONE
-    pub(crate) plain: bool, // the preview handler failed: read the file ourselves
+    pub(crate) plain: bool, // the preview handler failed: read the file ourselves; an SVG: its code (Ctrl+U)
     pub(crate) fetch: bool, // Enter on an online-only file's card: download it for the preview
     pub(crate) tail: bool,  // End on a text too long to show whole: its end
 }
@@ -437,6 +437,7 @@ unsafe fn sharpen(seq: u64, z: Sharp, req: &PeekReq, mine: &dyn Fn() -> bool) {
         }
         let p = match &doc {
             Some(d) => pdf_page(d, i, z.w, z.h),
+            None if is_svg(&req.path) => svg_pic(&req.path, z.w, z.h),
             None => shell_pic(&req.path, z.w, z.h, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY),
         };
         let Some(p) = p else { return };
@@ -665,7 +666,7 @@ pub(crate) unsafe fn open_peek(i: usize) {
     load_peek(false);
     // the keys, read on opening only: show_item takes them off for the next file
     a11y_role(h, ROLE_SYSTEM_DIALOG);
-    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Tab: read and copy the text · Ctrl+F: find in the text · Ctrl+R: read aloud, stop · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Tab: 글 읽기·복사 · Ctrl+F: 글에서 찾기 · Ctrl+R: 소리 내어 읽기·중지 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
+    a11y_desc(h, Some(tr("←/→: previous/next file · Insert: select and go on · Tab: read and copy the text · Ctrl+F: find in the text · Ctrl+R: read aloud, stop · Ctrl+U: an SVG as code or picture · Esc: close · F2: rename · Del: Recycle Bin", "←/→: 이전·다음 파일 · Insert: 고르고 다음으로 · Tab: 글 읽기·복사 · Ctrl+F: 글에서 찾기 · Ctrl+R: 소리 내어 읽기·중지 · Ctrl+U: SVG를 코드·그림으로 · Esc: 닫기 · F2: 이름 바꾸기 · Del: 휴지통")));
     _ = ShowWindow(h, SW_SHOW);
 }
 
@@ -702,6 +703,27 @@ unsafe fn ask_again(plain: bool, fetch: bool) {
     let req = peek_job().req.clone();
     if let Some(r) = req {
         ask(Some(PeekReq { plain: r.plain || plain, fetch: r.fetch || fetch, ..r }));
+    }
+}
+
+/// What Ctrl+U goes to from the SVG shown: its code (true) or its picture. None: no SVG, or one that can't be drawn.
+pub(crate) fn svg_other(r: &PeekReq, body: &Body) -> Option<bool> {
+    match body {
+        _ if !is_svg(&r.path) => None,
+        Body::Pic(_) if !r.plain => Some(true),
+        Body::Text { .. } if r.plain => Some(false),
+        _ => None,
+    }
+}
+
+// Ctrl+U, a browser's "view source". For the file shown only: the next one starts with its picture.
+unsafe fn flip_svg() {
+    let req = {
+        let j = peek_job();
+        j.req.as_ref().zip(j.done.as_ref()).and_then(|(r, d)| svg_other(r, &d.body).map(|plain| PeekReq { plain, tail: false, ..r.clone() }))
+    };
+    if req.is_some() {
+        ask(req);
     }
 }
 
@@ -1427,6 +1449,11 @@ pub(crate) unsafe fn peek_key(m: &MSG) -> Option<bool> {
             VK_R if held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) => {
                 if m.lParam.0 & (1 << 30) == 0 {
                     speak_peek(peek);
+                }
+            }
+            VK_U if held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) => {
+                if m.lParam.0 & (1 << 30) == 0 {
+                    flip_svg();
                 }
             }
             VK_F if held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) => {
@@ -2834,8 +2861,9 @@ pub(crate) unsafe fn checker(dc: HDC, to: RECT, clip: RECT, cell: i32) {
     _ = DeleteObject(bmp.into());
 }
 
-// A picture shrunk to fit if the shell handed back something bigger, never enlarged; then zoomed.
-unsafe fn paint_pic(dc: HDC, st: RECT, p: &Pix, sharp: Option<&Pix>, k: f32, dpi: i32) -> Option<Sharp> {
+// A picture shrunk to fit if the shell handed back something bigger, never enlarged; then zoomed. vector: an SVG,
+// which can be drawn at any size.
+unsafe fn paint_pic(dc: HDC, st: RECT, p: &Pix, vector: bool, sharp: Option<&Pix>, k: f32, dpi: i32) -> Option<Sharp> {
     let (aw, ah) = (st.right - st.left, st.bottom - st.top);
     let fit = (aw as f32 / p.w as f32).min(ah as f32 / p.h as f32).min(1.0);
     let (dw, dh) = ((p.w as f32 * fit * k) as i32, (p.h as f32 * fit * k) as i32);
@@ -2848,7 +2876,7 @@ unsafe fn paint_pic(dc: HDC, st: RECT, p: &Pix, sharp: Option<&Pix>, k: f32, dpi
         frame(dc, RECT { left: x - 1, top: y - 1, right: x + dw + 1, bottom: y + dh + 1 }, 1, pal().line);
     });
     // a picture smaller than the stage came at its own size: there is no sharper one
-    let whole = p.w < aw - 2 && p.h < ah - 2;
+    let whole = !vector && p.w < aw - 2 && p.h < ah - 2;
     (!whole).then(|| sharp_size(p.w, p.h, aw, ah, k)).flatten().map(|(w, h)| Sharp { gen: 0, pdf: false, pages: vec![0], w, h })
 }
 
@@ -2978,10 +3006,12 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
                     _ => {}
                 }
                 let mut line = meta.join("   ·   ");
-                // drawn only, and only where it fits: a screen reader has it from open_peek, not with every file
-                if has_text(&p.body) {
-                    meta.push(if reading { tr("Esc: back", "Esc: 돌아가기") } else { tr("Tab: select and copy text", "Tab: 글 선택·복사") }.to_string());
-                    let more = meta.join("   ·   ");
+                // drawn only, and only where they fit: a screen reader has them from open_peek, not with every file
+                let flip = j.req.as_ref().filter(|_| !reading).and_then(|r| svg_other(r, &p.body));
+                let flip = flip.map(|code| if code { tr("Ctrl+U: show the code", "Ctrl+U: 코드 보기") } else { tr("Ctrl+U: show the picture", "Ctrl+U: 그림 보기") });
+                let tab = has_text(&p.body).then(|| if reading { tr("Esc: back", "Esc: 돌아가기") } else { tr("Tab: select and copy text", "Tab: 글 선택·복사") });
+                for hint in flip.into_iter().chain(tab) {
+                    let more = format!("{line}   ·   {hint}");
                     if text_w(dc, &more, font) <= facts.right - facts.left {
                         line = more;
                     }
@@ -3007,7 +3037,7 @@ pub(crate) unsafe fn paint_peek(h: HWND) {
         };
         match j.done.as_ref().map(|p| &p.body) {
             // zoomed in, the sharper pictures stand in for the fitted ones
-            Some(Body::Pic(p)) => want = paint_pic(dc, g.stage, p, j.sharp.first().filter(|_| steps > 0).map(|x| &x.1), k, dpi),
+            Some(Body::Pic(p)) => want = paint_pic(dc, g.stage, p, j.req.as_ref().is_some_and(|r| is_svg(&r.path)), j.sharp.first().filter(|_| steps > 0).map(|x| &x.1), k, dpi),
             Some(Body::Pages { pages, total, all }) => {
                 want = paint_pages(dc, g.stage, pages, if steps > 0 { &j.sharp } else { &[] }, *total, *all, font, dpi, k);
             }
@@ -3283,6 +3313,7 @@ pub(crate) extern "system" fn peek_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     VK_0 | VK_NUMPAD0 => zoom_peek(h, None, None),
                     VK_R if lp.0 & (1 << 30) == 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 => speak_peek(h),
                     VK_F if lp.0 & (1 << 30) == 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 => start_find(h),
+                    VK_U if lp.0 & (1 << 30) == 0 && GetKeyState(VK_SHIFT.0 as i32) >= 0 => flip_svg(),
                     _ => {}
                 },
                 k @ (VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN) => _ = step_peek(k == VK_LEFT || k == VK_UP),

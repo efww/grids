@@ -14,6 +14,7 @@ features = [
     "Foundation",
     "Storage",
     "Storage_Streams",
+    "UI",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
@@ -84,6 +85,10 @@ features = ["std", "fs", "memmap"]
 
 [dependencies.ttf-parser]
 version = "0.25"
+
+# the same one rhwp draws SVG with, to measure a picture before it is drawn (hwpdoc.rs)
+[dependencies.usvg]
+version = "0.45"
 
 [profile.release]
 opt-level = "z"

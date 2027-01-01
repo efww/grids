@@ -9,6 +9,7 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+use windows::UI::Color;
 
 // ---------- what F3 shows for a file: picked and made on the preview worker ----------
 
@@ -105,6 +106,7 @@ enum Reader {
     Table,
     Markdown,
     Plain,
+    Svg, // its picture; its code when that fails or is asked for
     Code,
     Html,
     Eml,
@@ -149,6 +151,7 @@ fn plan_of(e: &str) -> Plan {
         "csv" | "tsv" => Reader::Table,
         "md" | "markdown" | "mdown" | "mkd" => Reader::Markdown,
         e if PLAIN.contains(&e) => Reader::Plain,
+        "svg" => Reader::Svg, // in CODE too, for what reads its text
         e if CODE.contains(&e) => Reader::Code,
         "html" | "htm" | "xhtml" => Reader::Html,
         "eml" => Reader::Eml,
@@ -244,7 +247,11 @@ fn last_lines(text: &str, max: usize) -> &str {
 
 /// Whether End can read the end of this file when only its front is shown: its text comes as it is in the file.
 pub(crate) fn has_tail(path: &str) -> bool {
-    matches!(plan_of(&ext_of(path)).reader, Reader::Markdown | Reader::Plain | Reader::Code | Reader::None)
+    matches!(plan_of(&ext_of(path)).reader, Reader::Markdown | Reader::Plain | Reader::Svg | Reader::Code | Reader::None)
+}
+
+pub(crate) fn is_svg(path: &str) -> bool {
+    ext_of(path) == "svg"
 }
 
 /// tail: the end of the file. One that fits whole, or whose end isn't text, comes from its front all the same.
@@ -479,7 +486,8 @@ pub(crate) unsafe fn content_of(req: &PeekReq, online: Option<&WIN32_FIND_DATAW>
         }),
         Reader::Markdown => text_body(path, TextKind::Markdown, req.tail),
         Reader::Plain => text_body(path, TextKind::Plain, req.tail),
-        Reader::Code => text_body(path, TextKind::Code(lang_of(e)), req.tail),
+        Reader::Svg if !req.plain && !req.tail => svg_pic(path, req.w, req.h).map(Body::Pic).or_else(|| text_body(path, TextKind::Code(lang_of(e)), false)),
+        Reader::Svg | Reader::Code => text_body(path, TextKind::Code(lang_of(e)), req.tail),
         Reader::Html => read_head(path, TEXT_MAX).map(|(b, cut)| Body::Text { text: html_text(&decode_text(&b)), kind: TextKind::Plain, cut }),
         Reader::Eml => read_head(path, 4 << 20).map(|(b, cut)| Body::Text { text: eml_text(&b, KO.load(Ordering::Relaxed)), kind: TextKind::Plain, cut }),
         Reader::Url => url_card(path),
@@ -765,24 +773,27 @@ pub(crate) fn pdf_open(path: &str) -> Result<Paged> {
 
 pub(crate) unsafe fn pdf_page(doc: &Paged, i: u32, w: i32, h: i32) -> Option<Pix> {
     match doc {
-        Paged::Pdf(d) => pdf_doc_page(d, i, w, h),
+        Paged::Pdf(d) => pdf_doc_page(d, i, w, h, None),
         Paged::Hwp(path) => {
             let one = crate::hwpdoc::page_pdf(path, i)?;
             let t = std::time::Instant::now();
-            let p = pdf_doc_page(&pdf_load(&one.to_string_lossy()).ok()?, 0, w, h);
+            let p = pdf_doc_page(&pdf_load(&one.to_string_lossy()).ok()?, 0, w, h, None);
             crate::hwpdoc::log(format!("page {} to picture {}ms", i + 1, t.elapsed().as_millis()));
             p
         }
     }
 }
 
-/// Page i fitted whole into w x h (px), white paper as the reader would show it.
-unsafe fn pdf_doc_page(doc: &PdfDocument, i: u32, w: i32, h: i32) -> Option<Pix> {
+/// Page i fitted whole into w x h (px), on white paper as the reader would show it unless `paper` is another colour.
+unsafe fn pdf_doc_page(doc: &PdfDocument, i: u32, w: i32, h: i32, paper: Option<Color>) -> Option<Pix> {
     let page = doc.GetPage(i).ok()?;
     let size = page.Size().ok()?;
     let fit = (w as f32).min(h as f32 * size.Width / size.Height.max(1.0));
     let opts = PdfPageRenderOptions::new().ok()?;
     opts.SetDestinationWidth((fit as u32).max(16)).ok()?;
+    if let Some(c) = paper {
+        opts.SetBackgroundColor(c).ok()?;
+    }
     let st = InMemoryRandomAccessStream::new().ok()?;
     page.RenderWithOptionsToStreamAsync(&st, &opts).ok()?.join().ok()?;
     let n = st.Size().ok()? as u32;
@@ -793,11 +804,32 @@ unsafe fn pdf_doc_page(doc: &PdfDocument, i: u32, w: i32, h: i32) -> Option<Pix>
     decode_pic(&buf, w, i32::MAX / 4)
 }
 
+/// An SVG fitted into w x h, its empty parts see-through: on white and on black paper they differ. Every picture of
+/// one comes from here, the sharper ones too. None: svg_pdf refused it, or there is nothing to see.
+pub(crate) unsafe fn svg_pic(path: &str, w: i32, h: i32) -> Option<Pix> {
+    let doc = pdf_load(&crate::hwpdoc::svg_pdf(path)?.to_string_lossy()).ok()?;
+    let on = |v: u8| pdf_doc_page(&doc, 0, w, h, Some(Color { A: 255, R: v, G: v, B: v }));
+    see_through(&on(255)?, &on(0)?)
+}
+
+/// The picture drawn on white and on black paper, without the paper (premultiplied). None: all of it is paper.
+fn see_through(white: &Pix, black: &Pix) -> Option<Pix> {
+    if (white.w, white.h) != (black.w, black.h) {
+        return None;
+    }
+    let one = |(w, b): (&[u8], &[u8])| {
+        let a = 255 - w[1].saturating_sub(b[1]);
+        [b[0].min(a), b[1].min(a), b[2].min(a), a]
+    };
+    let bgra: Vec<u8> = white.bgra.chunks_exact(4).zip(black.bgra.chunks_exact(4)).flat_map(one).collect();
+    bgra.chunks_exact(4).any(|p| p[3] != 0).then_some(Pix { w: white.w, h: white.h, bgra })
+}
+
 // The first page now; peek_worker renders the others after it is on screen (pdf_rest).
 unsafe fn pdf_first(path: &str, req: &PeekReq) -> Option<Body> {
     let doc = pdf_load(path).ok()?;
     let all = doc.PageCount().ok()?;
-    let first = pdf_doc_page(&doc, 0, req.w, req.h)?;
+    let first = pdf_doc_page(&doc, 0, req.w, req.h, None)?;
     Some(Body::Pages { pages: vec![first], total: all.min(PDF_MAX), all })
 }
 
@@ -1856,6 +1888,7 @@ mod tests {
             ("a.md", read(Reader::Markdown)),
             ("a.txt", read(Reader::Plain)),
             ("a.rs", read(Reader::Code)),
+            ("a.svg", read(Reader::Svg)),
             (r"C:\src\Makefile", read(Reader::Code)),
             (r"C:\src\.gitignore", read(Reader::None)),
             ("a.zip", read(Reader::Zip)),
@@ -1939,6 +1972,44 @@ mod tests {
             panic!("{test}.{ext}: no plain text");
         };
         text
+    }
+
+    #[test]
+    fn see_through_from_two_papers() {
+        let pix = |px: &[[u8; 3]]| Pix { w: px.len() as i32, h: 1, bgra: px.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect() };
+        // BGR: red, half red, paper, and a black that rounding left one step apart
+        let (white, black) = (pix(&[[0, 0, 255], [127, 127, 255], [255; 3], [1; 3]]), pix(&[[0, 0, 255], [0, 0, 128], [0; 3], [0; 3]]));
+        let p = see_through(&white, &black).unwrap();
+        assert_eq!(p.bgra, [0, 0, 255, 255, 0, 0, 128, 128, 0, 0, 0, 0, 0, 0, 0, 254]);
+        assert!(see_through(&pix(&[[255; 3]]), &pix(&[[0; 3]])).is_none());
+        assert!(see_through(&white, &pix(&[[0; 3]])).is_none());
+    }
+
+    // Through the converter and Windows' PDF engine, as F3 does it; one broken, empty or asked for as code is text.
+    #[test]
+    fn svg_drawn_or_code() {
+        unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let path = std::env::temp_dir().join(format!("grids_svg_{}.svg", std::process::id()));
+        let good = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6" fill="#f00"/></svg>"##;
+        let empty = r##"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"##;
+        let req = |plain| PeekReq { path: path.to_str().unwrap().into(), w: 200, h: 100, hwnd: 0, plain, fetch: false, tail: false };
+        let show = |text: &str, plain| {
+            std::fs::write(&path, text).unwrap();
+            unsafe { content(&req(plain)) }
+        };
+        let (drawn, code, broken, empty) = (show(good, false), show(good, true), show("<svg><circle", false), show(empty, false));
+        let _ = std::fs::remove_file(&path);
+        // what Ctrl+U goes to: the code, the picture, and nothing where there is no picture
+        assert_eq!([svg_other(&req(false), &drawn), svg_other(&req(true), &code), svg_other(&req(false), &broken)], [Some(true), Some(false), None]);
+        for b in [code, broken, empty] {
+            assert!(matches!(b, Body::Text { kind: TextKind::Code(Lang::Xml), .. }));
+        }
+        let Body::Pic(p) = drawn else { panic!("not drawn") };
+        assert!((99..=101).contains(&p.w) && (99..=101).contains(&p.h), "{} x {}", p.w, p.h);
+        let at = |x: i32, y: i32| &p.bgra[((y * p.w + x) * 4) as usize..][..4];
+        let (mid, corners) = (at(p.w / 2, p.h / 2), [at(0, 0), at(p.w - 1, p.h - 1)]);
+        assert!(mid[0] < 4 && mid[1] < 4 && mid[2] > 250 && mid[3] > 250, "{mid:?}");
+        assert!(corners.iter().all(|c| c[3] < 4), "{corners:?}");
     }
 
     // A damaged ZIP64 archive whose sizes add up past u64::MAX: the total stops at the largest value (it used to
@@ -2774,7 +2845,7 @@ mod tests {
         assert!(matches!(code, Some(Body::Text { kind: TextKind::Tail { code: true }, .. })));
         assert!(matches!(front, Some(Body::Text { kind: TextKind::Plain, cut: false, .. })));
         assert!(matches!(small, Some(Body::Text { text, kind: TextKind::Markdown, cut: false }) if text == "a\nb"));
-        for (names, ok) in [("a.log a.sql a.md a.xyz LICENSE", true), ("a.html a.eml a.csv a.docx a.pdf", false)] {
+        for (names, ok) in [("a.log a.sql a.svg a.md a.xyz LICENSE", true), ("a.html a.eml a.csv a.docx a.pdf", false)] {
             for name in names.split(' ') {
                 assert_eq!(has_tail(name), ok, "{name}");
             }
