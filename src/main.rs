@@ -3867,6 +3867,57 @@ mod tests {
         assert_eq!(hint_room(0, 400, 12, 200, Some(150), Some(250)), 0); // no room: no hint
     }
 
+    // The bubble with the whole note: only for one cut short, under the mouse or by itself for a failure, and once
+    // closed it stays away until the mouse comes back or another failure is said.
+    #[test]
+    fn cut_note_bubble() {
+        // cut by width: all of it, a px short, left out
+        assert_eq!([Some((4, 104)), Some((4, 103)), None].map(|got| note_cut(100, got)), [false, true, true]);
+        // a long note at half the line (status_line_fit)
+        assert!(note_cut(900, status_fit(0, 600, 12, 60, Some(900), 200, None, &[250]).note));
+
+        let t = Instant::now();
+        let (fail, next) = (Some(t), Some(t + Duration::from_secs(1)));
+        let idle = NoteLook { cut: true, hovered: false, warn: None, up: None, held: false };
+        let mouse = NoteLook { hovered: true, ..idle };
+        let warn = NoteLook { warn: fail, ..idle };
+        let first = |look| note_tip_step(&mut NoteTip::default(), look);
+        assert!(!first(idle)); // a plain note waits for the mouse
+        assert!(first(mouse) && first(warn));
+        for look in [mouse, warn] {
+            assert!(!first(NoteLook { cut: false, ..look })); // all of it on the line
+            assert!(!first(NoteLook { held: true, ..look })); // a menu open
+            assert!(!first(NoteLook { up: Some(false), ..look })); // another bubble up
+        }
+
+        // stays while the mouse does, goes with it, comes back with it
+        let mut tip = NoteTip::default();
+        let up = Some(true);
+        assert!(note_tip_step(&mut tip, mouse));
+        assert!(note_tip_step(&mut tip, NoteLook { up, ..mouse }));
+        assert!(!note_tip_step(&mut tip, NoteLook { up, ..idle }));
+        assert!(note_tip_step(&mut tip, mouse));
+        // closed by a click (its menu opens) or a key: not again until the mouse has left
+        assert!(!note_tip_step(&mut tip, NoteLook { held: true, ..mouse }));
+        assert!(!note_tip_step(&mut tip, mouse));
+        assert!(!note_tip_step(&mut tip, idle));
+        assert!(note_tip_step(&mut tip, mouse));
+
+        // a failure's closed: not for the same note, for the mouse or the next failure yes
+        let mut tip = NoteTip::default();
+        assert!(note_tip_step(&mut tip, warn));
+        assert!(!note_tip_step(&mut tip, warn));
+        assert!(!note_tip_step(&mut tip, warn));
+        assert!(note_tip_step(&mut tip, NoteLook { hovered: true, ..warn }));
+        assert!(!note_tip_step(&mut tip, NoteLook { up, ..warn }));
+        assert!(note_tip_step(&mut tip, NoteLook { warn: next, ..idle }));
+        // closed by the very key that failed anew: the new one shows
+        assert!(note_tip_step(&mut tip, warn));
+        // hidden by a menu, not closed: back after it
+        assert!(!note_tip_step(&mut tip, NoteLook { up, held: true, ..warn }));
+        assert!(note_tip_step(&mut tip, warn));
+    }
+
     #[test]
     fn status_line_for_screen_readers() {
         let st = StatusLine {

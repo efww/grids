@@ -1907,8 +1907,19 @@ pub(crate) unsafe fn toolbar_enter_up(m: &MSG) -> bool {
 // ---------- the picked toolbar button's tooltip (as WinUI's tooltips on keyboard focus, Office's ScreenTips) ----------
 
 thread_local! {
-    // the button the keyboard tooltip is up under, if it is up
+    // the button the keyboard tooltip is up under, if it is up (main: Shift+F1's words; null: the status line's note)
     static KBD_TIP_AT: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+// The tooltip saying the whole of a note the status line (screen rect `rc`) cuts short, under it or `above`.
+pub(crate) unsafe fn note_tip_show(words: &str, rc: RECT, above: bool) {
+    let mut buf: Vec<u16> = words.encode_utf16().chain([0]).collect();
+    kbd_tip_text(HWND::default(), rc, above, &mut buf);
+}
+
+// Whether the tooltip is up, and if so whether it is note_tip_show's.
+pub(crate) fn note_tip_up() -> Option<bool> {
+    KBD_TIP_AT.get().map(|at| at.0.is_null())
 }
 
 // The keyboard tooltip's one tool: placed by Grids (track, absolute), see-through to clicks.
@@ -1950,7 +1961,7 @@ pub(crate) unsafe fn kbd_tip_show(b: HWND) {
     let mut rc = RECT::default();
     _ = GetWindowRect(b, &mut rc);
     match mouse_tip_of(b) {
-        Some(mut buf) => kbd_tip_text(b, rc, &mut buf),
+        Some(mut buf) => kbd_tip_text(b, rc, false, &mut buf),
         None => kbd_tip_hide(),
     }
 }
@@ -1975,9 +1986,9 @@ unsafe fn mouse_tip_of(b: HWND) -> Option<Vec<u16>> {
     (buf[0] != 0).then_some(buf)
 }
 
-// The keyboard tooltip saying `buf` (nul-ended) under screen rect `rc`, until the next key or click; `at` is what
-// kbd_tip_key keeps it for (a toolbar button: ←/→ move it on).
-unsafe fn kbd_tip_text(at: HWND, rc: RECT, buf: &mut [u16]) {
+// The keyboard tooltip saying `buf` (nul-ended) under screen rect `rc` (`above`: over it, room below or not), until
+// the next key or click; `at` is what kbd_tip_key keeps it for (a toolbar button: ←/→ move it on).
+unsafe fn kbd_tip_text(at: HWND, rc: RECT, above: bool, buf: &mut [u16]) {
     let (main, kt, dpi) = app(|a| (a.main, a.kbd_tip, a.dpi));
     if kt.0.is_null() {
         return;
@@ -1989,6 +2000,7 @@ unsafe fn kbd_tip_text(at: HWND, rc: RECT, buf: &mut [u16]) {
     } else {
         RECT { left: i32::MIN / 2, top: i32::MIN / 2, right: i32::MAX / 2, bottom: i32::MAX / 2 }
     };
+    let work = if above { RECT { bottom: rc.bottom, ..work } } else { work }; // no room left below
     // long drive / bin lines wrap instead of running off the screen
     let max_w = (480 * dpi / 96).min((work.right - work.left) / 10 * 9).max(1);
     SendMessageW(kt, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(max_w as isize)));
@@ -2186,7 +2198,7 @@ unsafe fn help_explain(w: HWND, rc: RECT) {
         (None, None) => return,
     };
     let mut buf: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    kbd_tip_text(main, rc, &mut buf);
+    kbd_tip_text(main, rc, false, &mut buf);
     set_note(text);
 }
 

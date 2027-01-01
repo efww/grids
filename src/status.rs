@@ -1179,6 +1179,80 @@ pub(crate) unsafe fn update_status() {
     }
     // after the note: one read out just now (a.said moved) drops the folder's words
     say_dir_tick(i, &path, seen, focus);
+    note_tip_tick(hovered);
+}
+
+// ---------- the whole note in a bubble when the line cuts it short (as Explorer's and VS Code's cut names) ----------
+
+/// The bubble between two looks (note_tip_step).
+#[derive(Default)]
+pub(crate) struct NoteTip {
+    shown: bool,
+    key: Option<Instant>,      // the failure it last showed, by its note's end time
+    shut_key: Option<Instant>, // closed by a key or a click: that failure doesn't bring it back,
+    shut_hover: bool,          // nor does the mouse until it leaves the line
+}
+
+/// What one look finds.
+#[derive(Clone, Copy)]
+pub(crate) struct NoteLook {
+    pub(crate) cut: bool,             // the note isn't all on the line (note_cut)
+    pub(crate) hovered: bool,         // the mouse is on the line
+    pub(crate) warn: Option<Instant>, // the note is a failure's: its end time
+    pub(crate) up: Option<bool>,      // a bubble is up: this one, or another (toolbar button, Shift+F1)
+    pub(crate) held: bool,            // a menu, a dialog or a drag, or Grids isn't in front
+}
+
+/// Whether the bubble is up after this look: under the mouse, or by itself for a failure. Gone without this having
+/// hidden it, it was closed. Told by end time, not words: a note updating in place would come back at every step.
+pub(crate) fn note_tip_step(t: &mut NoteTip, now: NoteLook) -> bool {
+    if t.shown && now.up != Some(true) {
+        (t.shut_key, t.shut_hover) = (t.key, true);
+    }
+    t.shut_hover &= now.hovered;
+    let wanted = (now.hovered && !t.shut_hover) || (now.warn.is_some() && now.warn != t.shut_key);
+    t.shown = wanted && now.cut && !now.held && now.up != Some(false);
+    if t.shown {
+        t.key = now.warn;
+    }
+    t.shown
+}
+
+thread_local! {
+    static NOTE_TIP: RefCell<NoteTip> = RefCell::new(NoteTip::default());
+    // what the bubble says and where its chip is (screen), so an unchanged one isn't set again every tick
+    static NOTE_TIP_SAYS: RefCell<(String, RECT)> = RefCell::new(Default::default());
+}
+
+// update_status's last step, outside app(): the bubble comes, follows the note or goes.
+unsafe fn note_tip_tick(hovered: bool) {
+    let (main, ctl, line, note, warn) = app(|a| {
+        let warn = a.note.as_ref().filter(|_| a.status.warn).map(|n| n.1);
+        (a.main, a.status_hwnd, status_rect(&geo(a)), a.status.note.clone(), warn)
+    });
+    if note.is_some() {
+        _ = UpdateWindow(if ctl.0.is_null() { main } else { ctl }); // a note changed just now is measured as it is painted
+    }
+    // other words than the note's: not painted since (the window hidden), so not known to be cut
+    let cut = NOTE_CUT.with_borrow(|c| c.clone()).filter(|(t, _)| note.as_ref() == Some(t));
+    let (enabled, menu, busy) = hold_state(main);
+    let held = defer_args(enabled, menu, busy) || GetForegroundWindow() != main || !tour_hwnd().0.is_null();
+    let up = note_tip_up();
+    let show = NOTE_TIP.with_borrow_mut(|t| note_tip_step(t, NoteLook { cut: cut.is_some(), hovered, warn, up, held }));
+    match cut.filter(|_| show) {
+        Some((words, (l, r))) => {
+            let mut at = POINT { x: l, y: line.top };
+            _ = ClientToScreen(main, &mut at);
+            let says = (words, RECT { left: at.x, top: at.y, right: at.x + r - l, bottom: at.y + line.bottom - line.top });
+            if up.is_none() || NOTE_TIP_SAYS.with_borrow(|s| *s != says) {
+                // a failure's comes by itself: over the line, inside Grids, not on the taskbar or another app
+                note_tip_show(&says.0, says.1, warn.is_some());
+                NOTE_TIP_SAYS.set(says);
+            }
+        }
+        None if up == Some(true) => kbd_tip_hide(),
+        None => {}
+    }
 }
 
 // How long an item count must stay the same before it is read out, and how long a folder may take before only its

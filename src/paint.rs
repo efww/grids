@@ -43,6 +43,17 @@ pub(crate) unsafe fn draw_status(d: &DRAWITEMSTRUCT) {
     }
 }
 
+thread_local! {
+    // the note as last painted, when not all of it showed: its words and its chip's x span (the whole line when
+    // there was no room for a chip), for its bubble (note_tip_tick)
+    pub(crate) static NOTE_CUT: RefCell<Option<(String, (i32, i32))>> = const { RefCell::new(None) };
+}
+
+/// Whether a note chip that needs `want` px is cut short in the span it got, or left out.
+pub(crate) fn note_cut(want: i32, got: Option<(i32, i32)>) -> bool {
+    got.map_or(0, |(l, r)| r - l) < want
+}
+
 // The status line in zones (status_fit): the note in an accent-tinted chip (a failure's: red-tinted, with ⚠),
 // items and selection, a thin line, filter / copying / maximized, and the drive with its usage bar at the right end.
 // While long jobs run (`job`, jobs_progress), their bar goes along the bottom edge, under all of these.
@@ -71,11 +82,14 @@ unsafe fn paint_status(dc: HDC, g: &Geo, line: RECT, (st, job): (&StatusLine, Op
     let widths: Vec<i32> = drive.as_ref().map(|d| d.3.iter().map(|f| f.2).collect()).unwrap_or_default();
     let (head_w, mid_w) = (w(&st.head), (!mid.is_empty()).then(|| w(&mid)));
     // an edit's hint only takes what nothing else needs (cut short there); too little room for a few words: none
-    let note_w = st.note.as_ref().map(|n| w(n) + 2 * chip_pad + icon_w).and_then(|nw| match st.hint {
+    let want = st.note.as_ref().map(|n| w(n) + 2 * chip_pad + icon_w);
+    let note_w = want.and_then(|nw| match st.hint {
         false => Some(nw),
         true => Some(nw.min(hint_room(left, right, gap, head_w, mid_w, widths.first().copied()))).filter(|&r| r >= s(96)),
     });
     let fit = status_fit(left, right, gap, s(60), note_w, head_w, mid_w, &widths);
+    let cut = st.note.as_ref().zip(want).filter(|&(_, nw)| note_cut(nw, fit.note));
+    NOTE_CUT.set(cut.map(|(n, _)| (n.clone(), fit.note.unwrap_or((left, right)))));
     let rule = |x: i32| fill(dc, RECT { left: x, right: x + 1, top: line.top + s(6), bottom: line.bottom - s(6) }, p.line);
     if let (Some(n), Some(r)) = (&st.note, fit.note) {
         let chip = RECT { top: line.top + s(3), bottom: line.bottom - s(3), ..span(r) };
