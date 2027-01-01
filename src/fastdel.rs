@@ -1,4 +1,5 @@
 use crate::*;
+use std::collections::HashMap;
 use std::fs::FileType;
 use std::os::windows::fs::FileTypeExt;
 use std::sync::atomic::AtomicU64;
@@ -6,8 +7,13 @@ use std::sync::atomic::AtomicU64;
 // ---------- Ctrl+Shift+Del: the selected items deleted for good, without Explorer's engine ----------
 // Explorer counts everything first, then tells its progress window and the shell of each file: minutes for a
 // node_modules. This walks and deletes at once, as `rd /s /q`, Total Commander and byenow do: on a worker, one run
-// at a time, the same key again stops it after the file it is on. Links and junctions go themselves; what they
+// at a time, the same key again stops it after the files it is on. Most of a small file's delete is waiting (for a
+// share's answer, the virus scanner), so a few threads share the work. Links and junctions go themselves; what they
 // point to is never entered.
+
+pub(crate) const DEL_AT_ONCE: usize = 4; // threads deleting
+const BATCH: usize = 64; // files handed over together
+const BEHIND: usize = 256; // with this many jobs waiting, the thread reading a folder deletes its files itself
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -94,62 +100,271 @@ fn ask_text(ko: bool, all: &[String]) -> String {
 
 type Bad = Option<(String, HRESULT)>; // the first that couldn't be deleted, from its item's name on, and why
 
-struct Wipe<'a> {
-    stop: &'a dyn Fn() -> bool,
-    root: PathBuf, // the folder the current item is in
-    bad: Bad,
+// A folder being emptied, or (`up` None) the one a picked item is in, which stays: its `left` is that item alone.
+struct Dir {
+    up: Option<Arc<Dir>>,
+    item: usize,
+    path: PathBuf,
+    left: AtomicUsize, // jobs and subfolders not through yet; the one that brings it to 0 deletes the folder
+    kept: AtomicBool,  // something in it is still there: so is the folder
+    tries: AtomicUsize,
 }
 
-impl Wipe<'_> {
-    fn fail(&mut self, p: &Path, e: &std::io::Error) -> bool {
-        if self.bad.is_none() {
-            let code = e.raw_os_error().map_or(ERROR_GEN_FAILURE, |c| WIN32_ERROR(c as u32));
-            self.bad = Some((p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().into_owned(), code.to_hresult()));
+impl Dir {
+    fn new(up: Option<&Arc<Dir>>, item: usize, path: PathBuf) -> Arc<Dir> {
+        if let Some(up) = up {
+            up.left.fetch_add(1, Ordering::Relaxed);
         }
-        false
+        Arc::new(Dir { up: up.cloned(), item, path, left: AtomicUsize::new(1), kept: AtomicBool::new(false), tries: AtomicUsize::new(0) })
     }
 
-    // `p` and all under it; what can't be deleted is passed over. True = `p` is gone. `t` is the entry's own type,
-    // never what a link points to: only a real folder is entered.
-    fn wipe(&mut self, p: &Path, t: FileType) -> bool {
-        if (self.stop)() {
-            return false;
+    fn keep(&self) {
+        self.kept.store(true, Ordering::Relaxed);
+    }
+
+    // The folder the picked item was picked from.
+    fn top(&self) -> &Dir {
+        let mut d = self;
+        while let Some(up) = &d.up {
+            d = up;
         }
-        if !t.is_dir() {
-            let gone = if t.is_symlink_dir() { force(p, |p| std::fs::remove_dir(p)) } else { force(p, |p| std::fs::remove_file(p)) };
-            return match gone {
-                Ok(()) => {
-                    FILES.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(e) => self.fail(p, &e),
-            };
+        d
+    }
+}
+
+// The folders above are let go one by one, not each from within the last: a path can be thousands deep.
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let mut up = self.up.take();
+        while let Some(mut d) = up.and_then(Arc::into_inner) {
+            up = d.up.take();
         }
-        let mut tries = 0;
+    }
+}
+
+enum Job {
+    Item, // look at the picked item
+    Read,
+    Files(Vec<(PathBuf, FileType)>), // files and links
+}
+
+struct Queue<'a> {
+    todo: Vec<(Arc<Dir>, Job)>, // the last is taken first: deep before wide
+    busy: usize,
+    kinds: Vec<Option<FileType>>, // the items', once looked at
+    gone: Vec<Option<bool>>,      // the items', once through
+    bad: Bad,
+    each: &'a mut (dyn FnMut(usize, &str) + Send),
+}
+
+struct Wipe<'a> {
+    all: &'a [String],
+    picked: HashMap<&'a Path, usize>,
+    stop: &'a (dyn Fn() -> bool + Sync),
+    q: Mutex<Queue<'a>>,
+    wake: Condvar,
+}
+
+// A thread is through with its job, by a panic too: the waiting ones look again.
+struct Leave<'a, 'b>(&'a Wipe<'b>);
+impl Drop for Leave<'_, '_> {
+    fn drop(&mut self) {
+        self.0.lock().busy -= 1;
+        self.0.wake.notify_all();
+    }
+}
+
+// A job's share of its folder's `left`, given back the same way; what a panic cut short counts as still there.
+struct Share<'a, 'b>(&'a Wipe<'b>, Arc<Dir>);
+impl Drop for Share<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.1.keep();
+        }
+        self.0.through(self.1.clone());
+    }
+}
+
+impl<'a> Wipe<'a> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue<'a>> {
+        self.q.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(&self, d: Arc<Dir>, job: Job) {
+        self.lock().todo.push((d, job));
+        self.wake.notify_one();
+    }
+
+    // These items, on up to `workers` threads, this one among them; back when all are through.
+    fn run(&self, items: &[usize], workers: usize) {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        for &k in items.iter().rev() {
+            let path = PathBuf::from(api_path("", &self.all[k]));
+            self.add(Dir::new(None, k, path.parent().map(Path::to_path_buf).unwrap_or_default()), Job::Item);
+        }
+        let work = || while catch_unwind(AssertUnwindSafe(|| self.work())).is_err() {};
+        std::thread::scope(|s| {
+            for _ in 1..workers {
+                // one that can't start leaves its share to the others
+                _ = std::thread::Builder::new().name("grids-delete".into()).spawn_scoped(s, work);
+            }
+            work();
+        });
+    }
+
+    // Jobs, until none is left or can still come. Once stopped they are only let go: every item still gets its end.
+    fn work(&self) {
+        let mut q = self.lock();
         loop {
-            let list = match std::fs::read_dir(p) {
-                Ok(l) => l,
-                Err(e) => return self.fail(p, &e),
+            if let Some((d, job)) = q.todo.pop() {
+                q.busy += 1;
+                drop(q);
+                let leave = Leave(self);
+                let share = Share(self, d);
+                let d = &share.1;
+                match job {
+                    _ if (self.stop)() => d.keep(),
+                    Job::Item => self.item(d),
+                    Job::Read => self.read(d),
+                    Job::Files(list) => self.files(d, list),
+                }
+                drop(share);
+                drop(leave);
+                q = self.lock();
+            } else if q.busy > 0 {
+                q = self.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+            } else {
+                return;
+            }
+        }
+    }
+
+    // `p` (`d` or what is in it) stays, for `e`.
+    fn stays(&self, d: &Dir, p: &Path, e: &std::io::Error) {
+        d.keep();
+        let code = e.raw_os_error().map_or(ERROR_GEN_FAILURE, |c| WIN32_ERROR(c as u32));
+        self.lock().bad.get_or_insert_with(|| (p.strip_prefix(&d.top().path).unwrap_or(p).to_string_lossy().into_owned(), code.to_hresult()));
+    }
+
+    // The same, unless it is gone already. Only while the folder picked from is there: a drive pulled out or a share
+    // gone says "not found" too.
+    fn fail(&self, d: &Dir, p: &Path, e: &std::io::Error) {
+        if e.kind() != std::io::ErrorKind::NotFound || !d.top().path.is_dir() {
+            self.stays(d, p, e);
+        }
+    }
+
+    fn item(&self, at: &Arc<Dir>) {
+        let p = &self.all[at.item];
+        let path = PathBuf::from(api_path("", p)); // "a." is that file, not "a"
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) => {
+                let t = m.file_type();
+                self.lock().kinds[at.item] = Some(t);
+                // the entry's own type, never what a link points to: only a real folder is entered
+                if t.is_dir() {
+                    self.add(Dir::new(Some(at), at.item, path), Job::Read);
+                } else {
+                    self.files(at, vec![(path, t)]);
+                }
+            }
+            // picked along with a folder it was in (search results)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.went_along(Path::new(p)) => {}
+            Err(e) => self.stays(at, &path, &e),
+        }
+    }
+
+    fn went_along(&self, p: &Path) -> bool {
+        let q = self.lock();
+        p.ancestors().skip(1).any(|a| self.picked.get(a).is_some_and(|&k| q.gone[k] == Some(true)))
+    }
+
+    // The listing is closed by the end, before the folder can be deleted: open, it would keep the folder's name in use.
+    fn read(&self, d: &Arc<Dir>) {
+        let list = match std::fs::read_dir(&d.path) {
+            Ok(l) => l,
+            Err(e) => return self.fail(d, &d.path, &e),
+        };
+        let mut files = Vec::new();
+        for e in list {
+            if (self.stop)() {
+                return d.keep();
+            }
+            match e.and_then(|e| Ok((e.path(), e.file_type()?))) {
+                Ok((p, t)) if t.is_dir() => self.add(Dir::new(Some(d), d.item, p), Job::Read),
+                Ok(f) => files.push(f),
+                Err(e) => return self.stays(d, &d.path, &e), // a share gone: the listing would give this error for ever
+            }
+            if files.len() == BATCH {
+                let full = std::mem::take(&mut files);
+                if self.lock().todo.len() < BEHIND {
+                    d.left.fetch_add(1, Ordering::Relaxed);
+                    self.add(d.clone(), Job::Files(full));
+                } else {
+                    self.files(d, full);
+                }
+            }
+        }
+        self.files(d, files);
+    }
+
+    fn files(&self, d: &Dir, list: Vec<(PathBuf, FileType)>) {
+        for (p, t) in &list {
+            if (self.stop)() {
+                return d.keep();
+            }
+            let gone = if t.is_symlink_dir() { force(p, |p| std::fs::remove_dir(p)) } else { force(p, |p| std::fs::remove_file(p)) };
+            match gone {
+                Ok(()) => _ = FILES.fetch_add(1, Ordering::Relaxed),
+                Err(e) => self.fail(d, p, &e),
+            }
+        }
+    }
+
+    // One share of `d` is through. The last one deletes the folder, unless something in it stays, and is then one of
+    // the folder above.
+    fn through(&self, mut d: Arc<Dir>) {
+        while d.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let Some(up) = d.up.clone() else { return self.end(&d) };
+            if !d.kept.load(Ordering::Relaxed) {
+                match force(&d.path, |p| std::fs::remove_dir(p)) {
+                    Ok(()) => {}
+                    // a file just deleted stays listed while a virus scanner or indexer has it open: looked at again
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && (self.stop)() => d.keep(),
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && d.tries.fetch_add(1, Ordering::Relaxed) < 5 => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        d.left.store(1, Ordering::Relaxed);
+                        return self.add(d, Job::Read);
+                    }
+                    Err(e) => self.fail(&d, &d.path, &e),
+                }
+            }
+            if d.kept.load(Ordering::Relaxed) {
+                up.keep();
+            }
+            d = up;
+        }
+    }
+
+    // A picked item is through: the shell hears of it once, not of each file in it.
+    fn end(&self, at: &Dir) {
+        let (p, ok) = (&self.all[at.item], !at.kept.load(Ordering::Relaxed));
+        let kind = self.lock().kinds[at.item];
+        if let Some(t) = kind.filter(|t| ok || t.is_dir()) {
+            let event = match (ok, t.is_dir() || t.is_symlink_dir()) {
+                (true, true) => SHCNE_RMDIR,
+                (true, false) => SHCNE_DELETE,
+                (false, _) => SHCNE_UPDATEDIR,
             };
-            let mut empty = true;
-            for e in list {
-                match e.and_then(|e| Ok((e.path(), e.file_type()?))) {
-                    Ok((kid, t)) => empty &= self.wipe(&kid, t),
-                    Err(e) => return self.fail(p, &e), // a share gone: the listing would give this error for ever
-                }
-            }
-            if !empty {
-                return false;
-            }
-            match force(p, |p| std::fs::remove_dir(p)) {
-                Ok(()) => return true,
-                // a file just deleted stays listed while a virus scanner or indexer has it open: looked at again
-                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && tries < 5 => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return self.fail(p, &e),
-            }
+            unsafe { SHChangeNotify(event, SHCNF_PATHW, Some(HSTRING::from(p.as_str()).as_ptr() as _), None) };
+        }
+        let stopped = (self.stop)();
+        let mut q = self.lock();
+        q.gone[at.item] = Some(ok);
+        if !stopped {
+            let done = q.gone.iter().flatten().count().min(self.all.len() - 1);
+            let now = q.gone.iter().position(Option::is_none).unwrap_or(at.item);
+            (q.each)(done, &self.all[now]);
         }
     }
 }
@@ -173,45 +388,25 @@ fn force(p: &Path, rm: fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> 
     rm(p).inspect_err(|_| _ = std::fs::set_permissions(p, old))
 }
 
-// Every item in turn, `each` told of it first; the shell hears of an item once, not of each file in it. Gives the
-// items not (wholly) deleted and the first failure.
-pub(crate) fn delete_items(all: &[String], stop: &dyn Fn() -> bool, each: &mut dyn FnMut(usize, &str)) -> (Vec<String>, Bad) {
-    let mut w = Wipe { stop, root: PathBuf::new(), bad: None };
-    let (mut left, mut gone) = (Vec::new(), Vec::<&Path>::new());
-    for (k, p) in all.iter().enumerate() {
-        if stop() {
-            left.push(p.clone());
-            continue;
-        }
-        each(k, p);
-        let path = PathBuf::from(api_path("", p)); // "a." is that file, not "a"
-        w.root = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let t = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m.file_type(),
-            // picked along with a folder it was in (search results)
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && gone.iter().any(|g| Path::new(p).starts_with(g)) => continue,
-            Err(e) => {
-                w.fail(&path, &e);
-                left.push(p.clone());
-                continue;
-            }
-        };
-        let ok = w.wipe(&path, t);
-        let event = match (ok, t.is_dir() || t.is_symlink_dir()) {
-            (true, true) => SHCNE_RMDIR,
-            (true, false) => SHCNE_DELETE,
-            (false, _) => SHCNE_UPDATEDIR,
-        };
-        if ok || t.is_dir() {
-            unsafe { SHChangeNotify(event, SHCNF_PATHW, Some(HSTRING::from(p.as_str()).as_ptr() as _), None) };
-        }
-        if ok {
-            gone.push(Path::new(p));
-        } else {
-            left.push(p.clone());
-        }
+// All the items, on up to DEL_AT_ONCE threads. `each` is told as an item is through: how many are, and the name of one
+// that isn't yet. Gives the items not (wholly) deleted and the first failure.
+pub(crate) fn delete_items(all: &[String], stop: &(dyn Fn() -> bool + Sync), each: &mut (dyn FnMut(usize, &str) + Send)) -> (Vec<String>, Bad) {
+    delete_on(std::thread::available_parallelism().map_or(1, |n| n.get().min(DEL_AT_ONCE)), all, stop, each)
+}
+
+fn delete_on(workers: usize, all: &[String], stop: &(dyn Fn() -> bool + Sync), each: &mut (dyn FnMut(usize, &str) + Send)) -> (Vec<String>, Bad) {
+    let picked: HashMap<&Path, usize> = all.iter().enumerate().map(|(k, p)| (Path::new(p), k)).collect();
+    // one that is in another picked folder (search results) waits for the rest: it mostly goes along with that
+    let (inner, outer): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&k| Path::new(&all[k]).ancestors().skip(1).any(|a| picked.contains_key(a)));
+    let q = Queue { todo: Vec::new(), busy: 0, kinds: vec![None; all.len()], gone: vec![None; all.len()], bad: None, each };
+    let w = Wipe { all, picked, stop, q: Mutex::new(q), wake: Condvar::new() };
+    w.run(&outer, workers);
+    for k in inner {
+        w.run(&[k], 1);
     }
-    (left, w.bad)
+    let q = w.q.into_inner().unwrap_or_else(|e| e.into_inner());
+    let left = all.iter().zip(&q.gone).filter(|(_, gone)| **gone != Some(true)).map(|(p, _)| p.clone()).collect();
+    (left, q.bad)
 }
 
 // Why a file couldn't be deleted or copied, in a word or two where it is the usual reason.
@@ -284,8 +479,7 @@ pub(crate) unsafe fn fastdel_key(i: usize) {
     FILES.store(0, Ordering::Relaxed);
     *NOW.lock().unwrap_or_else(|e| e.into_inner()) = (0, all.len(), short_name(&all[0]));
     let (busy, main) = (Busy::new(), main.0 as isize);
-    // wipe calls itself per level, and a path can be thousands deep: 64 MB of stack, reserved, not taken up front
-    let job = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+    let job = std::thread::Builder::new().spawn(move || {
         let start = Instant::now();
         let stop = || STOP.load(Ordering::Relaxed);
         let (left, bad) = {
@@ -349,22 +543,35 @@ mod tests {
         assert_eq!(done_text(false, 5, 4, &busy, true, 9, 1), r"Stopped: 1 of 5 deleted for good (9 files gone) · not deleted: build\app.exe (in use)");
     }
 
-    // Real files in a temp folder. Everything is read before the folder goes, then asserted.
+    #[cfg(windows)]
+    fn put(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+
+    // Real files in a temp folder, on one thread and on several. Everything is read before the folder goes, then asserted.
     #[cfg(windows)]
     #[test]
     fn deletes_real_files() {
+        deletes_on(1);
+        deletes_on(DEL_AT_ONCE);
+    }
+
+    #[cfg(windows)]
+    fn deletes_on(workers: usize) {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!("grids-fastdel-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("grids-fastdel-test-{}-{workers}", std::process::id()));
         _ = std::fs::remove_dir_all(&dir);
         let s = |n: &str| dir.join(n).to_string_lossy().into_owned();
-        let put = |n: &str| {
-            std::fs::create_dir_all(dir.join(n).parent().unwrap()).unwrap();
-            std::fs::write(dir.join(n), b"x").unwrap();
-        };
         let there = |n: &str| std::fs::symlink_metadata(api_path("", &s(n))).is_ok();
-        for n in ["tree\\a\\b\\ro.txt", "tree\\c.txt", "one.txt", "keep\\precious.txt", "held\\open.txt", "held\\free.txt", "late\\x.txt", "dot"] {
-            put(n);
+        for n in ["tree\\a\\b\\ro.txt", "tree\\c.txt", "one.txt", "keep\\precious.txt", "held\\in\\open.txt", "held\\in\\free.txt", "held\\out\\x.txt", "late\\x.txt", "dot"] {
+            put(&dir.join(n));
         }
+        // one folder of many files, and one many levels deep
+        for k in 0..500 {
+            put(&dir.join(format!("tree\\flat\\{k}.txt")));
+        }
+        put(&dir.join(format!("tree\\{}x.txt", "d\\".repeat(40))));
         std::fs::write(api_path("", &s("dot.")), b"x").unwrap(); // not the same file as "dot"
         let ro = dir.join("tree\\a\\b\\ro.txt");
         let mut perm = std::fs::metadata(&ro).unwrap().permissions();
@@ -373,22 +580,49 @@ mod tests {
         // a junction needs no rights, unlike a symbolic link
         let linked = std::process::Command::new("cmd").args(["/c", "mklink", "/J", &s("tree\\link"), &s("keep")]).output().is_ok_and(|o| o.status.success());
         let linked = linked && there("tree\\link");
-        let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("held\\open.txt")).unwrap();
+        let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("held\\in\\open.txt")).unwrap();
 
-        // the file in "tree" goes along with it; "held" keeps only what is open
-        let all = [s("tree"), s("tree\\c.txt"), s("one.txt"), s("dot."), s("held")];
-        let mut told = 0;
-        let (left, bad) = delete_items(&all, &|| false, &mut |_, _| told += 1);
-        let after = ["tree", "one.txt", "dot.", "dot", "keep\\precious.txt", "held\\open.txt", "held\\free.txt"].map(there);
-        let (stopped, no_bad) = delete_items(&[s("late")], &|| true, &mut |_, _| {});
+        // the file in "tree" goes along with it; "held" keeps only what is open and the folders over it
+        let all = [s("tree\\c.txt"), s("tree"), s("one.txt"), s("dot."), s("held")];
+        let mut told = Vec::new();
+        let (left, bad) = delete_on(workers, &all, &|| false, &mut |k, _| told.push(k));
+        let after = ["tree", "one.txt", "dot.", "dot", "keep\\precious.txt", "held\\in\\open.txt", "held\\in\\free.txt", "held\\out"].map(there);
+        let (stopped, no_bad) = delete_on(workers, &[s("late")], &|| true, &mut |_, _| {});
         let late = there("late\\x.txt");
+        let never = delete_on(workers, &[s("never")], &|| false, &mut |_, _| {});
         drop(open);
         _ = std::fs::remove_dir_all(&dir);
 
         assert!(linked, "no junction made");
-        assert_eq!(after, [false, false, false, true, true, true, false]);
-        assert_eq!((left, told), (vec![s("held")], 5));
-        assert_eq!(bad, Some((r"held\open.txt".to_string(), ERROR_SHARING_VIOLATION.to_hresult())));
-        assert_eq!((stopped, no_bad, late), (vec![s("late")], None, true));
+        assert_eq!(after, [false, false, false, true, true, true, false, false], "{workers}");
+        assert_eq!((left, told), (vec![s("held")], vec![1, 2, 3, 4, 4]), "{workers}");
+        assert_eq!(bad, Some((r"held\in\open.txt".to_string(), ERROR_SHARING_VIOLATION.to_hresult())), "{workers}");
+        assert_eq!((stopped, no_bad, late), (vec![s("late")], None, true), "{workers}");
+        assert_eq!(never, (vec![s("never")], Some(("never".to_string(), ERROR_FILE_NOT_FOUND.to_hresult()))), "{workers}");
+    }
+
+    // Stopped midway, or a thread tripping: it ends, and says what is still there.
+    #[cfg(windows)]
+    #[test]
+    fn ends_when_cut_short() {
+        for workers in [1, DEL_AT_ONCE] {
+            let dir = std::env::temp_dir().join(format!("grids-fastdel-cut-{}-{workers}", std::process::id()));
+            _ = std::fs::remove_dir_all(&dir);
+            for k in 0..300 {
+                put(&dir.join(format!("a\\{k}.txt")));
+            }
+            let all = [dir.join("a").to_string_lossy().into_owned()];
+            let count = || std::fs::read_dir(&all[0]).map_or(0, |l| l.count());
+            // asked once per file listed and once per file deleted
+            let asked = AtomicUsize::new(0);
+            let stopped = delete_on(workers, &all, &|| asked.fetch_add(1, Ordering::Relaxed) >= 450, &mut |_, _| {});
+            let some = count();
+            asked.store(0, Ordering::Relaxed);
+            let tripped = delete_on(workers, &all, &|| asked.fetch_add(1, Ordering::Relaxed) == 20 && panic!("meant to: a thread trips"), &mut |_, _| {});
+            let rest = count();
+            _ = std::fs::remove_dir_all(&dir);
+            assert!(some > 0 && some < 300 && rest > 0, "{workers}: {some}, then {rest} left");
+            assert_eq!((stopped, tripped), ((all.to_vec(), None), (all.to_vec(), None)), "{workers}");
+        }
     }
 }

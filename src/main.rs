@@ -5922,6 +5922,7 @@ mod tests {
             (format!("FETCH_SMALL={FETCH_SMALL}, FETCH_AT_ONCE={FETCH_AT_ONCE}"), "- **Download a cloud folder", format!("files under {} MB up to {FETCH_AT_ONCE} at a time", exact(FETCH_SMALL, 1 << 20, "FETCH_SMALL")), "- **클라우드 폴더 미리 내려받기**", format!("{}MB 미만은", FETCH_SMALL >> 20)),
             (format!("FETCH_AT_ONCE={FETCH_AT_ONCE}"), "- **Download a cloud folder", format!("up to {FETCH_AT_ONCE} at a time"), "- **클라우드 폴더 미리 내려받기**", format!("최대 {FETCH_AT_ONCE}개씩 동시에")),
             (format!("FAST_AT_ONCE={FAST_AT_ONCE}"), "- **Copy folders of many small files fast**", format!("up to {FAST_AT_ONCE} files at a time"), "- **작은 파일이 많은 폴더 빠르게 복사**", format!("최대 {FAST_AT_ONCE}개씩 동시에")),
+            (format!("DEL_AT_ONCE={DEL_AT_ONCE}"), "- **Fast permanent delete**", format!("up to {DEL_AT_ONCE} files at a time"), "- **빠른 영구 삭제**", format!("최대 {DEL_AT_ONCE}개씩 동시에")),
             (format!("FAST_BIG={FAST_BIG}"), "- **Copy folders of many small files fast**", format!("Files of {} MB or more", exact(FAST_BIG, 1 << 20, "FAST_BIG")), "- **작은 파일이 많은 폴더 빠르게 복사**", format!("{}MB 이상인 파일", FAST_BIG >> 20)),
             (format!("FREE_DAYS={FREE_DAYS}"),"- **Free space in a cloud folder**", format!("for {FREE_DAYS} days"), "- **클라우드 폴더에서 PC 공간 비우기**", format!("{FREE_DAYS}일 넘게")),
             (format!("UNSYNCED_CAP={UNSYNCED_CAP}"), "- **Free space in a cloud folder**", format!("after {} items", commas(UNSYNCED_CAP as u64)), "- **클라우드 폴더에서 PC 공간 비우기**", format!("항목 {} 개에서", man(UNSYNCED_CAP as u64))),
@@ -6194,7 +6195,7 @@ mod tests {
 
     // Every source file, compiled in: the test exe runs on the Windows runner without the source tree.
     // A new module must be listed here too (ui_text_pairs_match checks this against main.rs's `mod` lines).
-    const SOURCES: [(&str, &str); 83] = [
+    const SOURCES: [(&str, &str); 84] = [
         ("main.rs", include_str!("main.rs")),
         ("autostart.rs", include_str!("autostart.rs")),
         ("clipadd.rs", include_str!("clipadd.rs")),

@@ -2469,7 +2469,7 @@ pub(crate) unsafe fn copy_job(key: Option<String>, label: String, note: &str, wo
     let busy = Busy::new();
     let turn = key.map(|k| Turn::take(k, label));
     let waits = turn_waits(turn.as_ref());
-    // 64 MB of stack, reserved only: movelink's delete calls itself per level, as on fastdel's own worker
+    // 64 MB of stack, reserved only, for work that calls itself per level
     let job = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
         let _busy = busy;
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
