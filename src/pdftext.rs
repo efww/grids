@@ -1,13 +1,13 @@
-use crate::{ansi, utf16};
+use crate::{ansi, ansi_strict, utf16};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 // ---------- the words of a PDF, for find in files (grep.rs): read only, no Windows UI here ----------
 // Objects are found by going through the file, not by its cross-reference table: a slightly damaged one reads too. Only
-// what holds text is unpacked: object streams, pages, their forms, the fonts' ToUnicode maps. A code no map explains is
-// left out, never guessed. A stack overflow or running out of memory would close the window (catch_unwind stops
-// neither), so depth, counts and sizes all have a limit.
+// what holds text is unpacked: object streams, pages, their forms, the fonts' ToUnicode maps. A code that neither a map
+// nor a standard encoding's name explains is left out, never guessed. A stack overflow or running out of memory would
+// close the window (catch_unwind stops neither), so depth, counts and sizes all have a limit.
 
 const STREAM_MAX: usize = 32 << 20; // one stream, or one page's together, unpacked; the words of one file
 const PACKS_MAX: usize = 128 << 20; // the object streams together, unpacked
@@ -301,16 +301,16 @@ impl<'f> Pdf<'f> {
     // No line break may get into `out` from a page itself: a line is a page.
     fn show(&self, font: &Option<Rc<Font>>, s: &[u8], out: &mut String) {
         let Some(font) = font else { return };
-        for c in s.chunks(if font.wide { 2 } else { 1 }) {
-            let code = c.iter().fold(0, |n, &b| n << 8 | b as u16);
-            for ch in font.map.get(&code).into_iter().flat_map(|t| t.chars()) { match ch {
-                _ if out.len() > STREAM_MAX => return self.lost.set(true),
-                '\u{FB00}'..='\u{FB04}' => out.push_str(LIGATURES[ch as usize - 0xFB00]),
-                _ if ch.is_whitespace() => gap(out),
-                _ if ch.is_control() || ch == '\u{FFFD}' => {}
-                _ => out.push(ch),
-            } }
-        }
+        // a font has a map or a code page, never both; a code page's letters may take one byte or two, so all of `s` at once
+        let mapped = s.chunks(if font.wide { 2 } else { 1 }).filter_map(|c| font.map.get(&c.iter().fold(0, |n, &b| n << 8 | b as u16)));
+        let whole = match font.cp { 0 => String::new(), UTF16_BE => utf16(s, true), cp => ansi_strict(s, cp).unwrap_or_default() };
+        for ch in mapped.flat_map(|t| t.chars()).chain(whole.chars()) { match ch {
+            _ if out.len() > STREAM_MAX => return self.lost.set(true),
+            '\u{FB00}'..='\u{FB04}' => out.push_str(LIGATURES[ch as usize - 0xFB00]),
+            _ if ch.is_whitespace() => gap(out),
+            _ if ch.is_control() || ch == '\u{FFFD}' => {}
+            _ => out.push(ch),
+        } }
     }
 
     fn font(&self, v: V) -> Rc<Font> {
@@ -327,7 +327,8 @@ impl<'f> Pdf<'f> {
         let none = matches!(enc, V::Null);
         // signs under letters' codes, or codes numbered as the letters came
         let odd = ["Symbol", "Dingbats", "Wingdings"].iter().any(|s| face.contains(s)) || none && kind("TrueType") && face.contains('+');
-        if !map.is_empty() || wide || odd { return Font { wide, map }; }
+        let cp = match enc { V::Name(n) if wide && map.is_empty() => code_page(n), _ => 0 };
+        if !map.is_empty() || wide || odd { return Font { wide, map, cp }; }
         let cp = if enc.is("MacRomanEncoding") || self.at(&enc, "BaseEncoding").is("MacRomanEncoding") { 10000 } else { 1252 };
         map.extend((32..=255u8).map(|c| (c as u16, ansi(&[c], cp))));
         if none { map.extend((11..).zip(LIGATURES.map(String::from))); } // TeX's own fonts
@@ -337,7 +338,7 @@ impl<'f> Pdf<'f> {
             match glyph(n) { Some(t) => map.insert(code, t), None => map.remove(&code) };
             code = code.wrapping_add(1);
         }
-        Font { wide, map }
+        Font { wide, map, cp: 0 }
     }
 
     // A ToUnicode map: <code> <text> (bfchar), <first> <last> <text> or <first> <last> [<text> …] (bfrange).
@@ -369,11 +370,29 @@ fn gap(out: &mut String) {
     if !out.is_empty() && !out.ends_with([' ', '\n']) { out.push(' '); }
 }
 
-// What each code of a font reads as; one that isn't in it is left out. wide: codes of two bytes.
-struct Font { wide: bool, map: BTreeMap<u16, String> }
+// What each code of a font reads as; one that isn't in it is left out. wide: codes of two bytes. cp: the code page its
+// text is in instead, 0 for none.
+struct Font { wide: bool, map: BTreeMap<u16, String>, cp: u32 }
+const UTF16_BE: u32 = 1201; // Windows' number for it, though MultiByteToWideChar doesn't take it
 const LIGATURES: [&str; 5] = ["ff", "fi", "fl", "ffi", "ffl"]; // U+FB00 on, and 11 on in TeX's fonts
 // the names of ' ' to '@'
 const GLYPHS: &str = "space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at";
+
+// The code page of one of PDF's standard encodings for Korean, Japanese and Chinese, 0 for any other. Whole names only:
+// KSC-H or GB-H (7-bit codes) would read as wrong letters, and the Mac ones (KSCpc-EUC, 90pv-RKSJ, B5pc) differ in places.
+fn code_page(name: &[u8]) -> u32 {
+    let name = std::str::from_utf8(name).unwrap_or("");
+    let Some(name) = name.strip_suffix("-H").or(name.strip_suffix("-V")) else { return 0 }; // across or down
+    match name.strip_suffix("-HW").unwrap_or(name) { // half-width Latin letters
+        "KSCms-UHC" | "KSC-EUC" => 949,
+        "90ms-RKSJ" | "90msp-RKSJ" => 932,
+        "GBK-EUC" | "GBKp-EUC" | "GB-EUC" => 936,
+        "ETen-B5" | "ETenms-B5" => 950,
+        "UniKS-UCS2" | "UniKS-UTF16" | "UniJIS-UCS2" | "UniJIS-UTF16" | "UniJIS2004-UTF16" | "UniGB-UCS2" | "UniGB-UTF16"
+            | "UniCNS-UCS2" | "UniCNS-UTF16" => UTF16_BE,
+        _ => 0,
+    }
+}
 
 // shortcut: the names of accented letters aren't known, add them if old Western PDFs without a ToUnicode map matter
 fn glyph(name: &[u8]) -> Option<String> {
@@ -437,6 +456,41 @@ mod tests {
         for (font, code, want) in [(&b"<</Subtype /Type0 /Encoding /Identity-H>>"[..], &b"/F 9 Tf (abcd) Tj"[..], "\n"), (b"<</Subtype /TrueType /BaseFont /ABCDEF+Arial>>", b"/F 9 Tf (abcd) Tj", "\n"),
             (b"<</Subtype /Type1 /Encoding <</Differences [1 /H /i /exclam /fi /g77 65 /uniAC00]>>>>", b"/F 9 Tf (\\001\\002\\003 \\004\\005nd A) Tj", "Hi! find 가 \n"), (b"<</Subtype /Type1 /BaseFont /ABCDEF+CMR10>>", b"/F 9 Tf (\\014nd) Tj", "find \n")] {
             assert_eq!(page(font, code, b""), want);
+        }
+    }
+
+    #[test]
+    fn pdf_standard_encodings() {
+        let show = |enc: &str, code: &str, more: &[u8]| page(format!("<</Subtype /Type0 {enc}>>").as_bytes(), format!("/F 9 Tf {code}").as_bytes(), more);
+        // UTF-16, across and down; the name in an object of its own; half a letter at the end is left out
+        for (enc, more) in [("/Encoding /UniKS-UCS2-H", ""), ("/Encoding /UniKS-UTF16-V", ""), ("/Encoding /UniJIS-UCS2-HW-H", ""), ("/Encoding 6 0 R", "/UniKS-UCS2-H")] {
+            assert_eq!(show(enc, "<D55CAE0000200041> Tj [<ACC4> <C57DD5>] TJ", more.as_bytes()), "한글 A계약 \n", "{enc}");
+        }
+        // a ToUnicode map counts first, an empty one doesn't; an encoding written out in the file isn't read
+        let map = |m: &str| show("/Encoding /UniKS-UCS2-H /ToUnicode 6 0 R", "<D55C> Tj", &pdf_stream("", m.as_bytes(), true));
+        assert_eq!((map("1 beginbfchar <D55C> <0041> endbfchar"), map("")), ("A \n".into(), "한 \n".into()));
+        assert_eq!(show("/Encoding 6 0 R", "<D55C> Tj", &pdf_stream("/Type /CMap /CMapName /UniKS-UCS2-H", b"", true)), "\n");
+        // names much like those, for other codes
+        for name in ["Identity-H", "Identity-V", "KSC-H", "KSC-Johab-H", "KSCpc-EUC-H", "GB-H", "GBK2K-H", "HKscs-B5-H", "B5pc-H", "90pv-RKSJ-H", "UniKS-UTF8-H", "UniJIS-UTF32-H", "KSCms-UHC", "H"] {
+            assert_eq!(code_page(name.as_bytes()), 0, "{name}");
+        }
+    }
+
+    #[cfg(windows)] // needs Windows' code pages
+    #[test]
+    fn pdf_standard_code_pages() {
+        for (names, code, want) in [
+            // letters of one byte and of two; a string with half a letter is left out whole
+            (&["KSCms-UHC-H", "KSCms-UHC-V", "KSCms-UHC-HW-H", "KSC-EUC-H"][..], "<C7D1B1DB2041424320B0E8BEE0> Tj", "한글 ABC 계약 \n"),
+            (&["KSCms-UHC-H"], "<C7D1B1> Tj <B0E8> Tj", "계 \n"),
+            // a second byte that is a backslash, escaped
+            (&["90ms-RKSJ-H", "90msp-RKSJ-V"], "<93FA967B> Tj (\\225\\\\) Tj", "日本表 \n"),
+            (&["GBK-EUC-H", "GBKp-EUC-H", "GB-EUC-V"], "<D6D0CEC4> Tj", "中文 \n"),
+            (&["ETen-B5-H", "ETenms-B5-V"], "<A4A4A4E5> Tj", "中文 \n"),
+        ] {
+            for name in names {
+                assert_eq!(page(format!("<</Subtype /Type0 /Encoding /{name}>>").as_bytes(), format!("/F 9 Tf {code}").as_bytes(), b""), want, "{name}");
+            }
         }
     }
 
