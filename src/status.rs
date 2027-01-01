@@ -1,4 +1,6 @@
 use crate::*;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::os::windows::fs::MetadataExt;
 
 // ---------- status bar ----------
@@ -730,8 +732,58 @@ pub(crate) fn sel_kind(p: &str) -> SelKind {
     }
 }
 
-// The selection's (bytes, partial, folder met, online-only bytes): files by their size, folders walked
-// (dir_bytes_cloud), anything else partial. None = `stop` turned true; checked before each path, also while `paused`. progress(bytes, partial,
+// A selected file's (size, online-only) by its (folder, name), as its folder's listing gives them.
+pub(crate) type ListedSizes<'a> = HashMap<(&'a Path, &'a OsStr), (u64, bool)>;
+
+// A listing is given up past this many entries per selected name (a few files of a huge folder).
+const LIST_PER_SEL: usize = 500;
+
+// Each folder with more than SIZE_AGAIN_MAX selected names is listed once: std::fs::metadata opens the file, a few
+// round trips each on a NAS, while the listing already has every size. Only plain files whose name is exactly as
+// listed are in the result, by dir_bytes_cloud's rules; the rest (folders, links, gone, another case, a folder that
+// couldn't be listed or was cut off) is left to sel_kind. None = go() turned false; asked before each folder and
+// entry. progress() every 2000 entries or 200ms.
+// shortcut: a listing can lag behind for a file being written, a hard link changed under another name or an
+// online-only file just downloaded (as a selected folder's size does); ask sel_kind for those if that ever matters.
+pub(crate) fn listed_sizes<'a>(target: &'a [String], go: &dyn Fn() -> bool, progress: &mut dyn FnMut()) -> Option<ListedSizes<'a>> {
+    let mut picked: HashMap<&Path, HashSet<&OsStr>> = HashMap::new();
+    for p in target.iter().map(Path::new) {
+        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+            picked.entry(dir).or_default().insert(name);
+        }
+    }
+    let (mut sizes, mut n, mut last) = (ListedSizes::new(), 0usize, Instant::now());
+    for (dir, names) in picked.into_iter().filter(|(_, names)| names.len() > SIZE_AGAIN_MAX) {
+        if !go() {
+            return None;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let mut left = names.len();
+        for e in until_err(rd, &mut false).take(names.len() * LIST_PER_SEL) {
+            if !go() {
+                return None;
+            }
+            if let Some(&name) = names.get(e.file_name().as_os_str()) {
+                if let (true, Ok(m)) = (e.file_type().is_ok_and(|t| t.is_file()), e.metadata()) {
+                    sizes.insert((dir, name), (m.len(), cloud_only(m.file_attributes())));
+                }
+                left -= 1;
+                if left == 0 {
+                    break;
+                }
+            }
+            n += 1;
+            if n % 2000 == 0 || last.elapsed().as_millis() >= 200 {
+                progress();
+                last = Instant::now();
+            }
+        }
+    }
+    Some(sizes)
+}
+
+// The selection's (bytes, partial, folder met, online-only bytes): files by their size (listed_sizes, else one by
+// one), folders walked (dir_bytes_cloud), anything else partial. None = `stop` turned true; checked before each path, also while `paused`. progress(bytes, partial,
 // folder met) every 2000 paths or 200ms, as each folder starts and while it walks.
 pub(crate) fn sel_bytes(target: &[String], stop: &dyn Fn() -> bool, paused: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, bool, bool)) -> Option<(u64, bool, bool, u64)> {
     let go = || {
@@ -741,11 +793,14 @@ pub(crate) fn sel_bytes(target: &[String], stop: &dyn Fn() -> bool, paused: &dyn
         !stop()
     };
     let (mut total, mut partial, mut dirs, mut cloud, mut last) = (0, false, false, 0, Instant::now());
+    let listed = listed_sizes(target, &go, &mut || progress(total, partial, dirs))?;
     for (k, p) in target.iter().enumerate() {
         if !go() {
             return None;
         }
-        match sel_kind(p) {
+        let path = Path::new(p);
+        let known = path.parent().zip(path.file_name()).and_then(|at| listed.get(&at));
+        match known.map_or_else(|| sel_kind(p), |&(n, c)| SelKind::File(n, c)) {
             SelKind::File(n, c) => {
                 total += n;
                 cloud += if c { n } else { 0 };
@@ -754,7 +809,7 @@ pub(crate) fn sel_bytes(target: &[String], stop: &dyn Fn() -> bool, paused: &dyn
                 dirs = true;
                 progress(total, partial, true);
                 let (base, was) = (total, partial);
-                let (b, q, c) = dir_bytes_cloud(Path::new(p), stop, paused, &mut |b, q| progress(base + b, was || q, true))?;
+                let (b, q, c) = dir_bytes_cloud(path, stop, paused, &mut |b, q| progress(base + b, was || q, true))?;
                 (total, partial, cloud) = (total + b, partial || q, cloud + c);
             }
             SelKind::Unknown => partial = true,

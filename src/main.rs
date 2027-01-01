@@ -9327,6 +9327,69 @@ mod tests { tr("in", "안") }
         _ = std::fs::remove_dir_all(&d);
     }
 
+    // Over SIZE_AGAIN_MAX files of one folder are summed from its listing, with the same result as opening each.
+    #[test]
+    fn size_from_one_listing() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+        let d = std::env::temp_dir().join(format!("grids-size-listed-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub").join("in.bin"), [0u8; 5]).unwrap();
+        let s = |name: &str| d.join(name).to_string_lossy().into_owned();
+        let mut files: Vec<String> = (0..150).map(|k| s(&format!("f{k}.bin"))).collect();
+        for (k, f) in files.iter().enumerate() {
+            std::fs::write(f, vec![0u8; k + 1]).unwrap();
+            if k % 10 == 0 {
+                unsafe { SetFileAttributesW(&HSTRING::from(f.as_str()), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+            }
+        }
+        let (mut total, mut cloud) = (0, 0);
+        for f in &files {
+            let SelKind::File(n, c) = sel_kind(f) else { panic!("{f}") };
+            (total, cloud) = (total + n, cloud + if c { n } else { 0 });
+        }
+        assert!(cloud > 0 && cloud < total);
+        let never = || false;
+        let mut quiet = |_, _, _| {};
+        let looks = std::cell::Cell::new(0);
+        let count = || {
+            looks.set(looks.get() + 1);
+            true
+        };
+        // up to the limit nothing is listed
+        assert!(listed_sizes(&files[..SIZE_AGAIN_MAX], &count, &mut || {}).unwrap().is_empty());
+        assert_eq!(looks.get(), 0);
+        // files only: the folder and the gone path are left to sel_kind
+        files.push(s("gone.bin"));
+        let mut all = files.clone();
+        all.push(s("sub"));
+        let listed = listed_sizes(&all, &count, &mut || {}).unwrap();
+        assert_eq!(listed.len(), 150);
+        for f in &all[..150] {
+            let p = Path::new(f);
+            let (n, c) = listed[&(p.parent().unwrap(), p.file_name().unwrap())];
+            assert_eq!(SelKind::File(n, c), sel_kind(f));
+        }
+        assert_eq!(sel_bytes(&all, &never, &never, &mut quiet), Some((total + 5, true, true, cloud)));
+        // cancelled halfway through the listing
+        let listing = looks.get();
+        assert!(listing > 150);
+        looks.set(0);
+        let cancel = || count() && looks.get() > 60;
+        assert_eq!(sel_bytes(&files, &cancel, &never, &mut quiet), None);
+        assert_eq!(looks.get(), 61);
+        // no file is opened: gone right after the listing, they still count
+        looks.set(0);
+        let wipe = || {
+            if count() && looks.get() == listing + 1 {
+                std::fs::remove_dir_all(&d).unwrap();
+            }
+            false
+        };
+        assert_eq!(sel_bytes(&files, &wipe, &never, &mut quiet), Some((total, true, false, cloud)));
+        assert!(!d.exists());
+    }
+
     #[test]
     fn peek_worker_survives_panic() {
         use std::sync::mpsc;
