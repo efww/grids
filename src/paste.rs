@@ -1900,21 +1900,37 @@ pub(crate) fn fat_look<'a>(srcs: &'a [String], dst: &str, root: &str) -> Vec<&'a
     srcs.iter().filter(|s| is_fs(s) && (here.is_none() || vol_key(s) != here)).collect()
 }
 
-// The volume `dst` is on, when Grids checks it: (its root, its file system name, the cap). None = not checked:
-// a share or mapped network drive, a shell place, a file system with no cap here, or Windows couldn't say.
-pub(crate) unsafe fn fat_volume(dst: &str) -> Option<(String, String, u64)> {
+// The volume `path` is on: (its root, its file system name). None: a share or mapped network drive (never asked, it
+// could hang), a shell place, or Windows couldn't say.
+unsafe fn volume_fs(path: &str) -> Option<(String, String)> {
     use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
-    if dst.get(1..3) != Some(":\\") || GetDriveTypeW(&HSTRING::from(&dst[..3])) == 4 {
+    if path.get(1..3) != Some(":\\") || GetDriveTypeW(&HSTRING::from(&path[..3])) == 4 {
         return None; // DRIVE_REMOTE
     }
     let mut root = [0u16; 512];
-    GetVolumePathNameW(&HSTRING::from(dst), &mut root).ok()?;
+    GetVolumePathNameW(&HSTRING::from(path), &mut root).ok()?;
     let root = String::from_utf16_lossy(&root[..root.iter().position(|&c| c == 0)?]);
     let mut fs = [0u16; 64];
     GetVolumeInformationW(&HSTRING::from(root.as_str()), None, None, None, None, Some(&mut fs)).ok()?;
     let fs = String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0)?]);
+    Some((root, fs))
+}
+
+// The volume `dst` is on, when Grids checks it: (its root, its file system name, the cap). None = not checked:
+// volume_fs' None, or a file system with no cap here.
+pub(crate) unsafe fn fat_volume(dst: &str) -> Option<(String, String, u64)> {
+    let (root, fs) = volume_fs(dst)?;
     let cap = fs_file_cap(&fs)?;
     Some((root, fs, cap))
+}
+
+// A file system that keeps dates in local time (hours_off): FAT12/16 ("FAT") and FAT32; exFAT notes the time zone too.
+pub(crate) fn local_times(fs: &str) -> bool {
+    ["FAT", "FAT32"].iter().any(|f| fs.trim().eq_ignore_ascii_case(f))
+}
+
+pub(crate) fn on_fat(path: &str) -> bool {
+    unsafe { volume_fs(path) }.is_some_and(|(_, fs)| local_times(&fs))
 }
 
 // Files over `cap` under `srcs`: links and junctions not followed, online-only files not downloaded (the size

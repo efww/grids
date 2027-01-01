@@ -1837,6 +1837,18 @@ pub(crate) unsafe fn step_edge(i: usize, dir: i32, extend: bool) {
 pub(crate) const ID_DIFF_TO: usize = 601; // ⇄ menu: + pane index (601–616)
 pub(crate) const DIFF_SLACK: u64 = 20_000_000; // 2 seconds in FILETIME's 100 ns steps: FAT keeps times to 2 seconds
 
+// One file, its date only moved by whole hours (robocopy /DST): FAT keeps local time, so daylight saving or another time
+// zone shifts every date on it against NTFS. `fat`: just one side is on FAT; a and b: (size, date modified).
+// shortcut: a file really edited a whole number of hours later with its size unchanged passes as the same; only
+// comparing contents could tell.
+pub(crate) fn hours_off(fat: bool, a: (Option<u64>, Option<u64>), b: (Option<u64>, Option<u64>)) -> bool {
+    const HOUR: u64 = 36_000_000_000;
+    let ((Some(asize), Some(atime)), (Some(bsize), Some(btime))) = (a, b) else { return false };
+    let off = atime.abs_diff(btime);
+    let hours = (off + HOUR / 2) / HOUR;
+    fat && asize == bsize && (1..=14).contains(&hours) && off.abs_diff(hours * HOUR) <= DIFF_SLACK
+}
+
 // One file of a pane: its name on disk (extension and all), size and date modified (FILETIME); None: not read.
 pub(crate) type DiffItem = (String, Option<u64>, Option<u64>);
 
@@ -1881,7 +1893,8 @@ pub(crate) fn pair_names(a: &[(&str, Option<bool>)], b: &[(&str, Option<bool>)])
 
 // Names match as pair_names has it. Only on one side: marked there. On both: the one more than 2 seconds newer is marked;
 // times alike (or one not read) but sizes known and different: both. A date not read never counts as newer.
-pub(crate) fn diff_marks(a: &[DiffItem], b: &[DiffItem]) -> DiffMarks {
+// `fat`: hours_off's.
+pub(crate) fn diff_marks(a: &[DiffItem], b: &[DiffItem], fat: bool) -> DiffMarks {
     fn files(v: &[DiffItem]) -> Vec<(&str, Option<bool>)> {
         v.iter().map(|(n, ..)| (n.as_str(), Some(false))).collect()
     }
@@ -1895,7 +1908,7 @@ pub(crate) fn diff_marks(a: &[DiffItem], b: &[DiffItem]) -> DiffMarks {
         m.b[j] = false;
         let (_, bsize, btime) = &b[j];
         match (time, btime) {
-            (Some(x), Some(y)) if x.abs_diff(*y) > DIFF_SLACK => {
+            (Some(x), Some(y)) if x.abs_diff(*y) > DIFF_SLACK && !hours_off(fat, (*size, *time), (*bsize, *btime)) => {
                 if x > y {
                     m.a[i] = true;
                 } else {
@@ -2028,7 +2041,7 @@ pub(crate) unsafe fn diff_select(src: usize, k: usize, here: &str, there: &str) 
         return;
     }
     let ((ia, a), (ib, b)) = (diff_items(&fa, na), diff_items(&fb, nb));
-    let m = diff_marks(&a, &b);
+    let m = diff_marks(&a, &b, on_fat(&h) != on_fat(&t));
     let hits = |idx: &[i32], marks: &[bool]| idx.iter().zip(marks).filter(|(_, &on)| on).map(|(&k, _)| k).collect::<Vec<i32>>();
     let (ha, hb) = (hits(&ia, &m.a), hits(&ib, &m.b));
     diff_apply(src, &fa, &ha);
@@ -2780,6 +2793,48 @@ mod tests {
         assert_eq!(old_versions_note(true, 7, 3, MB48, true), "옛 버전 7개 선택 (3묶음) · 48.0 MB · 묶음마다 최신은 남김 · F8로 하나씩 확인 · 필터 적용 중");
         assert_eq!(old_versions_note(false, 0, 0, 0, false), "No older versions to select in this folder");
         assert_eq!(old_versions_note(true, 0, 0, 0, true), "이 폴더에 선택할 옛 버전 파일이 없습니다 · 필터 적용 중");
+    }
+
+    // the plain compare: no FAT drive on just one side
+    fn diff_marks(a: &[DiffItem], b: &[DiffItem]) -> DiffMarks {
+        super::diff_marks(a, b, false)
+    }
+
+    // whole hours apart against a FAT drive: the same file, whichever side is later; anything else as before
+    #[test]
+    fn diff_marks_hours_off() {
+        const T: u64 = 133_000_000_000_000_000;
+        const SEC: u64 = 10_000_000;
+        const HOUR: u64 = 3600 * SEC;
+        let rows = [
+            // (fat, sizes, apart, the same)
+            (true, (Some(5), Some(5)), HOUR, true),
+            (true, (Some(5), Some(5)), HOUR - DIFF_SLACK, true),
+            (true, (Some(5), Some(5)), HOUR + DIFF_SLACK, true),
+            (true, (Some(5), Some(5)), 9 * HOUR - DIFF_SLACK, true),
+            (true, (Some(5), Some(5)), 9 * HOUR + DIFF_SLACK, true),
+            (true, (Some(5), Some(5)), 14 * HOUR, true),
+            (true, (Some(5), Some(5)), 15 * HOUR, false),
+            (true, (Some(5), Some(5)), 59 * 60 * SEC, false),
+            (true, (Some(5), Some(5)), HOUR + 3 * SEC, false),
+            (true, (Some(5), Some(5)), HOUR / 2, false),
+            (true, (Some(5), Some(5)), 3 * SEC, false),
+            (true, (Some(5), Some(6)), HOUR, false),
+            (true, (None, Some(5)), HOUR, false),
+            (true, (None, None), HOUR, false),
+            (false, (Some(5), Some(5)), HOUR, false),
+        ];
+        for (fat, (sa, sb), apart, same) in rows {
+            let (late, early) = ([item("x", sa, Some(T + apart))], [item("x", sb, Some(T))]);
+            let n = usize::from(same);
+            assert_eq!(super::diff_marks(&late, &early, fat), DiffMarks { a: vec![!same], b: vec![false], same: n }, "{fat} {sa:?} {sb:?} {apart}");
+            assert_eq!(super::diff_marks(&early, &late, fat), DiffMarks { a: vec![false], b: vec![!same], same: n }, "{fat} {sa:?} {sb:?} {apart}");
+        }
+        // the same date, another size: still both
+        assert_eq!(super::diff_marks(&[item("x", Some(5), Some(T))], &[item("x", Some(6), Some(T))], true), DiffMarks { a: vec![true], b: vec![true], same: 0 });
+        for (fs, want) in [("FAT", true), ("FAT32", true), ("fat32", true), ("exFAT", false), ("NTFS", false), ("ReFS", false), ("", false)] {
+            assert_eq!(local_times(fs), want, "{fs}");
+        }
     }
 
     #[test]

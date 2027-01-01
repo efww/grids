@@ -117,7 +117,7 @@ fn same_tree(a: &str, b: &str) -> bool {
     let kids = std::fs::read_dir(a).and_then(|l| l.map(|e| Ok(e?.path().to_string_lossy().into_owned())).collect::<std::io::Result<Vec<_>>>());
     let Ok(kids) = kids else { return false };
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    let p = update_plan(&kids, Path::new(b), &|d: &Path| upd_list(d, &|| false), usize::MAX, false, workers, &|_| false);
+    let p = update_plan(&kids, Path::new(b), &|d: &Path| upd_list(d, &|| false), usize::MAX, false, false, workers, &|_| false);
     Path::new(b).is_dir() && !p.over && p.new + p.newer + p.kept + p.size_only + p.odd + p.unread == 0
 }
 

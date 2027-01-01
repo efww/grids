@@ -2051,8 +2051,9 @@ impl UpdPlan {
 // `tops` (the selection, by path) against `dst`; `list` reads one folder. `resume`: for a copy cut off, any file whose
 // size or date differs goes again, whichever side is newer, and the last one made in the target even if it looks whole.
 // The subfolders are shared out to up to `workers` threads, this one among them (as usage_fill's); the plan is the same
-// for any number. `stop` is told how many items were looked at: once it is true, nothing is copied.
-pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize, resume: bool, workers: usize, stop: &(dyn Fn(usize) -> bool + Sync)) -> UpdPlan {
+// for any number. `stop` is told how many items were looked at: once it is true, nothing is copied. `fat`: hours_off's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize, resume: bool, fat: bool, workers: usize, stop: &(dyn Fn(usize) -> bool + Sync)) -> UpdPlan {
     let mut plan = UpdPlan::default();
     let mut by_dir: BTreeMap<PathBuf, std::collections::HashSet<String>> = BTreeMap::new();
     let mut taken = std::collections::HashSet::new();
@@ -2065,7 +2066,7 @@ pub(crate) fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize,
             _ => plan.odd += 1, // a drive root
         }
     }
-    let walk = UpdWalk { list, cap, resume, stop, seen: AtomicUsize::new(0) };
+    let walk = UpdWalk { list, cap, resume, fat, stop, seen: AtomicUsize::new(0) };
     let mut q = UpdQueue::default();
     for (dir, names) in by_dir {
         if walk.ended() {
@@ -2123,6 +2124,7 @@ struct UpdWalk<'a> {
     list: Lister<'a>,
     cap: usize,
     resume: bool,
+    fat: bool,
     stop: &'a (dyn Fn(usize) -> bool + Sync),
     seen: AtomicUsize,
 }
@@ -2199,6 +2201,7 @@ impl UpdWalk<'_> {
                 break;
             }
             let from = src.join(&it.name);
+            let shifted = pair.is_some_and(|t| hours_off(self.fat, (it.size, it.time), (t.size, t.time)));
             match pair {
                 _ if it.link => plan.odd += 1,
                 None => {
@@ -2208,7 +2211,7 @@ impl UpdWalk<'_> {
                 Some(t) if t.link || t.dir != it.dir => plan.odd += 1,
                 Some(t) if it.dir => subs.push((from, dst.join(&t.name))),
                 Some(t) if self.resume => {
-                    let near = matches!((it.time, t.time), (Some(a), Some(b)) if a.abs_diff(b) <= DIFF_SLACK);
+                    let near = shifted || matches!((it.time, t.time), (Some(a), Some(b)) if a.abs_diff(b) <= DIFF_SLACK);
                     let whole = near && it.size.is_some() && it.size == t.size;
                     let go = (from, dst.to_path_buf());
                     if t.made > plan.last.0 {
@@ -2220,6 +2223,7 @@ impl UpdWalk<'_> {
                         plan.copy.push(go);
                     }
                 }
+                Some(_) if shifted => plan.same += 1,
                 Some(t) => match (it.time, t.time) {
                     (Some(a), Some(b)) if a.saturating_sub(b) > DIFF_SLACK => {
                         plan.newer += 1;
@@ -2279,7 +2283,11 @@ fn compare(srcs: &[String], dst: &str, cap: usize, resume: bool) -> Option<UpdPl
         stopped()
     };
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    let plan = update_plan(srcs, Path::new(dst), &|d: &Path| upd_list(d, &|| stop(0)), cap, resume, workers, &stop);
+    // FAT on just one side: with picks from both kinds of drive (a search's results) it is off
+    let dirs: std::collections::HashSet<&Path> = srcs.iter().filter_map(|s| Path::new(s).parent()).collect();
+    let to_fat = on_fat(dst);
+    let fat = dirs.iter().all(|d| on_fat(&d.to_string_lossy()) != to_fat);
+    let plan = update_plan(srcs, Path::new(dst), &|d: &Path| upd_list(d, &|| stop(0)), cap, resume, fat, workers, &stop);
     // a count still waiting for the status line would cover the result
     SAVED.lock().unwrap_or_else(|e| e.into_inner()).take_if(|t| t.starts_with(COMPARE_SAY.0) || t.starts_with(COMPARE_SAY.1));
     drop(on); // before the last look: a stop that still found it counted is seen here
@@ -3677,9 +3685,34 @@ mod tests {
         assert!(update_plan(&gone, Path::new(&away), &upd_list, usize::MAX, true).copy.is_empty());
     }
 
-    // the plan with 4 threads and never stopped, and the listing the same way
+    // the plan with 4 threads, never stopped and no FAT drive, and the listing the same way
     fn update_plan(tops: &[String], dst: &Path, list: Lister, cap: usize, resume: bool) -> UpdPlan {
-        super::update_plan(tops, dst, list, cap, resume, 4, &|_| false)
+        super::update_plan(tops, dst, list, cap, resume, false, 4, &|_| false)
+    }
+
+    // a FAT drive's dates whole hours off (hours_off): the same file, copied neither as newer nor again on a resume
+    #[test]
+    fn update_plan_hours_off() {
+        const T: u64 = 133_000_000_000_000_000;
+        const HOUR: u64 = 36_000_000_000;
+        let f = |n: &str, size: u64, time: u64, made: u64| UpdItem { name: n.into(), size: Some(size), time: Some(time), made: Some(made), ..Default::default() };
+        let fake = |p: &Path| -> std::io::Result<Vec<UpdItem>> {
+            Ok(match p.to_str().unwrap() {
+                r"C:\s" => vec![f("ahead", 1, T + HOUR, 0), f("behind", 1, T, 0), f("size", 2, T + HOUR, 0), f("edited", 1, T + HOUR + 2 * DIFF_SLACK, 0), f("last", 1, T + HOUR, 0)],
+                _ => vec![f("ahead", 1, T, 1), f("behind", 1, T + 9 * HOUR + DIFF_SLACK, 2), f("size", 1, T, 3), f("edited", 1, T, 4), f("last", 1, T, 5)],
+            })
+        };
+        let tops = strs(&[r"C:\s\ahead", r"C:\s\behind", r"C:\s\size", r"C:\s\edited", r"C:\s\last"]);
+        let run = |resume: bool, fat: bool| {
+            let p = super::update_plan(&tops, Path::new(r"E:\b"), &fake, 100, resume, fat, 1, &|_| false);
+            let names = p.copy.iter().map(|(a, _)| a.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+            (names.join(" "), p.newer, p.same, p.kept)
+        };
+        assert_eq!(run(false, true), ("size edited".to_string(), 2, 3, 0));
+        assert_eq!(run(false, false), ("ahead size edited last".to_string(), 4, 0, 1));
+        // the last file made in the target goes again on a resume, even if it looks whole
+        assert_eq!(run(true, true), ("size edited last".to_string(), 0, 2, 0));
+        assert_eq!(run(true, false), ("ahead behind size edited last".to_string(), 0, 0, 0));
     }
 
     fn upd_list(dir: &Path) -> std::io::Result<Vec<UpdItem>> {
@@ -3713,7 +3746,7 @@ mod tests {
             Ok(v)
         };
         let tops = strs(&[r"C:\s\a", r"C:\s\b", r"C:\s\new"]);
-        let run = |list: Lister, workers: usize, cap: usize, resume: bool, stop: &(dyn Fn(usize) -> bool + Sync)| super::update_plan(&tops, Path::new(r"E:\b"), list, cap, resume, workers, stop);
+        let run = |list: Lister, workers: usize, cap: usize, resume: bool, stop: &(dyn Fn(usize) -> bool + Sync)| super::update_plan(&tops, Path::new(r"E:\b"), list, cap, resume, false, workers, stop);
         for resume in [false, true] {
             let one = run(&fake, 1, usize::MAX, resume, &|_| false);
             assert_eq!(most.swap(0, Ordering::SeqCst), 1);
